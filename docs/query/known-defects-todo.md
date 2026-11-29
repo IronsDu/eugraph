@@ -249,7 +249,7 @@ listExpression
 
 > GitHub issue: https://github.com/IronsDu/eugraph/issues/303
 
-## 10. TCK 对照测试基础设施：默认路径静默空跑、超时只覆盖启动、夹具复用节点
+## 10. TCK 对照测试基础设施：默认路径静默空跑、超时只覆盖启动、夹具复用节点 —— (a)(b) 已修复（2026-11-29）
 
 **来源**：为本轮 4 项优化补 TCK 时实际踩到的问题（非产品语义缺陷，但会导致「验证看起来通过、其实什么都没跑」）。
 
@@ -268,6 +268,11 @@ listExpression
 **修法**：默认值改为 `third_party/openCypher/tck/features` + `tests/tck/features-eugraph`；
 或在启动前校验每个 feature 路径存在，并在解析到 0 个场景时以非 0 退出。
 
+**已修复（2026-11-29，`fix/tck-runner-false-green`）**：默认 features 改为相对**仓库根**
+解析 `tests/tck/features-eugraph` 与 `third_party/openCypher/tck/features`；启动 server 前
+校验每个路径存在（缺失 → exit 2，不启动 server）；解析到 0 个场景时打印
+`ERROR: 0 TCK scenarios executed` 并以 exit 1 失败。实测：空目录 → exit 1（此前 exit 0）。
+
 **(b) `--timeout` 只用于等待 server 启动，不限制场景执行**
 
 `run_tck.py` 里 `--timeout` 只传给 `wait_for_server()`。本轮全量 TCK 跑到 **36 分钟、
@@ -276,6 +281,12 @@ listExpression
 
 **修法**：增加 `--scenario-timeout`（或对 tck_tests 进程的整轮 wall-clock 上限）与定期
 进度输出；超时场景记失败而不是拖垮整轮。
+
+**已修复（2026-11-29）**：新增 `--tck-timeout SECONDS`（默认 0 = 不限制）作为 tck_tests 的
+整轮 wall-clock 上限；到期 terminate/kill 子进程，打印最后开始的场景
+（`=== Scenario N (graph: ...) ===`）并以 exit 1 失败。`--timeout` 仍是 server 启动超时，
+帮助文本已注明二者区别。逐场景超时受限于上游 cucumber runner，暂未实现（需要时可在
+runner 侧加）。实测：`--tck-timeout 15` → 15.0s 终止、报告 Scenario 16、exit 1。
 
 **(c) 对照夹具约定：同一逻辑节点必须 MATCH 复用，期望值先由 neo4j 产出（不是引擎缺陷）**
 

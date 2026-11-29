@@ -20,6 +20,20 @@ import time
 from collections import Counter
 
 
+def default_feature_paths() -> list[str]:
+    """Feature directories used when --features is not given.
+
+    Resolved relative to the repository, not the process CWD: the old default
+    ("features") did not exist at the repo root, so tck_tests ran 0 scenarios
+    and still exited 0 (Issue #304).
+    """
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    return [
+        os.path.join(repo_root, "tests", "tck", "features-eugraph"),
+        os.path.join(repo_root, "third_party", "openCypher", "tck", "features"),
+    ]
+
+
 def raise_server_stack_limit() -> None:
     """ASan doubles coroutine frame size; Create4's 109 nested CREATE clauses
     need more than the default 8 MiB stack. Set the soft limit in the child
@@ -484,7 +498,12 @@ def main():
                         help="Feature file or directory；可重复指定多个（例如上游 TCK 目录 + 我们自己的目录）"
                              "（默认 features/）")
     parser.add_argument("--timeout", type=int, default=30,
-                        help="Server startup timeout in seconds (default: 30)")
+                        help="Server startup timeout in seconds (default: 30). "
+                             "It does not limit scenario execution; use --tck-timeout for that")
+    parser.add_argument("--tck-timeout", type=int, default=0,
+                        help="Wall-clock limit in seconds for tck_tests execution (default: 0 = unlimited). "
+                             "On expiry the runner is killed, the last started scenario is reported, "
+                             "and the run fails (Issue #304: a hung scenario otherwise never converges)")
     parser.add_argument("--keep-data", action="store_true",
                         help="Keep data directory after test")
     parser.add_argument("--report", default=None,
@@ -515,6 +534,18 @@ def main():
     if not os.path.isfile(args.tck_bin):
         print(f"[run_tck] tck_tests binary not found: {args.tck_bin}", file=sys.stderr)
         sys.exit(1)
+
+    # ---- Resolve TCK feature paths (fail fast, before starting the server) ----
+    features = args.features if args.features else [p for p in default_feature_paths() if os.path.isdir(p)]
+    if not features:
+        print("[run_tck] ERROR: no --features given and no default TCK feature directory exists "
+              "(expected tests/tck/features-eugraph or third_party/openCypher/tck/features); "
+              "refusing to run 0 scenarios as a success", file=sys.stderr)
+        sys.exit(2)
+    missing = [f for f in features if not os.path.exists(f)]
+    if missing:
+        print(f"[run_tck] ERROR: feature path(s) not found: {', '.join(missing)}", file=sys.stderr)
+        sys.exit(2)
 
     # ---- Prepare data directory ----
     if os.path.exists(args.data_dir):
@@ -549,7 +580,6 @@ def main():
     print(f"[run_tck] Server ready", flush=True)
 
     # ---- Run tck_tests ----
-    features = args.features if args.features else ["features"]
     tck_cmd = [args.tck_bin] + features + args.extra
     env = os.environ.copy()
     env["EUGRAPH_HOST"] = args.host
@@ -576,11 +606,18 @@ def main():
     # still uses the accumulated text; nothing is printed twice.
     out_chunks: list[str] = []
     err_chunks: list[str] = []
+    last_scenario = [""]
 
     def _pump(stream, sink, chunks) -> None:
         try:
             for line in stream:
                 chunks.append(line)
+                clean = strip_ansi(line)
+                # tck_tests logs scenario starts to stderr as
+                # "=== Scenario N (graph: ...) ==="; the cucumber formatter may
+                # also print "Scenario: ..." to stdout. Track either.
+                if "=== Scenario " in clean or "Scenario:" in clean:
+                    last_scenario[0] = clean.strip()
                 sink.write(line)
                 sink.flush()
         finally:
@@ -607,8 +644,25 @@ def main():
     out_thread.start()
     err_thread.start()
     heartbeat.start()
+    timed_out = False
+    tck_deadline = tck_start + args.tck_timeout if args.tck_timeout > 0 else None
     try:
-        tck_result.returncode = tck_proc.wait()
+        while True:
+            try:
+                tck_result.returncode = tck_proc.wait(timeout=1.0)
+                break
+            except subprocess.TimeoutExpired:
+                if tck_deadline is not None and time.monotonic() >= tck_deadline:
+                    timed_out = True
+                    print(f"[run_tck] TCK exceeded --tck-timeout {args.tck_timeout}s; terminating",
+                          file=sys.stderr, flush=True)
+                    tck_proc.terminate()
+                    try:
+                        tck_result.returncode = tck_proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        tck_proc.kill()
+                        tck_result.returncode = tck_proc.wait()
+                    break
     finally:
         stop_heartbeat.set()
         out_thread.join(timeout=5)
@@ -620,9 +674,20 @@ def main():
     print(f"[run_tck] tck_tests finished in {tck_elapsed:.1f}s "
           f"(exit={tck_result.returncode})", flush=True)
 
+    # A run that executed no scenario is not a pass: it means the feature paths
+    # are wrong/missing (the old default "features" silently did exactly that).
+    summary = parse_cucumber_summary(strip_ansi(tck_result.stdout or ''))
+    scenarios_total = summary['scenarios']['total'] if summary else 0
+    zero_scenarios = scenarios_total == 0
+    if timed_out:
+        print(f"[run_tck] Last started scenario: {last_scenario[0] or '(unknown)'}",
+              file=sys.stderr, flush=True)
+    elif zero_scenarios:
+        print(f"[run_tck] ERROR: 0 TCK scenarios executed (features: {' '.join(features)}); "
+              "treating the run as a failure", file=sys.stderr, flush=True)
+
     # ---- Generate report ----
     if args.report:
-        summary = parse_cucumber_summary(strip_ansi(tck_result.stdout or ''))
         skip_reasons = parse_skip_reasons(tck_result.stderr or '')
         if summary:
             report = generate_report(summary, skip_reasons, tck_elapsed)
@@ -718,6 +783,13 @@ def main():
 
     if server_crashed or server_status != 0:
         print("[run_tck] Failing due to server crash", file=sys.stderr, flush=True)
+        sys.exit(1)
+
+    if timed_out:
+        print(f"[run_tck] Failing: tck_tests exceeded --tck-timeout {args.tck_timeout}s "
+              f"(last scenario: {last_scenario[0] or 'unknown'})", file=sys.stderr, flush=True)
+        sys.exit(1)
+    if zero_scenarios:
         sys.exit(1)
 
     # 场景失败本身不改变退出码（项目有已知且容忍的偏差）；
