@@ -1,5 +1,9 @@
 #include "query/optimizer/extraction/projection_extraction.hpp"
+
 #include "common/config/env_vars.hpp"
+#include "query/optimizer/analysis/logical_plan_walk.hpp"
+#include "query/optimizer/analysis/plan_refs.hpp"
+#include "query/optimizer/analysis/slot_refs.hpp"
 
 #include <cstdlib>
 #include <spdlog/spdlog.h>
@@ -21,13 +25,14 @@
 #include "query/planner/logical_plan/operator/bound_create_node_op.hpp"
 #include "query/planner/logical_plan/operator/bound_delete_op.hpp"
 #include "query/planner/logical_plan/operator/bound_filter_op.hpp"
+#include "query/planner/logical_plan/operator/bound_limit_op.hpp"
 #include "query/planner/logical_plan/operator/bound_merge_op.hpp"
 #include "query/planner/logical_plan/operator/bound_pattern_comprehension_apply_op.hpp"
-#include "query/planner/logical_plan/operator/bound_pattern_comprehension_fork_op.hpp"
 #include "query/planner/logical_plan/operator/bound_project_op.hpp"
 #include "query/planner/logical_plan/operator/bound_remove_op.hpp"
 #include "query/planner/logical_plan/operator/bound_set_op.hpp"
 #include "query/planner/logical_plan/operator/bound_sort_op.hpp"
+#include "query/planner/logical_plan/operator/bound_unwind_op.hpp"
 
 #include <algorithm>
 
@@ -238,14 +243,12 @@ template <typename OpRef, typename Visit> void forEachChild(OpRef&& op, Visit&& 
                     visit(v->left);
                     visit(v->right);
                 }
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPatternComprehensionForkOp>>) {
-                // Shared-anchor fork: left, anchor, one sub-plan per branch.
-                if (v) {
-                    visit(v->left);
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundIndexProbeJoinOp>>) {
+                // Slot allocation / predicate lowering / requirement collection
+                // must see the anchor subtree. The probe is a descriptor leaf
+                // consumed by physical lowering, not a logical sub-plan.
+                if (v)
                     visit(v->anchor);
-                    for (auto& branch : v->branches)
-                        visit(branch);
-                }
             }
             // Leaves: BoundScanOp / BoundLabelScanOp / BoundSingletonOp /
             // BoundCorrelatedSourceOp / BoundCallOp — no children.
@@ -302,6 +305,8 @@ void ensureSlotsInExpr(const binder::BoundExpression& expr, NameSlotMap& name_to
 
 /// Recursive helper for allocateAllSlots. Walks the bound tree and ensures
 /// every variable-producing op and every alias gets a slot.
+static thread_local bool g_alloc_inside_left_join = false;
+
 void allocateSlotsInOp(const binder::BoundLogicalOperator& op, NameSlotMap& name_to_slot,
                        binder::SlotAllocator& alloc) {
     std::visit(
@@ -341,8 +346,17 @@ void allocateSlotsInOp(const binder::BoundLogicalOperator& op, NameSlotMap& name
                         ensureSlotsInExpr(item.expr, name_to_slot, alloc);
                     for (auto& item : v->items) {
                         std::string src_name = forwardRefName(item.expr);
-                        item.input_slot =
-                            src_name.empty() ? binder::INVALID_SLOT_ID : slotForName(name_to_slot, src_name);
+                        if (auto* cref = std::get_if<binder::BoundColumnRef>(&item.expr);
+                            cref && cref->slot_id != binder::INVALID_SLOT_ID) {
+                            // The bind-time slot is scope-stable and globally
+                            // unique (UNION sub-queries continue the allocator).
+                            // A name lookup here could resolve a fresh MATCH b to
+                            // an older WITH alias b (TCK With7).
+                            item.input_slot = cref->slot_id;
+                        } else {
+                            item.input_slot =
+                                src_name.empty() ? binder::INVALID_SLOT_ID : slotForName(name_to_slot, src_name);
+                        }
                     }
                     for (auto& item : v->items) {
                         if (item.alias.empty())
@@ -350,6 +364,8 @@ void allocateSlotsInOp(const binder::BoundLogicalOperator& op, NameSlotMap& name
                         std::string src_name = forwardRefName(item.expr);
                         if (!src_name.empty() && item.alias == src_name && item.input_slot != binder::INVALID_SLOT_ID) {
                             item.alias_slot = item.input_slot;
+                            if (!g_alloc_inside_left_join)
+                                name_to_slot[item.alias] = item.input_slot;
                             continue;
                         }
                         binder::SlotId fresh = alloc.next();
@@ -490,27 +506,20 @@ void allocateSlotsInOp(const binder::BoundLogicalOperator& op, NameSlotMap& name
                     if (v->child)
                         allocateSlotsInOp(*v->child, name_to_slot, alloc);
                 }
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundLeftJoinOp>>) {
+                if (v) {
+                    bool saved = g_alloc_inside_left_join;
+                    g_alloc_inside_left_join = true;
+                    allocateSlotsInOp(v->left, name_to_slot, alloc);
+                    allocateSlotsInOp(v->right, name_to_slot, alloc);
+                    g_alloc_inside_left_join = saved;
+                }
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundBinaryJoinOp>> ||
-                                 std::is_same_v<T, std::unique_ptr<binder::BoundLeftJoinOp>> ||
                                  std::is_same_v<T, std::unique_ptr<binder::BoundSemiJoinOp>> ||
                                  std::is_same_v<T, std::unique_ptr<binder::BoundUnionOp>>) {
                 if (v) {
                     allocateSlotsInOp(v->left, name_to_slot, alloc);
                     allocateSlotsInOp(v->right, name_to_slot, alloc);
-                }
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPatternComprehensionForkOp>>) {
-                if (v) {
-                    allocateSlotsInOp(v->left, name_to_slot, alloc);
-                    allocateSlotsInOp(v->anchor, name_to_slot, alloc);
-                    for (auto& branch : v->branches)
-                        allocateSlotsInOp(branch, name_to_slot, alloc);
-                    for (auto& corr : v->correlation) {
-                        if (corr.left_slot != binder::INVALID_SLOT_ID && !corr.left_var.empty())
-                            name_to_slot[corr.left_var] = corr.left_slot;
-                    }
-                    for (auto& out : v->outputs)
-                        if (out.slot_id != binder::INVALID_SLOT_ID && !out.name.empty())
-                            name_to_slot[out.name] = out.slot_id;
                 }
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPatternComprehensionApplyOp>>) {
                 if (v) {
@@ -1854,6 +1863,7 @@ NameSlotMap buildFreshExpandMap(const binder::BoundLogicalOperator& root) {
 
 void allocateAllSlots(const binder::BoundLogicalOperator& root, NameSlotMap& name_to_slot,
                       binder::SlotAllocator& alloc) {
+    g_alloc_inside_left_join = false;
     allocateSlotsInOp(root, name_to_slot, alloc);
 }
 
@@ -1944,6 +1954,129 @@ PlanRequirements collectPlanRequirements(const binder::BoundLogicalOperator& roo
     return reqs;
 }
 
+std::vector<TopologyOnlyCollect> findTopologyOnlyCollectedEntities(const binder::BoundLogicalOperator& root,
+                                                                   const SlotResolver& resolver) {
+    optimizer::PlanRefIndex index = optimizer::collectPlanRefs(root);
+    if (!index.complete)
+        return {};
+
+    const bool dbg = std::getenv(config::kEnvPlanDebug) != nullptr;
+    std::vector<TopologyOnlyCollect> result;
+    optimizer::forEachPlanNode(root, [&](const binder::BoundLogicalOperator& node) {
+        const auto* pc_holder = std::get_if<std::unique_ptr<binder::BoundPatternComprehensionApplyOp>>(&node);
+        if (!pc_holder || !*pc_holder || !(*pc_holder)->size_only_output)
+            return;
+
+        const auto& apply = **pc_holder;
+
+        // The list variable must be one of the apply's correlation inputs and
+        // must be iterated by exactly one UNWIND inside the right sub-plan.
+        const binder::BoundUnwindOp* unwind = nullptr;
+        std::string list_name;
+        optimizer::forEachPlanNode(apply.right, [&](const binder::BoundLogicalOperator& inner) {
+            const auto* unwind_holder = std::get_if<std::unique_ptr<binder::BoundUnwindOp>>(&inner);
+            if (!unwind_holder || !*unwind_holder || unwind)
+                return;
+            const std::string name = optimizer::bareRefName((*unwind_holder)->list_expr);
+            if (name.empty())
+                return;
+            bool correlated = false;
+            for (const auto& corr : apply.correlation)
+                if (corr.left_var == name)
+                    correlated = true;
+            if (!correlated)
+                return;
+            unwind = unwind_holder->get();
+            list_name = name;
+        });
+        if (!unwind || list_name.empty())
+            return;
+
+        // Find the aggregate in the left sub-plan that produces the list.
+        const binder::BoundAggregateOp* producer = nullptr;
+        size_t agg_index = 0;
+        optimizer::forEachPlanNode(apply.left, [&](const binder::BoundLogicalOperator& inner) {
+            const auto* agg_holder = std::get_if<std::unique_ptr<binder::BoundAggregateOp>>(&inner);
+            if (!agg_holder || !*agg_holder || producer)
+                return;
+            const auto& agg = **agg_holder;
+            for (size_t i = 0; i < agg.aggregates.size(); ++i) {
+                if (agg.aggregates[i].alias == list_name) {
+                    producer = agg_holder->get();
+                    agg_index = i;
+                    break;
+                }
+            }
+        });
+        if (!producer)
+            return;
+        const auto& collect = producer->aggregates[agg_index];
+        if (collect.function_name != "collect" || collect.distinct || collect.arguments.size() != 1)
+            return;
+        const std::string collected_name = optimizer::bareRefName(collect.arguments[0]);
+        if (collected_name.empty())
+            return;
+        const binder::BoundType* collected_type = nullptr;
+        if (const auto* ref = optimizer::exprRef(collect.arguments[0]))
+            collected_type = &ref->type;
+        else if (const auto* ref = optimizer::exprVarRef(collect.arguments[0]))
+            collected_type = &ref->type;
+        if (!collected_type || (collected_type->kind != binder::BoundTypeKind::VERTEX &&
+                                collected_type->kind != binder::BoundTypeKind::EDGE))
+            return;
+
+        const std::string& loop_var = unwind->variable;
+        if (loop_var.empty())
+            return;
+        auto ref_count = [&](const std::string& name) {
+            auto it = index.expr_refs.find(name);
+            return it == index.expr_refs.end() ? 0 : it->second;
+        };
+        auto size_ref_count = [&](const std::string& name) {
+            auto it = index.size_arg_refs.find(name);
+            return it == index.size_arg_refs.end() ? 0 : it->second;
+        };
+        // Exactly: the aggregate argument; the UNWIND list expression plus any
+        // number of direct `size(list)` calls; the comprehension's
+        // collect(loop var). Anything else observes a value.
+        if (ref_count(collected_name) != 1 || ref_count(list_name) - size_ref_count(list_name) != 1 ||
+            ref_count(loop_var) != 1)
+            return;
+        if (index.path_elements.count(collected_name) > 0 || index.path_elements.count(loop_var) > 0)
+            return;
+
+        const binder::SlotId slot = resolver.canonicalForName(collected_name);
+        if (dbg)
+            spdlog::info("[TOPO] list elements stay topology-only: {} (slot {})", collected_name, slot);
+        if (slot != binder::INVALID_SLOT_ID)
+            result.push_back({slot, collected_name});
+    });
+    return result;
+}
+
+void suppressTopologyOnlyCollectedDemand(PlanRequirements& reqs, const binder::BoundLogicalOperator& root,
+                                         const SlotResolver& resolver, bool read_only) {
+    if (!read_only)
+        return;
+    // size([...]) list comprehensions: the list is only counted, so a collected
+    // entity that is never observed as an object may stay at the topology stage.
+    // The guard verifies that the collected variable / list / loop variable each
+    // have exactly one expression consumer before suppressing.
+    for (const auto& candidate : findTopologyOnlyCollectedEntities(root, resolver)) {
+        auto it = reqs.find(candidate.slot);
+        if (it == reqs.end())
+            continue;
+        auto& req = it->second;
+        // Only drop whole-object demand; any property/label/edge consumer means
+        // the guard's reference count was incomplete (or another slot shares the
+        // name), so keep the object.
+        if (!req.vertex_props.empty() || !req.coalesce_vertex_props.empty() || !req.edge_props.empty() ||
+            req.need_vertex_labels || req.need_edge_type || req.need_whole_edge)
+            continue;
+        req.need_whole_vertex = false;
+    }
+}
+
 SourceTypes collectSourceTypes(const binder::BoundLogicalOperator& root, const SlotResolver& resolver,
                                const NameSlotMap* fresh_expands) {
     SourceTypes types;
@@ -2029,6 +2162,212 @@ PEPlans buildExtractionInfo(const PlanRequirements& reqs, const SourceTypes& sou
         plans[slot] = std::move(pi);
     }
     return plans;
+}
+
+namespace {
+
+/// True when `slot` is one of the PE columns the extraction plan emits.
+bool isPEOutputSlot(const PEPlans& plans, binder::SlotId slot) {
+    if (slot == binder::INVALID_SLOT_ID)
+        return false;
+    for (const auto& [canon, plan] : plans) {
+        (void)canon;
+        if (plan.object_slot_id == slot || plan.labels_slot_id == slot || plan.type_slot_id == slot)
+            return true;
+        for (binder::SlotId s : plan.prop_slot_ids)
+            if (s == slot)
+                return true;
+        for (binder::SlotId s : plan.edge_prop_slot_ids)
+            if (s == slot)
+                return true;
+        for (const auto& [name, co] : plan.coalesce_vertices) {
+            (void)name;
+            if (co.slot_id == slot)
+                return true;
+        }
+    }
+    return false;
+}
+
+/// True when a Project/Aggregate item forwards a whole graph entity. A filter
+/// boundary cannot cross such an alias: the Project outputs the (renamed) source
+/// slot, while a deferred Construct column is re-appended under the original slot
+/// and the alias would read NULL.
+bool boundaryForwardsWholeEntity(const binder::BoundExpression& expr) {
+    if (const auto* vr = std::get_if<binder::BoundVariableRef>(&expr))
+        return vr->type.kind == binder::BoundTypeKind::VERTEX || vr->type.kind == binder::BoundTypeKind::EDGE;
+    if (const auto* cr = std::get_if<binder::BoundColumnRef>(&expr))
+        return cr->type.kind == binder::BoundTypeKind::VERTEX || cr->type.kind == binder::BoundTypeKind::EDGE;
+    return false;
+}
+
+std::unordered_set<binder::SlotId> allPEOutputSlots(const PEPlans& plans) {
+    std::unordered_set<binder::SlotId> out;
+    auto add = [&](binder::SlotId s) {
+        if (s != binder::INVALID_SLOT_ID)
+            out.insert(s);
+    };
+    for (const auto& [canon, plan] : plans) {
+        (void)canon;
+        add(plan.object_slot_id);
+        add(plan.labels_slot_id);
+        add(plan.type_slot_id);
+        for (binder::SlotId s : plan.prop_slot_ids)
+            add(s);
+        for (binder::SlotId s : plan.edge_prop_slot_ids)
+            add(s);
+        for (const auto& [name, co] : plan.coalesce_vertices) {
+            (void)name;
+            add(co.slot_id);
+        }
+    }
+    return out;
+}
+
+/// Columns a Filter may defer: PE columns that neither the predicate nor any
+/// operator below reads, and that no enclosing boundary already defers.
+std::unordered_set<binder::SlotId> computeFilterDeferral(const PEPlans& plans, const SlotResolver& resolver,
+                                                         const binder::BoundFilterOp& filter,
+                                                         const std::unordered_set<binder::SlotId>& inherited) {
+    std::unordered_set<binder::SlotId> candidates = allPEOutputSlots(plans);
+    if (candidates.empty())
+        return {};
+    auto same_binding = [&](binder::SlotId a, binder::SlotId b) {
+        if (a == b)
+            return true;
+        if (a == binder::INVALID_SLOT_ID || b == binder::INVALID_SLOT_ID)
+            return false;
+        const auto ca = resolver.canonicalOf(a);
+        const auto cb = resolver.canonicalOf(b);
+        return (ca != binder::INVALID_SLOT_ID && ca == b) || (cb != binder::INVALID_SLOT_ID && cb == a) ||
+               (ca != binder::INVALID_SLOT_ID && ca == cb);
+    };
+    std::unordered_set<binder::SlotId> predicate_slots;
+    collectExprSlots(filter.predicate, predicate_slots);
+    std::unordered_set<binder::SlotId> used_below;
+    bool has_write = false;
+    collectOpSlots(filter.child, used_below, has_write);
+    if (has_write)
+        return {};
+    for (auto it = candidates.begin(); it != candidates.end();) {
+        bool keep = true;
+        for (binder::SlotId s : predicate_slots) {
+            if (same_binding(*it, s)) {
+                keep = false;
+                break;
+            }
+        }
+        if (keep) {
+            for (binder::SlotId s : used_below) {
+                if (same_binding(*it, s)) {
+                    keep = false;
+                    break;
+                }
+            }
+        }
+        if (keep) {
+            for (binder::SlotId s : inherited) {
+                if (same_binding(*it, s)) {
+                    keep = false;
+                    break;
+                }
+            }
+        }
+        if (keep)
+            ++it;
+        else
+            it = candidates.erase(it);
+    }
+    return candidates;
+}
+
+void walkMaterializationBoundaries(const binder::BoundLogicalOperator& node, const PEPlans& plans,
+                                   const SlotResolver& resolver, SplitPEPlans& split, bool pc_statement,
+                                   const std::unordered_set<binder::SlotId>& inherited, bool suppress_filter) {
+    // LIMIT boundary: Limit(Project(...)) -> Project on top of a late-materialised LIMIT.
+    if (const auto* limit = std::get_if<std::unique_ptr<binder::BoundLimitOp>>(&node); limit && *limit) {
+        const auto* project = std::get_if<std::unique_ptr<binder::BoundProjectOp>>(&(*limit)->child);
+        if (project != nullptr && *project && !planHasWriteOperator((*project)->child)) {
+            const auto demand = analyzePropertyDemand(**project, (*project)->child);
+            std::unordered_set<binder::SlotId> deferred;
+            for (binder::SlotId slot : demand.output_only) {
+                if (isPEOutputSlot(plans, slot))
+                    deferred.insert(slot);
+            }
+            if (!deferred.empty()) {
+                split.limit_deferrals[limit->get()] = deferred;
+                // The LIMIT boundary replaces the inherited set for its child:
+                // surviving rows materialise these columns above the LIMIT.
+                walkMaterializationBoundaries((*project)->child, plans, resolver, split, pc_statement, deferred,
+                                              suppress_filter);
+                return;
+            }
+        }
+    }
+    // FILTER boundary.
+    if (const auto* filter = std::get_if<std::unique_ptr<binder::BoundFilterOp>>(&node); filter && *filter) {
+        if (!pc_statement && !suppress_filter) {
+            auto deferred = computeFilterDeferral(plans, resolver, **filter, inherited);
+            if (!deferred.empty()) {
+                split.filter_deferrals[filter->get()] = deferred;
+                auto combined = inherited;
+                combined.insert(deferred.begin(), deferred.end());
+                walkMaterializationBoundaries((*filter)->child, plans, resolver, split, pc_statement, combined,
+                                              suppress_filter);
+                return;
+            }
+        }
+    }
+    // A Project/Aggregate that forwards a whole entity suppresses the boundary
+    // for the Filter directly below it (the alias would read the deferred slot).
+    if (const auto* project = std::get_if<std::unique_ptr<binder::BoundProjectOp>>(&node); project && *project) {
+        bool forwards = false;
+        for (const auto& item : (*project)->items)
+            forwards = forwards || boundaryForwardsWholeEntity(item.expr);
+        const bool child_is_filter = std::holds_alternative<std::unique_ptr<binder::BoundFilterOp>>((*project)->child);
+        walkMaterializationBoundaries((*project)->child, plans, resolver, split, pc_statement, inherited,
+                                      forwards && child_is_filter);
+        return;
+    }
+    if (const auto* agg = std::get_if<std::unique_ptr<binder::BoundAggregateOp>>(&node); agg && *agg) {
+        bool forwards = false;
+        for (const auto& key : (*agg)->group_keys)
+            forwards = forwards || boundaryForwardsWholeEntity(key);
+        const bool child_is_filter = std::holds_alternative<std::unique_ptr<binder::BoundFilterOp>>((*agg)->child);
+        walkMaterializationBoundaries((*agg)->child, plans, resolver, split, pc_statement, inherited,
+                                      forwards && child_is_filter);
+        return;
+    }
+    // The right side of a correlated join/apply is planned with its own demand
+    // model in lowering (`ctx.deferred_slots` is reset), so an outer boundary's
+    // deferral set must not leak into it here either.
+    if (const auto* semi = std::get_if<std::unique_ptr<binder::BoundSemiJoinOp>>(&node); semi && *semi) {
+        walkMaterializationBoundaries((*semi)->left, plans, resolver, split, pc_statement, inherited, suppress_filter);
+        walkMaterializationBoundaries((*semi)->right, plans, resolver, split, pc_statement, {}, suppress_filter);
+        return;
+    }
+    if (const auto* left = std::get_if<std::unique_ptr<binder::BoundLeftJoinOp>>(&node); left && *left) {
+        walkMaterializationBoundaries((*left)->left, plans, resolver, split, pc_statement, inherited, suppress_filter);
+        walkMaterializationBoundaries((*left)->right, plans, resolver, split, pc_statement, {}, suppress_filter);
+        return;
+    }
+    if (const auto* apply = std::get_if<std::unique_ptr<binder::BoundPatternComprehensionApplyOp>>(&node);
+        apply && *apply) {
+        walkMaterializationBoundaries((*apply)->left, plans, resolver, split, pc_statement, inherited, suppress_filter);
+        walkMaterializationBoundaries((*apply)->right, plans, resolver, split, pc_statement, {}, suppress_filter);
+        return;
+    }
+    forEachLogicalChild(node, [&](const binder::BoundLogicalOperator& child) {
+        walkMaterializationBoundaries(child, plans, resolver, split, pc_statement, inherited, suppress_filter);
+    });
+}
+
+} // namespace
+
+void computeMaterializationBoundaries(const binder::BoundLogicalOperator& root, const PEPlans& plans,
+                                      const SlotResolver& resolver, SplitPEPlans& split) {
+    const bool pc_statement = planContainsPatternComprehension(root);
+    walkMaterializationBoundaries(root, plans, resolver, split, pc_statement, {}, false);
 }
 
 SplitPEPlans buildExtractionPlans(const PlanRequirements& reqs, const SourceTypes& source_types,

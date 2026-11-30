@@ -39,8 +39,16 @@ void collectExprRequirements(const binder::BoundExpression& expr, VarRequirement
 
 /// Walks a single BoundLogicalOperator and its children, producing the
 /// merged VarRequirements for the entire subtree rooted at `op`.
-VarRequirements collectOpRequirements(const binder::BoundLogicalOperator& op,
-                                      const catalog::Catalog* catalog = nullptr);
+///
+/// `query_output` marks the query's output chain (root … Limit/Sort/Project).
+/// Only there does a bare whole-entity projection item (`RETURN n`) require the
+/// full VertexValue for serialization. Intermediate `WITH n` forwarding must not
+/// declare it: the identity flows as a VertexRef and the top-level demand
+/// propagates down through O_INPUTS, so enrichment happens only where needed.
+/// Declaring it at every Project forced whole-vertex materialization in the CBO
+/// plan (LDBC c4: 1.1 s vs 46 ms with flat demand).
+VarRequirements collectOpRequirements(const binder::BoundLogicalOperator& op, const catalog::Catalog* catalog = nullptr,
+                                      bool query_output = false);
 
 } // namespace optimizer
 } // namespace eugraph

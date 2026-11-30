@@ -9,9 +9,18 @@ rows after LIMIT, without duplicating policy decisions in the physical planner.
 
 - `optimizer/analysis`: `PropertyDemand` (read-only classification).
 - `optimizer/extraction`: consumes demand and builds `PEPlans`; owns slot layout.
-- `optimizer/rules/logical`: chooses the late-materialization boundary.
-- `physical_plan`: lowers the chosen plan only.
+- `optimizer/extraction`: computes the per-boundary deferral sets
+  (`SplitPEPlans::limit_deferrals` / `filter_deferrals`, keyed by the boundary
+  node) from demand; `optimizer/analysis/slot_refs` provides the slot-reference
+  walk this needs.
+- `physical_plan`: lowers the chosen plan only; it looks each boundary up and
+  must not recompute demand (the former `computeDeferredSlots` /
+  `computeFilterDeferredSlots` fallbacks and their context flags are gone).
 - `physical_plan/operator`: execution semantics only.
+
+> 边界位置（要不要在某个边界延迟）是 demand 的确定性推论（LIMIT/Filter 只减行、延迟
+> weakly better），因此当前由 extraction 统一计算；把它升级为 PhysProp/enforcer 让 CBO
+> 做成本判断是后续项（`optimizer-next-steps.md` §3 P2）。
 
 ## Data flow
 
@@ -31,8 +40,14 @@ BoundLogicalPlan
 - A slot may be in both sets only if an operator below LIMIT truly consumes it;
   then it is not output-only.
 - Extraction must not re-infer demand from `Project` shape.
-- Physical planner must not call `computeDeferredSlots`.
+- Physical planner must not re-derive deferral sets (its former
+  `computeDeferredSlots` / `computeFilterDeferredSlots` helpers are gone).
 - Alias/canonical slot resolution happens in extraction, not operators.
+- **Whole-object demand (`need_entire`) is declared only on the query-output chain**
+  (root … Limit/Sort/Project/Union); an intermediate `WITH n` forwards identity as a
+  `VertexRef` and the root demand propagates down through O_INPUTS. Declaring it at
+  every Project forced whole-vertex Enrichers (load every property) and cost LDBC c4
+  28× (1143 → 42 ms after the fix, 2026-11-29).
 
 ## Whole-object vs flat-column deferral
 
@@ -113,8 +128,11 @@ c10/SF1 built 21,892 posts into full `VertexValue`s (labels + all properties,
 three storage reads each, ~65k B-tree reads / ~79 ms).
 
 The binder now marks a lowered list comprehension whose result is a direct
-`size()` argument (`BoundPatternComprehensionApplyOp::size_only_output`). Before
-`collectPlanRequirements`, the physical planner verifies the whole bound plan:
+`size()` argument (`BoundPatternComprehensionApplyOp::size_only_output`). The
+verification lives in the optimizer's requirement phase
+(`optimizer/extraction`: `findTopologyOnlyCollectedEntities` +
+`suppressTopologyOnlyCollectedDemand`, called by both the CBO and the RBO
+extraction path since C2), where it verifies the whole bound plan:
 
 - the collected entity appears in exactly one expression (the `collect` argument),
 - the list variable appears in exactly one non-`size` expression (the `UNWIND`);

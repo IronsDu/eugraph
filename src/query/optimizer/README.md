@@ -18,10 +18,15 @@ framework/     Cascades search core
 analysis/      Read-only passes that inspect the logical tree
   requirement_collector.*  VarRequirements for Cascades Enrichers
   materialization_req.hpp  materialization property model
+  index_condition.*        indexable conditions / range merge / resolvers
+  property_demand.*        output-only / required property demand
+  plan_analysis.*          unified PlanAnalysis (property + label facts)
+  plan_refs.*              PlanRefIndex / reference counting helpers
+  slot_refs.*              slot-reference walk (shared by rules + extraction)
 
 normalization/ Pre-memo invariants/annotations; no Cascades alternatives
   normalization_pass.hpp   NormalizationPass/Pipeline/Context
-  plan_normalizations.*    join conditions, shortestPath batch, join safety
+  plan_normalizations.*    join conditions, endpoint-probe annotations, join safety
 
 extraction/    Demand-pull extraction decisions + expression lowering
   projection_extraction.*  PEPlan/requirements, slot allocation, alias/slot
@@ -29,10 +34,10 @@ extraction/    Demand-pull extraction decisions + expression lowering
 
 rules/
   logical/     transformation rules (FilterPushdown, EdgeUniquenessPushdown,
-  physical/    logical -> physical implementation rules
+               PathCountFusion, JoinCommute/Associate, GenerateIndexScan/Join/Probe,
+               ResolveIndexProbe, PruneExpandEdgeLabels, PruneVarlenOrFilters)
+  physical/    logical -> physical implementation rules (tags/attributes only)
 
-post_cbo/      One-way logical rewrites after CBO/lowering, no alternatives
-  pattern_comprehension_anchor_share.*
 
 logical_optimizer.*  pipeline entry: copy-in, task queue, CBO extract, RBO fallback
 ```
@@ -47,9 +52,13 @@ logical_optimizer.*  pipeline entry: copy-in, task queue, CBO extract, RBO fallb
   must be idempotent and must not produce alternatives or read CBO cost.
 - `rules/` receive a `GroupExpr` and return equivalent alternatives. A rule
   must not assume it is the only plan: CBO may keep the original expression.
-- `post_cbo/` rewrites plans that cannot have a CBO winner (e.g. Pattern
-  Comprehension applies) after slot/PE lowering; it must not be registered as
-  an OptRule.
+- Post-CBO plan rewriting is gone (2026-11-28, P4): the shared-anchor fork
+  rewrite and its `post_cbo/` directory were deleted. The original “0 ms” A/B
+  was measured on an already-degraded build; the same-machine comparison now
+  shows c14 586.7 → 863.1 ms (1.47×, Issue #338). The fix is a rule-based
+  shared-anchor candidate under `rules/`, not a returning post-CBO rewrite.
+  Optimizer-owned rewrites belong in `normalization/` (semantics) or `rules/`
+  (alternatives).
 - `extraction/` consumes the chosen/RBO logical plan and produces PE plans plus
   lowered slot references. It is not a rule layer.
 - `requirement_collector` and `projection_extraction` are intentionally

@@ -4,8 +4,28 @@
 > 每条都附最小复现或代码位置，可直接开工。
 >
 > 来源复盘见 [comprehension-defect-debugging-notes.md](comprehension-defect-debugging-notes.md)。
+>
+> **2026-11-30 状态总览**：
+>
+> | # | 缺陷 | 状态 |
+> |---|---|---|
+> | 1 | 反向关系模式不匹配 | ✅ 已修复（回归测试 `ReverseRelationshipPatternMatchesForward`） |
+> | 2 | 关联变量类型硬编码 `Vertex()` | ✅ 已修复（保留真实类型） |
+> | 3 | 按 slot 反查变量名歧义 | ✅ 已修复（correlation 显式携带名字） |
+> | 4 | Apply/SemiJoin 共用 CorrelatedSource 列集合 | ⏳ 待办（性能/表示；当前正确） |
+> | 5 | CSV loader 同名多文件列索引越界 | ✅ 已修复；类型并集遗留已由 DDL 校验覆盖（缺单测） |
+> | 6 | 测量陷阱：CPU 频率漂移 | 📝 记录（测量纪律） |
+> | 7 | 客户端长连接被断开 | ✅ 已修复（2026-09-26） |
+> | 8 | `CREATE INDEX` 回填 SIGSEGV / 空索引 | ⚠️ SIGSEGV 未复现；回填已重写；loader 侧校验待补 |
+> | 9 | 解析器下标后属性访问 | ✅ 已修复（2026-11-11） |
+> | 10 | TCK runner 假绿/超时不收敛 | ✅ (a)(b) 已修复（PR #337 已合并）；(c) 是测试约定 |
+> | 11 | PROFILE + 并发崩溃 | ✅ 已修复（2026-11-12） |
+> | 12 | `DISTINCT`/`LIMIT` 顺序（#335 根因） | ✅ 已修复（2026-11-29） |
+> | 13 | 零或多跳 VLE lowering 丢谓词 | ✅ 已修复（2026-11-29） |
+>
+> 新会话的待办入口见 [optimizer-next-steps.md](engine/optimizer-next-steps.md) §3。
 
-## 1. 反向关系模式不匹配
+## 1. 反向关系模式不匹配 —— 已修复/不再复现（2026-11-29 验证）
 
 **现象**：同一份数据上，正向有结果、反向返回空。
 
@@ -24,7 +44,12 @@ MATCH (p:P)<-[:CREATED]-(post:Post)   // 返回空   ← 缺陷
 **定位起点**：`ExpandPhysicalOp` 的 `direction` 处理与 `Direction::IN` 的扫描方向；
 `bindExpand` 中 `LEFT_TO_RIGHT` / `RIGHT_TO_LEFT` 的语义与 `physical_planner` 的 `scan_dir` 换算。
 
-## 2. 关联变量注册类型硬编码 `Vertex()`
+**2026-11-29 验证**：在当前 HEAD 上按同样的 `post -[:CREATED]-> person` 形状复测，正向 /
+反向 / 无向三种写法都命中同一条边；新增回归
+`QueryExecutorTest.ReverseRelationshipPatternMatchesForward` 固化该形状。原缺陷已被后续
+的 Expand 方向/扫描换算修复，本条目保留作历史记录。
+
+## 2. 关联变量注册类型硬编码 `Vertex()` —— 已修复（2026-11-29）
 
 **位置**：`src/query/planner/binder/bind_match.cpp`，`bindExistsSubPlan` 注册
 `extra_corr_vars` 处（约 1314 行）。
@@ -39,7 +64,12 @@ ci.type = BoundType::Vertex();     // 硬编码：对 LIST / EDGE 等类型不�
 
 **修法**：类型取自 `saved_ctx.symbols` 中该变量的真实类型，回退到 `Vertex()`。
 
-## 3. 按 slot 反查变量名存在歧义
+**修复**：`bindExistsSubPlan` 的 `extra_corr_vars` 注册改为
+`BoundType::clone(saved_it->second.type)`（`saved_it` 已用于取 outer slot），
+LIST/EDGE 关联变量不再被当成顶点；`query_executor_tests` 696/696（含 c10 形状的
+`ListComprehensionPatternPredicateAcrossWith`）。
+
+## 3. 按 slot 反查变量名存在歧义 —— 已修复（2026-11-29）
 
 **位置**：`bind_match.cpp` 构建 `BoundCorrelatedSourceOp` 的循环（约 1309 行）。
 
@@ -57,7 +87,13 @@ for (const auto& [outer_slot, sub_slot] : correlation) {
 **修法**：让关联条目**显式携带变量名**（`Correlation` 增加 `right_var`），彻底不做反查。
 这与 AGENTS.md 的 `VariableId = SlotId` 红线一致：手上有 slot 就不该回头按名字查。
 
-## 4. Apply 与 SemiJoin 对同一 `CorrelatedSource` 的列集合需求冲突
+**修复**：`bindExistsSubPlan` 内部维护与 `correlation` 平行的 `correlation_names`，
+四个 `emplace_back` 点（preset corr / start var / saved chain endpoint / extra corr var）
+同时压入变量名；`BoundCorrelatedSourceOp` 构造直接用携带的名字（不再遍历
+`ctx_.symbols` 找 slot 匹配），构造结果与 unordered_map 迭代顺序无关。
+`query_executor_tests` 696/696。
+
+## 4. Apply 与 SemiJoin 对同一 `CorrelatedSource` 的列集合需求冲突（待办：性能/表示）
 
 **现象**：`PatternComprehensionApply` 需要 source 暴露 `[循环变量, 列表]`；
 `SemiJoin`（嵌套 EXISTS）需要 source 暴露 `[friend, __exists_saved_N]`。
@@ -71,7 +107,7 @@ for (const auto& [outer_slot, sub_slot] : correlation) {
 **右子计划实际引用的 slot**（`rr.slot_layout`）决定注入集合，
 `correlation` 仅作为「slot → 外层列」的查找表。
 
-## 5. CSV loader：同名关系类型多文件时列索引越界
+## 5. CSV loader：同名关系类型多文件时列索引越界 —— 已修复；遗留项已由 DDL 校验覆盖
 
 **现象**：导入 LDBC sf0.1 时边加载中途 `SIGABRT`：
 
@@ -87,6 +123,9 @@ stl_vector.h:1253: vector<int>::operator[]: Assertion '__n < this->size()' faile
 **已修**：commit `bafeaaae`（PR #203 已合并）—— 属性改为按**列名**在当前文件内解析。
 
 **遗留**：该修法只解决越界，未验证「同名多文件属性并集」在**属性类型不一致**时是否仍正确。
+**2026-11-30 复核**：`createEdgeLabels` 已按名合并并对同名不同类型抛
+`edge property 'X' on type 'Y' declared with conflicting types`（顶点侧同样有校验），
+因此类型不一致会在装载 DDL 阶段被拒绝，不会静默混用；缺一个专门的回归测试。
 
 ## 6. 测量陷阱：CPU 频率会降到 ~33%
 
@@ -124,8 +163,13 @@ folly 抛 `returned empty buffer` 并断连。耗尽时间只取决于**每次�
 
 > **2026-10-20 状态**：当前分支**未复现**——`CREATE INDEX idx_message_id FOR (n:Message) ON (n.id)`
 > 正常完成并回填，short-4/5/6/7 点查 1.2–1.7 ms（见
-> [benchmark §9.1](../benchmark/ldbc-snb-sf0.1-comparison.md)）。下面保留 2026-09 的根因分析；
-> “回填分块提交 / 上线前校验条目数”仍待补。
+> [benchmark §9.1](../benchmark/ldbc-snb-sf0.1-comparison.md)）。下面保留 2026-09 的根因分析。
+>
+> **2026-11-30 更新**：回填已重写为 `storage/index/index_builder` 的 SCAN+FINALIZE
+> （分批事务、准入闸门、PUBLIC/ERROR 相位、进度/取消；DDL `co_await runIndexBuild`），
+> 失败不会留下“可用但为空”的 ONLINE 索引；loader 的 RPC 超时已可配（`--rpc-timeout`）。
+> 剩余待办：**loader 装载结束后的索引可用性校验**（存在且点查命中），以及任何 benchmark
+> 读数前先证明目标标签索引可用。
 
 **现象**：在 135k–287k 行的大标签上执行 `CREATE INDEX` / `CREATE UNIQUE INDEX`，服务端日志：
 
@@ -249,7 +293,7 @@ listExpression
 
 > GitHub issue: https://github.com/IronsDu/eugraph/issues/303
 
-## 10. TCK 对照测试基础设施：默认路径静默空跑、超时只覆盖启动、夹具复用节点 —— (a)(b) 已修复（2026-11-29）
+## 10. TCK 对照测试基础设施：默认路径静默空跑、超时只覆盖启动、夹具复用节点 —— (a)(b) 已修复（2026-11-29，PR #337 已合并）
 
 **来源**：为本轮 4 项优化补 TCK 时实际踩到的问题（非产品语义缺陷，但会导致「验证看起来通过、其实什么都没跑」）。
 
@@ -342,3 +386,75 @@ PROFILE + 并发触发。之后任意一次 `dispatch()` 用 `raw->weak_from_thi
 逐算子在位计数（`scanRows`/`wtSearchNear`/`ioDispatches`）与修改前逐项一致。
 
 > GitHub issue: https://github.com/IronsDu/eugraph/issues/310
+
+## 12. `DISTINCT` 与 `LIMIT` 的执行顺序颠倒（#335 的根因）—— 已修复（2026-11-29）
+
+**现象**：`RETURN/WITH DISTINCT ... LIMIT n` 在去重前取前 n 行，导致结果行数少于应有值；
+当 n 行内只有 1 个不同值时只返回 1 行。与数据集无关，纯语义错误。
+
+**最小复现 / neo4j 对照**（同一查询，无需建图）：
+
+```text
+UNWIND [1,1,1,2,3,4] AS x RETURN DISTINCT x LIMIT 3
+neo4j   : [1, 2, 3]
+eugraph : [1]                 ← 缺陷
+
+UNWIND [1,1,1,2,3,4] AS x RETURN DISTINCT x SKIP 1 LIMIT 2
+neo4j   : [2, 3]
+eugraph : [1]
+```
+
+SF1 上的实际影响：`MATCH (p:Person {id:933})-[:KNOWS*1..2]-(f:Person) ... WITH DISTINCT f LIMIT 10`
+之后的 `collect(f)` 只收集到 1 个元素（`size(fs)=1`），于是
+`MATCH (f)<-[:HAS_CREATOR]-(m:Message)` 只统计一个人的消息（repro2：23，而非同集合无
+collect/UNWIND 时的 370）。#335 的 c9 形状即由此派生；c9 本身的行数已由后续重构恢复（20 行），
+但这个语义缺陷仍在。
+
+**根因**：binder 把修饰符按 `Sort → Project → Skip → Limit → Distinct` 叠成
+`Distinct(Limit(Skip(Project)))`；openCypher/neo4j 的语义是 DISTINCT 属于 projection，
+LIMIT 在去重之后，即 `Sort → Project → Distinct → Skip → Limit`。
+
+**定位起点**：`src/query/planner/binder/bind_return.cpp` 的 4 处
+`if (ret.skip) / if (ret.limit) / if (ret.distinct)` 块（`bindReturn` 的 aggregate /
+non-aggregate / `RETURN *` 三条路径与 `bindWith`），以及同文件注释
+"child → Sort → Project → Skip → Limit → Distinct"。改法：先建 `Distinct`，再 `Skip`、`Limit`；
+排序在 Project 之下（Sort 先于 Project），去重保序即可保持 ORDER BY 结果。
+
+**影响面 / 风险**：Cypher 语义变更（T2）——所有 `DISTINCT + LIMIT/SKIP` 查询的结果行会变多
+（变为正确值）。需要同步跑的验证：`query_executor_tests`、TCK `clauses/return`、`clauses/with`、
+`expressions/list`（DISTINCT 与 LIMIT 组合的 TCK 场景极少，当前基线没有覆盖这个组合，
+这也是缺陷长期未被发现的原因）。
+
+**修复（2026-11-29，`refactor/index-access-path-optimizer`）**：binder 的四个构造点
+（`bindReturn` 的 aggregate / non-aggregate / `RETURN *` 三条路径与 `bindWith`）改为
+`Project → Distinct → Skip → Limit`，注释同步；TCK 277/277 通过（`clauses/return` +
+`clauses/with` + `expressions/list`），新增回归
+`QueryExecutorTest.DistinctAppliesBeforeLimit` / `WithDistinctAppliesBeforeLimit`
+（`UNWIND [1,1,1,2,3,4]` 的 RETURN/WITH/SKIP/ORDER BY 组合，期望值与 neo4j 同查询逐行一致）。
+`query_executor_tests` 695/695。
+
+> GitHub issue: https://github.com/IronsDu/eugraph/issues/335
+
+## 13. 零或多跳 VLE 的 lowering 反向重写会丢源侧谓词 —— 已修复（2026-11-29）
+
+**现象**：LDBC short-6（`MATCH (m:Message {id: 3})-[:REPLY_OF*0..]->(p:Post) ...`）在 SF1
+返回 **3,055,774 行**（应为 1 行），且无任何 Filter 报错；`EXPLAIN` 显示计划从 `p:Post`
+全表扫描开始（`VarLenExpand(src=p, dst=m, direction=IN)`），`{id: 3}` 谓词完全消失。
+
+**根因**：physical planner 的 VLE lowering 里有一段“从目的 label 反向重写”的逻辑
+（2026-09-10 为 LDBC Q12 加入）：当 `v.child` 是单 label 的 `BoundLabelScanOp` 且
+`dst_label_ids` 非空时，把 VLE 的 src/dst 对调，并**直接 `v.child = new_scan` 替换整棵
+子树**。此时的 child 可能已经是 `Filter/IndexScan` 下推后的形态（`GenerateIndexScanRule`
+把 `Filter(LabelScan(m))` 变成带 `index_scan` 的 LabelScan），替换后源侧谓词与索引被丢弃，
+于是反向遍历从目的 label 全表开始。
+
+**修复**：删除该 lowering 重写（它是计划形状决策，属于 optimizer，不是 physical 的职责；
+且替换子树本身不安全）。修复后 short-6 = 1 行，计划为
+`IndexScan(Message.id=3) → VarLenExpand(src=m, dst=p, OUT)`；新增回归
+`VarLenZeroOrMoreKeepsSourcePredicate`（inline + WHERE 两种写法）与
+`VleDirectionIsNotRewrittenInLowering`。
+
+**影响与后续**：c12（Q12）在本机从 ~165 ms 变为 ~415 ms（该反向重写原本是它的优化），
+c9 则从 ~25.7 s 降到 ~1.7 s（反向重写对 c9 的计划是有害的）。方向选择应作为 optimizer
+规则/代价候选重新实现（保持源侧谓词与索引），见
+`optimizer-next-steps.md` §3 待办。
