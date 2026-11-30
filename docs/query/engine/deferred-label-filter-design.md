@@ -126,7 +126,7 @@ batchGetVertexCoalescePropertiesAndLabels(const std::vector<VertexId>& vids,
 - 该改动不触碰 KV 编码/Thrift，兼容面小；
 - 与 PC 邻居缓存、prefetch 快路径互不依赖；
 - 若要进一步消除 c5 的 89k 次 per-edge seek，仍需 planner 半连接/反向展开（见
-  [ldbc-plan-quality-analysis.md](../benchmark/ldbc-plan-quality-analysis.md) §5）。
+  [ldbc-plan-quality-analysis.md](../../benchmark/ldbc-plan-quality-analysis.md) §5）。
 
 ## 8. 实现与实测（2026-11-02）
 

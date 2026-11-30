@@ -479,6 +479,12 @@ std::optional<BoundStatement> Binder::bind(const cypher::Statement& stmt) {
             ctx_.var_slots.emplace(binding.name, binding.slot);
     }
     optimizer::allocateAllSlots(bound_result->plan.root, ctx_.var_slots, ctx_.slot_allocator);
+    // The final symbol table reflects the latest scope. Re-assert it over the
+    // name map after allocation, which may have retained an earlier alias slot.
+    for (const auto& [name, info] : ctx_.symbols) {
+        if (info.slot_id != INVALID_SLOT_ID)
+            ctx_.var_slots[name] = info.slot_id;
+    }
     return bound_result;
 }
 
@@ -506,14 +512,25 @@ bool Binder::bindRegularQuery(const cypher::RegularQuery& query, BoundStatement&
     BoundLogicalOperator current = std::move(first_plan.root);
     std::vector<ColumnInfo> first_schema = std::move(first_plan.output_schema);
 
+    // Each UNION sub-query is its own scope, but SlotId is the *global* variable
+    // identity (`VariableId = SlotId`). A fresh BindContext starts its allocator
+    // at 0, so `a` in the first branch and `b` in the second would both get slot
+    // 1; the PE-plan table and the UNION's slot-keyed value layout then resolve
+    // the second branch to the first branch's column (the value becomes null).
+    // Continue the allocator across branches.
+    SlotId next_slot = ctx_.slot_allocator.current();
+
     for (const auto& [ucl, sq] : query.unions) {
-        // Create a fresh BindContext for each UNION sub-query
+        // Create a fresh BindContext for each UNION sub-query, seeded with the
+        // globally unique slot counter.
         BindContext union_ctx;
+        union_ctx.slot_allocator.seed(next_slot);
         BindContext saved_ctx = std::move(ctx_);
         ctx_ = std::move(union_ctx);
 
         BoundLogicalPlan sub_plan;
         bool ok = bindSingleQuery(sq, sub_plan);
+        next_slot = std::max(next_slot, ctx_.slot_allocator.current());
 
         // Restore the original context (UNION sub-queries don't share scope)
         ctx_ = std::move(saved_ctx);

@@ -1,4 +1,6 @@
 #include "query/optimizer/analysis/requirement_collector.hpp"
+#include "query/planner/logical_plan/operator/bound_index_probe_join_op.hpp"
+#include "query/planner/logical_plan/operator/bound_index_probe_op.hpp"
 
 #include "query/catalog/catalog.hpp"
 #include "query/planner/bound_expression/bound_binary_op.hpp"
@@ -31,7 +33,6 @@
 #include "query/planner/logical_plan/operator/bound_path_build_op.hpp"
 #include "query/planner/logical_plan/operator/bound_path_count_op.hpp"
 #include "query/planner/logical_plan/operator/bound_pattern_comprehension_apply_op.hpp"
-#include "query/planner/logical_plan/operator/bound_pattern_comprehension_fork_op.hpp"
 #include "query/planner/logical_plan/operator/bound_project_op.hpp"
 #include "query/planner/logical_plan/operator/bound_remove_op.hpp"
 #include "query/planner/logical_plan/operator/bound_scan_op.hpp"
@@ -226,7 +227,8 @@ void collectExprRequirements(const binder::BoundExpression& expr, VarRequirement
     collectFromExpr(expr, dst, catalog);
 }
 
-VarRequirements collectOpRequirements(const binder::BoundLogicalOperator& op, const catalog::Catalog* catalog) {
+VarRequirements collectOpRequirements(const binder::BoundLogicalOperator& op, const catalog::Catalog* catalog,
+                                      bool query_output) {
     VarRequirements dst;
     std::visit(
         [&](const auto& val) {
@@ -234,9 +236,13 @@ VarRequirements collectOpRequirements(const binder::BoundLogicalOperator& op, co
             if constexpr (std::is_same_v<T, binder::BoundSingletonOp> ||
                           std::is_same_v<T, binder::BoundCorrelatedSourceOp> ||
                           std::is_same_v<T, binder::BoundScanOp> || std::is_same_v<T, binder::BoundLabelScanOp> ||
+                          std::is_same_v<T, std::unique_ptr<binder::BoundIndexProbeOp>> ||
                           std::is_same_v<T, std::unique_ptr<binder::BoundCallOp>>) {
                 // Leaf sources carry no expression to walk.
                 return;
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundIndexProbeJoinOp>>) {
+                if (val)
+                    mergeVarRequirements(dst, collectOpRequirements(val->anchor, catalog));
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundFilterOp>>) {
                 if (!val)
                     return;
@@ -248,8 +254,10 @@ VarRequirements collectOpRequirements(const binder::BoundLogicalOperator& op, co
                 for (const auto& item : val->items) {
                     collectExprRequirements(item.expr, dst, catalog);
                     // RETURN n → need entire vertex/edge/path object for serialization.
-                    // Detect simple column references to graph-typed variables.
-                    if (std::holds_alternative<binder::BoundColumnRef>(item.expr)) {
+                    // Only the query-output chain declares it; an intermediate
+                    // `WITH n` forwards identity (VertexRef) and the root demand
+                    // propagates through O_INPUTS.
+                    if (query_output && std::holds_alternative<binder::BoundColumnRef>(item.expr)) {
                         auto kind = item.result_type.kind;
                         if (kind == binder::BoundTypeKind::VERTEX || kind == binder::BoundTypeKind::VERTEX_REF) {
                             dst[item.alias].need_entire = true;
@@ -276,19 +284,19 @@ VarRequirements collectOpRequirements(const binder::BoundLogicalOperator& op, co
                     return;
                 for (const auto& item : val->items)
                     collectExprRequirements(item.expr, dst, catalog);
-                mergeVarRequirements(dst, collectOpRequirements(val->child, catalog));
+                mergeVarRequirements(dst, collectOpRequirements(val->child, catalog, query_output));
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundSkipOp>>) {
                 if (!val)
                     return;
-                mergeVarRequirements(dst, collectOpRequirements(val->child, catalog));
+                mergeVarRequirements(dst, collectOpRequirements(val->child, catalog, query_output));
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundLimitOp>>) {
                 if (!val)
                     return;
-                mergeVarRequirements(dst, collectOpRequirements(val->child, catalog));
+                mergeVarRequirements(dst, collectOpRequirements(val->child, catalog, query_output));
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundDistinctOp>>) {
                 if (!val)
                     return;
-                mergeVarRequirements(dst, collectOpRequirements(val->child, catalog));
+                mergeVarRequirements(dst, collectOpRequirements(val->child, catalog, query_output));
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundUnwindOp>>) {
                 if (!val)
                     return;
@@ -333,18 +341,15 @@ VarRequirements collectOpRequirements(const binder::BoundLogicalOperator& op, co
                     return;
                 mergeVarRequirements(dst, collectOpRequirements(val->left, catalog));
                 mergeVarRequirements(dst, collectOpRequirements(val->right, catalog));
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPatternComprehensionForkOp>>) {
-                if (!val)
-                    return;
-                mergeVarRequirements(dst, collectOpRequirements(val->left, catalog));
-                mergeVarRequirements(dst, collectOpRequirements(val->anchor, catalog));
-                for (const auto& branch : val->branches)
-                    mergeVarRequirements(dst, collectOpRequirements(branch, catalog));
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundUnionOp>>) {
                 if (!val)
                     return;
-                mergeVarRequirements(dst, collectOpRequirements(val->left, catalog));
-                mergeVarRequirements(dst, collectOpRequirements(val->right, catalog));
+                // A UNION at the query output passes the output through both
+                // branches unchanged, so a whole-entity projection inside either
+                // branch is still a query-output projection (`RETURN a AS a
+                // UNION RETURN b AS a` must serialise both vertices).
+                mergeVarRequirements(dst, collectOpRequirements(val->left, catalog, query_output));
+                mergeVarRequirements(dst, collectOpRequirements(val->right, catalog, query_output));
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPathBuildOp>> ||
                                  std::is_same_v<T, std::unique_ptr<binder::BoundPathCountOp>>) {
                 if (!val)

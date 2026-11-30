@@ -784,42 +784,32 @@ using Schema = vector<string>;   // 列名列表
   （旧 161.7 ms 作废，修复后 187.2 ms）。详见
   [ldbc-c5-c9-plan-analysis.md](../ldbc-c5-c9-plan-analysis.md)。
 
-### Filter 边界（2026-10-29，已落地）
+### Filter 边界（2026-11-29：决策在 optimizer/extraction）
 
-Filter 不增加行数，也不改写 PE 所依赖的 passthrough（VertexRef / EdgeKey）列。
-因此**谓词不读、且 Filter 子树内没有任何算子读**的 PE 输出列可以在 Filter 之后再物化：
+Filter 不增加行数，也不改写 PE 所依赖的 passthrough（VertexRef / EdgeKey）列。因此
+**谓词不读、且 Filter 子树内没有任何算子读**的 PE 输出列可以在 Filter 之后再物化。
 
-- `computeFilterDeferredSlots` = `extraction_info` 的 PE 输出 slot
-  − 谓词引用的 slot − 子树 `collectOpSlots` 引用的 slot − 外层已延迟的 slot；
-  比较一律走 `sameBinding`（raw slot 或其 canonical slot 匹配）。
-- 规划子树时 `ctx.deferred_slots = 外层 ∪ 本次`；Filter 包装完成后只对“本次”调用
-  `materializeDeferred(..., as_late_materialize=false)`，再恢复外层集合。
-- **物化发生在父算子（Sort / Join / Aggregate）规划之前**，父算子按追加后的 layout 编译。
-  这是与 2026-10-25 失败尝试的关键区别：那次把 materialize 放在 Sort 下方，但 Sort 仍按
-  未追加列的旧 layout 编译，sort key 是占位值，c9 的 Top-20 错误。
-- 嵌套边界只上移自己新增的集合；外层已延迟的列不会被内层提前物化。
-- Join 的 correlation slot（`BoundSemiJoinOp` / `BoundLeftJoinOp` /
-  `BoundPatternComprehensionApplyOp`）由 `collectOpSlots` 收集，绝不延迟；join 在解析
-  correlation slot 前调用 `ensureSlotLayout`，因为延迟 PE 可能让 Expand / VarLenExpand
-  这类“规划期不发布 layout”的孩子保持空 layout（否则会报
-  `SemiJoin: left slot N not found in left slot layout (size 0)`，c10 曾复现）。
-- 相关子计划不从外层继承延迟集合：规划 `PatternComprehensionApply` / `SemiJoin` /
-  `LeftJoin` 的 right 子计划时先清空 `ctx.deferred_slots`（左/外侧流仍按外层集合延迟）。
-- **含 PatternComprehensionApply 的语句整体关闭 Filter 边界**
-  （`ctx.defer_disabled_by_pc`），且 PC 的 right 子计划内（`correlated_subplan_depth>0`）
-  也关闭：PC 的 list/unwind/pattern 管线会消费一种“没有任何 slot 引用命名”的表示
-  （例如 `collect(post)` 里已构造的 post），把该构造移到 Filter 之上会改变 PC 看到的
-  值。2026-10-29 的 `ListComprehensionPatternPredicate*` 两个回退就是该形态；
-  左连接/SemiJoin 的 right 子计划只清空外层集合，**不**关闭其内部 Filter 边界
-  （LDBC c5 的收益正来自 LeftJoin right 内部的 `friend IN friends` Filter 边界）。
-- **Project/Aggregate 直接位于 Filter 之上且转发整个实体**时也不做边界：Project 输出的是
-  改名/重槽后的 source slot，延迟的 Construct 列在 Filter 之上按原 slot 追加，别名读取仍是
-  NULL。openCypher TCK 的 `WITH other WHERE r IS NULL` / TriadicSelection1 回归即此形态
-  （`ctx.suppress_filter_defer`，2026-10-29 修复）。只转发标量/属性表达式的 Project 不受
-  影响（`PropertyExtractPlanTest.EdgePropertyExtract` 仍保留 Filter 上方的 PE）。
+规划决策（Limit + Filter）统一由
+`optimizer/extraction::computeMaterializationBoundaries` 在 alias/column-index lowering
+之后计算，结果写入 `SplitPEPlans::limit_deferrals` / `filter_deferrals`（按边界节点索引）；
+`physical_plan` 只查表并在边界处实例化 `materializeDeferred`。语义与守卫：
 
-实测（本地 sf0.1，4 compute / 4 storage IO）：c9 181.5→120.7 ms，c5 240.1→179.8 ms；
-21 条 LDBC 读查询结果哈希与基线逐条一致。
+- 候选 = PE 输出 slot − 谓词引用 slot − 子树 `collectOpSlots` 引用 slot − 外层已延迟 slot；
+  canonical slot 比较（alias 链）；
+- 嵌套边界：LIMIT 边界对其子树**替换**继承集（存活行在 LIMIT 之上物化），Filter 边界**追加**；
+- 相关算子右侧（SemiJoin / LeftJoin / PatternComprehensionApply）重置继承集；
+- **含 PatternComprehensionApply 的语句整体禁用 Filter 边界**：PC 的 list/unwind/pattern
+  管线会消费“没有 slot 引用命名”的表示（如 `collect(post)` 已构造的 post），把 Construct
+  移到 Filter 之上会改变 PC 看到的值；
+- Project/Aggregate 直接位于 Filter 之上且转发整个实体时不做边界：延迟的 Construct 列会在
+  Filter 之上按原 slot 追加，别名读取仍是 NULL（openCypher TCK 的 `WITH other WHERE r IS NULL`
+  / TriadicSelection1 回归即此形态）；
+- 物化发生在父算子（Sort / Join / Aggregate）规划之前，父算子按追加后的 layout 编译
+  （2026-10-25 的失败尝试是把 materialize 放在 Sort 下方、Sort 仍按旧 layout 编译）。
+
+实测（2026-11-29）：29 个 LDBC 查询文件的 EXPLAIN 与改动前逐字一致（0 diff）；7 条
+LateMaterialize 查询计划逐条恢复。实现细节见
+[late-materialization-design.md](late-materialization-design.md)。
 
 ### 实体引用不物化（2026-10-29，已落地）
 

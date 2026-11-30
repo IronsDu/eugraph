@@ -3,6 +3,11 @@
 > 相关模块：Optimizer、Binder、PhysicalPlanner、QueryExecutor
 > 源码：`src/query/optimizer/`
 > 分层与 Columbia 迁移审计：见 [optimizer-architecture.md](../engine/optimizer-architecture.md)
+>
+> **2026-11-30 状态**：CBO 已默认启用（`extractChosen` 成功即执行 chosen plan，RBO 只作
+> fallback）；文末“CBO standalone 未启用”是 2026 年中的历史状态。全对象 Enricher 的
+> alias/整对象问题已由“`need_entire` 只在查询输出链声明”从根因解决（不再需要
+> Enricher→RBO gate，见 `optimizer-next-steps.md` §1 与 Issue #338 的 c14 讨论）。
 
 ---
 

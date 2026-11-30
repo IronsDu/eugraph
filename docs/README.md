@@ -67,13 +67,14 @@ DDL 操作（CREATE GRAPH / DROP LABEL 等）由 `EuGraphHandler` 直接协调�
 | 添加查询算子 | [query/engine/query-engine-design.md] | `src/query/physical_plan/`, `executor/` |
 | 实现 PROFILE / 查询诊断 | [query/engine/profile-design.md] | `src/query/physical_plan/`, `src/query/executor/`, `src/service/bolt/` |
 | 添加优化规则 | [query/optimizer/cascades-optimizer.md] | `src/query/optimizer/` |
+| 继续 optimizer 待办（slot ownership / enforcer / 统计 / 规则化） | [query/engine/optimizer-next-steps.md](query/engine/optimizer-next-steps.md) §3 + §5, [query/engine/module-responsibilities.md](query/engine/module-responsibilities.md) | `src/query/optimizer/`, `src/query/physical_plan/` |
+| 回溯 physical planner 越界决策及归位记录 | [query/engine/physical-planner-residue-audit.md](query/engine/physical-planner-residue-audit.md)（审计已完成）, [query/engine/index-probe-operator.md](query/engine/index-probe-operator.md) | `src/query/optimizer/rules/` |
 | 添加/修改函数（标量/聚合） | [query/engine/query-engine-design.md], [query/engine/aggregate-typed-execution-design.md](query/engine/aggregate-typed-execution-design.md) | `src/query/function/`, `binder/` |
 | 修改 KV 存储编码 | [storage/kv-encoding.md] | `src/storage/kv/` |
 | 强/弱混合模式（属性归属、多标签差异、弱空间、`::`、索引、`properties`/`keys`） | [features/strong-weak-hybrid.md](features/strong-weak-hybrid.md) | `src/query/physical_plan/operator/create_node_physical_op.cpp`, `set_physical_op.cpp`, `merge_physical_op.cpp`, `remove_physical_op.cpp` |
 | 顶点标签/属性/邻接存储（vertex_data） | [storage/kv-encoding.md](storage/kv-encoding.md) | `src/storage/kv/key_codec.*`, `src/storage/data/sync_graph_data_store.*` |
 | Expand 目标标签过滤优化 | [query/expand-label-filter-optimization.md](query/expand-label-filter-optimization.md) | `src/query/physical_plan/operator/expand_physical_op.cpp` |
 | PatternComprehension 锚点标签扫描 | [query/pattern-comprehension-anchor-label-scan.md](query/pattern-comprehension-anchor-label-scan.md) | `src/query/planner/binder/bind_match.cpp` |
-| PatternComprehension 公共 anchor 共享（计划层 fork） | [query/engine/pattern-comprehension-anchor-sharing.md](query/engine/pattern-comprehension-anchor-sharing.md) | `src/query/optimizer/post_cbo/pattern_comprehension_anchor_share.cpp`, `src/query/physical_plan/operator/pattern_comprehension_fork_physical_op.cpp` |
 | 表达式求值不应发起 IO（属性读取收敛到算子） | [query/engine/expression-io-boundary.md](query/engine/expression-io-boundary.md) | `src/query/evaluator/`, `src/query/optimizer/extraction/projection_extraction.cpp` |
 | LDBC c5/c9 计划分析 | [query/ldbc-c5-c9-plan-analysis.md](query/ldbc-c5-c9-plan-analysis.md) | `src/query/physical_plan/` |
 | EXPLAIN 计划树 | [query/engine/explain-design.md](query/engine/explain-design.md) | `src/query/physical_plan/explain/` |
@@ -128,7 +129,7 @@ DDL 操作（CREATE GRAPH / DROP LABEL 等）由 `EuGraphHandler` 直接协调�
 | [Optimizer 架构与 Columbia 迁移](query/engine/optimizer-architecture.md) | binder/analysis/passes/rules/extraction/framework 分层、规则扩展点、Columbia 已迁移项与剩余缺口 |
 | [Dynamic IndexJoin 单次 Source 消费](query/engine/dynamic-index-join-shared-source.md) | 动态 key 路径从 ReexecuteSource 改为单算子一次消费；含内存预算与后续磁盘 spill 路线 |
 | [EXPLAIN 语义元信息](query/engine/explain-semantic-metadata.md) | SlotSemantics + PEPlan + Catalog 驱动的 EXPLAIN 渲染、LDBC 前后对比、回退与扩展方式 |
-| [Optimizer / Access Path 后续规划](query/engine/optimizer-next-steps.md) | IndexJoin descriptor、slot ownership、PE enforcer、degree/selectivity、c3 与 EXPLAIN 语义化的统一优先级队列 |
+| [Optimizer / Access Path 后续规划](query/engine/optimizer-next-steps.md) | 2026-11-30 快照：规则归位/正确性修复已完成；§3 是待办优先级队列（slot ownership、PE enforcer、统计、c3、规则化项），§5 是新会话入口（构建/验证命令、环境开关、Issue） |
 | [PatternComprehensionApply batching](query/engine/pattern-comprehension-batching.md) | 相关子计划按 batch key 分组、一次执行并分发列表；c10 sf0.1 41→20ms，existence-only 回退逐行 |
 | [Late materialization 设计](query/engine/late-materialization-design.md) | 输出/LIMIT 延迟物化；whole-object 需求规则（含 `collect` 列表仅 size/pattern 消费时保持拓扑阶段） |
 | [相关端点：绑定目的端与集合探针](query/engine/correlated-endpoint-set-probe.md) | c10 sf1 490→366ms：把 `id(dst)=id(saved)` 折进 Expand、批量精确 seek、按批物化目的端邻接做成员判定；预算回退与语义不变量 |

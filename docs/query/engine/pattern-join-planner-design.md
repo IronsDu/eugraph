@@ -387,6 +387,10 @@ struct ScopeSlotKey {
 8. **varlen 绑定关系列表采用 sequence equality**：路径关系 ID 序列与列表逐元素相等（顺序、长度、重复次数都敏感），不是 set/multiset。
 9. **`__eq_left/right__` 是 DPL lowering 兼容机制**，不是 `PatternJoinPlan` 的语义 IR。
 10. **标签顺序是 presentation metadata**：不得写入 `VertexValue` 或存储编码。
+11. **UNION 子查询必须延续全局 `SlotAllocator`**：每个 UNION 分支有独立 `BindContext`，但
+    `SlotId` 是 query-global 身份；新分支必须 `seed(current())` 而不是从 0 重新分配，否则跨分支
+    的 slot 冲突会让 PEPlan 查找与 UNION 的按槽取值错位（`RETURN a AS a UNION RETURN b AS a`
+    的第二个分支返回 null，TCK Union1/Union2 的 text-output 场景失败）。
 
 职责：
 - `BindContext` 新增 `ScopeId current_scope` 与 `ScopeId next_scope()`；

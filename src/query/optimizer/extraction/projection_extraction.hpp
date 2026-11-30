@@ -265,6 +265,25 @@ PlanRequirements collectPlanRequirements(const binder::BoundLogicalOperator& roo
                                          const NameSlotMap* fresh_expands = nullptr,
                                          const std::unordered_map<LabelId, LabelDef>* label_defs = nullptr);
 
+/// A collected entity that the whole plan never observes as an object: the list
+/// is only counted and its elements are only used as pattern endpoints / UNWIND
+/// input (late-materialisation "collected-list element demand", C2).
+struct TopologyOnlyCollect {
+    binder::SlotId slot = binder::INVALID_SLOT_ID;
+    std::string name;
+};
+
+/// Read-only guard analysis for the above: returns the collected slots whose
+/// whole-object demand may be dropped. Conservative (fails closed on any extra
+/// observer, path element, DISTINCT collect or incomplete reference index).
+std::vector<TopologyOnlyCollect> findTopologyOnlyCollectedEntities(const binder::BoundLogicalOperator& root,
+                                                                   const SlotResolver& resolver);
+
+/// Apply the guard to a requirement map: clear whole-object demand for the
+/// returned slots. Read-only statements only (the guard assumes no writes).
+void suppressTopologyOnlyCollectedDemand(PlanRequirements& reqs, const binder::BoundLogicalOperator& root,
+                                         const SlotResolver& resolver, bool read_only);
+
 /// Walk the bound plan and record, for each source slot, the BoundTypeKind of
 /// the column produced by its defining operator. This tells buildExtractionInfo
 /// whether the source is already a constructed object (VERTEX / EDGE — e.g.
@@ -282,6 +301,17 @@ struct SplitPEPlans {
     PEPlans all;
     PEPlans pre_limit;
     PEPlans deferred;
+    /// Per-LIMIT late-materialisation split, keyed by the LIMIT node of the tree
+    /// the plans were built from (same lifetime contract as
+    /// PlanContext::chosen_join_attrs). The statement-wide `deferred` view is not
+    /// precise enough per boundary: a column needed below some other LIMIT can
+    /// still be output-only for this one. Lowering looks the boundary up here
+    /// instead of re-deriving demand.
+    std::unordered_map<const binder::BoundLimitOp*, std::unordered_set<binder::SlotId>> limit_deferrals;
+    /// Per-Filter boundary: PE columns that neither the predicate nor anything
+    /// below the Filter reads, so they may be materialised after the Filter.
+    /// Same keying/lifetime contract as `limit_deferrals`.
+    std::unordered_map<const binder::BoundFilterOp*, std::unordered_set<binder::SlotId>> filter_deferrals;
 };
 
 SplitPEPlans splitPEPlans(const PEPlans& plans, const PropertyDemand& demand, const AliasSlotMap& alias_map);
@@ -301,6 +331,22 @@ PEPlans buildExtractionInfo(const PlanRequirements& reqs, const SourceTypes& sou
 SplitPEPlans buildExtractionPlans(const PlanRequirements& reqs, const SourceTypes& source_types,
                                   const SlotResolver& resolver, const PropertyDemand& demand,
                                   binder::SlotAllocator& alloc);
+
+/// Compute the exact late-materialisation boundaries on the *lowered* tree (the
+/// demand walk needs the alias-resolved refs) and store them in
+/// `split.limit_deferrals` / `split.filter_deferrals`, keyed by the boundary
+/// node. Lowering must look the boundary up and never re-derive demand. Call
+/// after alias/column-index lowering and before instantiating the plan.
+///
+/// The walk mirrors lowering's nesting so inherited deferral sets behave the
+/// same: a LIMIT boundary replaces the inherited set for its child (surviving
+/// rows materialise above the LIMIT); a FILTER boundary adds to it; a Filter
+/// directly under a Project/Aggregate that forwards a whole entity never defers
+/// (the alias would read NULL); statements containing a
+/// PatternComprehensionApply disable filter-boundary deferral entirely (its
+/// right sub-plan carries representation demands not visible as slot refs).
+void computeMaterializationBoundaries(const binder::BoundLogicalOperator& root, const PEPlans& plans,
+                                      const SlotResolver& resolver, SplitPEPlans& split);
 
 /// Propagate derived PE columns through variable-alias chains. For each
 /// Project item of the form `BoundVariableRef(X) AS Y`:

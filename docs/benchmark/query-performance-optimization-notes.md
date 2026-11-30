@@ -3,6 +3,11 @@
 > **2026-11-03 更新**：顶点摘要、批量 SemiJoin/无向 Expand、`dst_bound` 精确 seek 等已落地；
 > 最新同机全量数据见 [ldbc-snb-sf0.1-comparison.md](ldbc-snb-sf0.1-comparison.md) §2。
 > 本文保留当时的定位与推理，作为历史记录；绝对值不要按本文引用。
+> **注意（2026-11-30）**：文中提到的 physical helper（`computeFilterDeferredSlots`、
+> `ctx.defer_disabled_by_pc`、`correlated_subplan_depth` 等）已在 2026-11-28 的规则归位中
+> 删除/迁移；当前实现见
+> [late-materialization-design.md](../query/engine/late-materialization-design.md) 与
+> [optimizer-next-steps.md](../query/engine/optimizer-next-steps.md) §1。
 
 > 目的：把 complex-3 从 ~490 ms 降到 ~136 ms 的排查过程固化成**可复用的方法**，
 > 并记录已经验证/否证的优化方向，避免后续重复踩坑。

@@ -73,9 +73,12 @@
 - [x] **P1-7 全对象 Enricher（Vertex/Edge/PathEnrich）lowering 对 alias/预绑定变量尚不安全**
   - 表现：`QueryExecutorTest.TckWith7Scenario1BoundEndpoint` 在启用 CBO chosen 后返回错误端点；
     RBO 路径通过。根因在 `planChosen` 的全对象 Enricher 下推逻辑与别名/预绑定 edge 的相互作用。
-  - 处置：`LogicalOptimizer::optimize` 发现 chosen 树含全对象 Enricher 时置空 `plan.chosen`，
-    回退 `planBound`。扁平 `*PropertyExtract` 路径保持启用。
-  - 用例：`QueryExecutorTest.TckWith7Scenario1BoundEndpoint`（回归）；后续完善 lowering 后移除 gate。
+  - 处置（**2026-11-29 更新**）：原先的“chosen 树含全对象 Enricher → 清空 `plan.chosen`、
+    回退 `planBound`”gate 已移除；根因改为 `collectOpRequirements` 只在**查询输出链**
+    （root … Limit/Sort/Project/Union）声明 `need_entire`，中间 `WITH n` 转发按 VertexRef
+    传递，根需求经 O_INPUTS 下推。CBO 因此不再需要该 gate，c4 从 1143 ms 回到 42 ms，
+    With7 用例保持通过。扁平 `*PropertyExtract` 路径保持启用。
+  - 用例：`QueryExecutorTest.TckWith7Scenario1BoundEndpoint`（回归）。
 
 ### P2 — 性能 / 能力增强（待排期）
 

@@ -75,7 +75,7 @@ OS 线程；需要线程本地状态的地方不能假设“原线程”。
 单次真实跨线程往返约 **10 µs**（`storage_op_bench` 的 `DispatchBench`；修复前 inline
 约 0.47 µs）。因此这次修复是**语义正确性**修复，不等于性能收益：它把 IO 从计算线程
 移走，但也给每次存储调用增加一次跨线程成本。高频小调用必须靠批量化/减少 dispatch
-次数摊薄，见 [storage-operation-costs.md](../benchmark/storage-operation-costs.md)。
+次数摊薄，见 [storage-operation-costs.md](../../benchmark/storage-operation-costs.md)。
 
 ### 各模式的线程归属
 
@@ -125,7 +125,7 @@ OS 线程；需要线程本地状态的地方不能假设“原线程”。
 > 修复后 `io_dispatches` 是**真实跨线程 dispatch 次数**（`cross_thread` 全部命中），
 > 可按约 10 µs/次做上界估算；WT 精确 seek/前缀 seek 约 0.4–0.6 µs，因此
 > **dispatch 次数比 seek 次数更值得优化**。单次成本与归因方法见
-> [storage-operation-costs.md](../benchmark/storage-operation-costs.md)。
+> [storage-operation-costs.md](../../benchmark/storage-operation-costs.md)。
 
 > 算子级耗时：设置 `EUGRAPH_OP_TRACE=1`，语句结束输出每个物理算子的
 > `[op-trace] <indent>op=<name> rows=<N> chunks=<N> self_cpu_ms=<x> incl_cpu_ms=<y>
@@ -141,7 +141,7 @@ OS 线程；需要线程本地状态的地方不能假设“原线程”。
 > `CLOCK_THREAD_CPUTIME_ID` 是每线程时钟：跨线程 resume 的区间不计 CPU（否则差值为负
 > 会让 uint64 计数下溢成 1.8e13 ms），所以 `incl_cpu` 可能小于同一算子的 `incl_wall`。
 > 完整的环境变量、字段表、归因/日志量限制见
-> [metrics-and-tracing.md](../debugging/metrics-and-tracing.md)。
+> [metrics-and-tracing.md](../../debugging/metrics-and-tracing.md)。
 
 ### 表达式求值不做 IO（2026-10-31 修复）
 

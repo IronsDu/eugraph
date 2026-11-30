@@ -9,9 +9,8 @@ layout, and the remaining Columbia gaps.
 |---|---|---|
 | Binder | AST → logical operators; names/scopes/types; collect semantic references | choose filter placement, scan property lists, join order |
 | analysis/ | read-only plan/expression analysis | mutate plans |
-| normalization/ | pre-memo invariants/annotations (join conditions, batch strategy, join safety) | produce Cascades alternatives or use cost |
+| normalization/ | pre-memo invariants/annotations (join conditions, correlated-probe strategy, join safety) | produce Cascades alternatives or use cost |
 | rules/ | equivalent-plan alternatives (Columbia `RULE`) | mutate the source expression |
-| post_cbo/ | one-way logical rewrites after CBO/lowering (no alternatives) | be registered as an OptRule |
 | framework/ | memo, tasks, rule matching, CBO, cost/log properties | know query semantics |
 | extraction/ | PE demand, slot allocation, expression lowering | be a transformation rule |
 | physical planner | physical operators, access paths, PE dispatch | re-run logical optimization |
@@ -40,18 +39,33 @@ property reads from expressions during projection extraction; the CBO path uses
 See [src/query/optimizer/README.md](../../../src/query/optimizer/README.md).
 
 - `framework/` — memo/tasks/rules/CBO.
-- `analysis/` — `requirement_collector` + materialization model.
+- `analysis/` — `requirement_collector` + materialization model；`index_condition`
+  （可索引条件/range 合并）、`property_demand`、`plan_analysis`、`plan_refs`
+  （PlanRefIndex / 引用计数）、`slot_refs`（slot 引用遍历）。
 - `extraction/` — `projection_extraction` (PEPlan, slot and expression lowering).
-- `normalization/` — `NormalizationPipeline`：`JoinConditionNormalization`
-  （Filter→Join 等值提示）、`ShortestPathBatchNormalization`、`JoinSafetyNormalization`；
+- `normalization/` — `NormalizationPipeline`：`JoinConditionNormalization`、
+  `JoinSafetyNormalization`、`AnnotateCorrelatedEndpointProbeNormalization`、
+  `AnnotateEndpointProbeNormalization`（endpoint-probe 语义事实）；
   这些是 memo 前的不变量/标注，不参与 alternative 搜索。
-- `rules/logical/` — `FilterPushdown`, `EdgeUniquenessPushdown`,
-  `PathCountFusion`, `PatternComprehensionAnchorShare`；不包含按 LDBC
-  label/关系名特判的规则。
+  **契约**：`JoinConditionNormalization` 只做语义规范化——把 Filter 下 Cross/Inner join 的
+  等值谓词挂到 `join_conditions` 并保留 Filter 残差，**不选择 join 算法、不比较成本**；
+  `join_conditions` 是 CBO 的事实输入，算法/tag 由 Impl 规则产出、由成本模型选 winner。
+  **策略属性**：会改变执行策略但依赖运行期数据的标志（`build_left`、`batch_shortest_path`）
+  是 `PhysicalExpr`/`ChosenPlan` 属性，由 Impl 规则产出、lowering 只转发；logical operator
+  不再携带策略字段（P3 把 `batch_shortest_path` 从 `BoundVarLenExpandOp` 移出）。
+  **join key**：`join_conditions` 就是 key descriptor（EQ 语义 + 两侧表达式）；Impl 规则先校验
+  形状，lowering 只按 child layout 解析列，不做“列 → label/property”反解（E1）。
+- `rules/logical/` — `FilterPushdown`、`EdgeUniquenessPushdown`、`PathCountFusion`、
+  `JoinCommute`、`JoinAssociate`、`GenerateIndexScan`、`GenerateIndexJoin`、
+  `GenerateIndexProbe`、`ResolveIndexProbe`、`PruneExpandEdgeLabels`、
+  `PruneVarlenOrFilters`；不包含按 LDBC label/关系名特判的规则。
 - `rules/physical/` — implementation rules.
-- `post_cbo/` — one-way logical rewrites after CBO/lowering, currently
-  `pattern_comprehension_anchor_share` (PatternComprehensionApply has no CBO
-  implementation rule).
+- `post_cbo/` — removed (2026-11-28, P4): the shared-anchor fork rewrite it
+  contained. **Correction (2026-11-30)**: the “0 ms” A/B was measured on an
+  already-degraded build (781 vs 784 ms); the same-machine comparison now shows
+  c14 586.7 → 863.1 ms (1.47×, [Issue #338](https://github.com/IronsDu/eugraph/issues/338)).
+  The fix is a rule-based shared-anchor candidate under `rules/`, not restoring
+  the post-CBO rewrite.
 
 ## 3. Columbia mapping and gaps
 
@@ -67,15 +81,16 @@ Implemented:
 Deliberately not yet implemented (framework supports adding them):
 
 - general join-order enumeration/reordering rules；
-- 通用 HashJoin 目前只覆盖可落到已有列的等值 join（Filter+CrossProduct），
-  属性表达式/残差谓词仍回退；构建侧按标签基数估算选择，超过
-  `EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS` 回退，运行期有硬上限防 OOM；
-  后续接入 CBO 代价选择；
+- 通用 HashJoin 只覆盖可落到已有列的等值 join（Filter+CrossProduct）；构建侧是 CBO
+  候选属性（`build_left`），成本含预算可行性（超过 `EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS`
+  或估计为 0 → 不可行，由 CrossProduct 兜底）；运行期算子仍有硬上限；lowering 解析
+  失败已改为 fail-fast（不再静默回退）；
 - general projection/column-pruning rules (projection pushdown is currently a
   deterministic pass, not a memo rule);
 - aggregate/distinct pushdown rules;
-- full CBO for every full-object Enricher (the physical lowering falls back to
-  RBO when a full-object enforcer wins).
+- ~~full CBO for every full-object Enricher~~（2026-11-29 已解决：`need_entire` 只在
+  查询输出链声明，中间 `WITH` 转发按 VertexRef 传递；CBO 路径不再需要“整对象 Enricher
+  → RBO”回退，c4 1143 → 42 ms）。
 
 Known framework debt:
 
