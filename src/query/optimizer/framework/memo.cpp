@@ -476,6 +476,7 @@ std::unique_ptr<ChosenPlan> Memo::extractChosen(GroupId root_gid, const PhysProp
     plan->tag = expr.physOp().tag;
     plan->build_left = expr.physOp().build_left;
     plan->batch_shortest_path = expr.physOp().batch_shortest_path;
+    plan->exists_probe = expr.physOp().exists_probe;
     plan->op = cloneBoundLogicalOperator(expr.physOp().source);
     plan->enrich_variable = expr.physOp().enrich_variable;
     plan->enrich_output = expr.physOp().output_mat;

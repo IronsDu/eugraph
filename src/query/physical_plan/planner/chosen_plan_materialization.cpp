@@ -56,6 +56,8 @@ binder::BoundLogicalOperator materializeChosen(const optimizer::ChosenPlan& chos
             auto& sj = std::get<std::unique_ptr<binder::BoundSemiJoinOp>>(result);
             sj->left = materializeChosen(*chosen.children[0], ctx);
             sj->right = materializeChosen(*chosen.children[1], ctx);
+            if (chosen.exists_probe)
+                ctx.chosen_exists_probes[sj.get()] = *chosen.exists_probe;
         } else if (std::holds_alternative<std::unique_ptr<binder::BoundPatternComprehensionApplyOp>>(result)) {
             auto& pc = std::get<std::unique_ptr<binder::BoundPatternComprehensionApplyOp>>(result);
             pc->left = materializeChosen(*chosen.children[0], ctx);

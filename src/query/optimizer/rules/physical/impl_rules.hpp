@@ -345,6 +345,23 @@ public:
         return true;
     }
     PatternNode pattern() const override;
+    bool condition(GroupExpr& expr, Memo& memo) const override;
+    std::vector<std::unique_ptr<GroupExpr>> substitute(GroupExpr& expr, Memo& memo) const override;
+};
+
+/// Correlated EXISTS candidate: one adjacency probe per left row, stopping at
+/// the first matching destination. Condition delegates the shape facts to
+/// optimizer/analysis; lowering only reads the descriptor.
+class ImplExistsProbeRule : public OptRule {
+public:
+    std::string name() const override {
+        return "ImplExistsProbe";
+    }
+    bool isImplementation() const override {
+        return true;
+    }
+    PatternNode pattern() const override;
+    bool condition(GroupExpr& expr, Memo& memo) const override;
     std::vector<std::unique_ptr<GroupExpr>> substitute(GroupExpr& expr, Memo& memo) const override;
 };
 

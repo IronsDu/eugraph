@@ -1,5 +1,6 @@
 #pragma once
 
+#include "query/optimizer/analysis/exists_probe.hpp"
 #include "query/optimizer/analysis/materialization_req.hpp"
 #include "query/optimizer/framework/cost_model.hpp"
 // Full bound_logical_plan.hpp needed because ChosenPlan holds BoundLogicalOperator
@@ -37,6 +38,8 @@ struct ChosenPlan {
     /// VarLenExpand only: bounded shortestPath batch strategy chosen by the
     /// Impl rule (see PhysicalExpr::batch_shortest_path). Lowering forwards it.
     bool batch_shortest_path = false;
+    /// ExistsProbe only: descriptor chosen by ImplExistsProbeRule.
+    std::optional<ExistsProbeDesc> exists_probe;
     binder::BoundLogicalOperator op;
     std::vector<std::unique_ptr<ChosenPlan>> children;
 

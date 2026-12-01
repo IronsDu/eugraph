@@ -51,6 +51,8 @@ lowering 只读不选，EXPLAIN/计数器能证明路径生效。
 
 | **PhysicalPlanner 纯度（PR #341）** | V3 full-edge-scan 改为 childless Expand（EXPLAIN 无 dead child）；actual kind 改为 `analyzeSlotRepresentations` 只读；Phase E Enricher 折叠删除、planner 输入树不可变；`PlanContext::deferred_slots` 改为显式 `DeferredSlotSet*` | 完成（2026-12-01）：optimizer 184、query 699、ctest 1742（1 skipped）、TCK match 381 / match+with+return 1850 / limit 280 steps、SF1 21/21、EXPLAIN 0 diff、format pass |
 
+| **Correlated EXISTS probe** | analysis 校验精确 EXISTS 形状；`ImplExistsProbeRule` 产出 `ExistsProbe` 候选/descriptor；lowering 只读 descriptor；执行期第一条匹配邻边即停 | 完成（2026-12-02）：Q1 23.6→5.2s，700 query/184 optimizer，EXISTS 回归 22/22；详见 [correlated-exists-probe.md](correlated-exists-probe.md) |
+
 ## 2. 目标边界（不变）
 
 ```text

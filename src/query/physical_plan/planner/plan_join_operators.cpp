@@ -294,9 +294,15 @@ FamilyResult PhysicalPlanner::planJoinOperator(binder::BoundLogicalOperator& op,
                     right_corr_cols.push_back(static_cast<uint32_t>(pos));
                     right_corr_types.push_back(rr.output_types[static_cast<size_t>(pos)]);
                 }
+                // EXISTS probe is an optimizer decision (ImplExistsProbeRule +
+                // chosen descriptor); lowering only forwards it.
+                std::optional<ExistsProbeSpec> exists_probe;
+                if (auto it = ctx.chosen_exists_probes.find(&v); it != ctx.chosen_exists_probes.end()) {
+                    exists_probe = ExistsProbeSpec{it->second.edge_label, it->second.dst_labels, it->second.direction};
+                }
                 auto result = std::make_unique<SemiJoinPhysicalOp>(
                     std::move(lr.op), std::move(rr.op), correlated, std::move(left_corr_cols),
-                    std::move(right_corr_cols), std::move(right_corr_types), v.anti);
+                    std::move(right_corr_cols), std::move(right_corr_types), v.anti, &store, exists_probe);
                 return PlanOperatorResult{std::move(result), std::move(lr.output_schema), std::move(lr.output_types),
                                           std::move(lr.slot_layout)};
 

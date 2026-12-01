@@ -129,6 +129,7 @@ DDL 操作（CREATE GRAPH / DROP LABEL 等）由 `EuGraphHandler` 直接协调�
 | [Optimizer 架构与 Columbia 迁移](query/engine/optimizer-architecture.md) | binder/analysis/passes/rules/extraction/framework 分层、规则扩展点、Columbia 已迁移项与剩余缺口 |
 | [Dynamic IndexJoin 单次 Source 消费](query/engine/dynamic-index-join-shared-source.md) | 动态 key 路径从 ReexecuteSource 改为单算子一次消费；含内存预算与后续磁盘 spill 路线 |
 | [EXPLAIN 语义元信息](query/engine/explain-semantic-metadata.md) | SlotSemantics + PEPlan + Catalog 驱动的 EXPLAIN 渲染、LDBC 前后对比、回退与扩展方式 |
+| [Correlated EXISTS probe](query/engine/correlated-exists-probe.md) | EXISTS 存在性探测：analysis/rule/descriptor/lowering 分层、守卫、成本与 SF1 证据 | `src/query/optimizer/analysis/exists_probe.*`, `src/query/optimizer/rules/physical/`, `src/query/physical_plan/operator/semi_join_physical_op.*` |
 | [Optimizer / Access Path 后续规划](query/engine/optimizer-next-steps.md) | 2026-11-30 快照：规则归位/正确性修复已完成；§3 是待办优先级队列（slot ownership、PE enforcer、统计、c3、规则化项），§5 是新会话入口（构建/验证命令、环境开关、Issue） |
 | [PatternComprehensionApply batching](query/engine/pattern-comprehension-batching.md) | 相关子计划按 batch key 分组、一次执行并分发列表；c10 sf0.1 41→20ms，existence-only 回退逐行 |
 | [Late materialization 设计](query/engine/late-materialization-design.md) | 输出/LIMIT 延迟物化；whole-object 需求规则（含 `collect` 列表仅 size/pattern 消费时保持拓扑阶段） |
