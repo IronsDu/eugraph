@@ -94,6 +94,12 @@ private:
     /// (which cannot be re-created) from CREATE-created variables (which
     /// can be reused without labels/props by subsequent CREATEs).
     std::unordered_set<std::string> create_scope_vars_;
+    /// UNION sub-queries bind in a fresh BindContext that is restored before
+    /// `bind()` finalizes var_slots; collect their bindings here so every
+    /// branch's variable names still resolve during later planning. First
+    /// branch wins on name collisions (each branch's ops carry their own
+    /// slot_id; this map is the name fallback, not the identity).
+    std::unordered_map<std::string, SlotId> union_var_slots_;
     /// Owns synthetic PatternComprehension ASTs created for projection-context
     /// bare pattern expressions; keyed by the original ExistsExpr AST node.
     std::vector<std::unique_ptr<cypher::PatternComprehension>> projection_exists_storage_;

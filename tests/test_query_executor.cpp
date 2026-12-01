@@ -5317,6 +5317,22 @@ TEST_F(QueryExecutorTest, VarLenExpandEdgeUniqueness) {
     EXPECT_EQ(result.rows.size(), 0u);
 }
 
+TEST_F(QueryExecutorTest, UnionBranchesKeepEntityMaterialization) {
+    // Regression: UNION sub-queries bind under a temporary context. If their
+    // names are not merged into var_slots, the second branch's entity demand is
+    // never collected and the branch returns a NULL vertex.
+    ASSERT_TRUE(execSync(*executor_, "CREATE (:UnionBranchA {name: 'a'}), (:UnionBranchB {name: 'b'})").error.empty());
+
+    auto result = execSync(*executor_, "MATCH (a:UnionBranchA) RETURN a AS n "
+                                       "UNION MATCH (b:UnionBranchB) RETURN b AS n");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 2u);
+    for (const auto& row : result.rows) {
+        ASSERT_EQ(row.size(), 1u);
+        EXPECT_TRUE(std::holds_alternative<VertexValuePtr>(row[0])) << "UNION branch lost the entity";
+    }
+}
+
 TEST_F(QueryExecutorTest, VarLenExpandUnionTypes) {
     // Multi-type variable-length: [:KNOWS|LIVES_IN*1..2]
     insertMultiHopEdges();

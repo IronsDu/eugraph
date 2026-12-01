@@ -430,6 +430,7 @@ bool Binder::registerPatternVariable(const std::string& name, BoundType type, bo
 std::optional<BoundStatement> Binder::bind(const cypher::Statement& stmt) {
     errors_.clear();
     ctx_ = BindContext{};
+    union_var_slots_.clear();
 
     auto bound_result = std::visit(
         [this](const auto& ptr) -> std::optional<BoundStatement> {
@@ -493,6 +494,11 @@ std::optional<BoundStatement> Binder::bind(const cypher::Statement& stmt) {
         if (binding.slot != INVALID_SLOT_ID)
             ctx_.var_slots.emplace(binding.name, binding.slot);
     }
+    // UNION branches were bound under a temporary context. Their ops carry
+    // bind-time slot_ids, but name-based planning fallbacks (requirements,
+    // PE slot resolution) still need the names in var_slots.
+    for (const auto& [name, slot] : union_var_slots_)
+        ctx_.var_slots.emplace(name, slot);
     // The final symbol table reflects the latest scope. Re-assert it over the
     // name map after allocation, which may have retained an earlier alias slot.
     for (const auto& [name, info] : ctx_.symbols) {
@@ -545,9 +551,20 @@ bool Binder::bindRegularQuery(const cypher::RegularQuery& query, BoundStatement&
         BoundLogicalPlan sub_plan;
         bool ok = bindSingleQuery(sq, sub_plan);
         next_slot = std::max(next_slot, ctx_.slot_allocator.current());
+        for (const auto& [name, info] : ctx_.symbols) {
+            if (info.slot_id != INVALID_SLOT_ID)
+                union_var_slots_.emplace(name, info.slot_id);
+        }
+        for (const auto& binding : ctx_.binding_order) {
+            if (binding.slot != INVALID_SLOT_ID)
+                union_var_slots_.emplace(binding.name, binding.slot);
+        }
 
-        // Restore the original context (UNION sub-queries don't share scope)
+        // Restore the original context (UNION sub-queries don't share scope).
+        // Keep the global slot high-water mark across branches so auditUserSlots
+        // sees branch-allocated user slots as binder-owned.
         ctx_ = std::move(saved_ctx);
+        ctx_.slot_allocator.seed(next_slot);
 
         if (!ok)
             return false;

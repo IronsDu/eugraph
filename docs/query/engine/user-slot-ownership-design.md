@@ -276,6 +276,7 @@ WITH 路径（[:3180-3186](../../../src/query/planner/binder/bind_return.cpp#L31
 |---|---|---|
 | `ExpandPhysicalOp` allowed-dst 死代码（`setAllowedDst*` 无调用者、`allowed_dst_*` 恒空） | **已删除** | 连带 `allowed_filter` 的 4 个分支、`allowed_seen` 与 `!allowed_filter &&` 守卫一并移除；Expand 相关 106 个测试 + 全量 697/178 通过 |
 | `planner_*_slot_id` / fresh-expand 机制 | **已删除（2026-12-01）** | P1.1 后 `resolveSlotReferences` 的 `ensureSlot` 只查不造，`dst_slot_id` / `edge_slot_id` 在 binder 构造点已全部写入，`planner_*` 分支从未命中；该 pass 连带 `buildFreshExpandMap` / `findFreshExpandSlot` / hash/eq 字段一并删除，binder 不再 include/call optimizer |
+| UNION 分支 name→slot 丢失（第二分支实体返回 null） | **已修复（2026-12-01）** | UNION 子查询在临时 BindContext 中绑定后 restore，分支 symbols/binding_order 被丢弃；P1.1 的 `ensureSlot` 只查不造后暴露。现在 `Binder` 收集 `union_var_slots_` 并在最终 `var_slots` 合并，同时把 slot 高水位推进到所有分支；回归 `UnionBranchesKeepEntityMaterialization`，TCK union/with/match 422/422 |
 | 内部列（`__agg_*` / `__pc_*` / reduce `index_slot`）迁到内部槽命名空间 | **未做（下一步）** | 需要同时给 `SlotAllocator` 增加内部高水位并在 UNION 分支/executor 双计数器 seed，否则 binder 内部槽会与 PE 的 `nextInternal()` 撞号；触碰 explain/SlotSemantics。高水位校验已覆盖边界不变量，故不与本次合并 |
 | V5 Expand 邻居缓存策略（residue audit §1.1） | **已归位** | `optimizer/analysis::analyzeExpandStrategy` 从逻辑计划算出策略表（链式 Expand / pattern-comprehension 右子计划 / read_only），lowering 只查表；`hasExpandDescendant` 删除 |
 | 边界回归 | **已加** | `ProjectSlotOwnershipTest.CloneKeepsOutputIdentity`（规则 clone 必须保真 identity）、`UserSlotAuditTest.FlagsProjectItemWithoutIdentity` / `FlagsUserSlotAllocatedAfterBinding`（校验器 fail-before 语义） |
