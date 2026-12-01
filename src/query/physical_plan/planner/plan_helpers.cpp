@@ -114,15 +114,16 @@ PlanOperatorResult planProjectOperator(binder::BoundProjectOp& v, PlanOperatorRe
     std::vector<binder::BoundType> output_types;
     for (auto& item : v.items) {
         ProjectPhysicalOp::ProjectItem pi;
-        const auto actual_kind = actualRefKind(item.expr, child_result);
         const binder::SlotId ref_slot = directRefSlot(item.expr, ctx);
         pi.expr = std::move(item.expr);
         pi.name = std::move(item.alias);
         items.push_back(std::move(pi));
         output_schema.push_back(items.back().name);
         binder::BoundType out_type = item.result_type;
-        if (actual_kind && !isConstructedObjectSlot(ctx, ref_slot))
-            out_type = representationType(out_type, *actual_kind);
+        if (binder::isSemanticGraphKind(out_type.kind)) {
+            if (auto rep = ctx.slot_representations.find(ref_slot); rep != ctx.slot_representations.end())
+                out_type = rep->second;
+        }
         output_types.push_back(std::move(out_type));
     }
 

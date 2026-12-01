@@ -28,7 +28,6 @@ struct BoundVarLenExpandOp {
     cypher::RelationshipDirection direction;
     int64_t min_hops;
     int64_t max_hops;
-    std::unordered_map<LabelId, std::vector<uint16_t>> dst_label_prop_ids;
     std::vector<LabelId> dst_label_ids;
     /// Pattern declared node labels but none exist in catalog; varlen must
     /// return zero rows instead of treating empty label list as no filter.

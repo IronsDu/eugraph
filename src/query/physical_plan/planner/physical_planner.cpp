@@ -167,6 +167,8 @@ PhysicalPlanner::planBound(binder::BoundLogicalPlan& bound_plan, IAsyncGraphData
     // so downstream consumers of Y can reference them via the alias slot.
     optimizer::lowerAliasPassthrough(bound_plan.root, ctx.extraction_info, ctx.var_slots, ctx.alias_map,
                                      ctx.projection_carriers);
+    ctx.slot_representations = optimizer::analyzeSlotRepresentations(bound_plan.root, ctx.split_pe_plans.all,
+                                                                     source_types, ctx.projection_carriers);
     // (the per-LIMIT split is computed after lowerColumnIndices below)
 
     // Phase 4 (Lower): Rewrite BoundPropertyRef → BoundColumnRef using the
@@ -179,7 +181,7 @@ PhysicalPlanner::planBound(binder::BoundLogicalPlan& bound_plan, IAsyncGraphData
 
     Schema empty_schema;
     std::vector<binder::BoundType> empty_types;
-    auto result = planBoundOperator(bound_plan.root, store, meta, ctx, empty_schema, empty_types);
+    auto result = planBoundOperator(bound_plan.root, store, meta, ctx, empty_schema, empty_types, nullptr);
     if (std::holds_alternative<std::string>(result))
         return std::get<std::string>(result);
     auto phys_op = finalizePlanResult(std::move(std::get<PlanOperatorResult>(result)));
@@ -204,8 +206,8 @@ PhysicalPlanner::planBound(binder::BoundLogicalPlan& bound_plan, IAsyncGraphData
 std::variant<std::unique_ptr<PhysicalOperator>, std::string>
 PhysicalPlanner::planChosen(const optimizer::ChosenPlan& chosen, IAsyncGraphDataStore& store,
                             IAsyncGraphMetaStore& meta, PlanContext& ctx) {
-    // CBO path: materializeChosen lowers PropertyExtract/Enricher tags into
-    // label_prop_ids on descendant scans/expands. We then reuse the same
+    // CBO path: materializeChosen clones the chosen logical tree and skips
+    // Enricher/PropertyExtract cost markers. We then reuse the same
     // requirement-collection + column-rewrite + ProjectionExtract pipeline
     // as planBound so both paths converge on the unified extract operator.
     ctx.eval_ctx.store = &store;
@@ -233,13 +235,15 @@ PhysicalPlanner::planChosen(const optimizer::ChosenPlan& chosen, IAsyncGraphData
     ctx.extraction_info = ctx.split_pe_plans.all;
     optimizer::lowerAliasPassthrough(materialized, ctx.extraction_info, ctx.var_slots, ctx.alias_map,
                                      ctx.projection_carriers);
+    ctx.slot_representations = optimizer::analyzeSlotRepresentations(materialized, ctx.split_pe_plans.all, source_types,
+                                                                     ctx.projection_carriers);
     optimizer::lowerColumnIndices(materialized, ctx.extraction_info, ctx.resolver());
     // Late-materialisation boundaries (Limit + Filter) are an optimizer
     // decision; the demand walk needs the alias-resolved refs, so it runs here.
     optimizer::computeMaterializationBoundaries(materialized, ctx.extraction_info, ctx.resolver(), ctx.split_pe_plans);
     Schema empty_schema;
     std::vector<binder::BoundType> empty_types;
-    auto result = planBoundOperator(materialized, store, meta, ctx, empty_schema, empty_types);
+    auto result = planBoundOperator(materialized, store, meta, ctx, empty_schema, empty_types, nullptr);
     if (std::holds_alternative<std::string>(result))
         return std::get<std::string>(result);
     auto phys_op = finalizePlanResult(std::move(std::get<PlanOperatorResult>(result)));

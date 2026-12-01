@@ -70,7 +70,8 @@ TupleSlotLayout makeSlotLayout(const Schema& output_schema, PlanContext& ctx);
 int resolveMutationColumn(PlanContext& ctx, const TupleSlotLayout& layout, const std::string& var);
 
 PlanOperatorResult dispatchProjectionExtract(PlanOperatorResult&& child_result, IAsyncGraphDataStore& store,
-                                             PlanContext& ctx, bool as_late_materialize = false);
+                                             PlanContext& ctx, bool as_late_materialize,
+                                             const DeferredSlotSet* deferred);
 PlanOperatorResult materializeDeferred(PlanOperatorResult&& input, PlanContext& ctx,
                                        const std::unordered_set<binder::SlotId>& deferred, IAsyncGraphDataStore& store,
                                        bool as_late_materialize);
@@ -78,11 +79,7 @@ PlanOperatorResult materializeDeferredAfterLimit(PlanOperatorResult&& limit_resu
                                                  const std::unordered_set<binder::SlotId>& deferred,
                                                  IAsyncGraphDataStore& store);
 
-std::optional<binder::BoundTypeKind> actualRefKind(const binder::BoundExpression& expr,
-                                                   const PlanOperatorResult& child);
 binder::SlotId directRefSlot(const binder::BoundExpression& expr, const PlanContext& ctx);
-bool isConstructedObjectSlot(const PlanContext& ctx, binder::SlotId slot);
-binder::BoundType representationType(const binder::BoundType& declared, binder::BoundTypeKind actual);
 PlanOperatorResult planProjectOperator(binder::BoundProjectOp& v, PlanOperatorResult&& child_result, PlanContext& ctx);
 PlanOperatorResult wrapPathElementPropertyRead(PlanOperatorResult&& child_result, const std::string& path_variable,
                                                IAsyncGraphDataStore& store);

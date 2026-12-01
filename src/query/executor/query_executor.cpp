@@ -274,7 +274,6 @@ QueryExecutor::prepareStream(const std::string& cypher_query, const std::unorder
         .alias_map = {},
         .slot_allocator = {},
         .func_registry = ctx->func_registry.get(),
-        .deferred_slots = std::nullopt,
     };
 
     plan_ctx.eval_ctx.catalog = ctx->catalog.get();

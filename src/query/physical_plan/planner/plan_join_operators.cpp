@@ -7,7 +7,8 @@ namespace compute {
 
 FamilyResult PhysicalPlanner::planJoinOperator(binder::BoundLogicalOperator& op, IAsyncGraphDataStore& store,
                                                IAsyncGraphMetaStore& meta, PlanContext& ctx, const Schema& input_schema,
-                                               const std::vector<binder::BoundType>& input_types) {
+                                               const std::vector<binder::BoundType>& input_types,
+                                               const DeferredSlotSet* deferred) {
     return std::visit(
         [&](auto& val) -> FamilyResult {
             using T = std::decay_t<decltype(val)>;
@@ -16,7 +17,7 @@ FamilyResult PhysicalPlanner::planJoinOperator(binder::BoundLogicalOperator& op,
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
 
-                auto left_result = planBoundOperator(v.left, store, meta, ctx, input_schema, input_types);
+                auto left_result = planBoundOperator(v.left, store, meta, ctx, input_schema, input_types, deferred);
                 if (std::holds_alternative<std::string>(left_result))
                     return std::get<std::string>(left_result);
                 auto lr = extractChildResult(std::move(left_result));
@@ -29,7 +30,8 @@ FamilyResult PhysicalPlanner::planJoinOperator(binder::BoundLogicalOperator& op,
 
                 Schema right_input_schema;
                 std::vector<binder::BoundType> right_input_types;
-                auto right_result = planBoundOperator(v.right, store, meta, ctx, right_input_schema, right_input_types);
+                auto right_result =
+                    planBoundOperator(v.right, store, meta, ctx, right_input_schema, right_input_types, deferred);
                 if (std::holds_alternative<std::string>(right_result))
                     return std::get<std::string>(right_result);
                 auto rr = extractChildResult(std::move(right_result));
@@ -106,7 +108,7 @@ FamilyResult PhysicalPlanner::planJoinOperator(binder::BoundLogicalOperator& op,
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
 
-                auto left_result = planBoundOperator(v.left, store, meta, ctx, input_schema, input_types);
+                auto left_result = planBoundOperator(v.left, store, meta, ctx, input_schema, input_types, deferred);
                 if (std::holds_alternative<std::string>(left_result))
                     return std::get<std::string>(left_result);
                 auto lr = extractChildResult(std::move(left_result));
@@ -120,10 +122,8 @@ FamilyResult PhysicalPlanner::planJoinOperator(binder::BoundLogicalOperator& op,
                 // sub-plan, which may need the materialized representation
                 // for its pattern. Keep the outer set for the left/outer
                 // stream, but plan the correlated side without it.
-                auto saved_deferred = std::move(ctx.deferred_slots);
-                ctx.deferred_slots.reset();
-                auto right_result = planBoundOperator(v.right, store, meta, ctx, right_input_schema, right_input_types);
-                ctx.deferred_slots = std::move(saved_deferred);
+                auto right_result =
+                    planBoundOperator(v.right, store, meta, ctx, right_input_schema, right_input_types, nullptr);
                 if (std::holds_alternative<std::string>(right_result))
                     return std::get<std::string>(right_result);
                 auto rr = extractChildResult(std::move(right_result));
@@ -199,7 +199,7 @@ FamilyResult PhysicalPlanner::planJoinOperator(binder::BoundLogicalOperator& op,
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
 
-                auto left_result = planBoundOperator(v.left, store, meta, ctx, input_schema, input_types);
+                auto left_result = planBoundOperator(v.left, store, meta, ctx, input_schema, input_types, deferred);
                 if (std::holds_alternative<std::string>(left_result))
                     return std::get<std::string>(left_result);
                 auto lr = extractChildResult(std::move(left_result));
@@ -213,10 +213,8 @@ FamilyResult PhysicalPlanner::planJoinOperator(binder::BoundLogicalOperator& op,
                 // sub-plan, which may need the materialized representation
                 // for its pattern. Keep the outer set for the left/outer
                 // stream, but plan the correlated side without it.
-                auto saved_deferred = std::move(ctx.deferred_slots);
-                ctx.deferred_slots.reset();
-                auto right_result = planBoundOperator(v.right, store, meta, ctx, right_input_schema, right_input_types);
-                ctx.deferred_slots = std::move(saved_deferred);
+                auto right_result =
+                    planBoundOperator(v.right, store, meta, ctx, right_input_schema, right_input_types, nullptr);
                 if (std::holds_alternative<std::string>(right_result))
                     return std::get<std::string>(right_result);
                 auto rr = extractChildResult(std::move(right_result));
@@ -307,14 +305,14 @@ FamilyResult PhysicalPlanner::planJoinOperator(binder::BoundLogicalOperator& op,
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
 
-                return asFamily(planIndexJoin(v, store, meta, ctx, input_schema, input_types));
+                return asFamily(planIndexJoin(v, store, meta, ctx, input_schema, input_types, deferred));
 
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundIndexProbeJoinOp>>) {
                 if (!val)
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
 
-                return asFamily(planIndexProbeJoin(v, store, meta, ctx, input_schema, input_types));
+                return asFamily(planIndexProbeJoin(v, store, meta, ctx, input_schema, input_types, deferred));
 
             } else {
                 return NotHandled{};

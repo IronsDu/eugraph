@@ -7,10 +7,11 @@ namespace compute {
 
 std::variant<PlanOperatorResult, std::string>
 PhysicalPlanner::planIndexJoin(binder::BoundIndexJoinOp& ij, IAsyncGraphDataStore& store, IAsyncGraphMetaStore& meta,
-                               PlanContext& ctx, Schema, const std::vector<binder::BoundType>&) {
+                               PlanContext& ctx, Schema, const std::vector<binder::BoundType>&,
+                               const DeferredSlotSet* deferred) {
     Schema empty;
     std::vector<binder::BoundType> et;
-    auto lr_res = planBoundOperator(ij.left, store, meta, ctx, empty, et);
+    auto lr_res = planBoundOperator(ij.left, store, meta, ctx, empty, et, deferred);
     if (std::holds_alternative<std::string>(lr_res))
         return std::get<std::string>(lr_res);
     auto lr = extractChildResult(std::move(lr_res));
@@ -140,7 +141,7 @@ PhysicalPlanner::planIndexJoin(binder::BoundIndexJoinOp& ij, IAsyncGraphDataStor
         op->setEvalContext(ctx.eval_ctx);
         op->setSlotLayout(lay);
         auto result = PlanOperatorResult{std::move(op), std::move(js), std::move(jt), std::move(lay)};
-        return dispatchProjectionExtract(std::move(result), store, ctx);
+        return dispatchProjectionExtract(std::move(result), store, ctx, false, deferred);
     }
 
     auto join = std::make_unique<HashJoinPhysicalOp>(
@@ -149,7 +150,7 @@ PhysicalPlanner::planIndexJoin(binder::BoundIndexJoinOp& ij, IAsyncGraphDataStor
         optimizer::joinBuildRowBudget());
     join->setEvalContext(ctx.eval_ctx);
     auto result = PlanOperatorResult{std::move(join), std::move(js), std::move(jt), std::move(lay)};
-    return dispatchProjectionExtract(std::move(result), store, ctx);
+    return dispatchProjectionExtract(std::move(result), store, ctx, false, deferred);
 }
 
 /// Traversal direction of the edge step when walking from the probe's scanned
@@ -171,7 +172,8 @@ static cypher::RelationshipDirection reverseProbeDirection(cypher::RelationshipD
 std::variant<PlanOperatorResult, std::string>
 PhysicalPlanner::planIndexProbeJoin(binder::BoundIndexProbeJoinOp& probe_join, IAsyncGraphDataStore& store,
                                     IAsyncGraphMetaStore& meta, PlanContext& ctx, Schema input_schema,
-                                    const std::vector<binder::BoundType>& input_types) {
+                                    const std::vector<binder::BoundType>& input_types,
+                                    const DeferredSlotSet* deferred) {
     const binder::BoundIndexProbeOp& probe = probe_join.probe;
     if (probe.index_id == 0 || probe.index_property_name.empty())
         return std::string("IndexProbeJoin: probe descriptor has no resolved index");
@@ -179,7 +181,7 @@ PhysicalPlanner::planIndexProbeJoin(binder::BoundIndexProbeJoinOp& probe_join, I
         return std::string("IndexProbeJoin: probe needs exactly one destination label");
 
     // 1. Anchor: the complete pre-existing left pipeline, planned verbatim.
-    auto anchor_result = planBoundOperator(probe_join.anchor, store, meta, ctx, input_schema, input_types);
+    auto anchor_result = planBoundOperator(probe_join.anchor, store, meta, ctx, input_schema, input_types, deferred);
     if (std::holds_alternative<std::string>(anchor_result))
         return std::get<std::string>(anchor_result);
     auto anchor = extractChildResult(std::move(anchor_result));
@@ -228,7 +230,8 @@ PhysicalPlanner::planIndexProbeJoin(binder::BoundIndexProbeJoinOp& probe_join, I
     Schema probe_input_schema;
     std::vector<binder::BoundType> probe_input_types;
     binder::BoundLogicalOperator probe_tree = std::move(expand);
-    auto probe_result = planBoundOperator(probe_tree, store, meta, ctx, probe_input_schema, probe_input_types);
+    auto probe_result =
+        planBoundOperator(probe_tree, store, meta, ctx, probe_input_schema, probe_input_types, deferred);
     if (std::holds_alternative<std::string>(probe_result))
         return std::get<std::string>(probe_result);
     auto probe_plan = extractChildResult(std::move(probe_result));
@@ -258,7 +261,7 @@ PhysicalPlanner::planIndexProbeJoin(binder::BoundIndexProbeJoinOp& probe_join, I
         optimizer::joinBuildRowBudget());
     join->setEvalContext(ctx.eval_ctx);
     PlanOperatorResult result{std::move(join), std::move(output_schema), std::move(output_types), std::move(layout)};
-    return dispatchProjectionExtract(std::move(result), store, ctx);
+    return dispatchProjectionExtract(std::move(result), store, ctx, false, deferred);
 }
 
 } // namespace compute

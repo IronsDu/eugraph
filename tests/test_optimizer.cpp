@@ -4680,6 +4680,7 @@ TEST(ExpandStrategyTest, FullEdgeScanEligibilityIsLogicalShape) {
     auto expand = std::make_unique<BoundExpandOp>();
     expand->src_variable = "__anon_0";
     expand->dst_variable = "m";
+    expand->edge_variable = "r";
     expand->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
     expand->edge_label_ids = {EdgeLabelId{3}};
     expand->child = BoundScanOp{};
@@ -4705,6 +4706,17 @@ TEST(ExpandStrategyTest, FullEdgeScanEligibilityIsLogicalShape) {
     // A labelled child scan is not the AllNodeScan shape the path replaces.
     (*e)->child = makeLabelScanWithLabel("n", 0, LabelId{2});
     EXPECT_TRUE(analyzeExpandStrategy(plan, /*read_only=*/true).full_edge_scan_labels.empty());
+
+    // A child scan that already binds the destination is not a fresh endpoint.
+    BoundScanOp rebound;
+    rebound.variable = "m";
+    (*e)->child = rebound;
+    EXPECT_TRUE(analyzeExpandStrategy(plan, /*read_only=*/true).full_edge_scan_labels.empty());
+
+    BoundScanOp fresh_src;
+    fresh_src.variable = "src";
+    (*e)->child = fresh_src;
+    EXPECT_EQ(analyzeExpandStrategy(plan, /*read_only=*/true).full_edge_scan_labels.count(e->get()), 1u);
 }
 
 TEST(ExpandStrategyTest, UntypedFullEdgeScanExpandsCatalogLabels) {
@@ -4719,6 +4731,7 @@ TEST(ExpandStrategyTest, UntypedFullEdgeScanExpandsCatalogLabels) {
     auto expand = std::make_unique<BoundExpandOp>();
     expand->src_variable = "__anon_0";
     expand->dst_variable = "m";
+    expand->edge_variable = "r";
     expand->direction = cypher::RelationshipDirection::UNDIRECTED;
     expand->child = BoundScanOp{};
     BoundLogicalOperator plan(std::move(expand));

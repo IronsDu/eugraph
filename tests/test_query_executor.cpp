@@ -1974,6 +1974,30 @@ TEST_F(QueryExecutorTest, ExplainUsesSlotAndPeSymbols) {
     EXPECT_NE(plan.find("ProjectionExtract"), std::string::npos) << plan;
 }
 
+TEST_F(QueryExecutorTest, FullEdgeScanExplainAndExecution) {
+    // Bare all-node scan feeding an untyped endpoint Expand: the optimizer
+    // strategy replaces the child scan with one untyped edge scan, so EXPLAIN
+    // must not show the (unexecuted) AllNodeScan child.
+    ASSERT_TRUE(execSync(*executor_, "CREATE (:FeA)-[:FE_R]->(:FeB)").error.empty());
+
+    auto result = execSync(*executor_, "MATCH ()-[r:FE_R]->() RETURN count(r) AS c");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 1);
+
+    auto explain = execSync(*executor_, "EXPLAIN MATCH ()-[r:FE_R]->() RETURN count(r) AS c");
+    ASSERT_TRUE(explain.error.empty()) << explain.error;
+    std::string plan;
+    for (const auto& row : explain.rows) {
+        ASSERT_FALSE(row.empty());
+        if (std::holds_alternative<std::string>(row[0]))
+            plan += std::get<std::string>(row[0]) + "\n";
+    }
+    EXPECT_NE(plan.find("Expand("), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("AllNodeScan"), std::string::npos) << plan;
+}
+
 TEST_F(QueryExecutorTest, ExplainWithLimit) {
     auto result = execSync(*executor_, "EXPLAIN MATCH (n:Person) RETURN n LIMIT 5");
     ASSERT_TRUE(result.error.empty()) << result.error;

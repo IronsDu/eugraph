@@ -8,7 +8,8 @@ namespace compute {
 FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperator& op, IAsyncGraphDataStore& store,
                                                      IAsyncGraphMetaStore& meta, PlanContext& ctx,
                                                      const Schema& input_schema,
-                                                     const std::vector<binder::BoundType>& input_types) {
+                                                     const std::vector<binder::BoundType>& input_types,
+                                                     const DeferredSlotSet* deferred) {
     return std::visit(
         [&](auto& val) -> FamilyResult {
             using T = std::decay_t<decltype(val)>;
@@ -22,18 +23,19 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                 // per-boundary decision; lowering only looks it up and
                 // instantiates the materialisation point.
                 const auto filter_defer_it = ctx.split_pe_plans.filter_deferrals.find(&v);
-                const std::unordered_set<binder::SlotId> deferred =
+                const std::unordered_set<binder::SlotId> filter_deferred =
                     filter_defer_it == ctx.split_pe_plans.filter_deferrals.end() ? std::unordered_set<binder::SlotId>{}
                                                                                  : filter_defer_it->second;
-                auto saved_deferred = ctx.deferred_slots;
-                if (!deferred.empty()) {
-                    std::unordered_set<binder::SlotId> combined = deferred;
-                    if (saved_deferred)
-                        combined.insert(saved_deferred->begin(), saved_deferred->end());
-                    ctx.deferred_slots = std::move(combined);
+                const DeferredSlotSet* child_deferred = deferred;
+                std::unordered_set<binder::SlotId> combined;
+                if (!filter_deferred.empty()) {
+                    if (deferred != nullptr)
+                        combined = *deferred;
+                    combined.insert(filter_deferred.begin(), filter_deferred.end());
+                    child_deferred = &combined;
                 }
-                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types);
-                ctx.deferred_slots = std::move(saved_deferred);
+                auto child_result =
+                    planBoundOperator(v.child, store, meta, ctx, input_schema, input_types, child_deferred);
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
@@ -51,8 +53,8 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                 result->setEvalContext(ctx.eval_ctx);
                 PlanOperatorResult filter_result{std::move(result), std::move(cr.output_schema),
                                                  std::move(cr.output_types), std::move(cr.slot_layout)};
-                if (!deferred.empty())
-                    filter_result = materializeDeferred(std::move(filter_result), ctx, deferred, store,
+                if (!filter_deferred.empty())
+                    filter_result = materializeDeferred(std::move(filter_result), ctx, filter_deferred, store,
                                                         /*as_late_materialize=*/false);
                 return filter_result;
 
@@ -61,7 +63,7 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
 
-                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types);
+                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types, deferred);
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 // Note: we deliberately do NOT run dispatchProjectionExtract
@@ -78,7 +80,7 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
 
-                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types);
+                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types, deferred);
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
@@ -120,9 +122,10 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                     // AggregatePhysicalOp store a VertexRef into a
                     // VertexValue column and silently drop the key.
                     const binder::SlotId ref_slot = directRefSlot(group_keys[i].expr, ctx);
-                    if (auto actual = actualRefKind(group_keys[i].expr, cr);
-                        actual && !isConstructedObjectSlot(ctx, ref_slot))
-                        gk_type = representationType(gk_type, *actual);
+                    if (binder::isSemanticGraphKind(gk_type.kind)) {
+                        if (auto rep = ctx.slot_representations.find(ref_slot); rep != ctx.slot_representations.end())
+                            gk_type = rep->second;
+                    }
                     output_types.push_back(gk_type);
                     output_type_kinds.push_back(gk_type.kind);
                 }
@@ -153,7 +156,7 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                 // PE after Aggregate: group-key variables that downstream
                 // inspects (e.g. RETURN x after WITH ... GROUP BY) need
                 // PE columns built against Aggregate's output schema.
-                plan_result = dispatchProjectionExtract(std::move(plan_result), store, ctx);
+                plan_result = dispatchProjectionExtract(std::move(plan_result), store, ctx, false, deferred);
                 return plan_result;
 
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundSortOp>>) {
@@ -161,7 +164,7 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
 
-                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types);
+                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types, deferred);
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
@@ -184,7 +187,7 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
 
-                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types);
+                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types, deferred);
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
@@ -211,15 +214,12 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                     // the boundary up (late-materialization design,
                     // Ownership invariant).
                     const auto defer_it = ctx.split_pe_plans.limit_deferrals.find(&v);
-                    const std::unordered_set<binder::SlotId> deferred =
+                    const std::unordered_set<binder::SlotId> limit_deferred =
                         defer_it == ctx.split_pe_plans.limit_deferrals.end() ? std::unordered_set<binder::SlotId>{}
                                                                              : defer_it->second;
-                    if (!deferred.empty()) {
-                        auto saved_deferred = std::move(ctx.deferred_slots);
-                        ctx.deferred_slots = deferred;
-                        auto child_result =
-                            planBoundOperator(project.child, store, meta, ctx, input_schema, input_types);
-                        ctx.deferred_slots = std::move(saved_deferred);
+                    if (!limit_deferred.empty()) {
+                        auto child_result = planBoundOperator(project.child, store, meta, ctx, input_schema,
+                                                              input_types, &limit_deferred);
                         if (std::holds_alternative<std::string>(child_result))
                             return std::get<std::string>(child_result);
                         auto cr = extractChildResult(std::move(child_result));
@@ -228,11 +228,12 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                         auto limit_result = extractChildResult(
                             PlanOperatorResult{std::move(limit_op), std::move(cr.output_schema),
                                                std::move(cr.output_types), std::move(cr.slot_layout)});
-                        auto lm_result = materializeDeferredAfterLimit(std::move(limit_result), ctx, deferred, store);
+                        auto lm_result =
+                            materializeDeferredAfterLimit(std::move(limit_result), ctx, limit_deferred, store);
                         return planProjectOperator(project, extractChildResult(std::move(lm_result)), ctx);
                     }
                 }
-                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types);
+                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types, deferred);
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
@@ -245,7 +246,7 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
 
-                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types);
+                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types, deferred);
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
@@ -258,7 +259,7 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
 
-                auto left_result = planBoundOperator(v.left, store, meta, ctx, input_schema, input_types);
+                auto left_result = planBoundOperator(v.left, store, meta, ctx, input_schema, input_types, deferred);
                 if (std::holds_alternative<std::string>(left_result))
                     return std::get<std::string>(left_result);
                 auto lr = extractChildResult(std::move(left_result));
@@ -266,7 +267,8 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
 
                 Schema right_input_schema;
                 std::vector<binder::BoundType> right_input_types;
-                auto right_result = planBoundOperator(v.right, store, meta, ctx, right_input_schema, right_input_types);
+                auto right_result =
+                    planBoundOperator(v.right, store, meta, ctx, right_input_schema, right_input_types, deferred);
                 if (std::holds_alternative<std::string>(right_result))
                     return std::get<std::string>(right_result);
                 auto rr = extractChildResult(std::move(right_result));
@@ -293,7 +295,7 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
 
-                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types);
+                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types, deferred);
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
@@ -329,7 +331,7 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
 
-                auto left_result = planBoundOperator(v.left, store, meta, ctx, input_schema, input_types);
+                auto left_result = planBoundOperator(v.left, store, meta, ctx, input_schema, input_types, deferred);
                 if (std::holds_alternative<std::string>(left_result))
                     return std::get<std::string>(left_result);
                 auto lr = extractChildResult(std::move(left_result));
@@ -343,10 +345,8 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                 // sub-plan, which may need the materialized representation
                 // for its pattern. Keep the outer set for the left/outer
                 // stream, but plan the correlated side without it.
-                auto saved_deferred = std::move(ctx.deferred_slots);
-                ctx.deferred_slots.reset();
-                auto right_result = planBoundOperator(v.right, store, meta, ctx, right_input_schema, right_input_types);
-                ctx.deferred_slots = std::move(saved_deferred);
+                auto right_result =
+                    planBoundOperator(v.right, store, meta, ctx, right_input_schema, right_input_types, nullptr);
                 if (std::holds_alternative<std::string>(right_result))
                     return std::get<std::string>(right_result);
                 auto rr = extractChildResult(std::move(right_result));

@@ -7,7 +7,8 @@ namespace compute {
 
 FamilyResult PhysicalPlanner::planScanOperator(binder::BoundLogicalOperator& op, IAsyncGraphDataStore& store,
                                                IAsyncGraphMetaStore& meta, PlanContext& ctx, const Schema& input_schema,
-                                               const std::vector<binder::BoundType>& input_types) {
+                                               const std::vector<binder::BoundType>& input_types,
+                                               const DeferredSlotSet* deferred) {
     const LabelId anon_id = resolveAnonLabelId(ctx);
     return std::visit(
         [&](auto& val) -> FamilyResult {
@@ -39,7 +40,7 @@ FamilyResult PhysicalPlanner::planScanOperator(binder::BoundLogicalOperator& op,
                         layout.append(val.slot_ids[i]);
                     auto plan_result = PlanOperatorResult{std::move(result), std::move(output_schema),
                                                           std::move(output_types), std::move(layout)};
-                    plan_result = dispatchProjectionExtract(std::move(plan_result), store, ctx);
+                    plan_result = dispatchProjectionExtract(std::move(plan_result), store, ctx, false, deferred);
                     return plan_result;
                 }
                 layout = makeSlotLayout(output_schema, ctx);
@@ -62,7 +63,7 @@ FamilyResult PhysicalPlanner::planScanOperator(binder::BoundLogicalOperator& op,
                 TupleSlotLayout scan_layout = makeSlotLayout(output_schema, ctx);
                 auto plan_result = PlanOperatorResult{std::move(result), std::move(output_schema),
                                                       std::move(output_types), std::move(scan_layout)};
-                plan_result = dispatchProjectionExtract(std::move(plan_result), store, ctx);
+                plan_result = dispatchProjectionExtract(std::move(plan_result), store, ctx, false, deferred);
                 return plan_result;
 
             } else if constexpr (std::is_same_v<T, binder::BoundLabelScanOp>) {
@@ -101,7 +102,7 @@ FamilyResult PhysicalPlanner::planScanOperator(binder::BoundLogicalOperator& op,
                 TupleSlotLayout scan_layout = makeSlotLayout(output_schema, ctx);
                 auto plan_result = PlanOperatorResult{std::move(result), std::move(output_schema),
                                                       std::move(output_types), std::move(scan_layout)};
-                plan_result = dispatchProjectionExtract(std::move(plan_result), store, ctx);
+                plan_result = dispatchProjectionExtract(std::move(plan_result), store, ctx, false, deferred);
                 return plan_result;
 
             } else {

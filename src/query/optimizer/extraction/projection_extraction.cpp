@@ -589,16 +589,7 @@ void collectOpReqs(const binder::BoundLogicalOperator& op, PlanRequirements& req
     std::visit(
         [&](const auto& v) {
             using T = std::decay_t<decltype(v)>;
-            if constexpr (std::is_same_v<T, binder::BoundScanOp> || std::is_same_v<T, binder::BoundLabelScanOp>) {
-                if (!v.variable.empty()) {
-                    binder::SlotId canon = resolver.canonicalForName(v.variable);
-                    if (canon != binder::INVALID_SLOT_ID) {
-                        for (const auto& [lid, pids] : v.label_prop_ids)
-                            for (uint16_t pid : pids)
-                                reqs[canon].vertex_props.emplace_back(lid, pid);
-                    }
-                }
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundFilterOp>>) {
+            if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundFilterOp>>) {
                 if (v)
                     collectExprReqs(v->predicate, reqs, resolver, "", label_defs);
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundProjectOp>>) {
@@ -653,32 +644,6 @@ void collectOpReqs(const binder::BoundLogicalOperator& op, PlanRequirements& req
                             if (!bare_graph_ref)
                                 collectExprReqs(arg, reqs, resolver, "", label_defs);
                         }
-                    }
-                }
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundExpandOp>>) {
-                if (v) {
-                    if (!v->edge_variable.empty() && !v->edge_prop_ids.empty() && !v->edge_label_ids.empty()) {
-                        binder::SlotId canon = resolver.canonicalForName(v->edge_variable);
-                        if (canon != binder::INVALID_SLOT_ID)
-                            for (uint16_t pid : v->edge_prop_ids)
-                                reqs[canon].edge_props.emplace_back(v->edge_label_ids[0], pid);
-                    }
-                    if (!v->dst_variable.empty()) {
-                        binder::SlotId canon = resolver.canonicalForName(v->dst_variable);
-                        if (canon != binder::INVALID_SLOT_ID) {
-                            for (const auto& [lid, pids] : v->dst_label_prop_ids)
-                                for (uint16_t pid : pids)
-                                    reqs[canon].vertex_props.emplace_back(lid, pid);
-                        }
-                    }
-                }
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundVarLenExpandOp>>) {
-                if (v && !v->dst_variable.empty()) {
-                    binder::SlotId canon = resolver.canonicalForName(v->dst_variable);
-                    if (canon != binder::INVALID_SLOT_ID) {
-                        for (const auto& [lid, pids] : v->dst_label_prop_ids)
-                            for (uint16_t pid : pids)
-                                reqs[canon].vertex_props.emplace_back(lid, pid);
                     }
                 }
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundUnwindOp>>) {
@@ -1932,7 +1897,7 @@ void walkMaterializationBoundaries(const binder::BoundLogicalOperator& node, con
         return;
     }
     // The right side of a correlated join/apply is planned with its own demand
-    // model in lowering (`ctx.deferred_slots` is reset), so an outer boundary's
+    // model in lowering (the deferred scope is reset), so an outer boundary's
     // deferral set must not leak into it here either.
     if (const auto* semi = std::get_if<std::unique_ptr<binder::BoundSemiJoinOp>>(&node); semi && *semi) {
         walkMaterializationBoundaries((*semi)->left, plans, resolver, split, pc_statement, inherited, suppress_filter);

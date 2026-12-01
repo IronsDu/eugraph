@@ -23,18 +23,19 @@ std::optional<PlanResult> takeFamily(FamilyResult&& result) {
 
 PlanResult PhysicalPlanner::planBoundOperator(binder::BoundLogicalOperator& op, IAsyncGraphDataStore& store,
                                               IAsyncGraphMetaStore& meta, PlanContext& ctx, Schema input_schema,
-                                              const std::vector<binder::BoundType>& input_types) {
-    if (auto result = takeFamily(planScanOperator(op, store, meta, ctx, input_schema, input_types)))
+                                              const std::vector<binder::BoundType>& input_types,
+                                              const DeferredSlotSet* deferred) {
+    if (auto result = takeFamily(planScanOperator(op, store, meta, ctx, input_schema, input_types, deferred)))
         return std::move(*result);
-    if (auto result = takeFamily(planExpandOperator(op, store, meta, ctx, input_schema, input_types)))
+    if (auto result = takeFamily(planExpandOperator(op, store, meta, ctx, input_schema, input_types, deferred)))
         return std::move(*result);
-    if (auto result = takeFamily(planJoinOperator(op, store, meta, ctx, input_schema, input_types)))
+    if (auto result = takeFamily(planJoinOperator(op, store, meta, ctx, input_schema, input_types, deferred)))
         return std::move(*result);
-    if (auto result = takeFamily(planProjectionOperator(op, store, meta, ctx, input_schema, input_types)))
+    if (auto result = takeFamily(planProjectionOperator(op, store, meta, ctx, input_schema, input_types, deferred)))
         return std::move(*result);
-    if (auto result = takeFamily(planDmlOperator(op, store, meta, ctx, input_schema, input_types)))
+    if (auto result = takeFamily(planDmlOperator(op, store, meta, ctx, input_schema, input_types, deferred)))
         return std::move(*result);
-    if (auto result = takeFamily(planMiscOperator(op, store, meta, ctx, input_schema, input_types)))
+    if (auto result = takeFamily(planMiscOperator(op, store, meta, ctx, input_schema, input_types, deferred)))
         return std::move(*result);
     return std::string("Unknown bound logical operator type");
 }

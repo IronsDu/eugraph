@@ -905,8 +905,6 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
                 c->edge_label_ids = val->edge_label_ids;
                 c->all_edge_labels = val->all_edge_labels;
                 c->direction = val->direction;
-                c->edge_prop_ids = val->edge_prop_ids;
-                c->dst_label_prop_ids = val->dst_label_prop_ids;
                 c->dst_label_ids = val->dst_label_ids;
                 c->probe_bound_dst = val->probe_bound_dst;
                 return c;
@@ -966,7 +964,6 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
                 c->direction = val->direction;
                 c->min_hops = val->min_hops;
                 c->max_hops = val->max_hops;
-                c->dst_label_prop_ids = val->dst_label_prop_ids;
                 c->dst_label_ids = val->dst_label_ids;
                 c->dst_label_missing = val->dst_label_missing;
                 c->path_variable = val->path_variable;
