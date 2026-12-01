@@ -11,6 +11,7 @@
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
 #include "query/optimizer/logical_optimizer.hpp"
 #include "query/parser/index_ddl_parser.hpp"
+#include "query/physical_plan/explain/explain_symbols.hpp"
 #include "query/physical_plan/physical_operator_base.hpp"
 
 #include <folly/coro/BlockingWait.h>
@@ -262,7 +263,6 @@ QueryExecutor::prepareStream(const std::string& cypher_query, const std::unorder
         .edge_label_name_to_id = ctx->edge_label_name_to_id,
         .label_defs = ctx->label_defs,
         .edge_label_defs = ctx->edge_label_defs,
-        .label_vertex_counts = *effective_counts,
         .schema = ctx->schema,
         .mutable_label_defs = ctx->owned_schema ? &ctx->owned_schema->labels : nullptr,
         .mutable_edge_label_defs = ctx->owned_schema ? &ctx->owned_schema->edge_labels : nullptr,
@@ -271,7 +271,6 @@ QueryExecutor::prepareStream(const std::string& cypher_query, const std::unorder
         .extraction_info = {},
         .var_slots = {},
         .scoped_var_slots = {},
-        .label_order_by_name = {},
         .alias_map = {},
         .slot_allocator = {},
         .fresh_expands = {},
@@ -292,11 +291,7 @@ QueryExecutor::prepareStream(const std::string& cypher_query, const std::unorder
             plan_ctx.var_slots[name] = info.slot_id;
     }
     plan_ctx.scoped_var_slots = binder.ctx().scoped_bindings;
-    for (const auto& [name, info] : binder.ctx().symbols) {
-        if (!info.source_labels.empty())
-            plan_ctx.label_order_by_name[name] = info.source_labels;
-    }
-    ctx->label_order = plan_ctx.label_order_by_name;
+    ctx->label_order = buildLabelOrderByName(binder.ctx().symbols);
     plan_ctx.slot_allocator.seed(binder.ctx().slot_allocator.current());
     plan_ctx.user_slot_high_water = binder.ctx().slot_allocator.current();
 
@@ -373,11 +368,15 @@ QueryExecutor::prepareStream(const std::string& cypher_query, const std::unorder
 
     // 5.5. If EXPLAIN, format the physical tree without executing it.
     if (is_explain) {
+        // Presentation-only: explain builds its symbol map from explicit plan
+        // and catalog inputs instead of planner-owned state.
+        const auto explain_symbols = buildExplainSymbols(plan_ctx.var_slots, plan_ctx.split_pe_plans,
+                                                         plan_ctx.label_defs, plan_ctx.edge_label_defs);
         ExplainContext explain_ctx;
         explain_ctx.schema = schema_version.get();
         explain_ctx.plan_source = used_cbo ? "CBO" : "RBO";
         explain_ctx.slot_semantics = &binder.ctx().slot_semantics;
-        explain_ctx.symbols = &plan_ctx.explain_symbols;
+        explain_ctx.symbols = &explain_symbols;
         auto plan_root = std::make_shared<ExplainNode>(ExplainBuilder::build(*phys_op, explain_ctx));
         plan_root->plan_source = explain_ctx.plan_source;
         ctx->explain_node = plan_root;

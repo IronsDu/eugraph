@@ -441,6 +441,9 @@ body 是挂在 `CorrelatedSourcePhysicalOp` 之上的更新链。
 - edge 列：输出 `EdgeKey`（`{id, src_id, dst_id, label_id}`），仅在 `edge_var_` 非空时
 - dst 列：输出 `VertexRef`，仅在 `dst_var_` 非空时
 - 语义升级由 `ProjectionExtractPhysicalOp` 完成：`LoadVertexLabels` / `LoadVertexProp` / `ConstructVertex`（dst）、`LoadEdgeProp` / `LoadEdgeType` / `ConstructEdge`（edge）
+- dst label 过滤策略（延后到 PE 的资格、fetch-vs-scan 预算）来自
+  `optimizer/analysis::analyzeExpandStrategy`；operator 只执行 runtime
+  `distinct <= dst_label_fetch_budget_`，不持有 label 统计或成本比值
 
 **待完成**：主动 CONSTANT 提升（检测所有输出行共享同一源顶点时源端列改用 `Column::constant()`）。
 

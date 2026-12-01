@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "query/catalog/catalog.hpp"
+#include "query/optimizer/analysis/expand_strategy.hpp"
 #include "query/optimizer/analysis/materialization_req.hpp"
 #include "query/optimizer/analysis/plan_analysis.hpp"
 #include "query/optimizer/analysis/plan_refs.hpp"
@@ -4593,4 +4594,112 @@ TEST(UserSlotAuditTest, FlagsUserSlotAllocatedAfterBinding) {
     const SlotAudit audit = auditUserSlots(op, /*user_slot_high_water=*/5);
     ASSERT_EQ(audit.post_binding_user_slots.size(), 1u);
     EXPECT_EQ(audit.post_binding_user_slots[0], 42u);
+}
+
+// ── Expand 策略由 analysis 决定（lowering 不再按算子树形状推断） ─────────────
+
+static BoundLogicalOperator makeChainExpand(const std::string& src, const std::string& dst,
+                                            BoundLogicalOperator child) {
+    auto expand = std::make_unique<BoundExpandOp>();
+    expand->src_variable = src;
+    expand->dst_variable = dst;
+    expand->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    expand->child = std::move(child);
+    return BoundLogicalOperator(std::move(expand));
+}
+
+TEST(ExpandStrategyTest, ChainedExpandCachesOnlyWhenAnExpandIsBelow) {
+    BoundLogicalOperator plan =
+        makeChainExpand("b", "c", makeChainExpand("a", "b", makeLabelScanWithLabel("a", 0, LabelId{2})));
+
+    const ExpandStrategy strategy = analyzeExpandStrategy(plan, /*read_only=*/true);
+    const auto* outer = std::get_if<std::unique_ptr<BoundExpandOp>>(&plan);
+    ASSERT_NE(outer, nullptr);
+    ASSERT_TRUE(*outer);
+    const auto* inner = std::get_if<std::unique_ptr<BoundExpandOp>>(&(*outer)->child);
+    ASSERT_NE(inner, nullptr);
+    ASSERT_TRUE(*inner);
+
+    // Second hop revisits intermediate vertices across chunks -> cache.
+    EXPECT_EQ(strategy.neighbor_cache.count(outer->get()), 1u);
+    // First hop has unique sources -> cache bookkeeping would be pure overhead.
+    EXPECT_EQ(strategy.neighbor_cache.count(inner->get()), 0u);
+    // A write plan must not memoize adjacency.
+    EXPECT_TRUE(analyzeExpandStrategy(plan, /*read_only=*/false).neighbor_cache.empty());
+}
+
+static BoundLogicalOperator makeExpandWithDstLabels(const std::string& src, const std::string& dst,
+                                                    std::vector<LabelId> dst_labels, BoundLogicalOperator child) {
+    auto expand = std::make_unique<BoundExpandOp>();
+    expand->src_variable = src;
+    expand->dst_variable = dst;
+    expand->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    expand->dst_label_ids = std::move(dst_labels);
+    expand->child = std::move(child);
+    return BoundLogicalOperator(std::move(expand));
+}
+
+TEST(ExpandStrategyTest, BroadDstLabelsDeferFilterOnlyOnReadOnlyPlans) {
+    BoundLogicalOperator plan =
+        makeExpandWithDstLabels("a", "b", {LabelId{7}}, makeLabelScanWithLabel("a", 0, LabelId{2}));
+    const auto* expand = std::get_if<std::unique_ptr<BoundExpandOp>>(&plan);
+    ASSERT_NE(expand, nullptr);
+    ASSERT_TRUE(*expand);
+
+    catalog::Catalog broad;
+    broad.setLabelStats(LabelId{7}, 70000);
+    EXPECT_EQ(analyzeExpandStrategy(plan, /*read_only=*/true, &broad).defer_dst_label_filter.count(expand->get()), 1u);
+    // A write plan must not move a label check past data changes.
+    EXPECT_TRUE(analyzeExpandStrategy(plan, /*read_only=*/false, &broad).defer_dst_label_filter.empty());
+
+    catalog::Catalog narrow;
+    narrow.setLabelStats(LabelId{7}, 100);
+    EXPECT_TRUE(analyzeExpandStrategy(plan, /*read_only=*/true, &narrow).defer_dst_label_filter.empty());
+    // Missing statistics are not evidence of a broad label.
+    EXPECT_TRUE(analyzeExpandStrategy(plan, /*read_only=*/true, nullptr).defer_dst_label_filter.empty());
+}
+
+TEST(ExpandStrategyTest, DeferralRequiresEveryDstLabelToBeBroad) {
+    BoundLogicalOperator plan =
+        makeExpandWithDstLabels("a", "b", {LabelId{7}, LabelId{8}}, makeLabelScanWithLabel("a", 0, LabelId{2}));
+    const auto* expand = std::get_if<std::unique_ptr<BoundExpandOp>>(&plan);
+    ASSERT_NE(expand, nullptr);
+    ASSERT_TRUE(*expand);
+
+    catalog::Catalog catalog;
+    catalog.setLabelStats(LabelId{7}, 70000);
+    catalog.setLabelStats(LabelId{8}, 100);
+    EXPECT_TRUE(analyzeExpandStrategy(plan, /*read_only=*/true, &catalog).defer_dst_label_filter.empty());
+
+    catalog.setLabelStats(LabelId{8}, 70000);
+    EXPECT_EQ(analyzeExpandStrategy(plan, /*read_only=*/true, &catalog).defer_dst_label_filter.count(expand->get()),
+              1u);
+}
+
+TEST(ExpandStrategyTest, DstLabelFetchBudgetIsPricedFromCardinality) {
+    BoundLogicalOperator plan =
+        makeExpandWithDstLabels("a", "b", {LabelId{7}}, makeLabelScanWithLabel("a", 0, LabelId{2}));
+    const auto* expand = std::get_if<std::unique_ptr<BoundExpandOp>>(&plan);
+    ASSERT_NE(expand, nullptr);
+    ASSERT_TRUE(*expand);
+
+    catalog::Catalog catalog;
+    // 30 scanned vertices / 12 (fetch:scan cost ratio) -> at most 2 distinct
+    // destinations are cheaper to fetch than to scan the label.
+    catalog.setLabelStats(LabelId{7}, 30);
+    EXPECT_EQ(analyzeExpandStrategy(plan, /*read_only=*/true, &catalog).dst_label_fetch_budget.at(expand->get()), 2u);
+
+    catalog.setLabelStats(LabelId{7}, 1200);
+    EXPECT_EQ(analyzeExpandStrategy(plan, /*read_only=*/true, &catalog).dst_label_fetch_budget.at(expand->get()), 100u);
+
+    // The budget prices the operator regardless of statement read/write mode.
+    EXPECT_EQ(analyzeExpandStrategy(plan, /*read_only=*/false, &catalog).dst_label_fetch_budget.at(expand->get()),
+              100u);
+
+    // Unknown cardinality keeps the historical neighbour cap.
+    EXPECT_EQ(analyzeExpandStrategy(plan, /*read_only=*/true, nullptr).dst_label_fetch_budget.at(expand->get()),
+              kUnknownDstLabelFetchBudget);
+    catalog.setLabelStats(LabelId{7}, 0);
+    EXPECT_EQ(analyzeExpandStrategy(plan, /*read_only=*/true, &catalog).dst_label_fetch_budget.at(expand->get()),
+              kUnknownDstLabelFetchBudget);
 }

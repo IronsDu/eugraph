@@ -48,26 +48,7 @@
 namespace eugraph {
 namespace compute {
 
-static void buildExplainSymbols(PlanContext& ctx);
-
-namespace {
-
-/// True when the physical sub-plan below contains another Expand. Filters and
-/// ProjectionExtract nodes may sit between chained Expands, so checking only
-/// the direct child misses the third hop of a fixed-length chain.
-bool hasExpandDescendant(const PhysicalOperator* op) {
-    if (!op)
-        return false;
-    if (dynamic_cast<const ExpandPhysicalOp*>(op))
-        return true;
-    for (const PhysicalOperator* child : op->children()) {
-        if (hasExpandDescendant(child))
-            return true;
-    }
-    return false;
-}
-
-} // namespace
+namespace {} // namespace
 
 // ==================== Helpers ====================
 
@@ -1206,6 +1187,7 @@ PhysicalPlanner::planBound(binder::BoundLogicalPlan& bound_plan, IAsyncGraphData
     ctx.read_only = !optimizer::planHasWriteOperator(bound_plan.root);
     if (auto audit_error = auditPlanSlots(bound_plan.root, ctx, "planBound"); !audit_error.empty())
         return audit_error;
+    ctx.expand_strategy = optimizer::analyzeExpandStrategy(bound_plan.root, ctx.read_only, ctx.eval_ctx.catalog);
 
     // Phase 0: slot identities are assigned by the binder (ProjectItem::slot,
     // Every user SlotId exists before planning). Lowering only derives the
@@ -1241,7 +1223,6 @@ PhysicalPlanner::planBound(binder::BoundLogicalPlan& bound_plan, IAsyncGraphData
         optimizer::buildExtractionPlans(ctx.requirements, source_types, ctx.resolver(),
                                         optimizer::analyzePlan(bound_plan.root).property, ctx.slot_allocator);
     ctx.extraction_info = ctx.split_pe_plans.all;
-    buildExplainSymbols(ctx);
 
     // Phase 3 (Alias passthrough): For each Project item of the form
     // `BoundVariableRef(X) AS Y`, propagate X's derived PE columns through Y
@@ -1539,6 +1520,7 @@ PhysicalPlanner::planChosen(const optimizer::ChosenPlan& chosen, IAsyncGraphData
     ctx.read_only = !optimizer::planHasWriteOperator(materialized);
     if (auto audit_error = auditPlanSlots(materialized, ctx, "planChosen"); !audit_error.empty())
         return audit_error;
+    ctx.expand_strategy = optimizer::analyzeExpandStrategy(materialized, ctx.read_only, ctx.eval_ctx.catalog);
     optimizer::lowerEdgeUniquenessRefs(materialized, ctx.var_slots);
     optimizer::lowerPredicateRefs(materialized, ctx.var_slots);
     ctx.alias_map = optimizer::collectAliasSlotMap(materialized, ctx.var_slots);
@@ -1551,7 +1533,6 @@ PhysicalPlanner::planChosen(const optimizer::ChosenPlan& chosen, IAsyncGraphData
         optimizer::buildExtractionPlans(ctx.requirements, source_types, ctx.resolver(),
                                         optimizer::analyzePlan(materialized).property, ctx.slot_allocator);
     ctx.extraction_info = ctx.split_pe_plans.all;
-    buildExplainSymbols(ctx);
     optimizer::lowerAliasPassthrough(materialized, ctx.extraction_info, ctx.var_slots, ctx.alias_map,
                                      ctx.projection_carriers);
     optimizer::lowerColumnIndices(materialized, ctx.extraction_info, ctx.resolver());
@@ -1628,10 +1609,12 @@ PhysicalPlanner::planIndexJoin(binder::BoundIndexJoinOp& ij, IAsyncGraphDataStor
             }
             cs.push_back(nx);
             ct.push_back(binder::BoundType::VertexRef());
+            // Synthesized reverse-chain Expand: no logical-plan node exists,
+            // so keep the unknown-cardinality fetch budget (pre-V4 behavior).
             ch = std::make_unique<ExpandPhysicalOp>(
                 cv, nx, e.edge_variable, e.edge_label_ids, rd(e.direction), store, std::move(in), ct, std::move(ch),
                 std::unordered_map<LabelId, std::vector<uint16_t>>{}, std::vector<uint16_t>{}, dl, false, false, -1, -1,
-                std::vector<EdgeLabelId>{}, false);
+                std::vector<EdgeLabelId>{}, false, false, false, false, optimizer::kUnknownDstLabelFetchBudget);
             cv = std::move(nx);
         }
         ch->setOutputSchema(cs, ct);
@@ -1671,10 +1654,12 @@ PhysicalPlanner::planIndexJoin(binder::BoundIndexJoinOp& ij, IAsyncGraphDataStor
             }
             cs.push_back(nx);
             ct.push_back(binder::BoundType::VertexRef());
+            // Synthesized reverse-chain Expand: no logical-plan node exists,
+            // so keep the unknown-cardinality fetch budget (pre-V4 behavior).
             ch = std::make_unique<ExpandPhysicalOp>(
                 cv, nx, e.edge_variable, e.edge_label_ids, rd(e.direction), store, std::move(in), ct, std::move(ch),
                 std::unordered_map<LabelId, std::vector<uint16_t>>{}, std::vector<uint16_t>{}, dl, false, false, -1, -1,
-                std::vector<EdgeLabelId>{}, false);
+                std::vector<EdgeLabelId>{}, false, false, false, false, optimizer::kUnknownDstLabelFetchBudget);
             cv = std::move(nx);
         }
         ch->setOutputSchema(cs, ct);
@@ -1820,98 +1805,6 @@ PhysicalPlanner::planIndexProbeJoin(binder::BoundIndexProbeJoinOp& probe_join, I
     join->setEvalContext(ctx.eval_ctx);
     PlanOperatorResult result{std::move(join), std::move(output_schema), std::move(output_types), std::move(layout)};
     return dispatchProjectionExtract(std::move(result), store, ctx);
-}
-
-static void buildExplainSymbols(PlanContext& ctx) {
-    std::unordered_map<binder::SlotId, std::string> owner;
-    for (const auto& [name, slot] : ctx.var_slots)
-        if (slot != binder::INVALID_SLOT_ID)
-            owner.emplace(slot, name);
-    auto propertyName = [&](LabelId label, uint16_t prop) -> std::string {
-        auto it = ctx.label_defs.find(label);
-        if (it != ctx.label_defs.end())
-            for (const auto& pd : it->second.properties)
-                if (pd.id == prop)
-                    return pd.name;
-        return "<prop#" + std::to_string(prop) + ">";
-    };
-    auto put = [&](binder::SlotId slot, ExplainSymbol sym) {
-        if (slot != binder::INVALID_SLOT_ID)
-            ctx.explain_symbols.emplace(slot, std::move(sym));
-    };
-    for (const auto& [source_slot, plan] : ctx.split_pe_plans.all) {
-        (void)source_slot;
-        std::string var;
-        auto oit = owner.find(plan.source_slot_id);
-        if (oit != owner.end())
-            var = explainVariableName(oit->second);
-        if (plan.object_slot_id != binder::INVALID_SLOT_ID && !var.empty()) {
-            ExplainSymbol sym;
-            sym.kind = ExplainSymbol::Kind::WholeObject;
-            sym.display = var;
-            sym.variable = var;
-            sym.internal = plan.object_slot_id != plan.source_slot_id;
-            put(plan.object_slot_id, std::move(sym));
-        }
-        for (size_t i = 0; i < plan.prop_slot_ids.size() && i < plan.prop_order.size(); ++i) {
-            const auto& [label, prop] = plan.prop_order[i];
-            std::string pname = propertyName(label, prop);
-            ExplainSymbol sym;
-            sym.kind = ExplainSymbol::Kind::Property;
-            sym.property = pname;
-            sym.variable = var;
-            sym.label = label;
-            sym.prop_id = prop;
-            sym.display = var.empty() ? pname : var + "." + pname;
-            sym.internal = true;
-            put(plan.prop_slot_ids[i], std::move(sym));
-        }
-        for (size_t i = 0; i < plan.edge_prop_slot_ids.size() && i < plan.edge_prop_order.size(); ++i) {
-            const auto& [label, prop] = plan.edge_prop_order[i];
-            std::string pname = "<eprop#" + std::to_string(prop) + ">";
-            auto eit = ctx.edge_label_defs.find(label);
-            if (eit != ctx.edge_label_defs.end())
-                for (const auto& pd : eit->second.properties)
-                    if (pd.id == prop) {
-                        pname = pd.name;
-                        break;
-                    }
-            ExplainSymbol sym;
-            sym.kind = ExplainSymbol::Kind::Property;
-            sym.property = pname;
-            sym.variable = var;
-            sym.label = INVALID_LABEL_ID;
-            sym.prop_id = prop;
-            sym.display = var.empty() ? sym.property : var + "." + sym.property;
-            sym.internal = true;
-            put(plan.edge_prop_slot_ids[i], std::move(sym));
-        }
-        if (plan.labels_slot_id != binder::INVALID_SLOT_ID) {
-            ExplainSymbol sym;
-            sym.kind = ExplainSymbol::Kind::VertexLabels;
-            sym.display = var.empty() ? "labels" : "labels(" + var + ")";
-            sym.variable = var;
-            sym.internal = true;
-            put(plan.labels_slot_id, std::move(sym));
-        }
-        if (plan.type_slot_id != binder::INVALID_SLOT_ID) {
-            ExplainSymbol sym;
-            sym.kind = ExplainSymbol::Kind::EdgeType;
-            sym.display = var.empty() ? "type" : "type(" + var + ")";
-            sym.variable = var;
-            sym.internal = true;
-            put(plan.type_slot_id, std::move(sym));
-        }
-        for (const auto& [pname, co] : plan.coalesce_vertices) {
-            ExplainSymbol sym;
-            sym.kind = ExplainSymbol::Kind::Coalesced;
-            sym.property = pname;
-            sym.variable = var;
-            sym.display = var.empty() ? pname : var + "." + pname;
-            sym.internal = true;
-            put(co.slot_id, std::move(sym));
-        }
-    }
 }
 
 std::variant<PlanOperatorResult, std::string>
@@ -2088,24 +1981,20 @@ PhysicalPlanner::planBoundOperator(binder::BoundLogicalOperator& op, IAsyncGraph
                     }
 
                     const bool all_edge_labels = v.all_edge_labels;
-                    uint64_t dst_label_scan_rows = 0;
-                    for (LabelId need : v.dst_label_ids) {
-                        auto cit = ctx.label_vertex_counts.find(need);
-                        if (cit != ctx.label_vertex_counts.end())
-                            dst_label_scan_rows += cit->second;
-                    }
-                    // Chained Expands revisit the same intermediate vertices
-                    // across chunks; cache their filtered adjacency. First-hop
-                    // expands have unique sources and would only pay cache
-                    // bookkeeping, so they stay uncached.
-                    const bool cache_neighbors =
-                        ctx.read_only && (ctx.correlated_subplan_depth > 0 || hasExpandDescendant(child_op.get()));
+                    // Neighbor-cache and destination-label strategies are
+                    // decided by optimizer/analysis (`analyzeExpandStrategy`);
+                    // lowering only forwards them.
+                    const bool cache_neighbors = ctx.expand_strategy.neighbor_cache.contains(&v);
+                    uint64_t dst_label_fetch_budget = optimizer::kUnknownDstLabelFetchBudget;
+                    if (auto it = ctx.expand_strategy.dst_label_fetch_budget.find(&v);
+                        it != ctx.expand_strategy.dst_label_fetch_budget.end())
+                        dst_label_fetch_budget = it->second;
                     auto result = std::make_unique<ExpandPhysicalOp>(
                         v.src_variable, v.dst_variable, v.edge_variable, std::move(label_filters), v.direction, store,
                         std::move(child_schema), std::vector<binder::BoundType>(output_types), std::move(child_op),
                         std::unordered_map<LabelId, std::vector<uint16_t>>{}, std::vector<uint16_t>{}, v.dst_label_ids,
                         dst_bound, edge_bound, dst_existing, edge_existing, std::move(full_scan_labels), full_edge_scan,
-                        cache_neighbors, all_edge_labels, v.probe_bound_dst, dst_label_scan_rows);
+                        cache_neighbors, all_edge_labels, v.probe_bound_dst, dst_label_fetch_budget);
                     ExpandPhysicalOp* expand_op = result.get();
                     // Input index for a PE directly above this Expand.
                     int expand_dst_col = -1;
@@ -2122,26 +2011,17 @@ PhysicalPlanner::planBoundOperator(binder::BoundLogicalOperator& op, IAsyncGraph
                     // Deferred destination-label check: when the PE directly above
                     // this Expand materialises the dst vertex through a coalesce
                     // spec, it can load labels in the same prefix scan and drop
-                    // non-matching rows. Only for broad destination labels: below
-                    // ~64K vertices the existing forward label_fwd scan is cheaper
-                    // than per-vertex label reads (c5 Person/Forum regression).
-                    if (ctx.read_only && !v.dst_label_ids.empty() && !dst_bound && expand_dst_col >= 0) {
-                        bool broad_labels = true;
-                        for (LabelId need : v.dst_label_ids) {
-                            auto cit = ctx.label_vertex_counts.find(need);
-                            if (cit == ctx.label_vertex_counts.end() || cit->second < 65536) {
-                                broad_labels = false;
-                                break;
-                            }
-                        }
-                        if (broad_labels) {
-                            bool attached = false;
-                            auto* pe = dynamic_cast<ProjectionExtractPhysicalOp*>(plan_result.op.get());
-                            if (pe)
-                                attached = pe->setRequiredLabels(static_cast<size_t>(expand_dst_col), v.dst_label_ids);
-                            if (attached)
-                                expand_op->clearDstLabelFilter();
-                        }
+                    // non-matching rows. Whether the label set is broad enough is
+                    // optimizer/analysis's call; lowering only checks that the PE
+                    // is directly above and can attach the filter (P2 will move
+                    // that boundary itself into the plan).
+                    if (ctx.expand_strategy.defer_dst_label_filter.contains(&v) && !dst_bound && expand_dst_col >= 0) {
+                        bool attached = false;
+                        auto* pe = dynamic_cast<ProjectionExtractPhysicalOp*>(plan_result.op.get());
+                        if (pe)
+                            attached = pe->setRequiredLabels(static_cast<size_t>(expand_dst_col), v.dst_label_ids);
+                        if (attached)
+                            expand_op->clearDstLabelFilter();
                     }
                     return plan_result;
                 } else if constexpr (std::is_same_v<Elem, binder::BoundVarLenExpandOp>) {
@@ -3128,10 +3008,8 @@ PhysicalPlanner::planBoundOperator(binder::BoundLogicalOperator& op, IAsyncGraph
                     // stream, but plan the correlated side without it.
                     auto saved_deferred = std::move(ctx.deferred_slots);
                     ctx.deferred_slots.reset();
-                    ++ctx.correlated_subplan_depth;
                     auto right_result =
                         planBoundOperator(v.right, store, meta, ctx, right_input_schema, right_input_types);
-                    --ctx.correlated_subplan_depth;
                     ctx.deferred_slots = std::move(saved_deferred);
                     if (std::holds_alternative<std::string>(right_result))
                         return std::get<std::string>(right_result);

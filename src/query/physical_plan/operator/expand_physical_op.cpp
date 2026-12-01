@@ -961,24 +961,16 @@ folly::coro::Task<void> ExpandPhysicalOp::filterDstLabels(std::vector<EdgeEntryS
     // crossover therefore depends on the number of distinct destinations, not
     // on the number of edges: a source with many edges to few destinations
     // (e.g. friend -> 80k messages -> 22k posts) must not be charged the full
-    // label scan. Measured on SF1: 8,558 neighbours took 13.7 ms to fetch and
-    // 94 ms to scan (1,012,163 vertices); 21,892 distinct posts are ~35 ms to
-    // fetch, while 80,607 edges used to pick the 94 ms scan.
+    // label scan. Optimizer/analysis prices that crossover from label
+    // cardinality and forwards it as a fetch budget; this operator only
+    // enforces the runtime distinct-destination count against it.
     std::vector<VertexId> label_neighbors;
     std::unordered_set<VertexId> label_neighbors_seen;
     for (const auto& e : list)
         if (label_neighbors_seen.insert(e.dst_id).second)
             label_neighbors.push_back(e.dst_id);
 
-    // One forward label scan costs ~0.11 us/vertex; one per-neighbour label
-    // fetch ~1.3 us. Prefer the fetch only when the destination count times
-    // that ratio stays below the label's total size -- a small label (City,
-    // Country) is always cheaper to scan even for 100k neighbours. Fall back
-    // to the historical neighbour cap when the label size is unknown.
-    constexpr uint64_t kFetchVsScanCostRatio = 12;
-    const bool prefer_fetch = dst_label_scan_rows_ > 0
-                                  ? label_neighbors.size() * kFetchVsScanCostRatio <= dst_label_scan_rows_
-                                  : label_neighbors.size() < 65536;
+    const bool prefer_fetch = label_neighbors.size() <= dst_label_fetch_budget_;
     if (prefer_fetch) {
         label_fetch_count_.fetch_add(1, std::memory_order_relaxed);
         std::unordered_map<VertexId, LabelIdSet> label_map;

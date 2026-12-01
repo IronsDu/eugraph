@@ -354,6 +354,8 @@ add_library(eugraph_query_engine STATIC
     src/query/physical_plan/physical_operator_base.cpp
     src/query/physical_plan/physical_planner.cpp
     src/query/physical_plan/explain/explain.cpp
+    src/query/physical_plan/explain/explain_symbols.cpp
+    src/query/physical_plan/explain/label_order.cpp
     src/query/executor/query_executor.cpp
     src/query/optimizer/framework/memo.cpp
     src/query/optimizer/extraction/projection_extraction.cpp
@@ -371,6 +373,7 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/analysis/plan_analysis.cpp
     src/query/optimizer/analysis/plan_refs.cpp
     src/query/optimizer/analysis/slot_validation.cpp
+    src/query/optimizer/analysis/expand_strategy.cpp
     src/query/optimizer/analysis/slot_refs.cpp
     src/query/optimizer/rules/logical/filter_pushdown.cpp
     src/query/optimizer/rules/logical/generate_index_scan.cpp

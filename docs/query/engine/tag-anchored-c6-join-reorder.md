@@ -54,9 +54,9 @@ patterns, path variables and writes are not matched.
 ## Stats plumbing
 
 `LogicalOptimizer::optimize` now accepts an optional
-`label_vertex_counts` map. `QueryExecutor` passes the same snapshot already used
-by the physical planner's deferred-label gate; no catalog mutation and no CBO
-cost change for other queries.
+`label_vertex_counts` map. `QueryExecutor` passes the same snapshot that
+`optimizer/analysis::analyzeExpandStrategy` uses for the Expand dst-label
+strategies; no catalog mutation and no CBO cost change for other queries.
 
 ## Measurements (sf1)
 

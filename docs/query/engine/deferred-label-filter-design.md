@@ -1,6 +1,8 @@
 # 延迟目标标签判定（Expand dst label filter → PE 物化时过滤）
 
-> 状态：**已实现（label 顶点数 ≥64K 门控；2026-11-02）**。目标：消除 LDBC c9（`label_fwd_Message` 286,744 行扫描，
+> 状态：**已实现（label 顶点数 ≥64K 门控；2026-11-02）**；门控与只读资格已于
+> 2026-11-30 上移 `optimizer/analysis`（residue audit V2）。目标：消除 LDBC c9
+> （`label_fwd_Message` 286,744 行扫描，
 > 实测 ~26 ms）与 c6（`label_fwd_Post` 135,701 行，13.3 ms）这类“目标标签成员判定”
 > 成本；不改变查询语义，不新增 KV 编码/Thrift 字段。
 
@@ -77,14 +79,17 @@ batchGetVertexCoalescePropertiesAndLabels(const std::vector<VertexId>& vids,
 在 `planBoundOperator` 的 `BoundExpandOp` 分支：
 
 1. 照常构造 `ExpandPhysicalOp`（带 `dst_label_ids`）并 `dispatchProjectionExtract`；
-2. 若返回的 `PlanOperatorResult.op` 是 `ProjectionExtractPhysicalOp`，且该 PE 有
-   `LoadVertexPropCoalesce`/`ConstructVertex` spec 的 `source_col` 对应 dst 变量列，
-   且 Expand 的 dst 变量没有被其它算子消费（树结构保证）：
+2. 若 `ExpandStrategy::defer_dst_label_filter` 命中该 Expand，且返回的
+   `PlanOperatorResult.op` 是 `ProjectionExtractPhysicalOp`、该 PE 有
+   `LoadVertexPropCoalesce`/`ConstructVertex` spec 的 `source_col` 对应 dst 变量列：
    - 调 `expand->clearDstLabelFilter()`（新增 setter，清 `dst_label_ids_`）；
    - 调 `pe->setRequiredLabels(source_col, v.dst_label_ids)`；
 3. 否则保持现状（Expand 内部过滤），无行为变化。
 
-这样“是否延迟”由物理计划形状决定，不依赖标签表大小的估计；c9 命中，c6 不命中。
+延迟资格（只读 + 目标 label 基数门控）由 `optimizer/analysis::analyzeExpandStrategy`
+产出（`ExpandStrategy::defer_dst_label_filter`），lowering 只做“PE 是否直接在 Expand
+之上且能 attach `required_labels`”的结构检查；不再在 lowering 里读
+`label_vertex_counts` 或持有 64K 魔数。c9 命中，c6 不命中。
 
 ### 3.4 只读门控
 
@@ -156,6 +161,13 @@ complex-3      99.28      96.32     0.970
   `verify_ldbc_results.py` 21/21。
 - 剩余：c9 的 53k 次 coalesce 属性读仍是主体（~65 ms），需要存储布局；c14 的 Person
   标签不在门控内（小标签，延迟无收益）。
+
+**2026-11-30 裁决（residue audit V2）**：§3.3 初版写“只按物理形状、不依赖标签表估计”，
+但实测 c5 在小标签上延迟会回退，因此 §8 的 ≥64K 门控保留；审计指出的“lowering 拥有
+统计门控”已修正——只读资格与 label 基数门控上移
+`optimizer/analysis::analyzeExpandStrategy`（`defer_dst_label_filter`），lowering 只消费
+策略并检查 PE 结构。P2（PE enforcer 化）后，物化边界本身也应成为计划属性，届时这里
+仅剩纯结构检查。
 
 ## 9. c6 Expand→Expand 扩展（2026-11-07，已回退）
 

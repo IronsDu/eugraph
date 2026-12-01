@@ -2,6 +2,9 @@
 
 > 状态：2026-11-25。EXPLAIN 读取 Binder SlotSemantics、PEPlan 和 Catalog，
 > 把逻辑属性、PE 派生列和索引都渲染成用户可读名称；不改变计划与执行。
+> 2026-11-30（R5 第一批）：`buildExplainSymbols` 与 label 展示顺序迁入
+> `physical_plan/explain/`，输入显式参数化，explain 层不再依赖 physical planner；
+> `PlanContext` 也不再携带 `explain_symbols` 展示状态。
 
 ## 1. 数据流
 
@@ -11,7 +14,10 @@ Binder
 
 Physical planner
   PEPlan (internal slot → property/object/labels/type/coalesce)
-  buildExplainSymbols → ExplainSymbolMap
+
+explain (physical_plan/explain)
+  buildExplainSymbols(var_slots, split_pe_plans, label_defs, edge_label_defs)
+  → ExplainSymbolMap
 
 ExplainContext
   slot_semantics
@@ -98,7 +104,8 @@ after:  "__" 0 次，[internal] 39 次，edge_uniqueness 15 次
 ## 5. 扩展方式
 
 - 新用户语义：在 Binder `SlotSemantics` 增加字段，`formatExplainExpression` 消费；
-- 新 PE 列：在 `buildExplainSymbols` 注册 internal slot；
+- 新 PE 列：在 `physical_plan/explain/explain_symbols.cpp` 的 `buildExplainSymbols` 注册
+  internal slot（输入显式参数，不依赖 planner）；
 - 新索引/属性来源：扩展 `explainPropertyName` / `explainEdgePropertyName`；
 - operator 只在 `explain()` 中追加语义 detail，不解析 slot。
 

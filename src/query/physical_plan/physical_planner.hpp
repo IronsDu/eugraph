@@ -1,6 +1,7 @@
 #pragma once
 
 #include "query/dataset/row.hpp"
+#include "query/optimizer/analysis/expand_strategy.hpp"
 #include "query/optimizer/extraction/projection_extraction.hpp"
 #include "query/optimizer/framework/cost_model.hpp"
 #include "query/physical_plan/physical_operator.hpp"
@@ -36,8 +37,6 @@ struct PlanContext {
     std::unordered_map<std::string, EdgeLabelId>& edge_label_name_to_id;
     const std::unordered_map<LabelId, LabelDef>& label_defs;
     const std::unordered_map<EdgeLabelId, EdgeLabelDef>& edge_label_defs;
-    /// Per-label vertex counts (planning heuristic; may be stale).
-    const std::unordered_map<LabelId, uint64_t>& label_vertex_counts;
     /// 不可变 schema 版本：算子/计划持有它，避免逐语句复制 label 定义。
     std::shared_ptr<const GraphSchema> schema;
     /// CBO 选出的物理 Join 算法 + HashJoin build 侧（按 materialized logical node 地址索引）。
@@ -66,8 +65,6 @@ struct PlanContext {
     optimizer::PEPlans extraction_info;
     /// Extraction-owned split of PE columns into pre-LIMIT and deferred sets.
     optimizer::SplitPEPlans split_pe_plans;
-    /// Presentation-only symbols for PE-appended internal slots.
-    ExplainSymbolMap explain_symbols;
     /// Per-Project output carrier slot (Q2), parallel to `items`, produced by
     /// optimizer::lowerAliasPassthrough. A forwarded graph variable's output
     /// column is labelled with the slot its (rewritten) expression produces
@@ -76,6 +73,9 @@ struct PlanContext {
     /// labelled with their user identity (`ProjectItem::slot`). Lowering state,
     /// never written into the logical tree.
     std::unordered_map<const binder::BoundProjectOp*, std::vector<binder::SlotId>> projection_carriers;
+    /// optimizer/analysis-decided Expand strategies. Lowering forwards them; it
+    /// must not infer strategy from the lowered operator tree.
+    optimizer::ExpandStrategy expand_strategy;
     /// Maps variable name → globally-unique SlotId. Seeded from the binder's
     /// symbol table; every user SlotId already exists before planning.
     optimizer::NameSlotMap var_slots;
@@ -85,8 +85,6 @@ struct PlanContext {
     binder::SlotId user_slot_high_water = binder::INVALID_SLOT_ID;
     /// Scope-aware binding records seeded from Binder::scoped_bindings.
     optimizer::ScopedSlotMap scoped_var_slots;
-    /// Query-time label presentation order per variable name.
-    std::unordered_map<std::string, std::vector<LabelId>> label_order_by_name;
     /// Alias slot → canonical slot map. Built by collectAliasSlotMap.
     optimizer::AliasSlotMap alias_map;
     /// Slot allocator for ProjectionExtract-appended columns.
@@ -111,8 +109,6 @@ struct PlanContext {
     /// need a materialized vertex even when no expression names its slot), and
     /// deferring a PE column there silently changes what the pattern matches.
     /// LeftJoin/SemiJoin right sides only drop the outer deferred set; their
-    /// inner filters may still defer (LDBC c5 relies on it).
-    int correlated_subplan_depth = 0;
     /// Statements with a PatternComprehensionApply skip the filter-boundary
     /// deferral entirely: a PC's linked list/unwind pipeline can consume a
     /// representation (e.g. the constructed vertex collected into `posts`)
