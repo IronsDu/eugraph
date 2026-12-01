@@ -94,6 +94,12 @@ private:
     /// (which cannot be re-created) from CREATE-created variables (which
     /// can be reused without labels/props by subsequent CREATEs).
     std::unordered_set<std::string> create_scope_vars_;
+    /// UNION sub-queries bind in a fresh BindContext that is restored before
+    /// `bind()` finalizes var_slots; collect their bindings here so every
+    /// branch's variable names still resolve during later planning. First
+    /// branch wins on name collisions (each branch's ops carry their own
+    /// slot_id; this map is the name fallback, not the identity).
+    std::unordered_map<std::string, SlotId> union_var_slots_;
     /// Owns synthetic PatternComprehension ASTs created for projection-context
     /// bare pattern expressions; keyed by the original ExistsExpr AST node.
     std::vector<std::unique_ptr<cypher::PatternComprehension>> projection_exists_storage_;
@@ -312,6 +318,14 @@ public:
         ctx_.registerBinding(name, sid);
         return sid;
     }
+    /// SlotId of a projection output binding (RETURN / WITH item).
+    ///
+    /// An item whose alias renames the very variable it reads (`RETURN n`,
+    /// `WITH n`, `RETURN *`) *is* that variable, so it keeps the variable's
+    /// SlotId. Anything else (renamed forward `WITH n AS m`, derived value
+    /// `n.name AS name`) introduces a new binding and gets its own id.
+    /// This is the single place where a Project output identity is decided.
+    SlotId projectionSlotFor(const BoundExpression& expr, const std::string& alias);
     /// Allocate both column_index and slot_id atomically.
     std::pair<uint32_t, SlotId> nextColumnSlot() {
         return {ctx_.next_column_index++, ctx_.slot_allocator.next()};

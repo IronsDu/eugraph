@@ -1,0 +1,110 @@
+#include "query/optimizer/analysis/expand_strategy.hpp"
+
+#include "query/catalog/catalog.hpp"
+#include "query/optimizer/analysis/logical_plan_walk.hpp"
+#include "query/planner/logical_plan/operator/bound_pattern_comprehension_apply_op.hpp"
+
+namespace eugraph {
+namespace optimizer {
+
+namespace {
+
+/// A destination label set is only worth deferring when every label is broad:
+/// below this size the forward label scan is cheaper than reading labels in
+/// the PE prefix scan (c5 Person/Forum regression at ~64K). This is a cost
+/// decision, not a structural one; P2/P3 will replace it with the plan-level
+/// materialization cost model.
+constexpr uint64_t kDeferDstLabelMinVertices = 65536;
+/// One forward label scan costs ~0.11 us/vertex; one per-neighbour label
+/// fetch ~1.3 us (measured on SF1). One fetched neighbour is therefore worth
+/// about 12 scanned vertices.
+constexpr uint64_t kFetchVsScanCostRatio = 12;
+
+/// Bottom-up walk. Returns whether the subtree contains an Expand (the
+/// "chained Expand" signal for the parent) and records the strategy per node.
+bool walk(const binder::BoundLogicalOperator& op, bool read_only, const catalog::Catalog* catalog,
+          bool inside_correlated_subplan, ExpandStrategy& out) {
+    // Pattern-comprehension sub-plans are re-executed per outer row; the right
+    // side is the correlated one (mirrors the lowering's sub-plan scoping).
+    if (const auto* apply = std::get_if<std::unique_ptr<binder::BoundPatternComprehensionApplyOp>>(&op);
+        apply && *apply) {
+        const bool left_has = walk((*apply)->left, read_only, catalog, inside_correlated_subplan, out);
+        const bool right_has = walk((*apply)->right, read_only, catalog, /*inside_correlated_subplan=*/true, out);
+        return left_has || right_has;
+    }
+
+    bool child_has_expand = false;
+    forEachLogicalChild(op, [&](const binder::BoundLogicalOperator& child) {
+        child_has_expand = walk(child, read_only, catalog, inside_correlated_subplan, out) || child_has_expand;
+    });
+
+    const auto* expand = std::get_if<std::unique_ptr<binder::BoundExpandOp>>(&op);
+    if (expand != nullptr && *expand) {
+        // Chained (an Expand below this one) or re-executed per outer row.
+        if (read_only && (child_has_expand || inside_correlated_subplan))
+            out.neighbor_cache.insert(expand->get());
+
+        // Destination-label cardinality is a planning estimate: price the
+        // label-scan alternative here instead of in lowering/operator code.
+        uint64_t dst_label_scan_rows = 0;
+        if (catalog != nullptr) {
+            for (LabelId need : (*expand)->dst_label_ids)
+                dst_label_scan_rows += catalog->getVertexCount(need);
+        }
+        out.dst_label_fetch_budget[expand->get()] =
+            dst_label_scan_rows > 0 ? dst_label_scan_rows / kFetchVsScanCostRatio : kUnknownDstLabelFetchBudget;
+
+        // Deferral is only valid for read-only statements (a write must not
+        // move a label check past data changes) and only pays off when every
+        // destination label is broad.
+        if (read_only && !(*expand)->dst_label_ids.empty()) {
+            bool broad = true;
+            for (LabelId need : (*expand)->dst_label_ids) {
+                if (catalog == nullptr || catalog->getVertexCount(need) < kDeferDstLabelMinVertices) {
+                    broad = false;
+                    break;
+                }
+            }
+            if (broad)
+                out.defer_dst_label_filter.insert(expand->get());
+        }
+
+        // Full-edge-scan access path. Eligibility is a logical shape fact;
+        // the lowering still checks the structural preconditions (single
+        // source column, unbound endpoints) before using the path.
+        const bool anon_src = (*expand)->src_variable.empty() || (*expand)->src_variable.starts_with("__anon_");
+        const bool child_is_all_node_scan = std::holds_alternative<binder::BoundScanOp>((*expand)->child);
+        const bool directed_single_label =
+            (*expand)->direction == cypher::RelationshipDirection::LEFT_TO_RIGHT && !(*expand)->edge_label_ids.empty();
+        const bool full_edge_scan_shape =
+            ((*expand)->direction == cypher::RelationshipDirection::UNDIRECTED || directed_single_label) &&
+            (*expand)->dst_label_ids.empty() && anon_src && child_is_all_node_scan;
+        if (full_edge_scan_shape) {
+            if (!(*expand)->edge_label_ids.empty()) {
+                out.full_edge_scan_labels[expand->get()] = (*expand)->edge_label_ids;
+            } else if (catalog != nullptr) {
+                std::vector<EdgeLabelId> labels;
+                labels.reserve(catalog->allEdgeLabels().size());
+                for (const auto& [lid, def] : catalog->allEdgeLabels()) {
+                    (void)def;
+                    labels.push_back(lid);
+                }
+                out.full_edge_scan_labels[expand->get()] = std::move(labels);
+            }
+        }
+        return true;
+    }
+    return child_has_expand;
+}
+
+} // namespace
+
+ExpandStrategy analyzeExpandStrategy(const binder::BoundLogicalOperator& root, bool read_only,
+                                     const catalog::Catalog* catalog) {
+    ExpandStrategy strategy;
+    walk(root, read_only, catalog, /*inside_correlated_subplan=*/false, strategy);
+    return strategy;
+}
+
+} // namespace optimizer
+} // namespace eugraph

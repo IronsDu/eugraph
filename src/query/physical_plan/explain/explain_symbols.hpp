@@ -7,6 +7,10 @@
 #include <unordered_map>
 
 namespace eugraph {
+namespace optimizer {
+struct SplitPEPlans;
+} // namespace optimizer
+
 namespace compute {
 
 /// Presentation-only symbol for a column. It never participates in planning or
@@ -33,6 +37,15 @@ struct ExplainSymbol {
 };
 
 using ExplainSymbolMap = std::unordered_map<binder::SlotId, ExplainSymbol>;
+
+/// Build the presentation-only slot → symbol map from the optimizer's PE plans
+/// and naming inputs. The inputs are explicit so the explain layer never
+/// depends on the physical planner's PlanContext; this function neither reads
+/// nor mutates planner state.
+ExplainSymbolMap buildExplainSymbols(const std::unordered_map<std::string, binder::SlotId>& var_slots,
+                                     const optimizer::SplitPEPlans& split_pe_plans,
+                                     const std::unordered_map<LabelId, LabelDef>& label_defs,
+                                     const std::unordered_map<EdgeLabelId, EdgeLabelDef>& edge_label_defs);
 
 } // namespace compute
 } // namespace eugraph

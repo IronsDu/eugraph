@@ -1,10 +1,29 @@
 # Physical planner 遗留 access-path / PE 决策清单（审计记录）
 
-> 状态：**2026-11-30 审计完成**。A–E 类全部归位/删除；唯一残留是 P1.1
-> （`allocateAllSlots` 仍由 physical 触发，见 [optimizer-next-steps.md](optimizer-next-steps.md) §3），
-> 其余为 §2.5 的长期/组织项。新问题与优先级统一在
-> [optimizer-next-steps.md](optimizer-next-steps.md) §3 跟踪；本文保留“当初哪些决策越界、
-> 如何归位”的记录。
+> 状态：**2026-12-01 审计完成 + P1.1/V2/V4/V5 已归位 + V3 资格上移**。A–E 类全部归位/删除；
+> P1.1（用户 slot 分配）已落地（[user-slot-ownership-design.md](user-slot-ownership-design.md) §11），
+> physical/binder 均不再调用 `resolveSlotReferences`（原 `allocateAllSlots`）、不再分配用户槽；
+> V2/V4/V5 与 V3 的资格判定均已迁入 `optimizer/analysis`；V3 的“full-edge-scan
+> 计划形态”仍缺规则候选 + 同机 A/B。其余为 §2.5 的长期/组织项。
+> 新问题与优先级统一在 [optimizer-next-steps.md](optimizer-next-steps.md) §3 跟踪；
+> 本文保留“当初哪些决策越界、如何归位”的记录。
+
+## 1.1 2026-11-30 复审补充（A–F 之外）
+
+对 `physical_planner.cpp` 全量复审后新增 4 项；V2/V4/V5 已按“决策归 optimizer、
+lowering 只消费策略”归位，V3 仍需先有规则候选 + 同机 A/B：
+
+| # | 位置 | lowering 里的决策 | 应属 | 备注 |
+|---|---|---|---|---|
+| V2 | ~~`physical_planner.cpp:2099-2116`~~ → `optimizer/analysis/expand_strategy.cpp` | 用 `label_vertex_counts` + 魔数 `65536` 决定把 dst label 谓词搬进 PE（`setRequiredLabels` + `clearDstLabelFilter`） | optimizer（谓词放置 / 物化边界） | **已归位（2026-11-30）**：资格门（只读 + 每个 dst label 基数 ≥64K）由 `analyzeExpandStrategy` 产出 `defer_dst_label_filter`；lowering 只保留“PE 是否直接在 Expand 之上”的结构检查并 attach。P2 后再把物化边界本身变成计划属性 |
+| V3 | ~~`physical_planner.cpp:2047-2059`~~ → `optimizer/analysis/expand_strategy.cpp` | 按子树形状选 `full_edge_scan` 并枚举 catalog 全部边 label；被顶掉的 `AllNodeScan` 子算子仍出现在 EXPLAIN 但不执行 | optimizer access-path 候选 | **资格已归位（2026-12-01）**：`analyzeExpandStrategy` 产出 `full_edge_scan_labels`（方向/anon 源/AllNodeScan child/无 dst label/边 label 枚举），lowering 只保留结构守卫（child 单列、端点未绑定）。剩余：把 full-edge-scan 变成真正的计划形态（规则候选 + 同机 A/B + 去掉不执行的 child） |
+| V4 | ~~`physical_planner.cpp:2062-2067` → `expand_physical_op.cpp:1060-1062`~~ → `optimizer/analysis/expand_strategy.cpp` | 把 label 行数传入算子，算子里用 `kFetchVsScanCostRatio = 12` 比较“逐邻居取 label”与“全 label 扫描” | optimizer 成本模型 | **已归位（2026-11-30）**：analysis 用 catalog 的 label 基数算出 `dst_label_fetch_budget = rows / 12`（未知基数 → `kUnknownDstLabelFetchBudget`，等价旧 65536 邻居上限）；operator 只执行 runtime `distinct <= budget`，不再持有统计/比值 |
+| V5 | ~~`physical_planner.cpp:2072-2073`~~ | ~~由 `hasExpandDescendant(child_op)` + 子计划深度 + `read_only` 推断邻居缓存策略~~ | optimizer/Impl 属性 | **已归位（2026-11-30）**：`optimizer/analysis::analyzeExpandStrategy` 在生产计划上一次性算出策略表，lowering 只查表转发；`hasExpandDescendant` 形状探测已删除 |
+
+另有无行为残留（**已清理**）：`tryPlanListIndexJoin` 仅声明无定义、`PlanContext::index_registry`/
+`txn_start_generation` 在 planner 内 0 引用、`ExpandPhysicalOp` 的 allowed-dst 机制
+（`setAllowedDst*` 零调用者）—— 均已在 slot ownership 后续提交中删除。
+
 
 ## 0. 判定标准
 
@@ -76,10 +95,32 @@
 ## 2.5 长期（非阻塞）项
 
 - extraction 拆分（slot 分配 / PE 计划 / lowering / 物化边界）；
-- `buildExplainSymbols` 移入 `physical_plan/explain/`（纯函数）；
+- ~~`buildExplainSymbols` 移入 `physical_plan/explain/`（纯函数）~~ **已完成（2026-11-30）**：
+  `explain/explain_symbols.cpp` 的纯函数，输入全部显式传入（var_slots / split_pe_plans /
+  label_defs / edge_label_defs），explain 层不再依赖 `PlanContext`；
+  `PlanContext::explain_symbols` 展示状态一并移除（executor 在 EXPLAIN 时按需构建）；
+  `PlanContext::label_order_by_name` 迁入 `explain/label_order`（展示元数据，不再挂在 planner 上）；
 - `actualRefKind` / `isConstructedObjectSlot` / `representationType`：actual kind 写进
   SlotSemantics，physical 只读。
 详见 [optimizer-next-steps.md](optimizer-next-steps.md) §3 R5。
+
+## 2.6 PhysicalPlanner 文件组织（2026-12-01）
+
+`physical_planner.{hpp,cpp}` 已迁入 `src/query/physical_plan/planner/` 并拆分；
+`physical_planner.cpp` 只保留 `planBound`/`planChosen` 入口、编译与 slot 审计：
+
+| 文件 | 职责 |
+|---|---|
+| `planner/physical_planner.{hpp,cpp}` | `PlanContext`、`PlanOperatorResult`、入口与整树 compile/audit |
+| `planner/plan_operator_dispatch.cpp` | 薄 `planBoundOperator`：按族尝试，无 `if constexpr` 大分支 |
+| `planner/plan_scan/expand/join/projection/dml/misc_operators.cpp` | 按算子族拆开的 `std::visit` 分支（每族只 visit 自己的类型，其他返回 `NotHandled`） |
+| `planner/projection_extract.cpp` | PE 实例化与 LIMIT/Filter 延迟物化 |
+| `planner/index_join_lowering.cpp` | IndexJoin / IndexProbeJoin descriptor lowering |
+| `planner/chosen_plan_materialization.cpp` | ChosenPlan → 逻辑树（Phase E 的 Enricher/PropertyExtract 折叠） |
+| `planner/plan_helpers.cpp` | layout/column/表达式/名解析/PE spec 等共享 helper |
+
+规则：新增算子只改自己族的文件；决策（代价/access path/物化边界）仍必须进
+`optimizer/analysis|rules`，不能放回这些 lowering 文件。
 
 ## 3. 建议顺序
 

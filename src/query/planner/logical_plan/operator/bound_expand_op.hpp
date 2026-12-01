@@ -20,16 +20,9 @@ struct BoundExpandOp {
     std::string edge_variable;
     uint32_t edge_column_index;
     SlotId edge_slot_id = INVALID_SLOT_ID;
-    /// Planner-assigned slot captured in allocateSlotsInOp. After child
-    /// processing, a descendant Project alias may overwrite name_to_slot
-    /// with an unrelated same-name slot. A post-pass restores this slot
-    /// for fresh bindings so canonical resolution doesn't merge the new
-    /// binding with the alias's source (§6.2).
-    SlotId planner_edge_slot_id = INVALID_SLOT_ID;
     std::string dst_variable;
     uint32_t dst_column_index;
     SlotId dst_slot_id = INVALID_SLOT_ID;
-    SlotId planner_dst_slot_id = INVALID_SLOT_ID;
     std::vector<EdgeLabelId> edge_label_ids;
     /// No relationship type was written in the statement (`-[]->`). This is
     /// semantic, not the same thing as an explicit label set that happens to

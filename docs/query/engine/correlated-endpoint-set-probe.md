@@ -46,7 +46,7 @@ Filter(BinaryOp(EQ, id(ref_a), id(ref_b)))
 - 被替换的一端必须等于 Expand 的 `dst_variable`；另一端（`__exists_saved_N`）必须由
   子计划里的 `CorrelatedSource` 注入（`subtreeProvidesCorrelatedVariable` 校验）。
 - Filter 直接位于 Expand 之上；重写后删掉 Filter、把 Expand 的
-  `dst_variable / dst_column_index / dst_slot_id / planner_dst_slot_id` 指向保存列。
+  `dst_variable / dst_column_index / dst_slot_id` 指向保存列。
 
 必须早于需求收集：dst 绑定会改变下游需要物化的列集合。重写只改计划形状，不依赖
 只读性。

@@ -290,7 +290,6 @@ add_library(eugraph_query_engine STATIC
     src/query/planner/binder/bind_merge.cpp
     src/query/planner/binder/bind_expression.cpp
     src/query/planner/binder/bind_pattern.cpp
-    src/query/planner/bound_logical_plan.cpp
     src/query/planner/column_resolver.cpp
     src/query/evaluator/expression_evaluator.cpp
     src/query/evaluator/expr/eval_unary_op.cpp
@@ -352,14 +351,27 @@ add_library(eugraph_query_engine STATIC
     src/query/physical_plan/operator/merge_physical_op.cpp
     src/query/physical_plan/operator/path_element_property_read_physical_op.cpp
     src/query/physical_plan/physical_operator_base.cpp
-    src/query/physical_plan/physical_planner.cpp
+    src/query/physical_plan/planner/physical_planner.cpp
+    src/query/physical_plan/planner/plan_helpers.cpp
+    src/query/physical_plan/planner/projection_extract.cpp
+    src/query/physical_plan/planner/chosen_plan_materialization.cpp
+    src/query/physical_plan/planner/index_join_lowering.cpp
+    src/query/physical_plan/planner/plan_operator_dispatch.cpp
+    src/query/physical_plan/planner/plan_scan_operators.cpp
+    src/query/physical_plan/planner/plan_expand_operators.cpp
+    src/query/physical_plan/planner/plan_join_operators.cpp
+    src/query/physical_plan/planner/plan_projection_operators.cpp
+    src/query/physical_plan/planner/plan_dml_operators.cpp
+    src/query/physical_plan/planner/plan_misc_operators.cpp
     src/query/physical_plan/explain/explain.cpp
+    src/query/physical_plan/explain/explain_symbols.cpp
+    src/query/physical_plan/explain/label_order.cpp
     src/query/executor/query_executor.cpp
     src/query/optimizer/framework/memo.cpp
     src/query/optimizer/extraction/projection_extraction.cpp
     src/query/optimizer/framework/opt_rule.cpp
     src/query/optimizer/framework/task.cpp
-    src/query/optimizer/logical_optimizer.cpp
+    src/query/optimizer/query_optimizer.cpp
     src/query/optimizer/framework/log_prop.cpp
     src/query/optimizer/framework/cost_model.cpp
     src/query/optimizer/framework/physical_expr.cpp
@@ -370,6 +382,8 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/analysis/property_demand.cpp
     src/query/optimizer/analysis/plan_analysis.cpp
     src/query/optimizer/analysis/plan_refs.cpp
+    src/query/optimizer/analysis/slot_validation.cpp
+    src/query/optimizer/analysis/expand_strategy.cpp
     src/query/optimizer/analysis/slot_refs.cpp
     src/query/optimizer/rules/logical/filter_pushdown.cpp
     src/query/optimizer/rules/logical/generate_index_scan.cpp

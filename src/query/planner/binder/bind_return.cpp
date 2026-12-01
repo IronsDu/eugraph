@@ -2022,6 +2022,7 @@ std::optional<BoundLogicalOperator> Binder::bindReturn(const cypher::ReturnClaus
             proj_item.expr = std::move(*bound_expr);
             proj_item.alias = col_info->name;
             proj_item.result_type = getBoundExprType(proj_item.expr);
+            proj_item.slot = projectionSlotFor(proj_item.expr, proj_item.alias);
             proj->items.push_back(std::move(proj_item));
 
             ColumnInfo out_info;
@@ -2431,6 +2432,7 @@ std::optional<BoundLogicalOperator> Binder::bindReturn(const cypher::ReturnClaus
             pi_item.expr = std::move(pi.expr);
             pi_item.alias = std::move(pi.alias);
             pi_item.result_type = getBoundExprType(pi_item.expr);
+            pi_item.slot = projectionSlotFor(pi_item.expr, pi_item.alias);
             proj->items.push_back(std::move(pi_item));
 
             const auto& pushed = proj->items.back();
@@ -2449,7 +2451,9 @@ std::optional<BoundLogicalOperator> Binder::bindReturn(const cypher::ReturnClaus
             // at the Aggregate column index, which equals the ProjectOp column
             // index (passthrough), so overwriting is a no-op there.
             auto existing = ctx_.symbols.find(pushed.alias);
-            if (existing != ctx_.symbols.end() && existing->second.slot_id != INVALID_SLOT_ID) {
+            if (existing != ctx_.symbols.end()) {
+                // RETURN is terminal: the projection must not rebind a name an
+                // earlier clause (e.g. a correlation) still resolves by slot.
                 existing->second.column_index = out_info.column_index;
                 existing->second.type = BoundType::clone(out_info.type);
             } else {
@@ -2457,7 +2461,7 @@ std::optional<BoundLogicalOperator> Binder::bindReturn(const cypher::ReturnClaus
                 sym_info.name = pushed.alias;
                 sym_info.type = BoundType::clone(out_info.type);
                 sym_info.column_index = out_info.column_index;
-                sym_info.slot_id = allocateNamedSlot(pushed.alias);
+                sym_info.slot_id = pushed.slot;
                 ctx_.symbols[pushed.alias] = std::move(sym_info);
             }
         }
@@ -2577,8 +2581,7 @@ std::optional<BoundLogicalOperator> Binder::bindReturn(const cypher::ReturnClaus
         proj_item.expr = std::move(*bound_expr);
         proj_item.alias = std::move(alias);
         proj_item.result_type = getBoundExprType(proj_item.expr);
-        if (auto* ref = std::get_if<BoundColumnRef>(&proj_item.expr))
-            proj_item.output_slot = ref->slot_id;
+        proj_item.slot = projectionSlotFor(proj_item.expr, proj_item.alias);
         proj->items.push_back(std::move(proj_item));
     }
     proj->child = std::move(child);
@@ -2588,12 +2591,18 @@ std::optional<BoundLogicalOperator> Binder::bindReturn(const cypher::ReturnClaus
     // the input scope (Sort is placed before Project).
     for (size_t i = 0; i < proj->items.size(); ++i) {
         const auto& proj_item = proj->items[i];
-        if (ctx_.symbols.find(proj_item.alias) == ctx_.symbols.end()) {
+        auto sym_it = ctx_.symbols.find(proj_item.alias);
+        if (sym_it == ctx_.symbols.end()) {
             ColumnInfo info;
             info.name = proj_item.alias;
             info.type = proj_item.result_type;
             info.column_index = static_cast<uint32_t>(i);
+            info.slot_id = proj_item.slot;
             ctx_.symbols[proj_item.alias] = std::move(info);
+        } else {
+            // RETURN is terminal: keep the existing binding's slot so earlier
+            // clauses (correlations, ORDER BY) keep resolving their own name.
+            sym_it->second.column_index = static_cast<uint32_t>(i);
         }
         // Populate return_columns for output_schema
         ColumnInfo out_info;
@@ -3096,7 +3105,9 @@ std::optional<BoundLogicalOperator> Binder::bindWith(const cypher::WithClause& w
                 proj_item.expr = std::move(pi.expr);
                 proj_item.alias = std::move(pi.alias);
                 proj_item.result_type = getBoundExprType(proj_item.expr);
+                proj_item.slot = projectionSlotFor(proj_item.expr, proj_item.alias);
                 with_outputs.emplace_back(proj_item.alias, proj_item.result_type);
+                with_output_slots.push_back(proj_item.slot);
                 proj->items.push_back(std::move(proj_item));
             }
             proj->child = std::move(agg);
@@ -3161,8 +3172,7 @@ std::optional<BoundLogicalOperator> Binder::bindWith(const cypher::WithClause& w
                 proj_item.expr = std::move(bound_expr);
                 proj_item.alias = col_info->name;
                 proj_item.result_type = getBoundExprType(proj_item.expr);
-                proj_item.input_slot = col_info->slot_id;
-                proj_item.output_slot = col_info->slot_id;
+                proj_item.slot = col_info->slot_id;
                 proj->items.push_back(std::move(proj_item));
                 with_outputs.emplace_back(col_info->name, proj_item.result_type);
                 with_output_slots.push_back(col_info->slot_id);
@@ -3179,13 +3189,9 @@ std::optional<BoundLogicalOperator> Binder::bindWith(const cypher::WithClause& w
                 proj_item.expr = std::move(*bound_expr);
                 proj_item.alias = alias;
                 proj_item.result_type = getBoundExprType(proj_item.expr);
-                SlotId out_slot = INVALID_SLOT_ID;
-                if (auto* ref = std::get_if<BoundColumnRef>(&proj_item.expr); ref && ref->slot_id != INVALID_SLOT_ID)
-                    out_slot = ref->slot_id;
-                else
-                    out_slot = allocateNamedSlot(alias);
-                proj_item.output_slot = out_slot;
+                proj_item.slot = projectionSlotFor(proj_item.expr, proj_item.alias);
                 proj->items.push_back(std::move(proj_item));
+                const SlotId out_slot = proj->items.back().slot;
                 with_outputs.emplace_back(alias, proj_item.result_type);
                 with_output_slots.push_back(out_slot);
             }

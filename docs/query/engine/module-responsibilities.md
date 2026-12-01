@@ -33,8 +33,8 @@
 - 选择 forward/reverse、IndexJoin、HashJoin tag；
 - 重新推断 `BoundColumnRef` 对应的 label/property；
 - 查 catalog 选 index 或重新解析 range 谓词；
-- 分配/重写用户 SlotId（**当前唯一已知残留：P1.1** —— physical 仍触发
-  `optimizer::allocateAllSlots` backfill，见 `optimizer-next-steps.md` §3）；
+- 分配/重写用户 SlotId（**已归位**：`ProjectItem::slot` 由 binder 唯一分配，lowering 只读；
+  校验见 [用户 Slot 归属设计](user-slot-ownership-design.md) §5.3 与 `optimizer::auditUserSlots`）；
 - 决定 PE / LateMaterialize 边界；
 - 在 CBO 之后改变计划形状来“优化”查询。
 

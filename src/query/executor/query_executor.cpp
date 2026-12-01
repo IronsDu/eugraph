@@ -9,8 +9,9 @@
 #include "query/catalog/catalog.hpp"
 #include "query/function/function_registry.hpp"
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
-#include "query/optimizer/logical_optimizer.hpp"
+#include "query/optimizer/query_optimizer.hpp"
 #include "query/parser/index_ddl_parser.hpp"
+#include "query/physical_plan/explain/explain_symbols.hpp"
 #include "query/physical_plan/physical_operator_base.hpp"
 
 #include <folly/coro/BlockingWait.h>
@@ -262,21 +263,16 @@ QueryExecutor::prepareStream(const std::string& cypher_query, const std::unorder
         .edge_label_name_to_id = ctx->edge_label_name_to_id,
         .label_defs = ctx->label_defs,
         .edge_label_defs = ctx->edge_label_defs,
-        .label_vertex_counts = *effective_counts,
         .schema = ctx->schema,
         .mutable_label_defs = ctx->owned_schema ? &ctx->owned_schema->labels : nullptr,
         .mutable_edge_label_defs = ctx->owned_schema ? &ctx->owned_schema->edge_labels : nullptr,
-        .index_registry = index_registry_,
-        .txn_start_generation = active_session->get().schemaPin().generation,
         .eval_ctx = {},
         .requirements = {},
         .extraction_info = {},
         .var_slots = {},
         .scoped_var_slots = {},
-        .label_order_by_name = {},
         .alias_map = {},
         .slot_allocator = {},
-        .fresh_expands = {},
         .func_registry = ctx->func_registry.get(),
         .deferred_slots = std::nullopt,
     };
@@ -294,12 +290,9 @@ QueryExecutor::prepareStream(const std::string& cypher_query, const std::unorder
             plan_ctx.var_slots[name] = info.slot_id;
     }
     plan_ctx.scoped_var_slots = binder.ctx().scoped_bindings;
-    for (const auto& [name, info] : binder.ctx().symbols) {
-        if (!info.source_labels.empty())
-            plan_ctx.label_order_by_name[name] = info.source_labels;
-    }
-    ctx->label_order = plan_ctx.label_order_by_name;
+    ctx->label_order = buildLabelOrderByName(binder.ctx().symbols);
     plan_ctx.slot_allocator.seed(binder.ctx().slot_allocator.current());
+    plan_ctx.user_slot_high_water = binder.ctx().slot_allocator.current();
 
     std::function<void(binder::BoundLogicalOperator&)> collect_slot_semantics = [&](binder::BoundLogicalOperator& op) {
         std::visit(
@@ -309,8 +302,7 @@ QueryExecutor::prepareStream(const std::string& cypher_query, const std::unorder
                     if (!val)
                         return;
                     for (const auto& item : val->items) {
-                        binder::SlotId slot =
-                            item.output_slot != binder::INVALID_SLOT_ID ? item.output_slot : item.alias_slot;
+                        binder::SlotId slot = item.slot;
                         if (slot == binder::INVALID_SLOT_ID)
                             continue;
                         binder::SlotSemantics sem;
@@ -344,16 +336,16 @@ QueryExecutor::prepareStream(const std::string& cypher_query, const std::unorder
     // 2.5. Logical optimization. Projection pushdown is a pre-Cascades
     // optimizer pass: the binder collected semantic property references, the
     // optimizer turns them into scan/expand property demand.
-    optimizer::LogicalOptimizer logical_optimizer;
-    logical_optimizer.optimize(bound_stmt->plan, ctx->catalog.get(), &binder.ctx().slot_semantics, effective_counts);
+    optimizer::QueryOptimizer query_optimizer;
+    auto chosen_plan = query_optimizer.optimize(bound_stmt->plan, ctx->catalog.get(), &binder.ctx().slot_semantics);
 
     // 3. Physical planning. Try CBO-chosen plan first (Phase 4); fall back
     // to planBound (RBO over the optimized logical tree) when no winner.
     PhysicalPlanner physical_planner;
     std::variant<std::unique_ptr<PhysicalOperator>, std::string> phys_result = std::string("");
     bool used_cbo = false;
-    if (bound_stmt->plan.chosen) {
-        phys_result = physical_planner.planChosen(*bound_stmt->plan.chosen, query_data, async_meta_, plan_ctx);
+    if (chosen_plan) {
+        phys_result = physical_planner.planChosen(*chosen_plan, query_data, async_meta_, plan_ctx);
         used_cbo = !std::holds_alternative<std::string>(phys_result);
         if (std::holds_alternative<std::string>(phys_result)) {
             // planChosen failed — log and fall through to planBound rather than
@@ -363,7 +355,7 @@ QueryExecutor::prepareStream(const std::string& cypher_query, const std::unorder
             phys_result = std::string("");
         }
     }
-    if (!bound_stmt->plan.chosen || std::holds_alternative<std::string>(phys_result)) {
+    if (!chosen_plan || std::holds_alternative<std::string>(phys_result)) {
         phys_result = physical_planner.planBound(bound_stmt->plan, query_data, async_meta_, plan_ctx);
     }
     if (std::holds_alternative<std::string>(phys_result)) {
@@ -375,11 +367,15 @@ QueryExecutor::prepareStream(const std::string& cypher_query, const std::unorder
 
     // 5.5. If EXPLAIN, format the physical tree without executing it.
     if (is_explain) {
+        // Presentation-only: explain builds its symbol map from explicit plan
+        // and catalog inputs instead of planner-owned state.
+        const auto explain_symbols = buildExplainSymbols(plan_ctx.var_slots, plan_ctx.split_pe_plans,
+                                                         plan_ctx.label_defs, plan_ctx.edge_label_defs);
         ExplainContext explain_ctx;
         explain_ctx.schema = schema_version.get();
         explain_ctx.plan_source = used_cbo ? "CBO" : "RBO";
         explain_ctx.slot_semantics = &binder.ctx().slot_semantics;
-        explain_ctx.symbols = &plan_ctx.explain_symbols;
+        explain_ctx.symbols = &explain_symbols;
         auto plan_root = std::make_shared<ExplainNode>(ExplainBuilder::build(*phys_op, explain_ctx));
         plan_root->plan_source = explain_ctx.plan_source;
         ctx->explain_node = plan_root;

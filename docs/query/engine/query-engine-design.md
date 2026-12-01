@@ -30,7 +30,7 @@ Cypher 查询文本
           （此时表达式中的变量引用为 BoundVariableRef，使用变量名）
     → ColumnResolver: BoundVariableRef → BoundColumnRef (名称→列索引)
         └── 遍历 BoundLogicalPlan 和 BoundExpression，将变量名解析为列索引
-    → LogicalOptimizer: Columbia 风格 Cascades RBO（规则化逻辑优化）
+    → QueryOptimizer: Columbia 风格 Cascades RBO（规则化逻辑优化）
         ├── Memo: Group + GroupExpr 多表达式存储
         ├── TaskQueue: OptimizeGroup / OptimizeExpr / ApplyRule 任务驱动
         └── FilterPushdownRule: Filter 下推到 Expand / Sort / Skip / Limit / Distinct 下方
@@ -621,7 +621,7 @@ class PhysicalOperator {
 2. parse: 字符串 → AST（EXPLAIN 已内置于语法规则）
 3. 加载元数据: listLabels() + listEdgeLabels() → 构建 Catalog + FunctionRegistry
 4. bind: AST → BoundLogicalPlan（Binder 语义绑定，符号解析，类型推断）
-5. optimize: LogicalOptimizer 优化 BoundLogicalPlan（Filter 下推等规则）
+5. optimize: QueryOptimizer 优化 BoundLogicalPlan（Filter 下推等规则）
 6. 取会话租约 + begin_read/begin_write + for_session(session)
 7. planBound: BoundLogicalPlan → PhysicalOperator（ID 解析，存储引用绑定）
 8. 若 EXPLAIN: 收集物理算子 toString，rollback，返回

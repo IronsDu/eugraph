@@ -18,7 +18,7 @@ Shell/Client（src/program/shell/）
     → QueryExecutor（src/query/executor/）：编排全流程
       → CypherQueryParser（src/query/parser/）：字符串 → AST
       → Binder（src/query/planner/）：AST → BoundStatement（语义绑定，符号解析，类型推断）
-      → LogicalOptimizer（src/query/optimizer/）：Cascades 逻辑优化（Filter 下推等）
+      → QueryOptimizer（src/query/optimizer/）：Cascades 逻辑优化（Filter 下推等）
       → ColumnResolver（src/query/planner/）：BoundVariableRef → BoundColumnRef（名称→列索引）
       → PhysicalPlanner（src/query/physical_plan/）：BoundLogicalPlan → PhysicalPlan
       → 协程执行器（Pull-based 火山模型，1024 行/批）
@@ -46,7 +46,7 @@ DDL 操作（CREATE GRAPH / DROP LABEL 等）由 `EuGraphHandler` 直接协调�
 | 线程基础设施 | NUMA 拓扑发现与线程绑节点（可选，默认关闭） | `NumaTopology`, `NumaThreadFactory` | `src/common/thread/` | [architecture/system-architecture.md] |
 | Cypher 解析器 | ANTLR4 语法，Parse Tree → AST | `CypherQueryParser`, `AstBuilder` | `src/query/parser/` | [query/syntax/cypher-parser-design.md] |
 | 语义绑定 | AST → `BoundStatement`（符号解析，类型推断） | `Binder`, `BoundLogicalOperator`, `ColumnResolver` | `src/query/planner/`, `src/query/planner/binder/` | [query/engine/query-engine-design.md] |
-| 逻辑优化 | Cascades 框架逻辑优化（Filter 下推等） | `LogicalOptimizer`, `Memo`, `OptRule`, `TaskQueue` | `src/query/optimizer/` | [query/optimizer/cascades-optimizer.md] |
+| 逻辑优化 | Cascades 框架逻辑优化（Filter 下推等） | `QueryOptimizer`, `Memo`, `OptRule`, `TaskQueue` | `src/query/optimizer/` | [query/optimizer/cascades-optimizer.md] |
 | 物理计划 | BoundLogicalPlan → 物理算子（ID 解析、存储引用绑定、索引扫描优化） | `PhysicalPlanner`, `PhysicalOperator` | `src/query/physical_plan/` | [query/engine/query-engine-design.md] |
 | 表达式求值 | 向量化表达式求值 | `VectorizedEvaluator` | `src/query/evaluator/` | [query/engine/query-engine-design.md] |
 | 数据容器 | 列存数据块、运行时值类型 | `DataChunk`, `Column`, `Value` | `src/query/dataset/` | [query/engine/query-engine-design.md] |
@@ -67,7 +67,7 @@ DDL 操作（CREATE GRAPH / DROP LABEL 等）由 `EuGraphHandler` 直接协调�
 | 添加查询算子 | [query/engine/query-engine-design.md] | `src/query/physical_plan/`, `executor/` |
 | 实现 PROFILE / 查询诊断 | [query/engine/profile-design.md] | `src/query/physical_plan/`, `src/query/executor/`, `src/service/bolt/` |
 | 添加优化规则 | [query/optimizer/cascades-optimizer.md] | `src/query/optimizer/` |
-| 继续 optimizer 待办（slot ownership / enforcer / 统计 / 规则化） | [query/engine/optimizer-next-steps.md](query/engine/optimizer-next-steps.md) §3 + §5, [query/engine/module-responsibilities.md](query/engine/module-responsibilities.md) | `src/query/optimizer/`, `src/query/physical_plan/` |
+| 继续 optimizer 待办（slot ownership / enforcer / 统计 / 规则化） | [query/engine/optimizer-next-steps.md](query/engine/optimizer-next-steps.md) §3 + §5, [query/engine/module-responsibilities.md](query/engine/module-responsibilities.md), [query/engine/user-slot-ownership-design.md](query/engine/user-slot-ownership-design.md)（P1.1 设计） | `src/query/optimizer/`, `src/query/physical_plan/` |
 | 回溯 physical planner 越界决策及归位记录 | [query/engine/physical-planner-residue-audit.md](query/engine/physical-planner-residue-audit.md)（审计已完成）, [query/engine/index-probe-operator.md](query/engine/index-probe-operator.md) | `src/query/optimizer/rules/` |
 | 添加/修改函数（标量/聚合） | [query/engine/query-engine-design.md], [query/engine/aggregate-typed-execution-design.md](query/engine/aggregate-typed-execution-design.md) | `src/query/function/`, `binder/` |
 | 修改 KV 存储编码 | [storage/kv-encoding.md] | `src/storage/kv/` |
@@ -193,6 +193,7 @@ DDL 操作（CREATE GRAPH / DROP LABEL 等）由 `EuGraphHandler` 直接协调�
 | [ProjectionExtract 按需属性物化设计](query/engine/projection-extract-design.md) | 需求驱动的属性物化：SlotId 系统、六阶段管线、PEPlan、ColumnSpec |
 | [延迟目标标签判定设计](query/engine/deferred-label-filter-design.md) | Expand 的 dst label filter 延迟到 PE 物化时过滤：标签+属性同一前缀扫描、PE 行压缩、planner 门控；目标 c9/c6 的 286k/135k 行标签扫描 |
 | [SlotId 架构设计](query/engine/slot-id-design.md) | 全局唯一槽位标识符：动机、设计决策、物理布局映射、内部/用户槽位分区 |
+| [用户 Slot 归属设计（P1.1）](query/engine/user-slot-ownership-design.md) | alias slot 由 binder 一次定稿、规则只继承、lowering 只读 + 校验；`next()`/`nextInternal()` 不变量与 S1–S4 迁移步骤 |
 | [CrossProduct 相关变量等值约束](query/engine/cross-product-correlation.md) | WITH 后独立 MATCH / 多 pattern 同名变量的独立作用域绑定与实体 ID 等值约束设计 |
 | [Pattern 作用域与 Join 等值约束](query/engine/pattern-scope-join-design.md) | 剩余 TCK 失败的模块化设计：合法性前置分析、统一 Join 等值、OPTIONAL 关联、varlen 列表与标签顺序 |
 | [Pattern Join Planner 与作用域 Slot 重构](query/engine/pattern-join-planner-design.md) | v4 重构方案：统一 pattern join 模型、ScopedSlotResolver、BoundEdgeFilter、LabelOrderContext |

@@ -439,8 +439,6 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                     return false;
                 if (av->dst_slot_id != bv->dst_slot_id)
                     return false;
-                if (av->planner_dst_slot_id != bv->planner_dst_slot_id)
-                    return false;
                 if (av->edge_label_ids != bv->edge_label_ids)
                     return false;
                 if (av->all_edge_labels != bv->all_edge_labels)
@@ -464,8 +462,6 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                 if (av->dst_column_index != bv->dst_column_index)
                     return false;
                 if (av->dst_slot_id != bv->dst_slot_id)
-                    return false;
-                if (av->planner_dst_slot_id != bv->planner_dst_slot_id)
                     return false;
                 if (av->edge_label_ids != bv->edge_label_ids)
                     return false;
@@ -496,8 +492,6 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                 if (av->edge_column_index != bv->edge_column_index)
                     return false;
                 if (av->edge_slot_id != bv->edge_slot_id)
-                    return false;
-                if (av->planner_edge_slot_id != bv->planner_edge_slot_id)
                     return false;
                 if (av->bound_edge_list != bv->bound_edge_list)
                     return false;

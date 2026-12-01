@@ -21,8 +21,6 @@ namespace optimizer {
 /// (see docs/query/engine/projection-extract-design.md).
 ///
 /// Pipeline:
-///   0. allocateAllSlots       — ensure every variable name (incl. aliases)
-///                              has a slot_id in name_to_slot
 ///   1. collectAliasSlotMap    — for each Project `BoundVariableRef(X) AS Y`,
 ///                              record alias_slot → source_slot
 ///   2. collectPlanRequirements — gather per-slot demand (canonicalized)
@@ -122,6 +120,10 @@ struct VariableRequirement {
 using PlanRequirements = std::unordered_map<binder::SlotId, VariableRequirement>;
 using PEPlans = std::unordered_map<binder::SlotId, PEPlan>;
 using AliasSlotMap = std::unordered_map<binder::SlotId, binder::SlotId>;
+/// Per-Project output carrier slots (Q2), parallel to BoundProjectOp::items.
+/// Produced by lowerAliasPassthrough and consumed by physical lowering; this is
+/// execution layout state, never stored in the logical tree.
+using ProjectionCarriers = std::unordered_map<const binder::BoundProjectOp*, std::vector<binder::SlotId>>;
 using NameSlotMap = std::unordered_map<std::string, binder::SlotId>;
 using ScopedSlotMap = std::map<binder::ScopeId, std::map<std::string, binder::SlotId>>;
 using SourceTypes = std::unordered_map<binder::SlotId, binder::BoundTypeKind>;
@@ -133,7 +135,7 @@ binder::SlotId getCanonicalSlot(const AliasSlotMap& alias_map, binder::SlotId sl
 
 /// Read-only view over (NameSlotMap, AliasSlotMap) that funnels every
 /// name→slot and slot→canonical resolution through one path. The maps remain
-/// the storage — mutated only by allocateAllSlots / lowerAliasPassthrough —
+/// the storage — seeded by the binder, mutated only by lowerAliasPassthrough —
 /// but every read site goes through SlotResolver so the canonical-chain
 /// invariant (alias_map entry must point at a slot that exists in
 /// name_to_slot's value set) is enforced at a single query point.
@@ -226,26 +228,12 @@ private:
     const ScopedSlotMap* scoped_ = nullptr;
 };
 
-/// Walk the bound tree and ensure every variable name (from BoundVariableRef,
-/// BoundColumnRef, Project/Aggregate aliases, source-op output variables, etc.)
-/// has a slot_id in `name_to_slot`. New slots come from `alloc.next()`.
-/// Idempotent: existing entries are preserved.
-void allocateAllSlots(const binder::BoundLogicalOperator& root, NameSlotMap& name_to_slot,
-                      binder::SlotAllocator& alloc);
-
 /// Build alias_slot_map by scanning Project items. For each item of the form
 /// `BoundVariableRef(X) AS Y`, records alias_map[slot(Y)] = slot(X). Aggregate
 /// group_keys of the same form are also recorded. Cycle-safe by construction
 /// (a chain like `n→m→k` resolves via repeated lookup; cycles would indicate
 /// a binder bug).
 AliasSlotMap collectAliasSlotMap(const binder::BoundLogicalOperator& root, const NameSlotMap& name_to_slot);
-
-/// Walk the bound tree and collect planner slot ids for every Expand /
-/// VarLenExpand that (re-)introduces a variable name (binder dst/edge_slot_id
-/// == INVALID). The returned map (name → slot) is passed to
-/// collectPlanRequirements so whole-object demand is also keyed under the
-/// fresh slot, preventing alias-chain conflation (§6.2).
-NameSlotMap buildFreshExpandMap(const binder::BoundLogicalOperator& root);
 
 /// Walk the entire plan and collect per-slot requirements from all downstream
 /// consumers (Project / Filter / Sort / Aggregate / Set / Remove / Delete /
@@ -257,12 +245,7 @@ NameSlotMap buildFreshExpandMap(const binder::BoundLogicalOperator& root);
 /// that are part of the statement output (terminal Project items / Aggregate
 /// group keys) are re-marked whole after the walk, so `RETURN n` still builds
 /// a VertexValue.
-///
-/// When `fresh_expands` is non-null, BoundVariableRef demand is additionally
-/// keyed under the fresh expand slot so PEPlans are created for reintroduced
-/// names that differ from the alias-chain result (§6.2).
 PlanRequirements collectPlanRequirements(const binder::BoundLogicalOperator& root, const SlotResolver& resolver,
-                                         const NameSlotMap* fresh_expands = nullptr,
                                          const std::unordered_map<LabelId, LabelDef>* label_defs = nullptr);
 
 /// A collected entity that the whole plan never observes as an object: the list
@@ -290,8 +273,7 @@ void suppressTopologyOnlyCollectedDemand(PlanRequirements& reqs, const binder::B
 /// from CreateNode / CreateEdge / Merge) or a topology form (VERTEX_REF /
 /// EDGE_KEY — from LabelScan / Expand). When the source is already
 /// constructed, PE must NOT append a redundant Construct column.
-SourceTypes collectSourceTypes(const binder::BoundLogicalOperator& root, const SlotResolver& resolver,
-                               const NameSlotMap* fresh_expands = nullptr);
+SourceTypes collectSourceTypes(const binder::BoundLogicalOperator& root, const SlotResolver& resolver);
 
 /// Extraction-owned split between columns needed before LIMIT and columns
 /// that can be materialized after it. The physical planner must not infer this
@@ -362,7 +344,7 @@ void computeMaterializationBoundaries(const binder::BoundLogicalOperator& root, 
 /// This pass mutates name_to_slot / alias_map, so it takes them by reference
 /// directly rather than through a (read-only) SlotResolver.
 void lowerAliasPassthrough(binder::BoundLogicalOperator& root, const PEPlans& plans, NameSlotMap& name_to_slot,
-                           AliasSlotMap& alias_map, binder::SlotAllocator& alloc);
+                           AliasSlotMap& alias_map, ProjectionCarriers& carriers);
 
 /// Walk a BoundExpression and rewrite BoundPropertyRef → BoundColumnRef
 /// using the given PEPlans. Returns true if any rewrite occurred.

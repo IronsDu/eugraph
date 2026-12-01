@@ -367,7 +367,7 @@ SF1 c6 仍未改善（约 1.9s）。物理 EXPLAIN 的 Filter 位于 ProjectionE
 
 尝试对无 equi 条件的 Cross/Inner join，把单侧 conjunct 下推并从原 Filter 删除
 （residual 保留）。query 681/681 通过，但 `EnricherE2ETest.MultiVariableJoinProducesChosenPlan`
-的 `plan.chosen` 变为 null：删除 Filter 后该组没有 CBO winner。说明该 rewrite 与
+的 `optimize()` 返回值变为 null：删除 Filter 后该组没有 CBO winner。说明该 rewrite 与
 Enricher/physical property 需求还没接好。已回退；下一步需要为下推后的组补 winner/
 property 需求，而不是直接删除 Filter。
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "query/dataset/row.hpp"
+#include "query/optimizer/analysis/expand_strategy.hpp"
 #include "query/optimizer/extraction/projection_extraction.hpp"
 #include "query/optimizer/framework/cost_model.hpp"
 #include "query/physical_plan/physical_operator.hpp"
@@ -36,8 +37,6 @@ struct PlanContext {
     std::unordered_map<std::string, EdgeLabelId>& edge_label_name_to_id;
     const std::unordered_map<LabelId, LabelDef>& label_defs;
     const std::unordered_map<EdgeLabelId, EdgeLabelDef>& edge_label_defs;
-    /// Per-label vertex counts (planning heuristic; may be stale).
-    const std::unordered_map<LabelId, uint64_t>& label_vertex_counts;
     /// 不可变 schema 版本：算子/计划持有它，避免逐语句复制 label 定义。
     std::shared_ptr<const GraphSchema> schema;
     /// CBO 选出的物理 Join 算法 + HashJoin build 侧（按 materialized logical node 地址索引）。
@@ -55,9 +54,6 @@ struct PlanContext {
     /// 写语句的本地可变 schema 副本（DML 隐式更新用）；只读语句为 null。
     std::unordered_map<LabelId, LabelDef>* mutable_label_defs = nullptr;
     std::unordered_map<EdgeLabelId, EdgeLabelDef>* mutable_edge_label_defs = nullptr;
-    /// 在线索引构建：索引可见性（planner 只选 public_generation ≤ txn_start_generation 且 ACTIVE 的索引）。
-    class IndexRuntimeRegistry* index_registry = nullptr;
-    uint64_t txn_start_generation = 0;
     function::EvalContext eval_ctx;
     /// Per-slot requirements collected from downstream operators.
     /// Drives ProjectionExtractPhysicalOp spec generation.
@@ -69,51 +65,39 @@ struct PlanContext {
     optimizer::PEPlans extraction_info;
     /// Extraction-owned split of PE columns into pre-LIMIT and deferred sets.
     optimizer::SplitPEPlans split_pe_plans;
-    /// Presentation-only symbols for PE-appended internal slots.
-    ExplainSymbolMap explain_symbols;
-    /// Maps variable name → globally-unique SlotId. Populated by
-    /// optimizer::allocateAllSlots at the start of planBound (covers all
-    /// variable names in the bound tree, including aliases).
+    /// Per-Project output carrier slot (Q2), parallel to `items`, produced by
+    /// optimizer::lowerAliasPassthrough. A forwarded graph variable's output
+    /// column is labelled with the slot its (rewritten) expression produces
+    /// (PE object column, else canonical source column) so downstream refs,
+    /// which are promoted to that same slot, resolve. Derived items are
+    /// labelled with their user identity (`ProjectItem::slot`). Lowering state,
+    /// never written into the logical tree.
+    std::unordered_map<const binder::BoundProjectOp*, std::vector<binder::SlotId>> projection_carriers;
+    /// optimizer/analysis-decided Expand strategies. Lowering forwards them; it
+    /// must not infer strategy from the lowered operator tree.
+    optimizer::ExpandStrategy expand_strategy;
+    /// Maps variable name → globally-unique SlotId. Seeded from the binder's
+    /// symbol table; every user SlotId already exists before planning.
     optimizer::NameSlotMap var_slots;
+    /// Binder's user-slot allocator high-water mark at the end of binding.
+    /// Used by optimizer::auditUserSlots to prove no later layer invented a
+    /// user SlotId. INVALID_SLOT_ID when the caller does not track it.
+    binder::SlotId user_slot_high_water = binder::INVALID_SLOT_ID;
     /// Scope-aware binding records seeded from Binder::scoped_bindings.
     optimizer::ScopedSlotMap scoped_var_slots;
-    /// Query-time label presentation order per variable name.
-    std::unordered_map<std::string, std::vector<LabelId>> label_order_by_name;
     /// Alias slot → canonical slot map. Built by collectAliasSlotMap.
     optimizer::AliasSlotMap alias_map;
     /// Slot allocator for ProjectionExtract-appended columns.
     binder::SlotAllocator slot_allocator;
-    /// Fresh Expand bindings (name → planner slot) collected by
-    /// buildFreshExpandMap. dispatchProjectionExtract uses this to also
-    /// emit Construct columns for names that canonicalForName would
-    /// conflate with an alias chain (§6.2).
-    optimizer::NameSlotMap fresh_expands;
     /// Built-in function catalog, used by dbms.functions() procedure rows.
     const function::FunctionRegistry* func_registry = nullptr;
 
-    /// Output slots whose materialization is deferred past a LIMIT. Set while
-    /// planning the LIMIT's Project child; dispatchProjectionExtract skips
-    /// these specs, and the LIMIT branch re-materializes them with
-    /// LateMaterializePhysicalOp after the limit. Cleared immediately after
-    /// the child is planned.
+    /// Lowering scope for the current LIMIT/Filter boundary: slots whose
+    /// materialization is deferred. The per-boundary sets come from
+    /// `split_pe_plans`; this field only carries them while the child subtree
+    /// is planned (save/restore/combine, reset for correlated sub-plans).
+    /// P2 should replace it with a plan-owned boundary property.
     std::optional<std::unordered_set<binder::SlotId>> deferred_slots;
-    /// > 0 while planning a PatternComprehensionApply's right sub-plan.
-    /// Filters in that scope must not apply the filter-boundary deferral: the
-    /// PC pipeline decides its own row representations (a pattern endpoint may
-    /// need a materialized vertex even when no expression names its slot), and
-    /// deferring a PE column there silently changes what the pattern matches.
-    /// LeftJoin/SemiJoin right sides only drop the outer deferred set; their
-    /// inner filters may still defer (LDBC c5 relies on it).
-    int correlated_subplan_depth = 0;
-    /// Statements with a PatternComprehensionApply skip the filter-boundary
-    /// deferral entirely: a PC's linked list/unwind pipeline can consume a
-    /// representation (e.g. the constructed vertex collected into `posts`)
-    /// that no slot reference below the boundary names, so moving that
-    /// construction above a Filter changes what the PC later sees.
-    /// True while planning the direct child of a Project/Aggregate. If that
-    /// child is a Filter, a boundary there would re-append PE columns that the
-    /// Project/Aggregate above does not forward (TCK WithWhere1:
-    /// `WITH other WHERE r IS NULL` returned NULL vertices).
 
     /// True when the statement contains no write operator (computed once at
     /// the start of planBound). Correlated sub-plan neighbour caches may only
@@ -121,14 +105,9 @@ struct PlanContext {
     /// whole execution, so cached adjacency cannot go stale.
     bool read_only = false;
 
-    /// Edge variable named by startNode()/endNode() in the anchor Filter
-    /// currently being planned. Used to find the correlation column in a PC
-    /// anchor CrossProduct (whose edge type may be ANY).
-
     /// Read-only resolver over (var_slots, alias_map). All read-only query
-    /// paths should go through this — direct map access is reserved for the
-    /// lookup-or-allocate pattern in makeSlotLayout / Project per-item fallback
-    /// and for the allocateAllSlots / lowerAliasPassthrough writers.
+    /// paths should go through this; direct map access is reserved for the
+    /// lowering writers that seed the maps.
     optimizer::SlotResolver resolver() const {
         return optimizer::SlotResolver(var_slots, alias_map, &scoped_var_slots);
     }
@@ -142,6 +121,16 @@ struct PlanOperatorResult {
     std::vector<binder::BoundType> output_types;
     TupleSlotLayout slot_layout;
 };
+
+/// Result of lowering one logical operator.
+using PlanResult = std::variant<PlanOperatorResult, std::string>;
+
+/// Sentinel returned by a per-family lowering function when the operator does
+/// not belong to that family. This lets `planBoundOperator` live in its own
+/// translation unit while the per-operator lowering code stays grouped by
+/// family instead of forming one giant `std::visit`.
+struct NotHandled {};
+using FamilyResult = std::variant<PlanOperatorResult, std::string, NotHandled>;
 
 /// Converts a BoundLogicalPlan into a tree of PhysicalOperator.
 class PhysicalPlanner {
@@ -185,18 +174,32 @@ private:
                                                                      Schema input_schema,
                                                                      const std::vector<binder::BoundType>& input_types);
 
-    /// Plan Filter(CrossProduct(left,right)) with `right.x.prop IN left.list`
-    /// as a ListIndexJoin: the left list is injected into right's final
-    /// Expand so it probes the destination index instead of scanning edges.
-    std::optional<PlanOperatorResult> tryPlanListIndexJoin(const binder::BoundFilterOp& filter,
-                                                           binder::BoundBinaryJoinOp& join, IAsyncGraphDataStore& store,
-                                                           IAsyncGraphMetaStore& meta, PlanContext& ctx,
-                                                           Schema input_schema,
-                                                           const std::vector<binder::BoundType>& input_types);
-
     std::variant<PlanOperatorResult, std::string>
     planBoundOperator(binder::BoundLogicalOperator& op, IAsyncGraphDataStore& store, IAsyncGraphMetaStore& meta,
                       PlanContext& ctx, Schema input_schema, const std::vector<binder::BoundType>& input_types);
+
+    // Per-family lowering. Each definition visits only the operator types of
+    // its family and returns NotHandled for every other alternative; the thin
+    // dispatcher above tries the families in order. Keeping the branches in
+    // separate translation units is why `planBoundOperator` itself stays small.
+    FamilyResult planScanOperator(binder::BoundLogicalOperator& op, IAsyncGraphDataStore& store,
+                                  IAsyncGraphMetaStore& meta, PlanContext& ctx, const Schema& input_schema,
+                                  const std::vector<binder::BoundType>& input_types);
+    FamilyResult planExpandOperator(binder::BoundLogicalOperator& op, IAsyncGraphDataStore& store,
+                                    IAsyncGraphMetaStore& meta, PlanContext& ctx, const Schema& input_schema,
+                                    const std::vector<binder::BoundType>& input_types);
+    FamilyResult planJoinOperator(binder::BoundLogicalOperator& op, IAsyncGraphDataStore& store,
+                                  IAsyncGraphMetaStore& meta, PlanContext& ctx, const Schema& input_schema,
+                                  const std::vector<binder::BoundType>& input_types);
+    FamilyResult planProjectionOperator(binder::BoundLogicalOperator& op, IAsyncGraphDataStore& store,
+                                        IAsyncGraphMetaStore& meta, PlanContext& ctx, const Schema& input_schema,
+                                        const std::vector<binder::BoundType>& input_types);
+    FamilyResult planDmlOperator(binder::BoundLogicalOperator& op, IAsyncGraphDataStore& store,
+                                 IAsyncGraphMetaStore& meta, PlanContext& ctx, const Schema& input_schema,
+                                 const std::vector<binder::BoundType>& input_types);
+    FamilyResult planMiscOperator(binder::BoundLogicalOperator& op, IAsyncGraphDataStore& store,
+                                  IAsyncGraphMetaStore& meta, PlanContext& ctx, const Schema& input_schema,
+                                  const std::vector<binder::BoundType>& input_types);
 };
 
 } // namespace compute

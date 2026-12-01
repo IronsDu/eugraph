@@ -134,11 +134,11 @@ PropertyExtract 与 Enricher 的核心差异：
 > **职责边界**：此逻辑 100% 运行在 `PhysicalPlanner`（物理优化阶段），不是 Binder（逻辑计划生成）。
 > Binder 的职责是 AST → `BoundLogicalPlan`（纯语义映射，不涉及物理算子选择）。
 > 需求反向传播、Enricher 注入、列裁剪等属于 **物理优化与算子改写**，是 PhysicalPlanner 的职责。
-> `LogicalOptimizer` 在此之前完成 Filter 下推等逻辑等价变换，但不接触物理算子。
+> `QueryOptimizer` 在此之前完成 Filter 下推等逻辑等价变换，但不接触物理算子。
 >
 > 完整流水线：
 > ```
-> Binder → BoundLogicalPlan → LogicalOptimizer → ColumnResolver → PhysicalPlanner（本架构） → PhysicalOperator 树 → Executor
+> Binder → BoundLogicalPlan → QueryOptimizer → ColumnResolver → PhysicalPlanner（本架构） → PhysicalOperator 树 → Executor
 > ```
 
 将"从 Root 向下逆向收集需求"落地为可实现的 PhysicalPlanner 架构，需要拆分为三个明确的阶段。
@@ -441,6 +441,9 @@ body 是挂在 `CorrelatedSourcePhysicalOp` 之上的更新链。
 - edge 列：输出 `EdgeKey`（`{id, src_id, dst_id, label_id}`），仅在 `edge_var_` 非空时
 - dst 列：输出 `VertexRef`，仅在 `dst_var_` 非空时
 - 语义升级由 `ProjectionExtractPhysicalOp` 完成：`LoadVertexLabels` / `LoadVertexProp` / `ConstructVertex`（dst）、`LoadEdgeProp` / `LoadEdgeType` / `ConstructEdge`（edge）
+- dst label 过滤策略（延后到 PE 的资格、fetch-vs-scan 预算）来自
+  `optimizer/analysis::analyzeExpandStrategy`；operator 只执行 runtime
+  `distinct <= dst_label_fetch_budget_`，不持有 label 统计或成本比值
 
 **待完成**：主动 CONSTANT 提升（检测所有输出行共享同一源顶点时源端列改用 `Column::constant()`）。
 

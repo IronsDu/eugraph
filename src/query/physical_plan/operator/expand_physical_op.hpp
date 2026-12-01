@@ -26,12 +26,11 @@ public:
                      std::optional<std::vector<EdgeLabelId>> label_filters, cypher::RelationshipDirection direction,
                      IAsyncGraphDataStore& store, Schema input_schema, std::vector<binder::BoundType> output_types,
                      std::unique_ptr<PhysicalOperator> child,
-                     std::unordered_map<LabelId, std::vector<uint16_t>> dst_label_prop_ids = {},
-                     std::vector<uint16_t> edge_prop_ids = {}, std::vector<LabelId> dst_label_ids = {},
-                     bool dst_bound = false, bool edge_bound = false, int dst_col_idx = -1, int edge_col_idx = -1,
-                     std::vector<EdgeLabelId> full_scan_labels = {}, bool full_edge_scan = false,
-                     bool neighbor_cache = false, bool all_edge_labels = false, bool probe_bound_dst = false,
-                     uint64_t dst_label_scan_rows = 0)
+                     std::unordered_map<LabelId, std::vector<uint16_t>> dst_label_prop_ids,
+                     std::vector<uint16_t> edge_prop_ids, std::vector<LabelId> dst_label_ids, bool dst_bound,
+                     bool edge_bound, int dst_col_idx, int edge_col_idx, std::vector<EdgeLabelId> full_scan_labels,
+                     bool full_edge_scan, bool neighbor_cache, bool all_edge_labels, bool probe_bound_dst,
+                     uint64_t dst_label_fetch_budget)
         : src_var_(std::move(src_var)), dst_var_(std::move(dst_var)), edge_var_(std::move(edge_var)),
           label_filters_(std::move(label_filters)), direction_(direction), store_(store),
           input_schema_(std::move(input_schema)), output_types_(std::move(output_types)), child_(std::move(child)),
@@ -39,7 +38,7 @@ public:
           dst_label_ids_(std::move(dst_label_ids)), dst_bound_(dst_bound), edge_bound_(edge_bound),
           dst_col_idx_(dst_col_idx), edge_col_idx_(edge_col_idx), full_scan_labels_(std::move(full_scan_labels)),
           full_edge_scan_(full_edge_scan), all_edge_labels_(all_edge_labels), neighbor_cache_enabled_(neighbor_cache),
-          probe_bound_dst_(probe_bound_dst), dst_label_scan_rows_(dst_label_scan_rows) {
+          probe_bound_dst_(probe_bound_dst), dst_label_fetch_budget_(dst_label_fetch_budget) {
         for (size_t i = 0; i < input_schema_.size(); ++i) {
             if (input_schema_[i] == src_var_) {
                 src_col_idx_ = static_cast<int>(i);
@@ -75,15 +74,6 @@ public:
 
     /// Configure an allowed-destination filter. Instead of scanning every
     /// edge neighbour, Expand probes edges for the destination vertex ids
-    /// resolved from `allowed values` via `index_id`.
-    void setAllowedDstFilter(uint32_t index_id, EdgeLabelId edge_label) {
-        allowed_dst_index_id_ = index_id;
-        allowed_edge_label_ = edge_label;
-    }
-
-    void setAllowedDstValues(std::shared_ptr<std::vector<PropertyValue>> values) {
-        allowed_dst_values_ = std::move(values);
-    }
 
     /// The planner moved this Expand's destination-label check into the PE
     /// directly above it; drop the local filter (the PE performs it).
@@ -186,9 +176,10 @@ private:
     std::unordered_map<LabelId, std::vector<uint16_t>> dst_label_prop_ids_;
     std::vector<uint16_t> edge_prop_ids_;
     std::vector<LabelId> dst_label_ids_;
-    /// Total vertices across dst_label_ids_ (0 when unknown). Used to price the
-    /// per-neighbour label fetch against one forward label scan.
-    uint64_t dst_label_scan_rows_ = 0;
+    /// Maximum distinct destinations for which the per-neighbour label fetch
+    /// is cheaper than one forward label scan. Priced by optimizer/analysis;
+    /// this operator only enforces the runtime count against it.
+    uint64_t dst_label_fetch_budget_ = 0;
     bool dst_bound_ = false;
     bool edge_bound_ = false;
     int dst_col_idx_ = -1;
@@ -201,9 +192,6 @@ private:
     /// of dumping the whole label set.
     bool all_edge_labels_ = false;
 
-    uint32_t allowed_dst_index_id_ = 0;
-    EdgeLabelId allowed_edge_label_ = INVALID_EDGE_LABEL_ID;
-    std::shared_ptr<std::vector<PropertyValue>> allowed_dst_values_;
     std::vector<ISyncGraphDataStore::EdgeIndexEntry> edge_scratch_;
     std::optional<size_t> limit_hint_;
 

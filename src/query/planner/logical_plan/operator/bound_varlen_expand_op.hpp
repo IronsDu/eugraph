@@ -21,8 +21,6 @@ struct BoundVarLenExpandOp {
     /// Binder-assigned slot for the dst variable. INVALID_SLOT_ID signals
     /// a fresh binding introduced by this operator (§6.2).
     SlotId dst_slot_id = INVALID_SLOT_ID;
-    /// Planner-assigned slot captured in allocateSlotsInOp (§6.2).
-    SlotId planner_dst_slot_id = INVALID_SLOT_ID;
     std::vector<EdgeLabelId> edge_label_ids;
     /// No relationship type was written in the statement; edge_label_ids is
     /// empty and the VLE scan must use an unprefixed adjacency prefix.
@@ -50,8 +48,6 @@ struct BoundVarLenExpandOp {
     uint32_t edge_column_index = 0;
     /// Binder-assigned slot for the edge variable (§6.2).
     SlotId edge_slot_id = INVALID_SLOT_ID;
-    /// Planner-assigned slot captured in allocateSlotsInOp (§6.2).
-    SlotId planner_edge_slot_id = INVALID_SLOT_ID;
     /// Previous fixed-hop edge column. VarLenExpand excludes this
     /// relationship from the DFS visited set for path uniqueness.
     std::string prev_edge_var;

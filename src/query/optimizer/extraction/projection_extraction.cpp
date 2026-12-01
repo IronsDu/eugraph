@@ -163,8 +163,8 @@ void collectTerminalEntitySlots(const binder::BoundLogicalOperator& op, const Sl
         op);
 }
 
-/// Look up the slot for a variable name. The caller guarantees the name has
-/// been registered via allocateAllSlots, so this never returns INVALID.
+/// Look up the slot for a variable name. The caller guarantees the name was
+/// registered by the binder, so this never invents an id.
 binder::SlotId slotForName(const NameSlotMap& name_to_slot, const std::string& name) {
     if (name.empty())
         return binder::INVALID_SLOT_ID;
@@ -172,18 +172,10 @@ binder::SlotId slotForName(const NameSlotMap& name_to_slot, const std::string& n
     return it != name_to_slot.end() ? it->second : binder::INVALID_SLOT_ID;
 }
 
-/// Lookup-or-allocate: ensures `name` has a slot. Used by allocateAllSlots.
-binder::SlotId ensureSlot(NameSlotMap& name_to_slot, binder::SlotAllocator& alloc, const std::string& name) {
-    if (name.empty())
-        return binder::INVALID_SLOT_ID;
-    auto it = name_to_slot.find(name);
-    if (it != name_to_slot.end())
-        return it->second;
-    binder::SlotId sid = alloc.next();
-    name_to_slot.emplace(name, sid);
-    return sid;
-}
-
+/// Lookup a name's slot. User SlotIds are allocated exactly once, by the
+/// binder; anything missing here is a binder gap (or a lowering-internal name
+/// that must be registered by whoever introduces it), so this must not invent
+/// an id. `alloc` is kept for signature stability of the walkers.
 /// Iterate over every child of `op`, invoking `visit(child)` once per child.
 /// Unifies child traversal across the four tree-walking passes
 /// (collectOpReqs / collectSourceTypesOp / lowerAliasPassthroughOp / rewriteOp)
@@ -254,288 +246,6 @@ template <typename OpRef, typename Visit> void forEachChild(OpRef&& op, Visit&& 
             // BoundCorrelatedSourceOp / BoundCallOp — no children.
         },
         std::forward<OpRef>(op));
-}
-
-/// Walk a BoundExpression and ensure every variable name referenced in it
-/// has a slot. Used by allocateAllSlots.
-void ensureSlotsInExpr(const binder::BoundExpression& expr, NameSlotMap& name_to_slot, binder::SlotAllocator& alloc) {
-    // Per-variant leaf work: ensure slots for the variable names referenced
-    // at this node (object names of PropertyRef / LabelCast / FunctionCall
-    // args, plus BoundVariableRef / BoundColumnRef). PropertyRef and
-    // DynamicPropertyRef carry per-visitor semantics around their `object`
-    // child (handled here explicitly), so forEachSubExpr skips them.
-    std::visit(
-        [&](auto& val) {
-            using T = std::decay_t<decltype(val)>;
-            if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPropertyRef>>) {
-                if (val) {
-                    std::string var = varNameFromObject(val->object);
-                    if (!var.empty())
-                        ensureSlot(name_to_slot, alloc, var);
-                    ensureSlotsInExpr(val->object, name_to_slot, alloc);
-                }
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundDynamicPropertyRef>>) {
-                if (val)
-                    ensureSlotsInExpr(val->object, name_to_slot, alloc);
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundFunctionCall>>) {
-                if (val) {
-                    for (auto& arg : val->args) {
-                        std::string var = varNameFromObject(arg);
-                        if (!var.empty())
-                            ensureSlot(name_to_slot, alloc, var);
-                    }
-                }
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundLabelCast>>) {
-                if (val) {
-                    std::string var = varNameFromObject(val->object);
-                    if (!var.empty())
-                        ensureSlot(name_to_slot, alloc, var);
-                }
-            } else if constexpr (std::is_same_v<T, binder::BoundVariableRef>) {
-                if (!val.name.empty() && !binder::isJoinEqualityRef(val.name))
-                    ensureSlot(name_to_slot, alloc, val.name);
-            } else if constexpr (std::is_same_v<T, binder::BoundColumnRef>) {
-                if (!val.name.empty() && !binder::isJoinEqualityRef(val.name))
-                    ensureSlot(name_to_slot, alloc, val.name);
-            }
-        },
-        expr);
-    forEachSubExpr(expr, [&](const binder::BoundExpression& child) { ensureSlotsInExpr(child, name_to_slot, alloc); });
-}
-
-/// Recursive helper for allocateAllSlots. Walks the bound tree and ensures
-/// every variable-producing op and every alias gets a slot.
-static thread_local bool g_alloc_inside_left_join = false;
-
-void allocateSlotsInOp(const binder::BoundLogicalOperator& op, NameSlotMap& name_to_slot,
-                       binder::SlotAllocator& alloc) {
-    std::visit(
-        [&](const auto& v) {
-            using T = std::decay_t<decltype(v)>;
-            if constexpr (std::is_same_v<T, binder::BoundScanOp> || std::is_same_v<T, binder::BoundLabelScanOp>) {
-                if (!v.variable.empty())
-                    ensureSlot(name_to_slot, alloc, v.variable);
-            } else if constexpr (std::is_same_v<T, binder::BoundSingletonOp>) {
-                // Leaf with no output columns.
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundCallOp>>) {
-                if (v) {
-                    for (const auto& name : v->output_names)
-                        ensureSlot(name_to_slot, alloc, name);
-                }
-            } else if constexpr (std::is_same_v<T, binder::BoundCorrelatedSourceOp>) {
-                for (const auto& var : v.variables)
-                    ensureSlot(name_to_slot, alloc, var);
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundFilterOp>>) {
-                if (v) {
-                    ensureSlotsInExpr(v->predicate, name_to_slot, alloc);
-                    allocateSlotsInOp(v->child, name_to_slot, alloc);
-                }
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundProjectOp>>) {
-                if (v) {
-                    // Bottom-up: recurse into child FIRST so the input scope's
-                    // names are in name_to_slot before we capture item.input_slot.
-                    // Then process items in three passes:
-                    //   Pass 1: ensure input scope complete + capture
-                    //           item.input_slot from CURRENT (input) state.
-                    //   Pass 2: allocate alias slots. Forward renames
-                    //           (src_name≠alias) update name_to_slot; non-forward
-                    //           (computed) aliases don't — they must not shadow
-                    //           the inner-scope definition.
-                    allocateSlotsInOp(v->child, name_to_slot, alloc);
-                    for (auto& item : v->items)
-                        ensureSlotsInExpr(item.expr, name_to_slot, alloc);
-                    for (auto& item : v->items) {
-                        std::string src_name = forwardRefName(item.expr);
-                        if (auto* cref = std::get_if<binder::BoundColumnRef>(&item.expr);
-                            cref && cref->slot_id != binder::INVALID_SLOT_ID) {
-                            // The bind-time slot is scope-stable and globally
-                            // unique (UNION sub-queries continue the allocator).
-                            // A name lookup here could resolve a fresh MATCH b to
-                            // an older WITH alias b (TCK With7).
-                            item.input_slot = cref->slot_id;
-                        } else {
-                            item.input_slot =
-                                src_name.empty() ? binder::INVALID_SLOT_ID : slotForName(name_to_slot, src_name);
-                        }
-                    }
-                    for (auto& item : v->items) {
-                        if (item.alias.empty())
-                            continue;
-                        std::string src_name = forwardRefName(item.expr);
-                        if (!src_name.empty() && item.alias == src_name && item.input_slot != binder::INVALID_SLOT_ID) {
-                            item.alias_slot = item.input_slot;
-                            if (!g_alloc_inside_left_join)
-                                name_to_slot[item.alias] = item.input_slot;
-                            continue;
-                        }
-                        binder::SlotId fresh = alloc.next();
-                        // Forward rename (WITH n AS a): update name_to_slot.
-                        // Non-forward (RETURN a.id AS a): do NOT update — the
-                        // inner scope's slot for 'a' must survive for
-                        // downstream canonicalisation.
-                        if (!src_name.empty())
-                            name_to_slot[item.alias] = fresh;
-                        item.alias_slot = fresh;
-                    }
-                }
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundSortOp>>) {
-                if (v) {
-                    for (auto& item : v->items)
-                        ensureSlotsInExpr(item.expr, name_to_slot, alloc);
-                    allocateSlotsInOp(v->child, name_to_slot, alloc);
-                }
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundAggregateOp>>) {
-                if (v) {
-                    for (auto& k : v->group_keys)
-                        ensureSlotsInExpr(k, name_to_slot, alloc);
-                    for (auto& agg : v->aggregates)
-                        for (auto& arg : agg.arguments)
-                            ensureSlotsInExpr(arg, name_to_slot, alloc);
-                    for (const auto& name : v->output_names)
-                        if (!name.empty())
-                            ensureSlot(name_to_slot, alloc, name);
-                    allocateSlotsInOp(v->child, name_to_slot, alloc);
-                }
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundExpandOp>>) {
-                if (v) {
-                    if (!v->edge_variable.empty()) {
-                        binder::SlotId sid = ensureSlot(name_to_slot, alloc, v->edge_variable);
-                        if (v->edge_slot_id == binder::INVALID_SLOT_ID)
-                            v->planner_edge_slot_id = sid;
-                    }
-                    if (!v->dst_variable.empty()) {
-                        binder::SlotId sid = ensureSlot(name_to_slot, alloc, v->dst_variable);
-                        if (v->dst_slot_id == binder::INVALID_SLOT_ID)
-                            v->planner_dst_slot_id = sid;
-                    }
-                    allocateSlotsInOp(v->child, name_to_slot, alloc);
-                }
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundVarLenExpandOp>>) {
-                if (v) {
-                    if (!v->path_variable.empty())
-                        ensureSlot(name_to_slot, alloc, v->path_variable);
-                    if (!v->edge_variable.empty()) {
-                        binder::SlotId sid = ensureSlot(name_to_slot, alloc, v->edge_variable);
-                        if (v->edge_slot_id == binder::INVALID_SLOT_ID)
-                            v->planner_edge_slot_id = sid;
-                    }
-                    if (!v->dst_variable.empty()) {
-                        binder::SlotId sid = ensureSlot(name_to_slot, alloc, v->dst_variable);
-                        if (v->dst_slot_id == binder::INVALID_SLOT_ID)
-                            v->planner_dst_slot_id = sid;
-                    }
-                    allocateSlotsInOp(v->child, name_to_slot, alloc);
-                }
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundUnwindOp>>) {
-                if (v) {
-                    ensureSlotsInExpr(v->list_expr, name_to_slot, alloc);
-                    if (!v->variable.empty())
-                        ensureSlot(name_to_slot, alloc, v->variable);
-                    allocateSlotsInOp(v->child, name_to_slot, alloc);
-                }
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundForeachOp>>) {
-                if (v) {
-                    ensureSlotsInExpr(v->list_expr, name_to_slot, alloc);
-                    // The element variable and everything the body introduces already
-                    // carry bind-time slots (the body binds in its own sub-scope, and
-                    // the correlated source publishes the element's slot explicitly),
-                    // so no name-based allocation is needed for them here.
-                    allocateSlotsInOp(v->child, name_to_slot, alloc);
-                    allocateSlotsInOp(v->body, name_to_slot, alloc);
-                }
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPathBuildOp>> ||
-                                 std::is_same_v<T, std::unique_ptr<binder::BoundPathCountOp>> ||
-                                 std::is_same_v<T, std::unique_ptr<binder::BoundDistinctOp>>) {
-                if (v)
-                    allocateSlotsInOp(v->child, name_to_slot, alloc);
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundSkipOp>> ||
-                                 std::is_same_v<T, std::unique_ptr<binder::BoundLimitOp>>) {
-                if (v) {
-                    if (v->expr)
-                        ensureSlotsInExpr(*v->expr, name_to_slot, alloc);
-                    allocateSlotsInOp(v->child, name_to_slot, alloc);
-                }
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundSetOp>>) {
-                if (v) {
-                    for (auto& item : v->items)
-                        if (item.value_expr)
-                            ensureSlotsInExpr(*item.value_expr, name_to_slot, alloc);
-                    allocateSlotsInOp(v->child, name_to_slot, alloc);
-                }
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundRemoveOp>>) {
-                if (v)
-                    allocateSlotsInOp(v->child, name_to_slot, alloc);
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundDeleteOp>>) {
-                if (v) {
-                    for (const auto& t : v->targets)
-                        if (t.expr)
-                            ensureSlotsInExpr(*t.expr, name_to_slot, alloc);
-                    allocateSlotsInOp(v->child, name_to_slot, alloc);
-                }
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundMergeOp>>) {
-                if (v) {
-                    for (const auto& [pn, e] : v->start_pending_props)
-                        ensureSlotsInExpr(e, name_to_slot, alloc);
-                    for (const auto& [pn, e] : v->edge_pending_props)
-                        ensureSlotsInExpr(e, name_to_slot, alloc);
-                    for (const auto& [pn, e] : v->end_pending_props)
-                        ensureSlotsInExpr(e, name_to_slot, alloc);
-                    for (const auto& [pid, e] : v->start_prop_filters)
-                        ensureSlotsInExpr(e, name_to_slot, alloc);
-                    for (const auto& [pid, e] : v->edge_prop_filters)
-                        ensureSlotsInExpr(e, name_to_slot, alloc);
-                    for (const auto& [pid, e] : v->end_prop_filters)
-                        ensureSlotsInExpr(e, name_to_slot, alloc);
-                    allocateSlotsInOp(v->child, name_to_slot, alloc);
-                }
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundCreateEdgeOp>>) {
-                if (v) {
-                    for (const auto& [pid, e] : v->properties)
-                        ensureSlotsInExpr(e, name_to_slot, alloc);
-                    for (const auto& [pn, e] : v->pending_props)
-                        ensureSlotsInExpr(e, name_to_slot, alloc);
-                    allocateSlotsInOp(v->child, name_to_slot, alloc);
-                }
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundCreateNodeOp>>) {
-                if (v) {
-                    for (const auto& [lid, props] : v->label_properties)
-                        for (const auto& [pid, e] : props)
-                            ensureSlotsInExpr(e, name_to_slot, alloc);
-                    for (const auto& [pn, e] : v->pending_props)
-                        ensureSlotsInExpr(e, name_to_slot, alloc);
-                    if (v->child)
-                        allocateSlotsInOp(*v->child, name_to_slot, alloc);
-                }
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundLeftJoinOp>>) {
-                if (v) {
-                    bool saved = g_alloc_inside_left_join;
-                    g_alloc_inside_left_join = true;
-                    allocateSlotsInOp(v->left, name_to_slot, alloc);
-                    allocateSlotsInOp(v->right, name_to_slot, alloc);
-                    g_alloc_inside_left_join = saved;
-                }
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundBinaryJoinOp>> ||
-                                 std::is_same_v<T, std::unique_ptr<binder::BoundSemiJoinOp>> ||
-                                 std::is_same_v<T, std::unique_ptr<binder::BoundUnionOp>>) {
-                if (v) {
-                    allocateSlotsInOp(v->left, name_to_slot, alloc);
-                    allocateSlotsInOp(v->right, name_to_slot, alloc);
-                }
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPatternComprehensionApplyOp>>) {
-                if (v) {
-                    allocateSlotsInOp(v->left, name_to_slot, alloc);
-                    allocateSlotsInOp(v->right, name_to_slot, alloc);
-                    // Output list columns: register each output slot under its
-                    // internal name so downstream rewrites can resolve refs to
-                    // the precomputed list column.
-                    for (auto& out : v->outputs) {
-                        if (out.slot_id != binder::INVALID_SLOT_ID && !out.name.empty())
-                            name_to_slot[out.name] = out.slot_id;
-                    }
-                }
-            }
-        },
-        op);
 }
 
 /// Walk a BoundExpression and collect requirements into `reqs` keyed by
@@ -1570,7 +1280,9 @@ void appendAliasPassthroughItem(binder::BoundProjectOp& proj, const std::string&
     item.expr = binder::BoundColumnRef{0, result_type, alias_name, source_slot};
     item.alias = alias_name;
     item.result_type = result_type;
-    item.output_slot = source_slot;
+    // Internal forwarding column: no user identity; the layout slot comes from
+    // the expression's (internal) slot at lowering time.
+    item.slot = binder::INVALID_SLOT_ID;
     name_to_slot[alias_name] = source_slot;
     proj.items.push_back(std::move(item));
 }
@@ -1579,33 +1291,14 @@ void appendAliasPassthroughItem(binder::BoundProjectOp& proj, const std::string&
 /// (re-)introducing `name`. Returns its planner slot or INVALID_SLOT_ID.
 /// Only the direct child is checked — nested Expands belong to a different
 /// scope and must not shadow the outer fresh binding (§6.2).
-binder::SlotId findFreshExpandSlot(const binder::BoundLogicalOperator& op, const std::string& name) {
-    binder::SlotId found = binder::INVALID_SLOT_ID;
-    std::visit(
-        [&](const auto& v) {
-            using T = std::decay_t<decltype(v)>;
-            if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundExpandOp>> ||
-                          std::is_same_v<T, std::unique_ptr<binder::BoundVarLenExpandOp>>) {
-                if (v) {
-                    if (v->dst_variable == name && v->planner_dst_slot_id != binder::INVALID_SLOT_ID)
-                        found = v->planner_dst_slot_id;
-                    if (v->edge_variable == name && v->planner_edge_slot_id != binder::INVALID_SLOT_ID)
-                        found = v->planner_edge_slot_id;
-                }
-            }
-        },
-        op);
-    return found;
-}
-
-/// Recursive helper for lowerAliasPassthrough. Walks the tree and mutates
-/// each Project containing alias items.
+/// Recursive helper for lowerAliasPassthrough. It appends the flat forwarding
+/// columns a Project needs so a forwarded graph variable's PE columns survive
+/// the row-shaping boundary (§6.2).
+///
+/// Output identities (`ProjectItem::slot`) are binder-owned and are NOT
+/// touched here: no slot is allocated, no identity is rewritten.
 void lowerAliasPassthroughOp(binder::BoundLogicalOperator& op, const PEPlans& plans, NameSlotMap& name_to_slot,
-                             AliasSlotMap& alias_map, binder::SlotAllocator& alloc) {
-    // lowerAliasPassthrough both reads (canonical lookup) and writes
-    // (allocate fresh alias slots, register name→slot). Construct a local
-    // SlotResolver over the maps for read paths; write paths continue to
-    // mutate the maps directly.
+                             const AliasSlotMap& alias_map, ProjectionCarriers& carriers) {
     SlotResolver resolver(name_to_slot, alias_map);
     std::visit(
         [&](auto& v) {
@@ -1613,30 +1306,12 @@ void lowerAliasPassthroughOp(binder::BoundLogicalOperator& op, const PEPlans& pl
             if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundProjectOp>>) {
                 if (!v)
                     return;
-                // Compute the output slot for each original item, and append
-                // flat-derived passthrough columns for forwarded variables.
-                //
-                // items[i].output_slot must equal the slot the item's
-                // *rewritten* expression will produce, so the Project's
-                // physical layout is consistent with the data it emits:
-                //   - forward (item.expr is a bare variable/column ref X):
-                //     rewrite will promote X to its object slot when whole-object
-                //     demand was raised, else leave it at the source slot. We
-                //     mirror that choice here so downstream refs (covering
-                //     X.name, RETURN X) resolve against the right column.
-                //   - derived (computed expr / property alias): the output slot
-                //     is the binder's alias slot; the column holds the computed
-                //     value under that fresh slot.
-                //
-                // A "forward" is a bare BoundVariableRef OR BoundColumnRef — the
+                // A "forward" is a bare BoundVariableRef OR BoundColumnRef - the
                 // binder emits `WITH n` as a BoundColumnRef and `WITH n AS m` as
-                // a BoundVariableRef, so both must be recognised. We also carry
-                // the ref's static type: PEPlan-based promotion / flat-append
-                // only applies when the forwarded column is a graph entity.
-                // When a projection alias SHADOWS a graph variable with a scalar
-                // (`WITH a.name AS a`), the binder reuses the variable's slot,
-                // so the slot has a stale PEPlan; the type guard prevents us
-                // from wrongly re-materialising the old node's columns.
+                // a BoundVariableRef, so both must be recognised. The ref's
+                // static type guards PEPlan promotion / flat appends to graph
+                // entities (a scalar alias shadowing a graph name must not
+                // re-materialise the old node's columns).
                 auto forwardRef =
                     [](const binder::BoundExpression& e) -> std::pair<std::string, binder::BoundTypeKind> {
                     if (auto* vr = std::get_if<binder::BoundVariableRef>(&e))
@@ -1649,77 +1324,49 @@ void lowerAliasPassthroughOp(binder::BoundLogicalOperator& op, const PEPlans& pl
                     return k == binder::BoundTypeKind::VERTEX || k == binder::BoundTypeKind::EDGE ||
                            k == binder::BoundTypeKind::VERTEX_REF || k == binder::BoundTypeKind::EDGE_KEY;
                 };
-                size_t original_count = v->items.size();
+                const size_t original_count = v->items.size();
+                // Output carrier (Q2): the slot the item's *rewritten*
+                // expression will produce. A forward graph variable is promoted
+                // (below) to the source variable's object column when PE built
+                // one, else to the canonical source slot; derived items keep
+                // their own user identity.
+                std::vector<binder::SlotId> item_carriers(original_count, binder::INVALID_SLOT_ID);
                 for (size_t i = 0; i < original_count; ++i) {
-                    auto [fwd, fwd_kind] = forwardRef(v->items[i].expr);
-                    if (!fwd.empty()) {
-                        // When a direct child Expand reintroduces `fwd`,
-                        // use its planner slot. Otherwise prefer the
-                        // per-item input_slot captured during allocation,
-                        // falling back to name-based lookup (§6.2).
-                        binder::SlotId fresh_expand = findFreshExpandSlot(v->child, fwd);
-                        binder::SlotId canon;
-                        if (fresh_expand != binder::INVALID_SLOT_ID)
-                            canon = resolver.canonicalOf(fresh_expand);
-                        else if (v->items[i].input_slot != binder::INVALID_SLOT_ID)
-                            canon = resolver.canonicalOf(v->items[i].input_slot);
-                        else
-                            canon = resolver.canonicalForName(fwd);
-                        const PEPlan* pi = nullptr;
-                        if (isGraphKind(fwd_kind) && canon != binder::INVALID_SLOT_ID) {
-                            auto it = plans.find(canon);
-                            if (it != plans.end())
-                                pi = &it->second;
+                    binder::SlotId carrier = v->items[i].slot;
+                    auto [cfwd, ckind] = forwardRef(v->items[i].expr);
+                    if (!cfwd.empty() && isGraphKind(ckind)) {
+                        binder::SlotId src = binder::INVALID_SLOT_ID;
+                        if (auto* cr = std::get_if<binder::BoundColumnRef>(&v->items[i].expr);
+                            cr != nullptr && cr->slot_id != binder::INVALID_SLOT_ID)
+                            src = cr->slot_id;
+                        if (src == binder::INVALID_SLOT_ID)
+                            src = resolver.slotForName(cfwd);
+                        const binder::SlotId canon = resolver.canonicalOf(src);
+                        if (canon != binder::INVALID_SLOT_ID) {
+                            auto pit = plans.find(canon);
+                            if (pit != plans.end())
+                                carrier = pit->second.object_slot_id != binder::INVALID_SLOT_ID
+                                              ? pit->second.object_slot_id
+                                              : canon;
                         }
-                        binder::SlotId out_slot;
-                        if (pi && pi->object_slot_id != binder::INVALID_SLOT_ID) {
-                            out_slot = pi->object_slot_id;
-                        } else if (pi) {
-                            out_slot = canon;
-                        } else {
-                            binder::SlotId alias_own = v->items[i].alias_slot;
-                            out_slot = alias_own != binder::INVALID_SLOT_ID ? alias_own : canon;
-                        }
-                        v->items[i].output_slot = out_slot;
-                        // When canon came from a fresh Expand, also rewrite
-                        // the BoundExpression's slot_id so rewriteExpr
-                        // finds the correct PEPlan via planForSlot (§6.2).
-                        if (fresh_expand != binder::INVALID_SLOT_ID) {
-                            if (auto* bcr = std::get_if<binder::BoundColumnRef>(&v->items[i].expr))
-                                bcr->slot_id = fresh_expand;
-                            else if (auto* bvr = std::get_if<binder::BoundVariableRef>(&v->items[i].expr))
-                                v->items[i].expr = binder::BoundColumnRef{0, bvr->type, bvr->name, fresh_expand};
-                        }
-                        continue;
                     }
-                    // Derived column: keep the binder's alias slot.
-                    binder::SlotId alias_slot = v->items[i].alias_slot;
-                    if (alias_slot == binder::INVALID_SLOT_ID) {
-                        alias_slot = alloc.next();
-                        if (!v->items[i].alias.empty())
-                            name_to_slot[v->items[i].alias] = alias_slot;
-                    }
-                    v->items[i].output_slot = alias_slot;
+                    item_carriers[i] = carrier;
                 }
-
-                // Append flat-derived passthrough columns for forwarded
-                // variables (props / labels / type). Only the FLAT case needs
-                // this: when a whole-object column exists, downstream covering
-                // reads properties out of the object slot (already carried by
-                // the forward item's output slot), so no flat columns exist.
-                // appendAliasPassthroughItem sets item.output_slot directly.
+                carriers[v.get()] = std::move(item_carriers);
                 for (size_t i = 0; i < original_count; ++i) {
                     auto [fwd, fwd_kind] = forwardRef(v->items[i].expr);
                     if (fwd.empty() || !isGraphKind(fwd_kind))
                         continue;
-                    binder::SlotId fresh_expand = findFreshExpandSlot(v->child, fwd);
-                    binder::SlotId canon;
-                    if (fresh_expand != binder::INVALID_SLOT_ID)
-                        canon = resolver.canonicalOf(fresh_expand);
-                    else if (v->items[i].input_slot != binder::INVALID_SLOT_ID)
-                        canon = resolver.canonicalOf(v->items[i].input_slot);
-                    else
-                        canon = resolver.canonicalForName(fwd);
+                    // Prefer the bind-time slot carried by the expression itself
+                    // (scope stable, unlike a global name lookup), then the name
+                    // map.
+                    binder::SlotId src = binder::INVALID_SLOT_ID;
+                    if (auto* cr = std::get_if<binder::BoundColumnRef>(&v->items[i].expr);
+                        cr != nullptr && cr->slot_id != binder::INVALID_SLOT_ID)
+                        src = cr->slot_id;
+                    if (src == binder::INVALID_SLOT_ID)
+                        src = resolver.slotForName(fwd);
+                    const binder::SlotId canon = resolver.canonicalOf(src);
                     if (canon == binder::INVALID_SLOT_ID)
                         continue;
                     auto it = plans.find(canon);
@@ -1727,25 +1374,23 @@ void lowerAliasPassthroughOp(binder::BoundLogicalOperator& op, const PEPlans& pl
                         continue;
                     const PEPlan& pi = it->second;
                     if (pi.object_slot_id != binder::INVALID_SLOT_ID)
-                        continue; // covering — flat slots don't exist
+                        continue; // covering - flat slots don't exist
                     const std::string tag = v->items[i].alias.empty() ? fwd : v->items[i].alias;
                     for (size_t j = 0; j < pi.prop_order.size(); ++j) {
-                        binder::SlotId pslot = pi.prop_slot_ids[j];
                         appendAliasPassthroughItem(*v,
                                                    "__fwd_" + tag + "_v_" + std::to_string(pi.prop_order[j].first) +
                                                        "_" + std::to_string(pi.prop_order[j].second),
-                                                   pslot, binder::BoundType::Any(), name_to_slot);
+                                                   pi.prop_slot_ids[j], binder::BoundType::Any(), name_to_slot);
                     }
                     for (size_t j = 0; j < pi.edge_prop_order.size(); ++j) {
-                        binder::SlotId pslot = pi.edge_prop_slot_ids[j];
                         appendAliasPassthroughItem(*v,
                                                    "__fwd_" + tag + "_e_" +
                                                        std::to_string(pi.edge_prop_order[j].first) + "_" +
                                                        std::to_string(pi.edge_prop_order[j].second),
-                                                   pslot, binder::BoundType::Any(), name_to_slot);
+                                                   pi.edge_prop_slot_ids[j], binder::BoundType::Any(), name_to_slot);
                     }
                     // Multi-candidate properties are emitted as one coalesced
-                    // flat column. That column must be forwarded too, or a
+                    // flat column; that column must be forwarded too, or a
                     // downstream `WITH n RETURN n.name` reads a slot the
                     // Project dropped.
                     for (const auto& [prop, co] : pi.coalesce_vertices) {
@@ -1763,12 +1408,11 @@ void lowerAliasPassthroughOp(binder::BoundLogicalOperator& op, const PEPlans& pl
                 }
             }
             // Non-Project ops have no per-op work; their children (which may
-            // contain Projects) are visited below. Leaves (Scan / LabelScan /
-            // Singleton / CorrelatedSource) have no children.
+            // contain Projects) are visited below.
         },
         op);
 
-    forEachChild(op, [&](auto& child) { lowerAliasPassthroughOp(child, plans, name_to_slot, alias_map, alloc); });
+    forEachChild(op, [&](auto& child) { lowerAliasPassthroughOp(child, plans, name_to_slot, alias_map, carriers); });
 }
 
 void collectAliasSlotMapOp(const binder::BoundLogicalOperator& op, AliasSlotMap& alias_map,
@@ -1779,20 +1423,24 @@ void collectAliasSlotMapOp(const binder::BoundLogicalOperator& op, AliasSlotMap&
             if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundProjectOp>>) {
                 if (v) {
                     for (const auto& item : v->items) {
-                        // A rename `X AS Y` may be bound as either a
-                        // BoundVariableRef (fresh alias) or a BoundColumnRef
-                        // (forward of an existing column). Both establish an
-                        // alias slot → source slot mapping.
-                        std::string src_name = forwardRefName(item.expr);
-                        if (src_name.empty() || item.alias.empty() || item.alias == src_name)
+                        // A rename `X AS Y` establishes alias_slot -> source
+                        // slot. Both sides are binder-owned now: `item.slot` is
+                        // the new binding, the expression carries the source
+                        // variable (bind-time slot is scope stable).
+                        if (item.slot == binder::INVALID_SLOT_ID)
+                            continue; // lowering-appended internal column
+                        binder::SlotId src = binder::INVALID_SLOT_ID;
+                        if (auto* cref = std::get_if<binder::BoundColumnRef>(&item.expr);
+                            cref != nullptr && cref->slot_id != binder::INVALID_SLOT_ID)
+                            src = cref->slot_id;
+                        else {
+                            const std::string src_name = forwardRefName(item.expr);
+                            if (!src_name.empty())
+                                src = slotForName(name_to_slot, src_name);
+                        }
+                        if (src == binder::INVALID_SLOT_ID || src == item.slot)
                             continue;
-                        // Read the per-item input_slot / alias_slot captured by
-                        // allocateSlotsInOp rather than consulting the global
-                        // name_to_slot. The global map reflects the outermost
-                        // scope's state and would form cycles (§13.12.1).
-                        if (item.input_slot == binder::INVALID_SLOT_ID || item.alias_slot == binder::INVALID_SLOT_ID)
-                            continue;
-                        alias_map.emplace(item.alias_slot, item.input_slot);
+                        alias_map.emplace(item.slot, src);
                     }
                     collectAliasSlotMapOp(v->child, alias_map, name_to_slot);
                 }
@@ -1838,35 +1486,6 @@ void collectAliasSlotMapOp(const binder::BoundLogicalOperator& op, AliasSlotMap&
 
 } // namespace
 
-NameSlotMap buildFreshExpandMap(const binder::BoundLogicalOperator& root) {
-    NameSlotMap fresh;
-    auto walk = [&](auto& self, const binder::BoundLogicalOperator& op) -> void {
-        std::visit(
-            [&](const auto& v) {
-                using T = std::decay_t<decltype(v)>;
-                if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundExpandOp>> ||
-                              std::is_same_v<T, std::unique_ptr<binder::BoundVarLenExpandOp>>) {
-                    if (v) {
-                        if (v->planner_edge_slot_id != binder::INVALID_SLOT_ID)
-                            fresh[v->edge_variable] = v->planner_edge_slot_id;
-                        if (v->planner_dst_slot_id != binder::INVALID_SLOT_ID)
-                            fresh[v->dst_variable] = v->planner_dst_slot_id;
-                    }
-                }
-                forEachChild(op, [&](const auto& child) { self(self, child); });
-            },
-            op);
-    };
-    walk(walk, root);
-    return fresh;
-}
-
-void allocateAllSlots(const binder::BoundLogicalOperator& root, NameSlotMap& name_to_slot,
-                      binder::SlotAllocator& alloc) {
-    g_alloc_inside_left_join = false;
-    allocateSlotsInOp(root, name_to_slot, alloc);
-}
-
 AliasSlotMap collectAliasSlotMap(const binder::BoundLogicalOperator& root, const NameSlotMap& name_to_slot) {
     AliasSlotMap alias_map;
     collectAliasSlotMapOp(root, alias_map, name_to_slot);
@@ -1910,7 +1529,6 @@ void dumpPlanRequirements(const PlanRequirements& reqs, const NameSlotMap& names
 } // namespace
 
 PlanRequirements collectPlanRequirements(const binder::BoundLogicalOperator& root, const SlotResolver& resolver,
-                                         const NameSlotMap* fresh_expands,
                                          const std::unordered_map<LabelId, LabelDef>* label_defs) {
     PlanRequirements reqs;
     collectOpReqs(root, reqs, resolver, label_defs);
@@ -1921,20 +1539,6 @@ PlanRequirements collectPlanRequirements(const binder::BoundLogicalOperator& roo
             reqs[slot].need_whole_edge = true;
         else
             reqs[slot].need_whole_vertex = true;
-    }
-    // When a name was reintroduced by a descendant Expand after WITH
-    // aliasing, canonicalForName follows the alias chain to a different
-    // slot. The fresh binding must have its own PEPlan so RETURN-level
-    // consumers get a Construct column from the correct source (§6.2).
-    if (fresh_expands) {
-        for (const auto& [name, slot] : *fresh_expands) {
-            binder::SlotId canon = resolver.canonicalForName(name);
-            if (canon != binder::INVALID_SLOT_ID && canon != slot) {
-                auto it = reqs.find(canon);
-                if (it != reqs.end() && !it->second.empty())
-                    reqs[slot] = it->second;
-            }
-        }
     }
     for (auto& [slot, r] : reqs) {
         // Coalesced columns replace their flat per-label property columns.
@@ -2077,20 +1681,9 @@ void suppressTopologyOnlyCollectedDemand(PlanRequirements& reqs, const binder::B
     }
 }
 
-SourceTypes collectSourceTypes(const binder::BoundLogicalOperator& root, const SlotResolver& resolver,
-                               const NameSlotMap* fresh_expands) {
+SourceTypes collectSourceTypes(const binder::BoundLogicalOperator& root, const SlotResolver& resolver) {
     SourceTypes types;
     collectSourceTypesOp(root, types, resolver);
-    if (fresh_expands) {
-        for (const auto& [name, slot] : *fresh_expands) {
-            binder::SlotId canon = resolver.canonicalForName(name);
-            if (canon != binder::INVALID_SLOT_ID && canon != slot) {
-                auto it = types.find(canon);
-                if (it != types.end())
-                    types[slot] = it->second;
-            }
-        }
-    }
     return types;
 }
 
@@ -2380,8 +1973,8 @@ SplitPEPlans buildExtractionPlans(const PlanRequirements& reqs, const SourceType
 }
 
 void lowerAliasPassthrough(binder::BoundLogicalOperator& root, const PEPlans& plans, NameSlotMap& name_to_slot,
-                           AliasSlotMap& alias_map, binder::SlotAllocator& alloc) {
-    lowerAliasPassthroughOp(root, plans, name_to_slot, alias_map, alloc);
+                           AliasSlotMap& alias_map, ProjectionCarriers& carriers) {
+    lowerAliasPassthroughOp(root, plans, name_to_slot, alias_map, carriers);
 }
 
 bool rewriteExpression(binder::BoundExpression& expr, const PEPlans& plans, const SlotResolver& resolver) {

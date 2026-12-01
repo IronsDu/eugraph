@@ -435,21 +435,6 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
         co_return;
     }
 
-    const bool allowed_filter = allowed_dst_index_id_ != 0 && allowed_edge_label_ != INVALID_EDGE_LABEL_ID &&
-                                allowed_dst_values_ && !allowed_dst_values_->empty();
-    std::vector<VertexId> allowed_dst_vids;
-    if (allowed_filter) {
-        std::vector<VertexId> allowed_batch;
-        for (const auto& value : *allowed_dst_values_) {
-            std::vector<PropertyValue> one{value};
-            auto gen = cancellable(store_.scanVerticesByIndexId(allowed_dst_index_id_, one, allowed_batch));
-            while (auto batch = co_await gen.next()) {
-                for (VertexId vid : *batch)
-                    allowed_dst_vids.push_back(vid);
-            }
-        }
-    }
-
     auto child_gen = cancellable(slicedChild());
 
     auto dir = Direction::OUT;
@@ -498,7 +483,6 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
     // traffic for edge accumulation drops to (near) zero. `edges` grows to the
     // chunk's expansion count, which is the hot allocation otherwise.
     std::vector<EdgeEntryScratch> edges;
-    std::unordered_set<EdgeId> allowed_seen;
     // Per-input-row source ids, resolved once per chunk and reused by both the
     // batched and per-row paths (the output EdgeKey also needs them).
     std::vector<VertexId> row_src_ids;
@@ -524,37 +508,8 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
 
         // Reset per chunk; capacity is retained (see the hoisted declarations).
         edges.clear();
-        allowed_seen.clear();
 
         auto scanOneDirection = [&](VertexId src_id, size_t src_row, Direction scan_dir) -> folly::coro::Task<void> {
-            if (allowed_filter) {
-                for (VertexId dst_id : allowed_dst_vids) {
-                    std::vector<ISyncGraphDataStore::EdgeTypeIndexEntry> out_entries;
-                    auto out_gen =
-                        cancellable(store_.scanEdgesByType(allowed_edge_label_, src_id, dst_id, out_entries));
-                    while (auto out_batch = co_await out_gen.next()) {
-                        for (const auto& entry : *out_batch) {
-                            if (allowed_seen.insert(entry.edge_id).second)
-                                edges.push_back({src_row, dst_id, entry.edge_id, allowed_edge_label_, true});
-                            break;
-                        }
-                        break;
-                    }
-                    std::vector<ISyncGraphDataStore::EdgeTypeIndexEntry> in_entries;
-                    auto in_gen = cancellable(store_.scanEdgesByType(allowed_edge_label_, dst_id, src_id, in_entries));
-                    while (auto in_batch = co_await in_gen.next()) {
-                        for (const auto& entry : *in_batch) {
-                            if (entry.src_vertex_id == entry.dst_vertex_id)
-                                continue;
-                            if (allowed_seen.insert(entry.edge_id).second)
-                                edges.push_back({src_row, dst_id, entry.edge_id, allowed_edge_label_, false});
-                            break;
-                        }
-                        break;
-                    }
-                }
-                co_return;
-            }
             if (dst_bound_ && !edge_bound_ && !scan_filters.empty() &&
                 std::all_of(scan_filters.begin(), scan_filters.end(),
                             [](const std::optional<EdgeLabelId>& f) { return f.has_value(); })) {
@@ -597,9 +552,8 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
 
         bool batched = false;
         bool labels_pre_filtered = false;
-        if (!allowed_filter && dst_bound_ && probe_bound_dst_ && !edge_bound_ && dst_col_idx_ >= 0 &&
-            label_filters_.has_value() && !label_filters_->empty() &&
-            direction_ != cypher::RelationshipDirection::UNDIRECTED) {
+        if (dst_bound_ && probe_bound_dst_ && !edge_bound_ && dst_col_idx_ >= 0 && label_filters_.has_value() &&
+            !label_filters_->empty() && direction_ != cypher::RelationshipDirection::UNDIRECTED) {
             // The correlated destination is usually one vertex per batch with a
             // modest degree (person's interests / friends), while the source
             // rows are many (posts' tags). Scan the destination once and probe
@@ -607,7 +561,7 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
             // back to batch exact seeks inside probeBoundDst.
             co_await probeBoundDst(*chunk, input_rows, row_src_ids, edges);
             batched = true;
-        } else if (!allowed_filter && dst_bound_ && !edge_bound_ && dst_col_idx_ >= 0 && !scan_filters.empty() &&
+        } else if (dst_bound_ && !edge_bound_ && dst_col_idx_ >= 0 && !scan_filters.empty() &&
                    std::all_of(scan_filters.begin(), scan_filters.end(),
                                [](const std::optional<EdgeLabelId>& f) { return f.has_value(); })) {
             // Correlated chain endpoint, batched: every row seeks the exact
@@ -684,7 +638,7 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
                 edges.swap(deduped);
             }
             batched = true;
-        } else if (!allowed_filter && !dst_bound_ && !edge_bound_) {
+        } else if (!dst_bound_ && !edge_bound_) {
             std::vector<VertexId> src_ids;
             std::unordered_map<VertexId, std::vector<size_t>> rows_of_src;
             std::unordered_set<VertexId> seen_src;
@@ -873,10 +827,6 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
                 if (src_id == INVALID_VERTEX_ID)
                     continue;
 
-                if (allowed_filter) {
-                    co_await scanOneDirection(src_id, src_row, Direction::OUT);
-                    continue;
-                }
                 if (split_undirected) {
                     size_t before_out = edges.size();
                     co_await scanOneDirection(src_id, src_row, Direction::OUT);
@@ -897,38 +847,6 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
                                                }),
                                 edges.end());
                 } else {
-                    if (allowed_filter) {
-                        for (VertexId dst_id : allowed_dst_vids) {
-                            std::vector<ISyncGraphDataStore::EdgeTypeIndexEntry> out_entries;
-                            auto out_gen =
-                                cancellable(store_.scanEdgesByType(allowed_edge_label_, src_id, dst_id, out_entries));
-                            while (auto out_batch = co_await out_gen.next()) {
-                                for (const auto& entry : *out_batch) {
-                                    if (allowed_seen.insert(entry.edge_id).second)
-                                        edges.push_back({src_row, dst_id, entry.edge_id, allowed_edge_label_, true});
-                                    break;
-                                }
-                                break;
-                            }
-                            if (dir == Direction::BOTH) {
-                                std::vector<ISyncGraphDataStore::EdgeTypeIndexEntry> in_entries;
-                                auto in_gen = cancellable(
-                                    store_.scanEdgesByType(allowed_edge_label_, dst_id, src_id, in_entries));
-                                while (auto in_batch = co_await in_gen.next()) {
-                                    for (const auto& entry : *in_batch) {
-                                        if (entry.src_vertex_id == entry.dst_vertex_id)
-                                            continue;
-                                        if (allowed_seen.insert(entry.edge_id).second)
-                                            edges.push_back(
-                                                {src_row, dst_id, entry.edge_id, allowed_edge_label_, false});
-                                        break;
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                        continue;
-                    }
                     for (const auto& label_filter : scan_filters) {
                         auto edge_gen = cancellable(store_.scanEdges(src_id, dir, label_filter, edge_scratch_));
                         while (auto edge_batch = co_await edge_gen.next()) {
@@ -1043,24 +961,16 @@ folly::coro::Task<void> ExpandPhysicalOp::filterDstLabels(std::vector<EdgeEntryS
     // crossover therefore depends on the number of distinct destinations, not
     // on the number of edges: a source with many edges to few destinations
     // (e.g. friend -> 80k messages -> 22k posts) must not be charged the full
-    // label scan. Measured on SF1: 8,558 neighbours took 13.7 ms to fetch and
-    // 94 ms to scan (1,012,163 vertices); 21,892 distinct posts are ~35 ms to
-    // fetch, while 80,607 edges used to pick the 94 ms scan.
+    // label scan. Optimizer/analysis prices that crossover from label
+    // cardinality and forwards it as a fetch budget; this operator only
+    // enforces the runtime distinct-destination count against it.
     std::vector<VertexId> label_neighbors;
     std::unordered_set<VertexId> label_neighbors_seen;
     for (const auto& e : list)
         if (label_neighbors_seen.insert(e.dst_id).second)
             label_neighbors.push_back(e.dst_id);
 
-    // One forward label scan costs ~0.11 us/vertex; one per-neighbour label
-    // fetch ~1.3 us. Prefer the fetch only when the destination count times
-    // that ratio stays below the label's total size -- a small label (City,
-    // Country) is always cheaper to scan even for 100k neighbours. Fall back
-    // to the historical neighbour cap when the label size is unknown.
-    constexpr uint64_t kFetchVsScanCostRatio = 12;
-    const bool prefer_fetch = dst_label_scan_rows_ > 0
-                                  ? label_neighbors.size() * kFetchVsScanCostRatio <= dst_label_scan_rows_
-                                  : label_neighbors.size() < 65536;
+    const bool prefer_fetch = label_neighbors.size() <= dst_label_fetch_budget_;
     if (prefer_fetch) {
         label_fetch_count_.fetch_add(1, std::memory_order_relaxed);
         std::unordered_map<VertexId, LabelIdSet> label_map;

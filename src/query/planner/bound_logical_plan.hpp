@@ -36,26 +36,14 @@
 #include <vector>
 
 namespace eugraph {
-namespace optimizer {
-struct ChosenPlan; // forward declaration — PIMPL to break circular dependency
-}
-
 namespace binder {
 
+/// Binder output: the logical plan plus its presentation schema. The CBO
+/// result is owned by the executor (`QueryOptimizer::optimize` returns it), so
+/// this type stays free of optimizer framework types.
 struct BoundLogicalPlan {
     BoundLogicalOperator root;
     std::vector<ColumnInfo> output_schema;
-    // Phase 4: CBO-chosen physical plan. Null when CBO didn't produce a winner
-    // (e.g. no implementation rules fired); PhysicalPlanner falls back to planBound.
-    std::unique_ptr<optimizer::ChosenPlan> chosen;
-
-    // Out-of-line special members — ChosenPlan is forward-declared (PIMPL pattern)
-    BoundLogicalPlan();
-    ~BoundLogicalPlan();
-    BoundLogicalPlan(BoundLogicalPlan&&);
-    BoundLogicalPlan& operator=(BoundLogicalPlan&&);
-    BoundLogicalPlan(const BoundLogicalPlan&) = delete;
-    BoundLogicalPlan& operator=(const BoundLogicalPlan&) = delete;
 };
 
 struct BoundStatement {
