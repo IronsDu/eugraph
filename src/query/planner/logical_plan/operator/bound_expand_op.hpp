@@ -30,8 +30,6 @@ struct BoundExpandOp {
     /// physical scan uses an unprefixed adjacency prefix.
     bool all_edge_labels = false;
     cypher::RelationshipDirection direction;
-    std::vector<uint16_t> edge_prop_ids;
-    std::unordered_map<LabelId, std::vector<uint16_t>> dst_label_prop_ids;
     std::vector<LabelId> dst_label_ids;
     /// Planner hint (dst_bound only): the destination is a batch-correlated
     /// vertex with a modest degree, so materialise ITS adjacency once per batch

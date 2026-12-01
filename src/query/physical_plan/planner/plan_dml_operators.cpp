@@ -7,7 +7,8 @@ namespace compute {
 
 FamilyResult PhysicalPlanner::planDmlOperator(binder::BoundLogicalOperator& op, IAsyncGraphDataStore& store,
                                               IAsyncGraphMetaStore& meta, PlanContext& ctx, const Schema& input_schema,
-                                              const std::vector<binder::BoundType>& input_types) {
+                                              const std::vector<binder::BoundType>& input_types,
+                                              const DeferredSlotSet* deferred) {
     const LabelId anon_id = resolveAnonLabelId(ctx);
     return std::visit(
         [&](auto& val) -> FamilyResult {
@@ -37,7 +38,8 @@ FamilyResult PhysicalPlanner::planDmlOperator(binder::BoundLogicalOperator& op, 
                 std::vector<binder::BoundType> child_types;
                 TupleSlotLayout child_layout;
                 if (v.child) {
-                    auto child_result = planBoundOperator(*v.child, store, meta, ctx, input_schema, input_types);
+                    auto child_result =
+                        planBoundOperator(*v.child, store, meta, ctx, input_schema, input_types, deferred);
                     if (std::holds_alternative<std::string>(child_result))
                         return std::get<std::string>(child_result);
                     auto cr = extractChildResult(std::move(child_result));
@@ -75,7 +77,7 @@ FamilyResult PhysicalPlanner::planDmlOperator(binder::BoundLogicalOperator& op, 
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
 
-                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types);
+                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types, deferred);
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto child_cr = extractChildResult(std::move(child_result));
@@ -141,14 +143,14 @@ FamilyResult PhysicalPlanner::planDmlOperator(binder::BoundLogicalOperator& op, 
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
 
-                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types);
+                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types, deferred);
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
                 cr = extractChildResult(
                     dispatchProjectionExtract(PlanOperatorResult{std::move(cr.op), std::move(cr.output_schema),
                                                                  std::move(cr.output_types), std::move(cr.slot_layout)},
-                                              store, ctx));
+                                              store, ctx, false, deferred));
 
                 std::vector<SetPhysicalOp::BoundSetItem> items;
                 for (auto& si : v.items) {
@@ -197,14 +199,14 @@ FamilyResult PhysicalPlanner::planDmlOperator(binder::BoundLogicalOperator& op, 
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
 
-                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types);
+                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types, deferred);
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
                 cr = extractChildResult(
                     dispatchProjectionExtract(PlanOperatorResult{std::move(cr.op), std::move(cr.output_schema),
                                                                  std::move(cr.output_types), std::move(cr.slot_layout)},
-                                              store, ctx));
+                                              store, ctx, false, deferred));
 
                 std::vector<RemovePhysicalOp::BoundRemoveItem> items;
                 for (auto& ri : v.items) {
@@ -232,14 +234,14 @@ FamilyResult PhysicalPlanner::planDmlOperator(binder::BoundLogicalOperator& op, 
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
 
-                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types);
+                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types, deferred);
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
                 cr = extractChildResult(
                     dispatchProjectionExtract(PlanOperatorResult{std::move(cr.op), std::move(cr.output_schema),
                                                                  std::move(cr.output_types), std::move(cr.slot_layout)},
-                                              store, ctx));
+                                              store, ctx, false, deferred));
 
                 std::vector<DeletePhysicalOp::DeleteTarget> targets;
                 for (auto& dt : v.targets) {
@@ -274,7 +276,7 @@ FamilyResult PhysicalPlanner::planDmlOperator(binder::BoundLogicalOperator& op, 
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
 
-                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types);
+                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types, deferred);
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
@@ -283,7 +285,7 @@ FamilyResult PhysicalPlanner::planDmlOperator(binder::BoundLogicalOperator& op, 
                 cr = extractChildResult(
                     dispatchProjectionExtract(PlanOperatorResult{std::move(cr.op), std::move(cr.output_schema),
                                                                  std::move(cr.output_types), std::move(cr.slot_layout)},
-                                              store, ctx));
+                                              store, ctx, false, deferred));
                 auto child_op = std::move(cr.op);
                 auto child_schema = std::move(cr.output_schema);
                 auto output_types = std::move(cr.output_types);
@@ -369,7 +371,7 @@ FamilyResult PhysicalPlanner::planDmlOperator(binder::BoundLogicalOperator& op, 
                 auto& v = *val;
 
                 // Input rows come from the preceding clause.
-                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types);
+                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types, deferred);
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
@@ -379,7 +381,8 @@ FamilyResult PhysicalPlanner::planDmlOperator(binder::BoundLogicalOperator& op, 
                 // schema (same recipe as the EXISTS / comprehension sub-plans).
                 Schema body_input_schema;
                 std::vector<binder::BoundType> body_input_types;
-                auto body_result = planBoundOperator(v.body, store, meta, ctx, body_input_schema, body_input_types);
+                auto body_result =
+                    planBoundOperator(v.body, store, meta, ctx, body_input_schema, body_input_types, deferred);
                 if (std::holds_alternative<std::string>(body_result))
                     return std::get<std::string>(body_result);
                 auto br = extractChildResult(std::move(body_result));

@@ -8,7 +8,8 @@ namespace compute {
 FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& op, IAsyncGraphDataStore& store,
                                                  IAsyncGraphMetaStore& meta, PlanContext& ctx,
                                                  const Schema& input_schema,
-                                                 const std::vector<binder::BoundType>& input_types) {
+                                                 const std::vector<binder::BoundType>& input_types,
+                                                 const DeferredSlotSet* deferred) {
     return std::visit(
         [&](auto& val) -> FamilyResult {
             using T = std::decay_t<decltype(val)>;
@@ -17,7 +18,30 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
 
-                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types);
+                // Full-edge-scan strategy is decided by optimizer/analysis.
+                // The access path replaces the child scan entirely: instantiate
+                // a childless Expand, so no dead AllNodeScan appears in EXPLAIN
+                // and no work is planned for a subtree that will not run.
+                if (auto full = ctx.expand_strategy.full_edge_scan_labels.find(&v);
+                    full != ctx.expand_strategy.full_edge_scan_labels.end()) {
+                    Schema output_schema{v.src_variable, v.edge_variable, v.dst_variable};
+                    std::vector<binder::BoundType> output_types{
+                        binder::BoundType::VertexRef(), binder::BoundType::EdgeKey(), binder::BoundType::VertexRef()};
+                    auto result = std::make_unique<ExpandPhysicalOp>(
+                        v.src_variable, v.dst_variable, v.edge_variable, std::nullopt, v.direction, store, Schema{},
+                        std::move(output_types), nullptr, std::unordered_map<LabelId, std::vector<uint16_t>>{},
+                        std::vector<uint16_t>{}, v.dst_label_ids, false, false, -1, -1, full->second, true, false,
+                        v.all_edge_labels, false, optimizer::kUnknownDstLabelFetchBudget);
+                    result->setEvalContext(ctx.eval_ctx);
+                    auto plan_result = PlanOperatorResult{
+                        std::move(result), std::move(output_schema),
+                        std::vector<binder::BoundType>{binder::BoundType::VertexRef(), binder::BoundType::EdgeKey(),
+                                                       binder::BoundType::VertexRef()},
+                        TupleSlotLayout{}};
+                    return dispatchProjectionExtract(std::move(plan_result), store, ctx, false, deferred);
+                }
+
+                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types, deferred);
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
@@ -55,19 +79,6 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                     output_types.push_back(binder::BoundType::VertexRef());
                 }
 
-                // Full-edge-scan access path is an optimizer/analysis
-                // decision; lowering only enforces its structural
-                // preconditions (single source column, unbound endpoints).
-                bool full_edge_scan = false;
-                std::vector<EdgeLabelId> full_scan_labels;
-                if (auto it = ctx.expand_strategy.full_edge_scan_labels.find(&v);
-                    it != ctx.expand_strategy.full_edge_scan_labels.end()) {
-                    if (!edge_bound && !dst_bound && child_schema.size() == 1) {
-                        full_edge_scan = true;
-                        full_scan_labels = it->second;
-                    }
-                }
-
                 const bool all_edge_labels = v.all_edge_labels;
                 // Neighbor-cache and destination-label strategies are
                 // decided by optimizer/analysis (`analyzeExpandStrategy`);
@@ -81,7 +92,7 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                     v.src_variable, v.dst_variable, v.edge_variable, std::move(label_filters), v.direction, store,
                     std::move(child_schema), std::vector<binder::BoundType>(output_types), std::move(child_op),
                     std::unordered_map<LabelId, std::vector<uint16_t>>{}, std::vector<uint16_t>{}, v.dst_label_ids,
-                    dst_bound, edge_bound, dst_existing, edge_existing, std::move(full_scan_labels), full_edge_scan,
+                    dst_bound, edge_bound, dst_existing, edge_existing, std::vector<EdgeLabelId>{}, false,
                     cache_neighbors, all_edge_labels, v.probe_bound_dst, dst_label_fetch_budget);
                 ExpandPhysicalOp* expand_op = result.get();
                 // Input index for a PE directly above this Expand.
@@ -95,7 +106,7 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                 result->setEvalContext(ctx.eval_ctx);
                 auto plan_result = PlanOperatorResult{std::move(result), std::move(output_schema),
                                                       std::move(output_types), TupleSlotLayout{}};
-                plan_result = dispatchProjectionExtract(std::move(plan_result), store, ctx);
+                plan_result = dispatchProjectionExtract(std::move(plan_result), store, ctx, false, deferred);
                 // Deferred destination-label check: when the PE directly above
                 // this Expand materialises the dst vertex through a coalesce
                 // spec, it can load labels in the same prefix scan and drop
@@ -118,7 +129,7 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
 
-                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types);
+                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types, deferred);
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
@@ -189,7 +200,7 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                         v.src_filter_value, v.dst_filter_index_id, v.dst_filter_value, batch_shortest_path);
                     auto plan_result = PlanOperatorResult{std::move(result), std::move(output_schema),
                                                           std::move(output_types), TupleSlotLayout{}};
-                    plan_result = dispatchProjectionExtract(std::move(plan_result), store, ctx);
+                    plan_result = dispatchProjectionExtract(std::move(plan_result), store, ctx, false, deferred);
                     return plan_result;
                 }
 
@@ -205,7 +216,7 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                                                       std::move(output_types), TupleSlotLayout{}};
                 // Phase D: VarLenExpand outputs VertexRef for dst; ProjectionExtract
                 // upgrades it (or appends property columns) per downstream requirements.
-                plan_result = dispatchProjectionExtract(std::move(plan_result), store, ctx);
+                plan_result = dispatchProjectionExtract(std::move(plan_result), store, ctx, false, deferred);
                 return plan_result;
 
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPathBuildOp>>) {
@@ -213,7 +224,7 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
 
-                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types);
+                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types, deferred);
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
@@ -240,7 +251,7 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
 
-                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types);
+                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types, deferred);
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));

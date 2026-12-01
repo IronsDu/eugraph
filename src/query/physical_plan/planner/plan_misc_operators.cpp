@@ -7,7 +7,8 @@ namespace compute {
 
 FamilyResult PhysicalPlanner::planMiscOperator(binder::BoundLogicalOperator& op, IAsyncGraphDataStore& store,
                                                IAsyncGraphMetaStore& meta, PlanContext& ctx, const Schema& input_schema,
-                                               const std::vector<binder::BoundType>& input_types) {
+                                               const std::vector<binder::BoundType>& input_types,
+                                               const DeferredSlotSet* deferred) {
     return std::visit(
         [&](auto& val) -> FamilyResult {
             using T = std::decay_t<decltype(val)>;

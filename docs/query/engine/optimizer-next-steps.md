@@ -1,7 +1,7 @@
 # Optimizer / Access Path 后续规划
 
 > 状态：2026-12-01（规则归位 PR #336 收尾 + P1.1 slot ownership 落地 + R5 第一批 explain 归位
-> + V2/V4/V5 Expand 策略归位 + PhysicalPlanner 拆分为 planner/ 子目录、V3 资格归位）。
+> + V2/V4/V5 Expand 策略归位 + PhysicalPlanner 拆分为 planner/ 子目录、V3 full-edge-scan 形态清理）。
 > 规则归位（P1–P5）、physical 遗留审计（A–F）与 P1.1 已完成；剩余待办集中在 §3。
 > 新会话请从 **§3（待办）** 与 **§5（如何继续）** 开始；历史细节见
 > [physical-planner-residue-audit.md](physical-planner-residue-audit.md)。
@@ -15,7 +15,22 @@
 判断句：如果这个决定会改变计划或成本，它属于 optimizer；如果只是把已决定的计划变成可执行
 对象，它属于 physical lowering。
 
-## 1. 已完成（2026-11-30 快照）
+### 0.1 目的：模块边界与可组合性（2026-12-01）
+
+目标不是“文件更小”，而是**每个概念只有一个归属、每层只做自己的事**：
+
+- **binder**：名称/类型/身份（Q1）与作用域；不引用 optimizer/planner 类型；
+- **optimizer/analysis**：只产事实与策略输入（selectivity、requirements、slot/plan refs）；任何会改变计划的策略必须显式成为候选/属性，不能只以 analysis 结果影响 lowering；
+- **optimizer/rules**：产出等价候选或明确的 refinement/prune，由 CBO 成本选择；normalization 只做不改变选择的语义规范化/标注；规则不依赖“group 只有一个表达式”的探索顺序假设；
+- **optimizer/extraction**：PE/物化边界决策可以在这里，但表达式 lowering、slot 传播等必须移出；目标拆成 slot/PE 计划、materialization boundaries、expression lowering、internal slots 四块；
+- **physical_plan/planner**：只消费 ChosenPlan/策略表/descriptor，做 schema/layout/column/表达式编译与算子实例化；不做 access path、成本、物化边界、实际表示类型推断，也不改写逻辑树；
+- **explain**：只读展示，输入显式（不反向依赖 planner）；
+- **storage**：KV/index 编码与 IO，不做 Cypher 语义。
+
+判据：新代码若能让计划/代价变化，必须在 optimizer/analysis|rules 中可观测（候选/属性/标记）；
+lowering 只读不选，EXPLAIN/计数器能证明路径生效。
+
+## 1. 已完成（截至 2026-12-01）
 
 | 阶段 | 内容 | 结果 |
 |---|---|---|
@@ -32,7 +47,9 @@
 | **P1.1 slot ownership** | `ProjectItem` 收敛为单一 `slot`（binder 唯一分配）；extraction/lowering 的用户槽分配与兜底全部删除；`alias_map` 改为分析派生；`ProjectionCarriers` 作为 lowering 状态（树不可变）；新增 `auditUserSlots` 高水位校验 + 3 个边界回归；删除 `ExpandPhysicalOp` allowed-dst 死代码与 `PlanContext` 死字段 | 完成（2026-11-30）：178 optimizer + 697 query_executor + 1731 ctest 全绿、audit 0 违规；设计/记录/后续处置见 [user-slot-ownership-design.md](user-slot-ownership-design.md) §11 |
 | **R5 第一批** | `buildExplainSymbols` 迁入 `physical_plan/explain/`（纯函数，输入显式参数）；`PlanContext::explain_symbols` 展示状态移除（executor 按需构建）；`PlanContext::label_order_by_name` → `explain/label_order`（展示元数据归位）；explain 不再反向依赖 planner | 完成（2026-11-30）：179 optimizer + 697 query_executor + 1735 ctest 全绿（1 skipped）；22 条 EXPLAIN 快照逐字 0 diff；check-format 通过 |
 | **V2/V4/V5 归位** | Expand dst-label 策略统一由 `optimizer/analysis::analyzeExpandStrategy` 从逻辑计划 + catalog 统计产出：V2 `defer_dst_label_filter`（只读 + 每个目标 label ≥64K）、V4 `dst_label_fetch_budget`（label 基数 / fetch:scan 成本比）、V5 `neighbor_cache`；lowering 只查表并保留 PE attach 结构检查，`ExpandPhysicalOp` 只执行 runtime `distinct <= budget`；删除 `PlanContext::label_vertex_counts` 与 operator 内的 `65536`/比值 | 完成（2026-11-30）：V2 门控/V4 预算单测 + V2/V4 行为回归（defer/scan/fetch 计数）；V5 此前已完成 |
-| **PhysicalPlanner 拆分 / V3 资格** | `physical_plan/planner/` 子目录：`planBoundOperator` 改为薄 dispatcher，33 类 visit 分支按 scan/expand/join/projection/dml/misc 六族分文件；PE dispatch、IndexJoin lowering、ChosenPlan materialization、公共 helper 各自成文件。V3 `full_edge_scan` 资格（方向、anon 源、AllNodeScan child、无 dst label、边 label 枚举）由 `analyzeExpandStrategy` 产出，lowering 只保留结构守卫 | 完成（2026-12-01）：184 optimizer + 697 query_executor + 1740 ctest（1 skipped）；22 条 EXPLAIN 逐字 0 diff；格式通过 |
+| **PhysicalPlanner 拆分 / V3 资格** | `physical_plan/planner/` 子目录：`planBoundOperator` 改为薄 dispatcher，33 类 visit 分支按 scan/expand/join/projection/dml/misc 六族分文件；PE dispatch、IndexJoin lowering、ChosenPlan materialization、公共 helper 各自成文件。V3 `full_edge_scan` 资格（方向、anon 源、AllNodeScan child、无 dst label、边 label 枚举）由 `analyzeExpandStrategy` 产出；后续 PR #341 进一步改为 childless 实例化 | 完成（2026-12-01）：184 optimizer + 697 query_executor + 1740 ctest（1 skipped）；22 条 EXPLAIN 逐字 0 diff；格式通过 |
+
+| **PhysicalPlanner 纯度（PR #341）** | V3 full-edge-scan 改为 childless Expand（EXPLAIN 无 dead child）；actual kind 改为 `analyzeSlotRepresentations` 只读；Phase E Enricher 折叠删除、planner 输入树不可变；`PlanContext::deferred_slots` 改为显式 `DeferredSlotSet*` | 完成（2026-12-01）：optimizer 184、query 699、ctest 1742（1 skipped）、TCK match 381 / match+with+return 1850 / limit 280 steps、SF1 21/21、EXPLAIN 0 diff、format pass |
 
 ## 2. 目标边界（不变）
 
@@ -60,29 +77,28 @@ Physical planner
 
 ## 3. 待办优先级队列（新会话从这里开始）
 
+> **当前焦点**：PhysicalPlanner 已收口（PR #341）；接下来优先 **R12 extraction 分层** 与
+> **R13 rules 分类/组合性**。P2 成本化、R14/R6 策略候选化依赖 P3 统计，按顺序解锁。
+> 已完成的 V3 / actual kind / Phase E / deferred_slots 不再列入本表，记录见 §1。
+
 | ID | 事项 | 前置 / 入口 | 验收 |
 |---|---|---|---|
-| **P2** | **PE / LateMaterialize enforcer 化**：物化边界由 ChosenPlan/PhysProp 描述，CBO 可成本化；顺带删除 `PlanContext::deferred_slots` 的边界转发状态 | 依赖 P1.1 | 边界决策在 optimizer；SF1 不回退 |
+| **P2** | **PE / LateMaterialize enforcer 成本化**：边界由 ChosenPlan/PhysProp 描述、CBO 可成本化。planner 侧 `deferred_slots` 状态已删除（PR #341），剩余是 optimizer 的 enforcer/成本形态 | 依赖 P1.1 | 边界决策可成本化；SF1 不回退 |
 | **P3** | **degree/selectivity 统计**（边数、in/out degree、index selectivity、StatsDelta/snapshot/journal/Catalog） | **先设计评审**；解锁 probe/batch 成本化、J8 收尾、部分 IndexJoin 候选 | 统计可用且有回退 |
 | **P4** | **c3 无标签父 label 索引**：loader 持久化派生标签（Post/Comment ⊂ Message）与边端点标签 → binder 收窄候选 → R2 覆盖判定 | IndexProbe 最后一块 | c3 ≤ ~150ms 且结果不变 |
 | **P5** | **EXPLAIN 全面使用 SlotSemantics**（IndexScan 属性名、Filter/Projection、Bolt/Web） | 部分完成 | 无 `<prop#N>` 泄漏 |
 | **P6** | **执行层性能**：c5 批量边属性/friends 下推、c14 共享邻居、c10 去相关、c12 VLE 早剪、c9/c3 统计后重评、PE/Expand 批量化 | 独立性能项 | 见 benchmark 表 |
-| **V3** | **Expand `full_edge_scan` 计划形态化**：资格已上移 `analyzeExpandStrategy`（2026-12-01）；剩余把 full-edge-scan 变成真正的计划形态——规则候选 + 同机 A/B + 去掉 EXPLAIN 中不执行的 AllNodeScan child | rules/logical + cost | 形状由规则产出；结果/收益不回退 |
 | **R1** | **VLE 方向规则化**：从目的 label 反向开始作为带守卫的规则候选 + 成本（“源侧谓词/索引不可丢”）；c12 需要（~415→~165ms） | rules/logical + cost | c12 ≤ ~300ms，结果不变 |
 | **R2** | **IndexJoin 跨 label 索引守卫**：`find_idx` 在目标 label 无索引时遍历所有 label 借索引（可能漏行/错绑）；加“索引 label ∈ 目的 label 集合”守卫 + 回归测试，或禁用 fallback（J8 统计后重开） | **正确性风险**（优化器规则内） | 单测覆盖“借索引被拒”+ 正常候选择 |
 | **R3** | **c14 shared-anchor 规则化**（[Issue #338](https://github.com/IronsDu/eugraph/issues/338)）：863.1 vs 同机 main 586.7（1.47×）；正确修法是 optimizer 规则（fork/共享 anchor 候选 + 成本） | rules/logical + physical 支持 | c14 ≤ ~600ms，12 行不变 |
 | **R4** | **A2/A3 probe descriptor 恢复**：list/correlated-driven probe 的规则 + descriptor（UNWIND 逐 key、Q12 形状）；当前 CrossProduct+Filter 保证正确性 | rules/logical | 形状恢复且不回退 |
-| **R5** | **组织/纯度（第一批已完成）**：`buildExplainSymbols` + label 展示顺序已迁入 `physical_plan/explain/`（无行为变化）；剩余：extraction 拆分（slot_allocation / pe_plans / lowering / boundaries）、actual kind 写进 SlotSemantics | 无行为变化 | 审查可读性 |
 | **R6** | **`probe_bound_dst` 策略标注** → Impl 属性（与 batch/build 侧同一模式） | 依赖 P3 统计 | — |
 | **R7** | **framework 与具体 Bound 变体解耦** | [Issue #293](https://github.com/IronsDu/eugraph/issues/293)（单独议题） | — |
 | **R8** | **B4 `planIndexJoin` 收尾**：dynamic-key/多跳链的 fallback 收敛（descriptor 化保持） | rules/logical | 无 lowering 侧形状判断 |
 | **R9** | **B1 第二步**：`join_conditions` 语义化 + 删除物理层 Filter-join 融合（Cypher 语义面，**T2 需评审**） | 开发者确认 | — |
-| **R10** | **测试基础设施**：[#304](https://github.com/IronsDu/eugraph/issues/304) 的 runner 修复已随 PR #337 合并；全量 TCK/ASan 交 CI | — | CI 绿 |
-| **R11** | **Phase E：运行时 Enricher**：把 ChosenPlan 的 Enricher/PropertyExtract 从 `materializeChosen`/`applyEnrichInPlace` 折叠改为运行时算子；planner 不再改写 clone 出来的逻辑树 | optimizer/Impl + 新算子（T2 面） | 折叠代码删除；EXPLAIN/结果不变 |
-
-> 已完成项不再列入本文；完成记录见 §1 与
-> [physical-planner-residue-audit.md](physical-planner-residue-audit.md) §2。
-> `V3` 的现状/基线见 residue audit §1.1；Phase E 的代码入口见 R11。
+| **R12** | **extraction 分层**：把 PE 列/物化边界决策、expression lowering（`lowerAliasPassthrough`/`lowerColumnIndices`/`lowerEdgeUniquenessRefs`/`lowerPredicateRefs`）、slot 传播/内部分配拆开；lowering 移出 optimizer，PE/边界成为 optimizer 的显式计划属性。**新增**：`slot_representation` 目前放在 `optimizer/analysis`，但输入是 extraction 的 `PEPlans`/`SourceTypes`/`ProjectionCarriers`；R12 时迁到 `optimizer/extraction` 或共享 plan-data header，消除 analysis→extraction 的反向依赖；同时把 `explain_symbols` 只需要的 `PEPlan`/`SplitPEPlans` 抽成小数据头，避免 explain 依赖完整 extraction 头 | P2 前置 | 各文件单一职责；planner 不依赖 extraction lowering；analysis 不再 include extraction |
+| **R13** | **rules 分类与可组合性**：`rules/logical` 拆 transformation 与 access-path 候选；`ResolveIndexProbe`/`Prune*` 明确为 refinement/prune；`FilterPushdown` 拆 Project-alias 与通用下推；`impl_rules.cpp` 按规则/族拆文件；去掉/文档化 `group.logical_exprs.size()==1` 的顺序依赖 | rules 维护 | 规则顺序无关（或显式声明 phase 依赖）；候选由 CBO 选 |
+| **R14** | **策略与标注的候选化**：`analysis/expand_strategy`（V2–V5）与 `normalization` 的 `probe_bound_dst`/endpoint probe 标注是 interim policy；P3 后升级为 Impl 候选/成本属性，analysis 只保留事实 | P3 统计 | 无“非 rule 隐藏选择”；EXPLAIN 可见 |
 
 ## 4. 验收原则
 
@@ -94,14 +110,14 @@ Physical planner
 
 ## 5. 如何继续（新会话入口）
 
-- **分支 / PR**：`refactor/index-access-path-optimizer`（单 commit，PR #336，ready，未 merge）；
-  `fix/tck-runner-false-green`（PR #337，已合并）。AI 不 merge/force-push（折叠需开发者确认）。
+- **分支 / PR**：`refactor/physical-planner-purity`（PR #341，ready，未 merge）；
+  PR #340 已合并。merge 永远由人点击；折叠/force-push 只在开发者明确要求时做。
 - **构建**：
   `cmake --build --preset release --target optimizer_tests query_executor_tests eugraph-server -j 6`；
   格式化 `./scripts/check-format.sh [--fix]`。
 - **验证阶梯**：
   1. 单测：`./build/release/optimizer_tests`、`./build/release/query_executor_tests`；
-  2. 全量单元：`ctest --preset release -E 'tck_tests|bolt_|web_console'`（~2 min，1731 条）；
+  2. 全量单元：`ctest --preset release -E 'tck_tests|bolt_|web_console'`（~4 min，1742 条）；
   3. TCK 子集：`python3 tests/tck/run_tck.py --server-bin build/release/eugraph-server
      --tck-bin build/release/tests/tck/tck_tests --data-dir <disk 目录>
      --features third_party/openCypher/tck/features/<clause>`；

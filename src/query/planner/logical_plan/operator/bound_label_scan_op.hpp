@@ -16,7 +16,6 @@ struct BoundLabelScanOp {
     uint32_t column_index;
     std::vector<LabelId> label_ids;
     std::vector<std::string> label_names;
-    std::unordered_map<LabelId, std::vector<uint16_t>> label_prop_ids;
     // Set by the logical reorder rule: emit vertices from an index scan over
     // runtime-provided values instead of a full label scan.
     bool index_scan_values = false;

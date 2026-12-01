@@ -23,18 +23,19 @@ namespace compute {
 ///
 /// Returns the input untouched when no PEPlan exists for any input column.
 PlanOperatorResult dispatchProjectionExtract(PlanOperatorResult&& child_result, IAsyncGraphDataStore& store,
-                                             PlanContext& ctx, bool as_late_materialize) {
+                                             PlanContext& ctx, bool as_late_materialize,
+                                             const DeferredSlotSet* deferred) {
     const auto& info = ctx.extraction_info;
     if (info.empty())
         return std::move(child_result);
 
-    auto is_deferred = [&ctx](binder::SlotId sid) {
-        if (!ctx.deferred_slots)
+    auto is_deferred = [&ctx, deferred](binder::SlotId sid) {
+        if (deferred == nullptr)
             return false;
-        if (ctx.deferred_slots->contains(sid))
+        if (deferred->contains(sid))
             return true;
         auto canonical = optimizer::getCanonicalSlot(ctx.alias_map, sid);
-        return canonical != binder::INVALID_SLOT_ID && ctx.deferred_slots->contains(canonical);
+        return canonical != binder::INVALID_SLOT_ID && deferred->contains(canonical);
     };
 
     std::vector<ColumnSpec> specs;
@@ -347,12 +348,11 @@ PlanOperatorResult materializeDeferred(PlanOperatorResult&& input, PlanContext& 
                                        bool as_late_materialize) {
     auto subset = buildDeferredPlans(ctx, ctx.extraction_info, deferred);
     auto saved_info = std::move(ctx.extraction_info);
-    auto saved_deferred = std::move(ctx.deferred_slots);
     ctx.extraction_info = std::move(subset);
-    ctx.deferred_slots.reset();
-    auto result = dispatchProjectionExtract(std::move(input), store, ctx, as_late_materialize);
+    // Materialize exactly this deferred subset: dispatch with no active
+    // boundary, otherwise it would skip the columns we are emitting.
+    auto result = dispatchProjectionExtract(std::move(input), store, ctx, as_late_materialize, nullptr);
     ctx.extraction_info = std::move(saved_info);
-    ctx.deferred_slots = std::move(saved_deferred);
     return result;
 }
 
@@ -360,37 +360,6 @@ PlanOperatorResult materializeDeferredAfterLimit(PlanOperatorResult&& limit_resu
                                                  const std::unordered_set<binder::SlotId>& deferred,
                                                  IAsyncGraphDataStore& store) {
     return materializeDeferred(std::move(limit_result), ctx, deferred, store, /*as_late_materialize=*/true);
-}
-
-/// Resolve the runtime representation kind of a direct entity reference from
-/// the already-planned child. Forwarded entities may still be VERTEX_REF /
-/// EDGE_KEY when no whole-object demand forced construction; carrying the
-/// semantic VERTEX/EDGE type in the output metadata would make downstream
-/// operators store a ref into a VertexValue column (and silently lose it).
-std::optional<binder::BoundTypeKind> actualRefKind(const binder::BoundExpression& expr,
-                                                   const PlanOperatorResult& child) {
-    binder::SlotId slot = binder::INVALID_SLOT_ID;
-    std::string name;
-    if (const auto* cr = std::get_if<binder::BoundColumnRef>(&expr)) {
-        slot = cr->slot_id;
-        name = cr->name;
-    } else if (const auto* vr = std::get_if<binder::BoundVariableRef>(&expr)) {
-        name = vr->name;
-    } else {
-        return std::nullopt;
-    }
-    if (slot != binder::INVALID_SLOT_ID) {
-        int idx = child.slot_layout.getColumnIndex(slot);
-        if (idx >= 0 && static_cast<size_t>(idx) < child.output_types.size())
-            return child.output_types[idx].kind;
-    }
-    if (!name.empty()) {
-        for (size_t i = 0; i < child.output_schema.size() && i < child.output_types.size(); ++i) {
-            if (child.output_schema[i] == name)
-                return child.output_types[i].kind;
-        }
-    }
-    return std::nullopt;
 }
 
 /// Slot of a direct entity reference, if it carries one.
@@ -403,46 +372,6 @@ binder::SlotId directRefSlot(const binder::BoundExpression& expr, const PlanCont
         return ctx.resolver().canonicalForName(vr->name);
     }
     return binder::INVALID_SLOT_ID;
-}
-
-/// True when `slot` is a ProjectionExtract-constructed object column. Such a
-/// column holds a VertexValue/EdgeValue even if an upstream operator's stale
-/// output_types still says VERTEX_REF; downgrading its metadata would make the
-/// next operator store the object into a topology column and lose it.
-bool isConstructedObjectSlot(const PlanContext& ctx, binder::SlotId slot) {
-    if (slot == binder::INVALID_SLOT_ID)
-        return false;
-    for (const auto& [canon, plan] : ctx.extraction_info) {
-        (void)canon;
-        if (plan.object_slot_id == slot)
-            return true;
-    }
-    return false;
-}
-
-/// Keep a semantic graph type only when the column still holds a constructed
-/// object. A topology-stage source (or ANY) is the accurate metadata.
-binder::BoundType representationType(const binder::BoundType& declared, binder::BoundTypeKind actual) {
-    if (declared.kind == actual || !binder::isSemanticGraphKind(declared.kind))
-        return declared;
-    switch (actual) {
-    case binder::BoundTypeKind::VERTEX:
-        return binder::BoundType::Vertex();
-    case binder::BoundTypeKind::VERTEX_REF:
-        return binder::BoundType::VertexRef();
-    case binder::BoundTypeKind::EDGE:
-        return binder::BoundType::Edge();
-    case binder::BoundTypeKind::EDGE_KEY:
-        return binder::BoundType::EdgeKey();
-    case binder::BoundTypeKind::PATH:
-        return binder::BoundType::Path();
-    case binder::BoundTypeKind::PATH_TOPOLOGY:
-        return binder::BoundType::PathTopology();
-    case binder::BoundTypeKind::ANY:
-        return binder::BoundType::Any();
-    default:
-        return declared;
-    }
 }
 
 } // namespace compute

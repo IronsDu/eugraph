@@ -359,11 +359,6 @@ uint64_t hashBoundLogicalOperator(const binder::BoundLogicalOperator& op) {
             } else if constexpr (std::is_same_v<T, binder::BoundScanOp>) {
                 seed = hashBytes(seed, val.variable);
                 seed = combine(seed, val.column_index);
-                for (const auto& [lid, pids] : val.label_prop_ids) {
-                    seed = combine(seed, static_cast<uint64_t>(lid));
-                    for (auto p : pids)
-                        seed = combine(seed, p);
-                }
             } else if constexpr (std::is_same_v<T, binder::BoundLabelScanOp>) {
                 seed = hashBytes(seed, val.variable);
                 seed = combine(seed, val.column_index);
@@ -371,11 +366,6 @@ uint64_t hashBoundLogicalOperator(const binder::BoundLogicalOperator& op) {
                     seed = combine(seed, static_cast<uint64_t>(l));
                 for (const auto& n : val.label_names)
                     seed = hashBytes(seed, n);
-                for (const auto& [lid, pids] : val.label_prop_ids) {
-                    seed = combine(seed, static_cast<uint64_t>(lid));
-                    for (auto p : pids)
-                        seed = combine(seed, p);
-                }
                 seed = combine(seed, val.index_scan ? 1 : 0);
                 seed = combine(seed, val.index_prefix ? 1 : 0);
                 seed = combine(seed, val.index_id);
@@ -466,15 +456,8 @@ uint64_t hashBoundLogicalOperator(const binder::BoundLogicalOperator& op) {
                     seed = combine(seed, static_cast<uint64_t>(l));
                 seed = combine(seed, val->all_edge_labels ? 1u : 0u);
                 seed = combine(seed, static_cast<uint64_t>(val->direction));
-                for (auto p : val->edge_prop_ids)
-                    seed = combine(seed, p);
                 for (auto l : val->dst_label_ids)
                     seed = combine(seed, static_cast<uint64_t>(l));
-                for (const auto& [lid, pids] : val->dst_label_prop_ids) {
-                    seed = combine(seed, static_cast<uint64_t>(lid));
-                    for (auto p : pids)
-                        seed = combine(seed, p);
-                }
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundVarLenExpandOp>>) {
                 if (!val)
                     return;
@@ -489,11 +472,6 @@ uint64_t hashBoundLogicalOperator(const binder::BoundLogicalOperator& op) {
                 seed = combine(seed, static_cast<uint64_t>(val->direction));
                 seed = combine(seed, static_cast<uint64_t>(val->min_hops));
                 seed = combine(seed, static_cast<uint64_t>(val->max_hops));
-                for (const auto& [lid, pids] : val->dst_label_prop_ids) {
-                    seed = combine(seed, static_cast<uint64_t>(lid));
-                    for (auto p : pids)
-                        seed = combine(seed, p);
-                }
                 for (auto l : val->dst_label_ids)
                     seed = combine(seed, static_cast<uint64_t>(l));
                 seed = hashBytes(seed, val->path_variable);

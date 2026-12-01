@@ -2,6 +2,7 @@
 
 #include "query/dataset/row.hpp"
 #include "query/optimizer/analysis/expand_strategy.hpp"
+#include "query/optimizer/analysis/slot_representation.hpp"
 #include "query/optimizer/extraction/projection_extraction.hpp"
 #include "query/optimizer/framework/cost_model.hpp"
 #include "query/physical_plan/physical_operator.hpp"
@@ -76,6 +77,10 @@ struct PlanContext {
     /// optimizer/analysis-decided Expand strategies. Lowering forwards them; it
     /// must not infer strategy from the lowered operator tree.
     optimizer::ExpandStrategy expand_strategy;
+    /// optimizer/analysis-derived column representation (topology ref vs
+    /// constructed object). Lowering uses it for Project/Aggregate output
+    /// types instead of inspecting already-planned children.
+    optimizer::SlotRepresentationMap slot_representations;
     /// Maps variable name → globally-unique SlotId. Seeded from the binder's
     /// symbol table; every user SlotId already exists before planning.
     optimizer::NameSlotMap var_slots;
@@ -91,13 +96,6 @@ struct PlanContext {
     binder::SlotAllocator slot_allocator;
     /// Built-in function catalog, used by dbms.functions() procedure rows.
     const function::FunctionRegistry* func_registry = nullptr;
-
-    /// Lowering scope for the current LIMIT/Filter boundary: slots whose
-    /// materialization is deferred. The per-boundary sets come from
-    /// `split_pe_plans`; this field only carries them while the child subtree
-    /// is planned (save/restore/combine, reset for correlated sub-plans).
-    /// P2 should replace it with a plan-owned boundary property.
-    std::optional<std::unordered_set<binder::SlotId>> deferred_slots;
 
     /// True when the statement contains no write operator (computed once at
     /// the start of planBound). Correlated sub-plan neighbour caches may only
@@ -132,6 +130,11 @@ using PlanResult = std::variant<PlanOperatorResult, std::string>;
 struct NotHandled {};
 using FamilyResult = std::variant<PlanOperatorResult, std::string, NotHandled>;
 
+/// Slots whose materialization is deferred past the current LIMIT/Filter
+/// boundary. The sets are optimizer/extraction decisions (`split_pe_plans`);
+/// lowering carries them explicitly while planning the boundary's child.
+using DeferredSlotSet = std::unordered_set<binder::SlotId>;
+
 /// Converts a BoundLogicalPlan into a tree of PhysicalOperator.
 class PhysicalPlanner {
 public:
@@ -161,22 +164,23 @@ private:
     std::variant<PlanOperatorResult, std::string> planIndexJoin(binder::BoundIndexJoinOp& index_join,
                                                                 IAsyncGraphDataStore& store, IAsyncGraphMetaStore& meta,
                                                                 PlanContext& ctx, Schema input_schema,
-                                                                const std::vector<binder::BoundType>& input_types);
+                                                                const std::vector<binder::BoundType>& input_types,
+                                                                const DeferredSlotSet* deferred);
 
     /// Lowers an optimizer-chosen IndexProbeJoin: plans the anchor child group
     /// verbatim, synthesizes the probe subtree from the descriptor
     /// (index range scan of the destination label + one edge step back to the
     /// join variable), and hash-joins the two on that variable. All decisions
     /// (anchor group, index, range, edge) come from the descriptor.
-    std::variant<PlanOperatorResult, std::string> planIndexProbeJoin(binder::BoundIndexProbeJoinOp& probe_join,
-                                                                     IAsyncGraphDataStore& store,
-                                                                     IAsyncGraphMetaStore& meta, PlanContext& ctx,
-                                                                     Schema input_schema,
-                                                                     const std::vector<binder::BoundType>& input_types);
+    std::variant<PlanOperatorResult, std::string>
+    planIndexProbeJoin(binder::BoundIndexProbeJoinOp& probe_join, IAsyncGraphDataStore& store,
+                       IAsyncGraphMetaStore& meta, PlanContext& ctx, Schema input_schema,
+                       const std::vector<binder::BoundType>& input_types, const DeferredSlotSet* deferred);
 
     std::variant<PlanOperatorResult, std::string>
     planBoundOperator(binder::BoundLogicalOperator& op, IAsyncGraphDataStore& store, IAsyncGraphMetaStore& meta,
-                      PlanContext& ctx, Schema input_schema, const std::vector<binder::BoundType>& input_types);
+                      PlanContext& ctx, Schema input_schema, const std::vector<binder::BoundType>& input_types,
+                      const DeferredSlotSet* deferred);
 
     // Per-family lowering. Each definition visits only the operator types of
     // its family and returns NotHandled for every other alternative; the thin
@@ -184,22 +188,23 @@ private:
     // separate translation units is why `planBoundOperator` itself stays small.
     FamilyResult planScanOperator(binder::BoundLogicalOperator& op, IAsyncGraphDataStore& store,
                                   IAsyncGraphMetaStore& meta, PlanContext& ctx, const Schema& input_schema,
-                                  const std::vector<binder::BoundType>& input_types);
+                                  const std::vector<binder::BoundType>& input_types, const DeferredSlotSet* deferred);
     FamilyResult planExpandOperator(binder::BoundLogicalOperator& op, IAsyncGraphDataStore& store,
                                     IAsyncGraphMetaStore& meta, PlanContext& ctx, const Schema& input_schema,
-                                    const std::vector<binder::BoundType>& input_types);
+                                    const std::vector<binder::BoundType>& input_types, const DeferredSlotSet* deferred);
     FamilyResult planJoinOperator(binder::BoundLogicalOperator& op, IAsyncGraphDataStore& store,
                                   IAsyncGraphMetaStore& meta, PlanContext& ctx, const Schema& input_schema,
-                                  const std::vector<binder::BoundType>& input_types);
+                                  const std::vector<binder::BoundType>& input_types, const DeferredSlotSet* deferred);
     FamilyResult planProjectionOperator(binder::BoundLogicalOperator& op, IAsyncGraphDataStore& store,
                                         IAsyncGraphMetaStore& meta, PlanContext& ctx, const Schema& input_schema,
-                                        const std::vector<binder::BoundType>& input_types);
+                                        const std::vector<binder::BoundType>& input_types,
+                                        const DeferredSlotSet* deferred);
     FamilyResult planDmlOperator(binder::BoundLogicalOperator& op, IAsyncGraphDataStore& store,
                                  IAsyncGraphMetaStore& meta, PlanContext& ctx, const Schema& input_schema,
-                                 const std::vector<binder::BoundType>& input_types);
+                                 const std::vector<binder::BoundType>& input_types, const DeferredSlotSet* deferred);
     FamilyResult planMiscOperator(binder::BoundLogicalOperator& op, IAsyncGraphDataStore& store,
                                   IAsyncGraphMetaStore& meta, PlanContext& ctx, const Schema& input_schema,
-                                  const std::vector<binder::BoundType>& input_types);
+                                  const std::vector<binder::BoundType>& input_types, const DeferredSlotSet* deferred);
 };
 
 } // namespace compute

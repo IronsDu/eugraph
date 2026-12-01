@@ -70,8 +70,7 @@ bool findShape(GroupExpr& expr, Memo& memo, const binder::BoundAggregateOp::Aggr
             if (!expand || !*expand || expand_expr.child_groups.size() != 1)
                 continue;
             const auto& final = **expand;
-            if (final.direction != cypher::RelationshipDirection::LEFT_TO_RIGHT || !final.dst_label_ids.empty() ||
-                !final.dst_label_prop_ids.empty() || !final.edge_prop_ids.empty())
+            if (final.direction != cypher::RelationshipDirection::LEFT_TO_RIGHT || !final.dst_label_ids.empty())
                 continue;
             if (!countAcceptsPath(item, final.dst_variable))
                 continue;

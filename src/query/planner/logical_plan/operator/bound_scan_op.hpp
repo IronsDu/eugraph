@@ -13,7 +13,6 @@ namespace binder {
 struct BoundScanOp {
     std::string variable;
     uint32_t column_index;
-    std::unordered_map<LabelId, std::vector<uint16_t>> label_prop_ids;
 };
 
 } // namespace binder

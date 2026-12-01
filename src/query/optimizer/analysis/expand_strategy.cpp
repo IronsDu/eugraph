@@ -69,16 +69,20 @@ bool walk(const binder::BoundLogicalOperator& op, bool read_only, const catalog:
                 out.defer_dst_label_filter.insert(expand->get());
         }
 
-        // Full-edge-scan access path. Eligibility is a logical shape fact;
-        // the lowering still checks the structural preconditions (single
-        // source column, unbound endpoints) before using the path.
+        // Full-edge-scan access path. Eligibility is a logical shape fact:
+        // a bare AllNodeScan source, fresh endpoints, and a childless untyped
+        // edge scan. Lowering instantiates a childless Expand; it does not
+        // re-check or derive the shape.
         const bool anon_src = (*expand)->src_variable.empty() || (*expand)->src_variable.starts_with("__anon_");
-        const bool child_is_all_node_scan = std::holds_alternative<binder::BoundScanOp>((*expand)->child);
+        const auto* child_scan = std::get_if<binder::BoundScanOp>(&(*expand)->child);
         const bool directed_single_label =
             (*expand)->direction == cypher::RelationshipDirection::LEFT_TO_RIGHT && !(*expand)->edge_label_ids.empty();
+        const bool endpoint_rebound = child_scan != nullptr && (child_scan->variable == (*expand)->dst_variable ||
+                                                                child_scan->variable == (*expand)->edge_variable);
         const bool full_edge_scan_shape =
             ((*expand)->direction == cypher::RelationshipDirection::UNDIRECTED || directed_single_label) &&
-            (*expand)->dst_label_ids.empty() && anon_src && child_is_all_node_scan;
+            (*expand)->dst_label_ids.empty() && anon_src && child_scan != nullptr &&
+            !(*expand)->edge_variable.empty() && !(*expand)->dst_variable.empty() && !endpoint_rebound;
         if (full_edge_scan_shape) {
             if (!(*expand)->edge_label_ids.empty()) {
                 out.full_edge_scan_labels[expand->get()] = (*expand)->edge_label_ids;

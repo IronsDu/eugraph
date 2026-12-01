@@ -1,6 +1,7 @@
 # 模块职责与代码归属
 
-> 状态：2026-11-26。新增/修改代码前先确认归属；边界不清时先问开发者，不要自行跨层放代码。
+> 状态：2026-12-01。新增/修改代码前先确认归属；边界不清时先问开发者，不要自行跨层放代码。
+> optimizer 内部子目录的现状与待办见 §2.1。
 
 ## 1. 分层职责
 
@@ -9,7 +10,10 @@
 | `query/parser` | AST、语法/关键字、chained comparison 等语法展开 | 绑定、索引、执行 |
 | `query/planner/binder` | 名称/类型解析、SlotId 身份、语义绑定、WHERE 结构规范化与 Filter 拆分策略 | 选择索引、比较 access path、实例化物理算子 |
 | `query/optimizer/analysis` | 与优化相关的分析：IndexCondition/range 合并、selectivity、requirements、slot 语义、LogProp | 创建 PhysicalOperator、分配执行 buffer |
-| `query/optimizer/rules` | 逻辑/物理候选规则，输出 `ChosenPlan` / descriptor | 手工 lowering、执行期决策、分配用户 slot |
+| `query/optimizer/rules` | 逻辑/物理候选规则，输出 `ChosenPlan` / descriptor；refinement/prune 必须显式标注 | 手工 lowering、执行期决策、分配用户 slot、依赖 group 单例的隐藏选择 |
+| `query/optimizer/normalization` | memo 前的语义规范化/标注（join conditions、endpoint probe、join safety）；不改选择、不读成本 | 产生 alternative、比成本、决定 access path |
+| `query/optimizer/extraction` | PE 列/物化边界决策、需求归并、internal PE slot 分配 | 创建 PhysicalOperator、决定 access path/join tag；**当前仍含 expression lowering，待拆（R12）** |
+| `query/optimizer/framework` | Memo/GroupExpr/Task/RuleSet、cost model、LogProp、ChosenPlan 类型 | 具体业务规则策略、physical lowering |
 | `query/physical_plan` | `ChosenPlan` → PhysicalOperator：schema/layout、column_index、表达式编译、PE/enforcer 实例化、internal PE slot | 选择 forward/reverse、决定 join tag、重新推断 property 语义、重新规划 access path |
 | `storage/data` | KV/index 编码、range cursor 的 start/end 与 inclusive 语义、IO/事务 | Cypher 语义、Filter 拆分、优化决策 |
 | `explain` | 只读展示：SlotSemantics + PEPlan + Catalog → 可读文本 | 改变计划/执行、隐藏实际算子/Filter |
@@ -42,6 +46,33 @@
 
 > 如果这个决定会改变计划或成本，它属于 optimizer；如果只是把已决定的计划
 > 变成可执行对象，它属于 physical lowering。
+
+## 2.1 optimizer 子目录边界（2026-12-01）
+
+- `framework/`：搜索框架、memo/task/rule 扩展点、代价与 LogProp、ChosenPlan 结果类型；
+  **不定义具体规则策略**。
+- `analysis/`：只读事实（IndexCondition、requirements、slot/plan refs、property demand）。
+  `analysis/expand_strategy.*` 目前输出的是 **interim 策略表**（V2–V5），不是纯事实；
+  标注清楚，并在 P3 后候选化（R14）。
+- `normalization/`：memo 前的语义规范化/标注，必须幂等、不产生 alternative、不读成本；
+  `probe_bound_dst` / endpoint probe 是策略标注的过渡形态（R6/R14）。
+- `rules/logical`：真正会改变计划/形状的候选应在这里；当前同时放着
+  transformation（FilterPushdown/JoinCommute/Associate/PathCountFusion）、
+  access-path descriptor（GenerateIndexScan/Join/Probe）、refinement/prune
+  （ResolveIndexProbe/Prune*）。R13 负责明确分类，避免把三类语义混成一种“rule”。
+- `rules/physical`：每个 Impl 规则产出 `PhysicalOpTag`/属性候选；`impl_rules.cpp`
+  当前是多规则单文件，R13 拆文件。
+- `extraction/`：**决策与 lowering 混合层**。PE/边界决策可留在这里，但
+  `lowerAliasPassthrough` / `lowerColumnIndices` / `lowerEdgeUniquenessRefs` /
+  `lowerPredicateRefs` 属于 expression lowering，应移出 optimizer（R12）。
+  当前 `analysis/slot_representation` 的输入是 extraction 的 `PEPlans` / `SourceTypes` /
+  `ProjectionCarriers`，属于 analysis→extraction 反向依赖；R12 时迁到 extraction 或
+  共享 plan-data header。
+- `query_optimizer.*`：只负责 normalize → Cascades → ChosenPlan/RBO fallback 编排。
+
+判断新代码位置：会改变计划/代价 → `rules`（或 analysis 提供事实，由规则/成本选择）；
+只把已决定计划实例化 → `physical_plan`；只读展示 → `explain`；
+extraction 只应承载 PE/物化需求的推导，不应成为第二个 lowering 层。
 
 ## 3. 判断代码归属的问题
 

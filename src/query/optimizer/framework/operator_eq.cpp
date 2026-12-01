@@ -304,7 +304,7 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                     return false;
                 if (av.column_index != bv.column_index)
                     return false;
-                return av.label_prop_ids == bv.label_prop_ids;
+                return true;
             } else if constexpr (std::is_same_v<T, binder::BoundLabelScanOp>) {
                 if (av.variable != bv.variable)
                     return false;
@@ -314,11 +314,10 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                     return false;
                 if (av.label_names != bv.label_names)
                     return false;
-                return av.label_prop_ids == bv.label_prop_ids && av.index_scan == bv.index_scan &&
-                       av.index_prefix == bv.index_prefix && av.index_id == bv.index_id &&
-                       av.index_prop_ids == bv.index_prop_ids && av.index_eq_values == bv.index_eq_values &&
-                       av.index_lower == bv.index_lower && av.index_upper == bv.index_upper &&
-                       av.index_lower_inclusive == bv.index_lower_inclusive &&
+                return av.index_scan == bv.index_scan && av.index_prefix == bv.index_prefix &&
+                       av.index_id == bv.index_id && av.index_prop_ids == bv.index_prop_ids &&
+                       av.index_eq_values == bv.index_eq_values && av.index_lower == bv.index_lower &&
+                       av.index_upper == bv.index_upper && av.index_lower_inclusive == bv.index_lower_inclusive &&
                        av.index_upper_inclusive == bv.index_upper_inclusive;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundIndexProbeJoinOp>>) {
                 if (!av || !bv)
@@ -445,11 +444,9 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                     return false;
                 if (av->direction != bv->direction)
                     return false;
-                if (av->edge_prop_ids != bv->edge_prop_ids)
-                    return false;
                 if (av->dst_label_ids != bv->dst_label_ids)
                     return false;
-                return av->dst_label_prop_ids == bv->dst_label_prop_ids;
+                return true;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundVarLenExpandOp>>) {
                 if (!av || !bv)
                     return !av && !bv;
@@ -472,8 +469,6 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                 if (av->min_hops != bv->min_hops)
                     return false;
                 if (av->max_hops != bv->max_hops)
-                    return false;
-                if (av->dst_label_prop_ids != bv->dst_label_prop_ids)
                     return false;
                 if (av->dst_label_ids != bv->dst_label_ids)
                     return false;
