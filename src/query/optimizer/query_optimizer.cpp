@@ -31,8 +31,7 @@ namespace optimizer {
 namespace {} // namespace
 
 std::unique_ptr<ChosenPlan> QueryOptimizer::optimize(binder::BoundLogicalPlan& plan, const catalog::Catalog* catalog,
-                                                     const binder::SlotSemanticMap* slot_semantics,
-                                                     const std::unordered_map<LabelId, uint64_t>* label_vertex_counts) {
+                                                     const binder::SlotSemanticMap* slot_semantics) {
     // A QueryOptimizer instance may be reused. Reset per-query state before
     // building a fresh search space; otherwise rules_ accumulates duplicate
     // rule indices and memo_ cross-query deduplicates unrelated plans.

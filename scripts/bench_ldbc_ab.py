@@ -59,8 +59,8 @@ def run_once(driver, database: str, text: str, params: dict) -> tuple[int, float
         return len(rows), (time.perf_counter() - t0) * 1000
 
 
-def check_neo4j_ready(driver) -> None:
-    with driver.session(database="neo4j") as s:
+def check_neo4j_ready(driver, database: str = "neo4j") -> None:
+    with driver.session(database=database) as s:
         checks = {
             "Message 标签": "MATCH (n:Message) RETURN count(n) AS c",
             "creationDate 为整数": "MATCH (m:Post) RETURN toInteger(m.creationDate) = m.creationDate AS c LIMIT 1",
@@ -75,7 +75,9 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--queries-dir", required=True)
     ap.add_argument("--eg-uri", default="bolt://127.0.0.1:7688")
+    ap.add_argument("--eg-db", default="default", help="eugraph Bolt database/graph name")
     ap.add_argument("--neo-uri", default="bolt://127.0.0.1:7687")
+    ap.add_argument("--neo-db", default="neo4j", help="neo4j database name")
     ap.add_argument("--rounds", type=int, default=15, help="计时轮数（每轮两引擎各一次）")
     ap.add_argument("--warmup", type=int, default=3)
     ap.add_argument("--timeout", type=float, default=120.0)
@@ -110,7 +112,7 @@ def main() -> int:
 
     eg = GraphDatabase.driver(args.eg_uri, auth=None, connection_timeout=args.timeout + 30)
     neo = GraphDatabase.driver(args.neo_uri, auth=None, connection_timeout=args.timeout + 30)
-    check_neo4j_ready(neo)
+    check_neo4j_ready(neo, args.neo_db)
 
     # 参数：文件默认值 + 文档口径覆盖（personId=933；short 系列用 sf0.1 里真实存在的 messageId）
     OVERRIDES = {"personId": 933, "messageId": 3, "person1Id": 933, "person2Id": 1129}
@@ -157,11 +159,11 @@ def main() -> int:
             eg = GraphDatabase.driver(args.eg_uri, auth=None, connection_timeout=args.timeout + 30)
             neo = GraphDatabase.driver(args.neo_uri, auth=None, connection_timeout=args.timeout + 30)
             for _ in range(args.warmup):
-                run_once(eg, "default", body, eg_params)
-                run_once(neo, "neo4j", neo_body, neo_params)
+                run_once(eg, args.eg_db, body, eg_params)
+                run_once(neo, args.neo_db, neo_body, neo_params)
             for _ in range(args.rounds):
-                eg_rows, eg_ms = run_once(eg, "default", body, eg_params)
-                neo_rows, neo_ms = run_once(neo, "neo4j", neo_body, neo_params)
+                eg_rows, eg_ms = run_once(eg, args.eg_db, body, eg_params)
+                neo_rows, neo_ms = run_once(neo, args.neo_db, neo_body, neo_params)
                 eg_times.append(eg_ms)
                 neo_times.append(neo_ms)
         except Exception as exc:  # noqa: BLE001 - report, never hide

@@ -3895,7 +3895,7 @@ TEST(IndexProbeCascadeTest, ChoosesProbeJoinForLabelledDestination) {
     }
     binder::SlotSemanticMap semantics;
     QueryOptimizer optimizer;
-    auto chosen_plan = optimizer.optimize(plan, &catalog, &semantics, nullptr);
+    auto chosen_plan = optimizer.optimize(plan, &catalog, &semantics);
 
     ASSERT_TRUE(chosen_plan) << "CBO should have a winner";
     EXPECT_EQ(chosen_plan->tag, PhysicalOpTag::IndexProbeJoin);

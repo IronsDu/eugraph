@@ -53,10 +53,10 @@ patterns, path variables and writes are not matched.
 
 ## Stats plumbing
 
-`QueryOptimizer::optimize` now accepts an optional
-`label_vertex_counts` map. `QueryExecutor` passes the same snapshot that
-`optimizer/analysis::analyzeExpandStrategy` uses for the Expand dst-label
-strategies; no catalog mutation and no CBO cost change for other queries.
+The c6 rewrite originally consumed a label-count snapshot through
+`QueryOptimizer::optimize`. That rewrite has since been removed and the parameter
+is gone; `optimizer/analysis::analyzeExpandStrategy` reads the same counts from
+the catalog for the Expand dst-label strategies.
 
 ## Measurements (sf1)
 

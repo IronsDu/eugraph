@@ -27,8 +27,7 @@ public:
     /// RBO tree). Ownership lives here instead of in the binder output type so
     /// the binder does not depend on optimizer framework types.
     std::unique_ptr<ChosenPlan> optimize(binder::BoundLogicalPlan& plan, const catalog::Catalog* catalog = nullptr,
-                                         const binder::SlotSemanticMap* slot_semantics = nullptr,
-                                         const std::unordered_map<LabelId, uint64_t>* label_vertex_counts = nullptr);
+                                         const binder::SlotSemanticMap* slot_semantics = nullptr);
 
 private:
     Memo memo_;
