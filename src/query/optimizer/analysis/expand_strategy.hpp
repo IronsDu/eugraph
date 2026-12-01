@@ -37,6 +37,12 @@ struct ExpandStrategy {
     std::unordered_set<const binder::BoundExpandOp*> neighbor_cache;
     std::unordered_set<const binder::BoundExpandOp*> defer_dst_label_filter;
     std::unordered_map<const binder::BoundExpandOp*, uint64_t> dst_label_fetch_budget;
+    /// Full-edge-scan access path: a bare AllNodeScan child feeding an
+    /// unlabelled/anon-source Expand can be served by one untyped edge scan.
+    /// The value is the edge-label set to scan (catalog-expanded when the
+    /// pattern named none). Lowering applies it only if its structural
+    /// preconditions hold (single output column, unbound endpoints).
+    std::unordered_map<const binder::BoundExpandOp*, std::vector<EdgeLabelId>> full_edge_scan_labels;
 };
 
 /// Budget used when the destination label cardinality is unknown: the

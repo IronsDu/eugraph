@@ -1,7 +1,7 @@
 # Optimizer / Access Path 后续规划
 
-> 状态：2026-11-30（规则归位 PR #336 收尾 + P1.1 slot ownership 落地 + R5 第一批 explain 归位
-> + V2/V4/V5 Expand 策略归位）。
+> 状态：2026-12-01（规则归位 PR #336 收尾 + P1.1 slot ownership 落地 + R5 第一批 explain 归位
+> + V2/V4/V5 Expand 策略归位 + PhysicalPlanner 拆分为 planner/ 子目录、V3 资格归位）。
 > 规则归位（P1–P5）、physical 遗留审计（A–F）与 P1.1 已完成；剩余待办集中在 §3。
 > 新会话请从 **§3（待办）** 与 **§5（如何继续）** 开始；历史细节见
 > [physical-planner-residue-audit.md](physical-planner-residue-audit.md)。
@@ -32,6 +32,7 @@
 | **P1.1 slot ownership** | `ProjectItem` 收敛为单一 `slot`（binder 唯一分配）；extraction/lowering 的用户槽分配与兜底全部删除；`alias_map` 改为分析派生；`ProjectionCarriers` 作为 lowering 状态（树不可变）；新增 `auditUserSlots` 高水位校验 + 3 个边界回归；删除 `ExpandPhysicalOp` allowed-dst 死代码与 `PlanContext` 死字段 | 完成（2026-11-30）：178 optimizer + 697 query_executor + 1731 ctest 全绿、audit 0 违规；设计/记录/后续处置见 [user-slot-ownership-design.md](user-slot-ownership-design.md) §11 |
 | **R5 第一批** | `buildExplainSymbols` 迁入 `physical_plan/explain/`（纯函数，输入显式参数）；`PlanContext::explain_symbols` 展示状态移除（executor 按需构建）；`PlanContext::label_order_by_name` → `explain/label_order`（展示元数据归位）；explain 不再反向依赖 planner | 完成（2026-11-30）：179 optimizer + 697 query_executor + 1735 ctest 全绿（1 skipped）；22 条 EXPLAIN 快照逐字 0 diff；check-format 通过 |
 | **V2/V4/V5 归位** | Expand dst-label 策略统一由 `optimizer/analysis::analyzeExpandStrategy` 从逻辑计划 + catalog 统计产出：V2 `defer_dst_label_filter`（只读 + 每个目标 label ≥64K）、V4 `dst_label_fetch_budget`（label 基数 / fetch:scan 成本比）、V5 `neighbor_cache`；lowering 只查表并保留 PE attach 结构检查，`ExpandPhysicalOp` 只执行 runtime `distinct <= budget`；删除 `PlanContext::label_vertex_counts` 与 operator 内的 `65536`/比值 | 完成（2026-11-30）：V2 门控/V4 预算单测 + V2/V4 行为回归（defer/scan/fetch 计数）；V5 此前已完成 |
+| **PhysicalPlanner 拆分 / V3 资格** | `physical_plan/planner/` 子目录：`planBoundOperator` 改为薄 dispatcher，33 类 visit 分支按 scan/expand/join/projection/dml/misc 六族分文件；PE dispatch、IndexJoin lowering、ChosenPlan materialization、公共 helper 各自成文件。V3 `full_edge_scan` 资格（方向、anon 源、AllNodeScan child、无 dst label、边 label 枚举）由 `analyzeExpandStrategy` 产出，lowering 只保留结构守卫 | 完成（2026-12-01）：184 optimizer + 697 query_executor + 1740 ctest（1 skipped）；22 条 EXPLAIN 逐字 0 diff；格式通过 |
 
 ## 2. 目标边界（不变）
 
@@ -66,7 +67,7 @@ Physical planner
 | **P4** | **c3 无标签父 label 索引**：loader 持久化派生标签（Post/Comment ⊂ Message）与边端点标签 → binder 收窄候选 → R2 覆盖判定 | IndexProbe 最后一块 | c3 ≤ ~150ms 且结果不变 |
 | **P5** | **EXPLAIN 全面使用 SlotSemantics**（IndexScan 属性名、Filter/Projection、Bolt/Web） | 部分完成 | 无 `<prop#N>` 泄漏 |
 | **P6** | **执行层性能**：c5 批量边属性/friends 下推、c14 共享邻居、c10 去相关、c12 VLE 早剪、c9/c3 统计后重评、PE/Expand 批量化 | 独立性能项 | 见 benchmark 表 |
-| **V3** | **Expand `full_edge_scan` 规则化**：lowering 仍按子树形状选 unlabelled edge scan 并枚举 catalog 全部边 label；需 optimizer access-path 候选 + 保留 EXPLAIN 可解释性 + 同机 A/B（审计 §1.1 唯一剩余 access-path 决策） | rules/logical + cost | 形状由规则产出；结果/收益不回退 |
+| **V3** | **Expand `full_edge_scan` 计划形态化**：资格已上移 `analyzeExpandStrategy`（2026-12-01）；剩余把 full-edge-scan 变成真正的计划形态——规则候选 + 同机 A/B + 去掉 EXPLAIN 中不执行的 AllNodeScan child | rules/logical + cost | 形状由规则产出；结果/收益不回退 |
 | **R1** | **VLE 方向规则化**：从目的 label 反向开始作为带守卫的规则候选 + 成本（“源侧谓词/索引不可丢”）；c12 需要（~415→~165ms） | rules/logical + cost | c12 ≤ ~300ms，结果不变 |
 | **R2** | **IndexJoin 跨 label 索引守卫**：`find_idx` 在目标 label 无索引时遍历所有 label 借索引（可能漏行/错绑）；加“索引 label ∈ 目的 label 集合”守卫 + 回归测试，或禁用 fallback（J8 统计后重开） | **正确性风险**（优化器规则内） | 单测覆盖“借索引被拒”+ 正常候选择 |
 | **R3** | **c14 shared-anchor 规则化**（[Issue #338](https://github.com/IronsDu/eugraph/issues/338)）：863.1 vs 同机 main 586.7（1.47×）；正确修法是 optimizer 规则（fork/共享 anchor 候选 + 成本） | rules/logical + physical 支持 | c14 ≤ ~600ms，12 行不变 |

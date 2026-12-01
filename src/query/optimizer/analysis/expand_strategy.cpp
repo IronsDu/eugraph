@@ -68,6 +68,30 @@ bool walk(const binder::BoundLogicalOperator& op, bool read_only, const catalog:
             if (broad)
                 out.defer_dst_label_filter.insert(expand->get());
         }
+
+        // Full-edge-scan access path. Eligibility is a logical shape fact;
+        // the lowering still checks the structural preconditions (single
+        // source column, unbound endpoints) before using the path.
+        const bool anon_src = (*expand)->src_variable.empty() || (*expand)->src_variable.starts_with("__anon_");
+        const bool child_is_all_node_scan = std::holds_alternative<binder::BoundScanOp>((*expand)->child);
+        const bool directed_single_label =
+            (*expand)->direction == cypher::RelationshipDirection::LEFT_TO_RIGHT && !(*expand)->edge_label_ids.empty();
+        const bool full_edge_scan_shape =
+            ((*expand)->direction == cypher::RelationshipDirection::UNDIRECTED || directed_single_label) &&
+            (*expand)->dst_label_ids.empty() && anon_src && child_is_all_node_scan;
+        if (full_edge_scan_shape) {
+            if (!(*expand)->edge_label_ids.empty()) {
+                out.full_edge_scan_labels[expand->get()] = (*expand)->edge_label_ids;
+            } else if (catalog != nullptr) {
+                std::vector<EdgeLabelId> labels;
+                labels.reserve(catalog->allEdgeLabels().size());
+                for (const auto& [lid, def] : catalog->allEdgeLabels()) {
+                    (void)def;
+                    labels.push_back(lid);
+                }
+                out.full_edge_scan_labels[expand->get()] = std::move(labels);
+            }
+        }
         return true;
     }
     return child_has_expand;

@@ -4676,6 +4676,64 @@ TEST(ExpandStrategyTest, DeferralRequiresEveryDstLabelToBeBroad) {
               1u);
 }
 
+TEST(ExpandStrategyTest, FullEdgeScanEligibilityIsLogicalShape) {
+    auto expand = std::make_unique<BoundExpandOp>();
+    expand->src_variable = "__anon_0";
+    expand->dst_variable = "m";
+    expand->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    expand->edge_label_ids = {EdgeLabelId{3}};
+    expand->child = BoundScanOp{};
+    BoundLogicalOperator plan(std::move(expand));
+    const auto* e = std::get_if<std::unique_ptr<BoundExpandOp>>(&plan);
+    ASSERT_NE(e, nullptr);
+    ASSERT_TRUE(*e);
+
+    auto strategy = analyzeExpandStrategy(plan, /*read_only=*/true);
+    ASSERT_EQ(strategy.full_edge_scan_labels.count(e->get()), 1u);
+    EXPECT_EQ(strategy.full_edge_scan_labels.at(e->get()), (std::vector<EdgeLabelId>{EdgeLabelId{3}}));
+
+    // A destination label filter needs the labelled Expand path.
+    (*e)->dst_label_ids = {LabelId{7}};
+    EXPECT_TRUE(analyzeExpandStrategy(plan, /*read_only=*/true).full_edge_scan_labels.empty());
+    (*e)->dst_label_ids.clear();
+
+    // A named source means the child scan is not a bare all-node scan.
+    (*e)->src_variable = "n";
+    EXPECT_TRUE(analyzeExpandStrategy(plan, /*read_only=*/true).full_edge_scan_labels.empty());
+    (*e)->src_variable = "__anon_0";
+
+    // A labelled child scan is not the AllNodeScan shape the path replaces.
+    (*e)->child = makeLabelScanWithLabel("n", 0, LabelId{2});
+    EXPECT_TRUE(analyzeExpandStrategy(plan, /*read_only=*/true).full_edge_scan_labels.empty());
+}
+
+TEST(ExpandStrategyTest, UntypedFullEdgeScanExpandsCatalogLabels) {
+    auto schema = std::make_shared<GraphSchema>();
+    EdgeLabelDef edge_def;
+    edge_def.id = EdgeLabelId{3};
+    edge_def.name = "R";
+    schema->edge_labels[EdgeLabelId{3}] = edge_def;
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    auto expand = std::make_unique<BoundExpandOp>();
+    expand->src_variable = "__anon_0";
+    expand->dst_variable = "m";
+    expand->direction = cypher::RelationshipDirection::UNDIRECTED;
+    expand->child = BoundScanOp{};
+    BoundLogicalOperator plan(std::move(expand));
+    const auto* e = std::get_if<std::unique_ptr<BoundExpandOp>>(&plan);
+    ASSERT_NE(e, nullptr);
+    ASSERT_TRUE(*e);
+
+    const auto strategy = analyzeExpandStrategy(plan, /*read_only=*/true, &catalog);
+    ASSERT_EQ(strategy.full_edge_scan_labels.count(e->get()), 1u);
+    EXPECT_EQ(strategy.full_edge_scan_labels.at(e->get()), (std::vector<EdgeLabelId>{EdgeLabelId{3}}));
+
+    // Without catalog definitions the untyped label set cannot be enumerated.
+    EXPECT_TRUE(analyzeExpandStrategy(plan, /*read_only=*/true).full_edge_scan_labels.empty());
+}
+
 TEST(ExpandStrategyTest, DstLabelFetchBudgetIsPricedFromCardinality) {
     BoundLogicalOperator plan =
         makeExpandWithDstLabels("a", "b", {LabelId{7}}, makeLabelScanWithLabel("a", 0, LabelId{2}));

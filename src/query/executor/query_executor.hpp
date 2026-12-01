@@ -11,7 +11,7 @@
 #include "query/parser/cypher_parser.hpp"
 #include "query/parser/index_ddl_parser.hpp"
 #include "query/physical_plan/explain/label_order.hpp"
-#include "query/physical_plan/physical_planner.hpp"
+#include "query/physical_plan/planner/physical_planner.hpp"
 #include "query/physical_plan/query_context.hpp"
 #include "query/planner/binder.hpp"
 #include "query/profile/query_profile.hpp"
