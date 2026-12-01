@@ -67,7 +67,7 @@ DDL 操作（CREATE GRAPH / DROP LABEL 等）由 `EuGraphHandler` 直接协调�
 | 添加查询算子 | [query/engine/query-engine-design.md] | `src/query/physical_plan/`, `executor/` |
 | 实现 PROFILE / 查询诊断 | [query/engine/profile-design.md] | `src/query/physical_plan/`, `src/query/executor/`, `src/service/bolt/` |
 | 添加优化规则 | [query/optimizer/cascades-optimizer.md] | `src/query/optimizer/` |
-| 继续 optimizer 待办（slot ownership / enforcer / 统计 / 规则化） | [query/engine/optimizer-next-steps.md](query/engine/optimizer-next-steps.md) §3 + §5, [query/engine/module-responsibilities.md](query/engine/module-responsibilities.md) | `src/query/optimizer/`, `src/query/physical_plan/` |
+| 继续 optimizer 待办（slot ownership / enforcer / 统计 / 规则化） | [query/engine/optimizer-next-steps.md](query/engine/optimizer-next-steps.md) §3 + §5, [query/engine/module-responsibilities.md](query/engine/module-responsibilities.md), [query/engine/user-slot-ownership-design.md](query/engine/user-slot-ownership-design.md)（P1.1 设计） | `src/query/optimizer/`, `src/query/physical_plan/` |
 | 回溯 physical planner 越界决策及归位记录 | [query/engine/physical-planner-residue-audit.md](query/engine/physical-planner-residue-audit.md)（审计已完成）, [query/engine/index-probe-operator.md](query/engine/index-probe-operator.md) | `src/query/optimizer/rules/` |
 | 添加/修改函数（标量/聚合） | [query/engine/query-engine-design.md], [query/engine/aggregate-typed-execution-design.md](query/engine/aggregate-typed-execution-design.md) | `src/query/function/`, `binder/` |
 | 修改 KV 存储编码 | [storage/kv-encoding.md] | `src/storage/kv/` |
@@ -193,6 +193,7 @@ DDL 操作（CREATE GRAPH / DROP LABEL 等）由 `EuGraphHandler` 直接协调�
 | [ProjectionExtract 按需属性物化设计](query/engine/projection-extract-design.md) | 需求驱动的属性物化：SlotId 系统、六阶段管线、PEPlan、ColumnSpec |
 | [延迟目标标签判定设计](query/engine/deferred-label-filter-design.md) | Expand 的 dst label filter 延迟到 PE 物化时过滤：标签+属性同一前缀扫描、PE 行压缩、planner 门控；目标 c9/c6 的 286k/135k 行标签扫描 |
 | [SlotId 架构设计](query/engine/slot-id-design.md) | 全局唯一槽位标识符：动机、设计决策、物理布局映射、内部/用户槽位分区 |
+| [用户 Slot 归属设计（P1.1）](query/engine/user-slot-ownership-design.md) | alias slot 由 binder 一次定稿、规则只继承、lowering 只读 + 校验；`next()`/`nextInternal()` 不变量与 S1–S4 迁移步骤 |
 | [CrossProduct 相关变量等值约束](query/engine/cross-product-correlation.md) | WITH 后独立 MATCH / 多 pattern 同名变量的独立作用域绑定与实体 ID 等值约束设计 |
 | [Pattern 作用域与 Join 等值约束](query/engine/pattern-scope-join-design.md) | 剩余 TCK 失败的模块化设计：合法性前置分析、统一 Join 等值、OPTIONAL 关联、varlen 列表与标签顺序 |
 | [Pattern Join Planner 与作用域 Slot 重构](query/engine/pattern-join-planner-design.md) | v4 重构方案：统一 pattern join 模型、ScopedSlotResolver、BoundEdgeFilter、LabelOrderContext |

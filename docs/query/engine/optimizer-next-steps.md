@@ -1,7 +1,7 @@
 # Optimizer / Access Path 后续规划
 
-> 状态：2026-11-30（规则归位 PR #336 收尾快照）。
-> 规则归位（P1–P5）与 physical 遗留审计（A–F）已完成；剩余待办集中在 §3。
+> 状态：2026-11-30（规则归位 PR #336 收尾 + P1.1 slot ownership 落地）。
+> 规则归位（P1–P5）、physical 遗留审计（A–F）与 P1.1 已完成；剩余待办集中在 §3。
 > 新会话请从 **§3（待办）** 与 **§5（如何继续）** 开始；历史细节见
 > [physical-planner-residue-audit.md](physical-planner-residue-audit.md)。
 
@@ -28,6 +28,7 @@
 | E1 / E2 | join-key descriptor 契约化；规划分析进 `optimizer/analysis`（`plan_refs` / `slot_refs`） | 完成 |
 | 正确性 | VLE 反向重写丢谓词（short-6 3M→1 行）、`DISTINCT`/`LIMIT` 顺序（#335）、IndexProbeJoin 大 anchor 预算报错、`need_entire` 只在查询输出链（c4 28×→~42ms）、关联变量类型/反查歧义、UNION 跨分支 slot 冲突、`STARTS WITH` 前缀索引恢复 | 完成；细节见 `known-defects-todo.md` §1/2/3/12/13 与 residue audit §2 |
 | 基准 | SF1 同机 main → 本分支（min）：c4 46.9→41.9、c1 30.3→29.9、c10 224.3→217.2、c2 37.9→34.4、c3 1547.3→1450.5、c5 2562.4→2369.3、c6 11.5→9.2、c12 404.7→371.4；c9 为语义修复后的正确结果 | 见 `docs/benchmark/ldbc-snb-sf1-comparison.md` |
+| **P1.1 slot ownership** | `ProjectItem` 收敛为单一 `slot`（binder 唯一分配）；extraction/lowering 的用户槽分配与兜底全部删除；`alias_map` 改为分析派生；`ProjectionCarriers` 作为 lowering 状态（树不可变）；新增 `auditUserSlots` 高水位校验 + 3 个边界回归；删除 `ExpandPhysicalOp` allowed-dst 死代码与 `PlanContext` 死字段 | 完成（2026-11-30）：178 optimizer + 697 query_executor + 1731 ctest 全绿、audit 0 违规；设计/记录/后续处置见 [user-slot-ownership-design.md](user-slot-ownership-design.md) §11 |
 
 ## 2. 目标边界（不变）
 
@@ -57,7 +58,6 @@ Physical planner
 
 | ID | 事项 | 前置 / 入口 | 验收 |
 |---|---|---|---|
-| **P1.1** | **slot ownership**：optimizer 规则分配/继承 SlotId，删除 physical 触发的 `allocateAllSlots` backfill；加“无未登记用户 slot”校验 | 唯一已知职责违反（code: physical → `optimizer::allocateAllSlots`）；触及 binder/rules/extraction | 用户 slot 只由 optimizer 分配；physical 无 `allocateAllSlots` 调用 |
 | **P2** | **PE / LateMaterialize enforcer 化**：物化边界由 ChosenPlan/PhysProp 描述，CBO 可成本化 | 依赖 P1.1 | 边界决策在 optimizer；SF1 不回退 |
 | **P3** | **degree/selectivity 统计**（边数、in/out degree、index selectivity、StatsDelta/snapshot/journal/Catalog） | **先设计评审**；解锁 probe/batch 成本化、J8 收尾、部分 IndexJoin 候选 | 统计可用且有回退 |
 | **P4** | **c3 无标签父 label 索引**：loader 持久化派生标签（Post/Comment ⊂ Message）与边端点标签 → binder 收窄候选 → R2 覆盖判定 | IndexProbe 最后一块 | c3 ≤ ~150ms 且结果不变 |

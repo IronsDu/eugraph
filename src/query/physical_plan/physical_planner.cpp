@@ -5,6 +5,7 @@
 #include "query/optimizer/analysis/plan_analysis.hpp"
 #include "query/optimizer/analysis/plan_refs.hpp"
 #include "query/optimizer/analysis/property_demand.hpp"
+#include "query/optimizer/analysis/slot_validation.hpp"
 #include "query/optimizer/extraction/projection_extraction.hpp"
 #include "query/optimizer/framework/chosen_plan.hpp"
 #include "query/optimizer/framework/memo.hpp"
@@ -108,18 +109,22 @@ static binder::BoundType propertyTypeToBoundType(PropertyType pt) {
 /// fresh slot_ids from the planner's SlotAllocator and writes them back
 /// to ctx.var_slots so subsequent operators see the same slot_id for
 /// the same column name.
+/// Resolve the user SlotId a physical output column is registered under.
+/// Lowering never invents user identities (they are binder-owned); a miss means
+/// the binder did not assign one, so report it loudly and degrade to a fresh
+/// internal slot to keep the layout unique while tests catch the gap.
+static binder::SlotId userSlotForColumn(PlanContext& ctx, const std::string& name) {
+    auto it = ctx.var_slots.find(name);
+    if (it != ctx.var_slots.end())
+        return it->second;
+    spdlog::error("[slot] no user SlotId registered for output column '{}'", name);
+    return ctx.slot_allocator.nextInternal();
+}
+
 static TupleSlotLayout makeSlotLayout(const Schema& output_schema, PlanContext& ctx) {
     TupleSlotLayout layout;
     for (size_t i = 0; i < output_schema.size(); ++i) {
-        auto it = ctx.var_slots.find(output_schema[i]);
-        binder::SlotId sid;
-        if (it != ctx.var_slots.end()) {
-            sid = it->second;
-        } else {
-            sid = ctx.slot_allocator.next();
-            ctx.var_slots[output_schema[i]] = sid;
-        }
-        layout.append(sid);
+        layout.append(userSlotForColumn(ctx, output_schema[i]));
     }
     return layout;
 }
@@ -656,13 +661,20 @@ static PlanOperatorResult planProjectOperator(binder::BoundProjectOp& v, PlanOpe
     }
 
     TupleSlotLayout proj_layout;
+    const auto carriers_it = ctx.projection_carriers.find(&v);
     for (size_t i = 0; i < output_schema.size(); ++i) {
-        binder::SlotId sid = v.items[i].output_slot;
+        binder::SlotId sid = binder::INVALID_SLOT_ID;
+        if (carriers_it != ctx.projection_carriers.end() && i < carriers_it->second.size())
+            sid = carriers_it->second[i];
         if (sid == binder::INVALID_SLOT_ID) {
-            auto it = ctx.var_slots.find(output_schema[i]);
-            sid = it != ctx.var_slots.end() ? it->second : ctx.slot_allocator.next();
-            ctx.var_slots[output_schema[i]] = sid;
+            // Lowering-appended internal forwarding column (`__fwd_*`): the
+            // carrier slot is the one carried by the expression.
+            if (auto* ref = std::get_if<binder::BoundColumnRef>(&v.items[i].expr);
+                ref != nullptr && binder::isInternalSlot(ref->slot_id))
+                sid = ref->slot_id;
         }
+        if (sid == binder::INVALID_SLOT_ID)
+            sid = userSlotForColumn(ctx, output_schema[i]);
         proj_layout.append(sid);
     }
 
@@ -1162,6 +1174,24 @@ void dumpPhysicalPlan(const PhysicalOperator* op, int depth) {
 /// must not rename a destination that a later operator still reads by name.
 } // namespace
 
+/// P1.1 acceptance: prove that every user SlotId the plan reads already
+/// exists (binder-assigned) before lowering runs.
+/// `EUGRAPH_SLOT_VALIDATION=off` disables, `=enforce` turns violations into a
+/// plan error; the default only reports.
+static std::string auditPlanSlots(const binder::BoundLogicalOperator& root, const PlanContext& ctx, const char* phase) {
+    const char* mode = std::getenv("EUGRAPH_SLOT_VALIDATION");
+    if (mode != nullptr && std::string(mode) == "off")
+        return {};
+    const optimizer::SlotAudit audit = optimizer::auditUserSlots(root, ctx.user_slot_high_water);
+    if (audit.ok())
+        return {};
+    const std::string message = std::string("[") + phase + "] user-slot audit: " + audit.describe();
+    spdlog::error("{}", message);
+    if (mode != nullptr && std::string(mode) == "enforce")
+        return message;
+    return {};
+}
+
 std::variant<std::unique_ptr<PhysicalOperator>, std::string>
 PhysicalPlanner::planBound(binder::BoundLogicalPlan& bound_plan, IAsyncGraphDataStore& store,
                            IAsyncGraphMetaStore& meta, PlanContext& ctx) {
@@ -1174,14 +1204,12 @@ PhysicalPlanner::planBound(binder::BoundLogicalPlan& bound_plan, IAsyncGraphData
     // A statement with no write operator keeps one read snapshot for its whole
     // execution; only then may correlated sub-plans memoize adjacency scans.
     ctx.read_only = !optimizer::planHasWriteOperator(bound_plan.root);
+    if (auto audit_error = auditPlanSlots(bound_plan.root, ctx, "planBound"); !audit_error.empty())
+        return audit_error;
 
-    // Phase 0: Allocate slot_ids for every variable name (incl. aliases) so
-    // subsequent passes can resolve names synchronously. Also build the alias
-    // slot map (alias_slot → canonical_slot) by scanning Project items of the
-    // form `BoundVariableRef(X) AS Y`.
-    // Relationship uniqueness only needs edge ids: keep it on the source
-    // EDGE_KEY column so PE does not construct EdgeValues for every row.
-    optimizer::allocateAllSlots(bound_plan.root, ctx.var_slots, ctx.slot_allocator);
+    // Phase 0: slot identities are assigned by the binder (ProjectItem::slot,
+    // Every user SlotId exists before planning). Lowering only derives the
+    // alias → canonical-slot map by scanning Project items; nothing allocates.
     optimizer::lowerEdgeUniquenessRefs(bound_plan.root, ctx.var_slots);
     optimizer::lowerPredicateRefs(bound_plan.root, ctx.var_slots);
     ctx.alias_map = optimizer::collectAliasSlotMap(bound_plan.root, ctx.var_slots);
@@ -1219,7 +1247,7 @@ PhysicalPlanner::planBound(binder::BoundLogicalPlan& bound_plan, IAsyncGraphData
     // `BoundVariableRef(X) AS Y`, propagate X's derived PE columns through Y
     // so downstream consumers of Y can reference them via the alias slot.
     optimizer::lowerAliasPassthrough(bound_plan.root, ctx.extraction_info, ctx.var_slots, ctx.alias_map,
-                                     ctx.slot_allocator);
+                                     ctx.projection_carriers);
     // (the per-LIMIT split is computed after lowerColumnIndices below)
 
     // Phase 4 (Lower): Rewrite BoundPropertyRef → BoundColumnRef using the
@@ -1509,7 +1537,8 @@ PhysicalPlanner::planChosen(const optimizer::ChosenPlan& chosen, IAsyncGraphData
     // A statement with no write operator keeps one read snapshot for its whole
     // execution; only then may correlated sub-plans memoize adjacency scans.
     ctx.read_only = !optimizer::planHasWriteOperator(materialized);
-    optimizer::allocateAllSlots(materialized, ctx.var_slots, ctx.slot_allocator);
+    if (auto audit_error = auditPlanSlots(materialized, ctx, "planChosen"); !audit_error.empty())
+        return audit_error;
     optimizer::lowerEdgeUniquenessRefs(materialized, ctx.var_slots);
     optimizer::lowerPredicateRefs(materialized, ctx.var_slots);
     ctx.alias_map = optimizer::collectAliasSlotMap(materialized, ctx.var_slots);
@@ -1524,7 +1553,7 @@ PhysicalPlanner::planChosen(const optimizer::ChosenPlan& chosen, IAsyncGraphData
     ctx.extraction_info = ctx.split_pe_plans.all;
     buildExplainSymbols(ctx);
     optimizer::lowerAliasPassthrough(materialized, ctx.extraction_info, ctx.var_slots, ctx.alias_map,
-                                     ctx.slot_allocator);
+                                     ctx.projection_carriers);
     optimizer::lowerColumnIndices(materialized, ctx.extraction_info, ctx.resolver());
     // Late-materialisation boundaries (Limit + Filter) are an optimizer
     // decision; the demand walk needs the alias-resolved refs, so it runs here.
@@ -2517,13 +2546,8 @@ PhysicalPlanner::planBoundOperator(binder::BoundLogicalOperator& op, IAsyncGraph
                     // new vertex column's slot. Using makeSlotLayout here would re-resolve
                     // names via var_slots and lose any alias/internal-slot remapping.
                     TupleSlotLayout node_layout = std::move(child_layout);
-                    if (!v.variable.empty()) {
-                        auto it = ctx.var_slots.find(v.variable);
-                        binder::SlotId sid = it != ctx.var_slots.end() ? it->second : ctx.slot_allocator.next();
-                        if (it == ctx.var_slots.end())
-                            ctx.var_slots[v.variable] = sid;
-                        node_layout.append(sid);
-                    }
+                    if (!v.variable.empty())
+                        node_layout.append(userSlotForColumn(ctx, v.variable));
                     return PlanOperatorResult{std::move(result), std::move(node_schema), std::move(output_types),
                                               std::move(node_layout)};
                 } else if constexpr (std::is_same_v<Elem, binder::BoundCreateEdgeOp>) {
@@ -2583,13 +2607,8 @@ PhysicalPlanner::planBoundOperator(binder::BoundLogicalOperator& op, IAsyncGraph
                     }
                     // Inherit child slot layout (see CreateNode branch for rationale).
                     TupleSlotLayout edge_layout = std::move(child_cr.slot_layout);
-                    if (!v.variable.empty()) {
-                        auto it = ctx.var_slots.find(v.variable);
-                        binder::SlotId sid = it != ctx.var_slots.end() ? it->second : ctx.slot_allocator.next();
-                        if (it == ctx.var_slots.end())
-                            ctx.var_slots[v.variable] = sid;
-                        edge_layout.append(sid);
-                    }
+                    if (!v.variable.empty())
+                        edge_layout.append(userSlotForColumn(ctx, v.variable));
                     return PlanOperatorResult{std::move(result), std::move(edge_schema), std::move(edge_types),
                                               std::move(edge_layout)};
                 } else if constexpr (std::is_same_v<Elem, binder::BoundSetOp>) {
@@ -2738,7 +2757,7 @@ PhysicalPlanner::planBoundOperator(binder::BoundLogicalOperator& op, IAsyncGraph
                     if (v.variable_slot_id != binder::INVALID_SLOT_ID)
                         unwind_layout.append(v.variable_slot_id);
                     else
-                        unwind_layout.append(ctx.slot_allocator.next());
+                        unwind_layout.append(userSlotForColumn(ctx, v.variable));
                     return PlanOperatorResult{std::move(result), std::move(output_schema), std::move(output_types),
                                               std::move(unwind_layout)};
                 } else if constexpr (std::is_same_v<Elem, binder::BoundForeachOp>) {
@@ -2970,9 +2989,12 @@ PhysicalPlanner::planBoundOperator(binder::BoundLogicalOperator& op, IAsyncGraph
                     for (const auto& [left_slot, _] : v.correlation) {
                         int pos = lr.slot_layout.getColumnIndex(left_slot);
                         if (pos < 0) {
+                            std::string have;
+                            for (auto s : lr.slot_layout.slots())
+                                have += " " + std::to_string(s);
                             return std::string("SemiJoin: left slot " + std::to_string(left_slot) +
                                                " not found in left slot layout (size " +
-                                               std::to_string(lr.slot_layout.size()) + ")");
+                                               std::to_string(lr.slot_layout.size()) + ":" + have + ")");
                         }
                         left_corr_cols.push_back(static_cast<uint32_t>(pos));
                     }

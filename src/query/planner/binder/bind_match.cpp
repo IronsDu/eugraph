@@ -2209,13 +2209,13 @@ Binder::bindPatternComprehension(const cypher::PatternComprehension& pc, BoundLo
     item.expr = std::move(proj_expr);
     item.alias = "__pc_proj";
     item.result_type = out_element_type;
-    item.output_slot = INVALID_SLOT_ID;
+    item.slot = projectionSlotFor(item.expr, item.alias);
     proj_op->items.push_back(std::move(item));
     BoundProjectOp::ProjectItem batch_item;
     batch_item.expr = BoundColumnRef(1, BoundType::Int64(), batch_var, batch_slot);
     batch_item.alias = batch_var;
     batch_item.result_type = BoundType::Int64();
-    batch_item.output_slot = batch_slot;
+    batch_item.slot = projectionSlotFor(batch_item.expr, batch_item.alias);
     proj_op->items.push_back(std::move(batch_item));
     proj_op->child = std::move(*sub_plan);
     sub_plan = std::move(proj_op);

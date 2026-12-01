@@ -266,8 +266,6 @@ QueryExecutor::prepareStream(const std::string& cypher_query, const std::unorder
         .schema = ctx->schema,
         .mutable_label_defs = ctx->owned_schema ? &ctx->owned_schema->labels : nullptr,
         .mutable_edge_label_defs = ctx->owned_schema ? &ctx->owned_schema->edge_labels : nullptr,
-        .index_registry = index_registry_,
-        .txn_start_generation = active_session->get().schemaPin().generation,
         .eval_ctx = {},
         .requirements = {},
         .extraction_info = {},
@@ -300,6 +298,7 @@ QueryExecutor::prepareStream(const std::string& cypher_query, const std::unorder
     }
     ctx->label_order = plan_ctx.label_order_by_name;
     plan_ctx.slot_allocator.seed(binder.ctx().slot_allocator.current());
+    plan_ctx.user_slot_high_water = binder.ctx().slot_allocator.current();
 
     std::function<void(binder::BoundLogicalOperator&)> collect_slot_semantics = [&](binder::BoundLogicalOperator& op) {
         std::visit(
@@ -309,8 +308,7 @@ QueryExecutor::prepareStream(const std::string& cypher_query, const std::unorder
                     if (!val)
                         return;
                     for (const auto& item : val->items) {
-                        binder::SlotId slot =
-                            item.output_slot != binder::INVALID_SLOT_ID ? item.output_slot : item.alias_slot;
+                        binder::SlotId slot = item.slot;
                         if (slot == binder::INVALID_SLOT_ID)
                             continue;
                         binder::SlotSemantics sem;

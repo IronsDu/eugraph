@@ -312,6 +312,14 @@ public:
         ctx_.registerBinding(name, sid);
         return sid;
     }
+    /// SlotId of a projection output binding (RETURN / WITH item).
+    ///
+    /// An item whose alias renames the very variable it reads (`RETURN n`,
+    /// `WITH n`, `RETURN *`) *is* that variable, so it keeps the variable's
+    /// SlotId. Anything else (renamed forward `WITH n AS m`, derived value
+    /// `n.name AS name`) introduces a new binding and gets its own id.
+    /// This is the single place where a Project output identity is decided.
+    SlotId projectionSlotFor(const BoundExpression& expr, const std::string& alias);
     /// Allocate both column_index and slot_id atomically.
     std::pair<uint32_t, SlotId> nextColumnSlot() {
         return {ctx_.next_column_index++, ctx_.slot_allocator.next()};

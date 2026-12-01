@@ -55,9 +55,6 @@ struct PlanContext {
     /// 写语句的本地可变 schema 副本（DML 隐式更新用）；只读语句为 null。
     std::unordered_map<LabelId, LabelDef>* mutable_label_defs = nullptr;
     std::unordered_map<EdgeLabelId, EdgeLabelDef>* mutable_edge_label_defs = nullptr;
-    /// 在线索引构建：索引可见性（planner 只选 public_generation ≤ txn_start_generation 且 ACTIVE 的索引）。
-    class IndexRuntimeRegistry* index_registry = nullptr;
-    uint64_t txn_start_generation = 0;
     function::EvalContext eval_ctx;
     /// Per-slot requirements collected from downstream operators.
     /// Drives ProjectionExtractPhysicalOp spec generation.
@@ -71,10 +68,21 @@ struct PlanContext {
     optimizer::SplitPEPlans split_pe_plans;
     /// Presentation-only symbols for PE-appended internal slots.
     ExplainSymbolMap explain_symbols;
-    /// Maps variable name → globally-unique SlotId. Populated by
-    /// optimizer::allocateAllSlots at the start of planBound (covers all
-    /// variable names in the bound tree, including aliases).
+    /// Per-Project output carrier slot (Q2), parallel to `items`, produced by
+    /// optimizer::lowerAliasPassthrough. A forwarded graph variable's output
+    /// column is labelled with the slot its (rewritten) expression produces
+    /// (PE object column, else canonical source column) so downstream refs,
+    /// which are promoted to that same slot, resolve. Derived items are
+    /// labelled with their user identity (`ProjectItem::slot`). Lowering state,
+    /// never written into the logical tree.
+    std::unordered_map<const binder::BoundProjectOp*, std::vector<binder::SlotId>> projection_carriers;
+    /// Maps variable name → globally-unique SlotId. Seeded from the binder's
+    /// symbol table; every user SlotId already exists before planning.
     optimizer::NameSlotMap var_slots;
+    /// Binder's user-slot allocator high-water mark at the end of binding.
+    /// Used by optimizer::auditUserSlots to prove no later layer invented a
+    /// user SlotId. INVALID_SLOT_ID when the caller does not track it.
+    binder::SlotId user_slot_high_water = binder::INVALID_SLOT_ID;
     /// Scope-aware binding records seeded from Binder::scoped_bindings.
     optimizer::ScopedSlotMap scoped_var_slots;
     /// Query-time label presentation order per variable name.
@@ -184,15 +192,6 @@ private:
                                                                      IAsyncGraphMetaStore& meta, PlanContext& ctx,
                                                                      Schema input_schema,
                                                                      const std::vector<binder::BoundType>& input_types);
-
-    /// Plan Filter(CrossProduct(left,right)) with `right.x.prop IN left.list`
-    /// as a ListIndexJoin: the left list is injected into right's final
-    /// Expand so it probes the destination index instead of scanning edges.
-    std::optional<PlanOperatorResult> tryPlanListIndexJoin(const binder::BoundFilterOp& filter,
-                                                           binder::BoundBinaryJoinOp& join, IAsyncGraphDataStore& store,
-                                                           IAsyncGraphMetaStore& meta, PlanContext& ctx,
-                                                           Schema input_schema,
-                                                           const std::vector<binder::BoundType>& input_types);
 
     std::variant<PlanOperatorResult, std::string>
     planBoundOperator(binder::BoundLogicalOperator& op, IAsyncGraphDataStore& store, IAsyncGraphMetaStore& meta,

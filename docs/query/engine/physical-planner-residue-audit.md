@@ -1,10 +1,28 @@
 # Physical planner 遗留 access-path / PE 决策清单（审计记录）
 
-> 状态：**2026-11-30 审计完成**。A–E 类全部归位/删除；唯一残留是 P1.1
-> （`allocateAllSlots` 仍由 physical 触发，见 [optimizer-next-steps.md](optimizer-next-steps.md) §3），
-> 其余为 §2.5 的长期/组织项。新问题与优先级统一在
+> 状态：**2026-11-30 审计完成 + P1.1 已归位**。A–E 类全部归位/删除；
+> P1.1（用户 slot 分配）已落地（[user-slot-ownership-design.md](user-slot-ownership-design.md) §11），
+> physical 不再调用 `resolveSlotReferences`（原 `allocateAllSlots`）、不再分配用户槽；
+> 其余为 §2.5 的长期/组织项与 §1.1 的复审补充。新问题与优先级统一在
 > [optimizer-next-steps.md](optimizer-next-steps.md) §3 跟踪；本文保留“当初哪些决策越界、
 > 如何归位”的记录。
+
+## 1.1 2026-11-30 复审补充（A–F 之外的未记录项，尚未归位）
+
+对 `physical_planner.cpp` 全量复审后新增 4 项；它们**不在** A–F 分类里，且都带性能或语义边界，
+不能直接删除，需先有 optimizer 侧承载（descriptor/属性/统计）：
+
+| # | 位置 | lowering 里的决策 | 应属 | 备注 |
+|---|---|---|---|---|
+| V2 | `physical_planner.cpp:2099-2116` | 用 `label_vertex_counts` + 魔数 `65536` 决定把 dst label 谓词搬进 PE（`setRequiredLabels` + `clearDstLabelFilter`） | optimizer（谓词放置 / 物化边界） | 与 [deferred-label-filter-design.md](deferred-label-filter-design.md) §3.3 的旧授权冲突，需裁决 |
+| V3 | `physical_planner.cpp:2047-2059` | 按子树形状选 `full_edge_scan` 并枚举 catalog 全部边 label；被顶掉的 `AllNodeScan` 子算子仍出现在 EXPLAIN 但不执行 | optimizer access-path 候选 | 自带 perf 收益，需先有候选再删 |
+| V4 | `physical_planner.cpp:2062-2067` → `expand_physical_op.cpp:1060-1062` | 把 label 行数传入算子，算子里用 `kFetchVsScanCostRatio = 12` 比较“逐邻居取 label”与“全 label 扫描” | optimizer 成本模型（P3 统计后） | 典型“缺统计”投影 |
+| V5 | `physical_planner.cpp:2072-2073` | 由 `hasExpandDescendant(child_op)` + 子计划深度 + `read_only` 推断邻居缓存策略 | optimizer/Impl 属性 | 与 build_left 同类，应作 ChosenPlan 属性 |
+
+另有无行为残留（**已清理**）：`tryPlanListIndexJoin` 仅声明无定义、`PlanContext::index_registry`/
+`txn_start_generation` 在 planner 内 0 引用、`ExpandPhysicalOp` 的 allowed-dst 机制
+（`setAllowedDst*` 零调用者）—— 均已在 slot ownership 后续提交中删除。
+
 
 ## 0. 判定标准
 

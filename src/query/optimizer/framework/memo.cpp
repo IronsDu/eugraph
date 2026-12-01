@@ -1053,7 +1053,7 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
                     ci.expr = cloneBoundExpression(item.expr);
                     ci.alias = item.alias;
                     ci.result_type = item.result_type;
-                    ci.output_slot = item.output_slot;
+                    ci.slot = item.slot;
                     c->items.push_back(std::move(ci));
                 }
                 return c;

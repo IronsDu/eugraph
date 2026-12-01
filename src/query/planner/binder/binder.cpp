@@ -303,6 +303,22 @@ std::optional<BoundExpression> Binder::makePatternExistsExpression(const BoundPa
     return makePatternExistsExpression(placeholder.output_slot, placeholder.output_name, placeholder.result_type);
 }
 
+SlotId Binder::projectionSlotFor(const BoundExpression& expr, const std::string& alias) {
+    // Same variable, same name -> same identity (RETURN n / WITH n / RETURN *).
+    if (!alias.empty()) {
+        if (const auto* ref = std::get_if<BoundColumnRef>(&expr);
+            ref != nullptr && ref->slot_id != INVALID_SLOT_ID && ref->name == alias)
+            return ref->slot_id;
+        if (const auto* vref = std::get_if<BoundVariableRef>(&expr); vref != nullptr && vref->name == alias) {
+            auto it = ctx_.symbols.find(alias);
+            if (it != ctx_.symbols.end() && it->second.slot_id != INVALID_SLOT_ID)
+                return it->second.slot_id;
+        }
+    }
+    // New binding: a renamed forward (`n AS m`) or a derived value.
+    return allocateNamedSlot(alias);
+}
+
 std::optional<BoundLogicalOperator> Binder::bindCrossWithEqualities(BoundLogicalOperator left,
                                                                     BoundLogicalOperator right,
                                                                     const BindContext::Snapshot& left_scope,
@@ -478,7 +494,7 @@ std::optional<BoundStatement> Binder::bind(const cypher::Statement& stmt) {
         if (binding.slot != INVALID_SLOT_ID)
             ctx_.var_slots.emplace(binding.name, binding.slot);
     }
-    optimizer::allocateAllSlots(bound_result->plan.root, ctx_.var_slots, ctx_.slot_allocator);
+    optimizer::resolveSlotReferences(bound_result->plan.root, ctx_.var_slots, ctx_.slot_allocator);
     // The final symbol table reflects the latest scope. Re-assert it over the
     // name map after allocation, which may have retained an earlier alias slot.
     for (const auto& [name, info] : ctx_.symbols) {

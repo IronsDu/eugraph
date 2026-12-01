@@ -6,6 +6,7 @@
 #include "query/optimizer/analysis/plan_refs.hpp"
 #include "query/optimizer/analysis/property_demand.hpp"
 #include "query/optimizer/analysis/requirement_collector.hpp"
+#include "query/optimizer/analysis/slot_validation.hpp"
 #include "query/optimizer/extraction/projection_extraction.hpp"
 #include "query/optimizer/framework/cost_model.hpp"
 #include "query/optimizer/framework/log_prop.hpp"
@@ -4528,4 +4529,68 @@ TEST(CostModelTest, HashJoinPricesBuildSideAndBudget) {
     LogProp zero;
     zero.cardinality = 0;
     EXPECT_TRUE(findLocalCost(PhysicalOpTag::HashJoin, group_lp, {zero, large}, &build_left).isInfinity());
+}
+
+// ── 用户 slot 归属：clone 保真 + 高水位校验 ──────────────────────────────────
+
+TEST(ProjectSlotOwnershipTest, CloneKeepsOutputIdentity) {
+    auto proj = std::make_unique<BoundProjectOp>();
+    BoundProjectOp::ProjectItem forwarded;
+    forwarded.expr = BoundColumnRef{0, BoundType::VertexRef(), "n", 3};
+    forwarded.alias = "n";
+    forwarded.result_type = BoundType::VertexRef();
+    forwarded.slot = 3; // same variable, same name -> same identity
+    proj->items.push_back(std::move(forwarded));
+
+    BoundProjectOp::ProjectItem renamed;
+    renamed.expr = BoundColumnRef{0, BoundType::VertexRef(), "n", 3};
+    renamed.alias = "m";
+    renamed.result_type = BoundType::VertexRef();
+    renamed.slot = 9; // rename -> its own binding identity
+    proj->items.push_back(std::move(renamed));
+
+    proj->child = makeLabelScanWithLabel("n", 0, LabelId{2});
+    BoundLogicalOperator op(std::move(proj));
+
+    auto cloned = cloneBoundLogicalOperator(op);
+    const auto* cloned_project = std::get_if<std::unique_ptr<BoundProjectOp>>(&cloned);
+    ASSERT_NE(cloned_project, nullptr);
+    ASSERT_TRUE(*cloned_project);
+    ASSERT_EQ((*cloned_project)->items.size(), 2u);
+    // A rule that clones a Project must carry the binder-assigned identity;
+    // losing it would force lowering to invent a user slot again.
+    EXPECT_EQ((*cloned_project)->items[0].slot, 3u);
+    EXPECT_EQ((*cloned_project)->items[1].slot, 9u);
+}
+
+TEST(UserSlotAuditTest, FlagsProjectItemWithoutIdentity) {
+    auto proj = std::make_unique<BoundProjectOp>();
+    BoundProjectOp::ProjectItem missing;
+    missing.expr = BoundLiteral(int64_t{1});
+    missing.alias = "x";
+    missing.result_type = BoundType::Int64();
+    proj->items.push_back(std::move(missing));
+    proj->child = makeLabelScanWithLabel("n", 0, LabelId{2});
+    BoundLogicalOperator op(std::move(proj));
+
+    const SlotAudit audit = auditUserSlots(op, /*user_slot_high_water=*/5);
+    EXPECT_FALSE(audit.ok());
+    ASSERT_EQ(audit.missing_project_slots.size(), 1u);
+    EXPECT_EQ(audit.missing_project_slots[0], "x");
+}
+
+TEST(UserSlotAuditTest, FlagsUserSlotAllocatedAfterBinding) {
+    auto proj = std::make_unique<BoundProjectOp>();
+    BoundProjectOp::ProjectItem late;
+    late.expr = BoundColumnRef{0, BoundType::Int64(), "x", 42};
+    late.alias = "x";
+    late.result_type = BoundType::Int64();
+    late.slot = 42; // above the binder high-water mark: invented after bind
+    proj->items.push_back(std::move(late));
+    proj->child = makeLabelScanWithLabel("n", 0, LabelId{2});
+    BoundLogicalOperator op(std::move(proj));
+
+    const SlotAudit audit = auditUserSlots(op, /*user_slot_high_water=*/5);
+    ASSERT_EQ(audit.post_binding_user_slots.size(), 1u);
+    EXPECT_EQ(audit.post_binding_user_slots[0], 42u);
 }

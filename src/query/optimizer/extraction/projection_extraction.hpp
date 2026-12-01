@@ -21,7 +21,7 @@ namespace optimizer {
 /// (see docs/query/engine/projection-extract-design.md).
 ///
 /// Pipeline:
-///   0. allocateAllSlots       — ensure every variable name (incl. aliases)
+///   0. resolveSlotReferences       — link every variable name (incl. aliases)
 ///                              has a slot_id in name_to_slot
 ///   1. collectAliasSlotMap    — for each Project `BoundVariableRef(X) AS Y`,
 ///                              record alias_slot → source_slot
@@ -122,6 +122,10 @@ struct VariableRequirement {
 using PlanRequirements = std::unordered_map<binder::SlotId, VariableRequirement>;
 using PEPlans = std::unordered_map<binder::SlotId, PEPlan>;
 using AliasSlotMap = std::unordered_map<binder::SlotId, binder::SlotId>;
+/// Per-Project output carrier slots (Q2), parallel to BoundProjectOp::items.
+/// Produced by lowerAliasPassthrough and consumed by physical lowering; this is
+/// execution layout state, never stored in the logical tree.
+using ProjectionCarriers = std::unordered_map<const binder::BoundProjectOp*, std::vector<binder::SlotId>>;
 using NameSlotMap = std::unordered_map<std::string, binder::SlotId>;
 using ScopedSlotMap = std::map<binder::ScopeId, std::map<std::string, binder::SlotId>>;
 using SourceTypes = std::unordered_map<binder::SlotId, binder::BoundTypeKind>;
@@ -133,7 +137,7 @@ binder::SlotId getCanonicalSlot(const AliasSlotMap& alias_map, binder::SlotId sl
 
 /// Read-only view over (NameSlotMap, AliasSlotMap) that funnels every
 /// name→slot and slot→canonical resolution through one path. The maps remain
-/// the storage — mutated only by allocateAllSlots / lowerAliasPassthrough —
+/// the storage — mutated only by resolveSlotReferences / lowerAliasPassthrough —
 /// but every read site goes through SlotResolver so the canonical-chain
 /// invariant (alias_map entry must point at a slot that exists in
 /// name_to_slot's value set) is enforced at a single query point.
@@ -230,8 +234,8 @@ private:
 /// BoundColumnRef, Project/Aggregate aliases, source-op output variables, etc.)
 /// has a slot_id in `name_to_slot`. New slots come from `alloc.next()`.
 /// Idempotent: existing entries are preserved.
-void allocateAllSlots(const binder::BoundLogicalOperator& root, NameSlotMap& name_to_slot,
-                      binder::SlotAllocator& alloc);
+void resolveSlotReferences(const binder::BoundLogicalOperator& root, NameSlotMap& name_to_slot,
+                           binder::SlotAllocator& alloc);
 
 /// Build alias_slot_map by scanning Project items. For each item of the form
 /// `BoundVariableRef(X) AS Y`, records alias_map[slot(Y)] = slot(X). Aggregate
@@ -362,7 +366,7 @@ void computeMaterializationBoundaries(const binder::BoundLogicalOperator& root, 
 /// This pass mutates name_to_slot / alias_map, so it takes them by reference
 /// directly rather than through a (read-only) SlotResolver.
 void lowerAliasPassthrough(binder::BoundLogicalOperator& root, const PEPlans& plans, NameSlotMap& name_to_slot,
-                           AliasSlotMap& alias_map, binder::SlotAllocator& alloc);
+                           AliasSlotMap& alias_map, ProjectionCarriers& carriers);
 
 /// Walk a BoundExpression and rewrite BoundPropertyRef → BoundColumnRef
 /// using the given PEPlans. Returns true if any rewrite occurred.
