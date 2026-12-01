@@ -22,13 +22,37 @@
 - T1/T2 任务先用 3–5 行写清 **目标 / 非目标 / 验收判据 / 风险**（T2 另加兼容性与回滚）。
   **T1 写完直接执行，不等确认**；T2 等确认后再动手。
 
+### 0.2.1 归属判定（功能改动必须先做）
+
+动手前在任务说明/PR 描述中写清 5 行，缺一不可：
+
+- 目标：
+- 这个改动改变了什么：计划形状 / 访问路径 / join 算法 / 成本 / 物化边界 / 仅执行细节？
+- 归属层：optimizer/analysis | optimizer/rules | optimizer/extraction | physical_plan | explain | storage
+- 上游决策/descriptor 是什么、由谁产生？
+- 为什么不能放在其他层？
+
+判定树：
+
+```text
+新增逻辑是否会让计划/成本/形状/物化边界发生变化？
+  ├─ 是 → optimizer/analysis 产事实，optimizer/rules 产候选或 descriptor；
+  │        physical 只读 descriptor，不得重新判断
+  ├─ 否 → physical lowering / 执行细节
+  └─ 不确定 → 停止，按 optimizer 方向设计或询问开发者
+```
+
+**只要改变计划形状/访问路径/join 算法/成本/物化边界，就不属于 physical_plan。**
+physical 只能消费 optimizer 已产生的 descriptor；如果 descriptor 不存在，先补
+optimizer rule/descriptor，不能在 physical 里临时特判。
+
 ### 0.3 风险分级
 
 | 级别 | 典型范围 | AI 行为 |
 |---|---|---|
 | **T0 低风险** | 文档/注释/格式、纯测试新增、无行为变化的局部重构 | 直接做；跑相关验证；报告结果 |
-| **T1 常规** | 单模块 bugfix / 性能优化 / 内部功能；不碰外部兼容面 | 写目标/非目标/验收后**直接执行**；仅范围扩大、踩红线或连续失败时停下 |
-| **T2 高风险** | KV 编码、Bolt、Thrift、grammar、Cypher 语义、公共 API、并发/事务模型、破坏性数据操作、安全/认证、第三方依赖、发布、TCK 基线、CI/ruleset、跨层架构调整 | **动手前确认**；给出兼容性、影响面、回滚方案 |
+| **T1 常规** | 单模块 bugfix / 不改变计划选择的性能优化 / 内部功能；不碰外部兼容面 | 写目标/非目标/验收后**直接执行**；仅范围扩大、踩红线或连续失败时停下 |
+| **T2 高风险** | KV 编码、Bolt、Thrift、grammar、Cypher 语义、公共 API、并发/事务模型、破坏性数据操作、安全/认证、第三方依赖、发布、TCK 基线、CI/ruleset、跨层架构调整；**新增计划形状/访问路径/执行路径选择或跨层 descriptor/字段（即使是性能实验）** | **动手前确认**；给出兼容性、影响面、回滚方案 |
 
 ### 0.4 预授权与必须确认
 
@@ -56,6 +80,7 @@
 
 PR 进入 ready 之前必须满足（按改动类型裁剪，但“未执行”要写明）：
 
+- [ ] 归属声明：决策点/归属层/对应 optimizer rule 或 descriptor；physical 只消费 descriptor；
 - [ ] 验收判据可度量；bugfix 有**缺陷存在时会失败**的测试；feature 有正向 + 边界测试；
 - [ ] 按“三、验证阶梯”执行对应级别；命令真实通过；
 - [ ] 语义改动：neo4j 对照或独立路径交叉核验（见 §1.3）；
@@ -198,6 +223,42 @@ ASan 构建低并行（如 `-j 2`）；同一服务端重复执行时做好库�
 判断标准与反例见 [模块职责与代码归属](docs/query/engine/module-responsibilities.md)。
 
 如果现有模块边界本身不合理、导致不知道新代码该放哪里，**先询问开发者是否调整模块**，不要自行跨层放置或新增“临时 helper”。
+
+### 5.1.2 physical 越界反模式（强制拒绝）
+
+以下代码出现在 `physical_plan` 中，PR 直接拒绝：
+
+- `std::get_if<BoundXxxOp>` / `dynamic_cast<BoundXxxOp>` 后选择算法、访问路径、join 形状或物化边界；
+- 根据 label 名/属性名/查询文本/query id 选择执行路径；
+- 在 physical 里新增“策略 flag”，再由 physical 自己设置并消费；
+- 为了快速验证性能，在 production planner 里放实验性 fast path；
+- 绕过已规划 child 改走另一条执行路径，而该选择没有 optimizer descriptor；
+- physical 重新推导 label/property/表示类型/基数/成本。
+
+physical 允许的判断只有：descriptor 已明确给出策略后做结构合法性检查并 fail-fast，
+以及 schema/layout/column index/表达式编译等 lowering 细节。
+
+**自检句：如果你正在 physical_plan 里写“如果逻辑形状是 X，就用 Y”，停手——这属于 optimizer。**
+
+### 5.1.3 优化实现顺序（强制）
+
+1. `optimizer/analysis`：只产事实/候选资格，不选 winner；
+2. `optimizer/rules`：产出等价候选或 refinement/prune；需要成本比较的产出候选 + cost；
+   暂无条件成本化的，也必须作为规则候选存在，不能藏在 lowering；
+3. `ChosenPlan` / descriptor：携带决策结果；
+4. `physical_plan`：只实例化 descriptor，不重新判断；
+5. EXPLAIN/计数器：必须能证明该路径生效；
+6. 回归：去掉该决策时测试应失败，fallback 路径也要有测试。
+
+**如果找不到“决定这件事的 optimizer rule/descriptor”，就不要写 physical 实现；先补 rule/descriptor。**
+
+### 5.1.4 实验代码
+
+- 允许为验证假设写临时 patch，但只能放本地 stash/scratch branch，**不能提交/推送**；
+- 实验一旦进入 production 文件，就必须按正式实现走归属判定；
+- 涉及计划选择、执行路径、跨层字段的实验，风险级别为 T2，动手前必须确认；
+- 实验结束必须二选一：正式化为 optimizer rule/descriptor，或丢弃；
+- 禁止把“暂时放在 physical，以后再搬”作为提交理由。
 
 ### 5.2 缺陷排查纪律
 
