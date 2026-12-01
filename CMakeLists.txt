@@ -290,7 +290,6 @@ add_library(eugraph_query_engine STATIC
     src/query/planner/binder/bind_merge.cpp
     src/query/planner/binder/bind_expression.cpp
     src/query/planner/binder/bind_pattern.cpp
-    src/query/planner/bound_logical_plan.cpp
     src/query/planner/column_resolver.cpp
     src/query/evaluator/expression_evaluator.cpp
     src/query/evaluator/expr/eval_unary_op.cpp
@@ -372,7 +371,7 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/extraction/projection_extraction.cpp
     src/query/optimizer/framework/opt_rule.cpp
     src/query/optimizer/framework/task.cpp
-    src/query/optimizer/logical_optimizer.cpp
+    src/query/optimizer/query_optimizer.cpp
     src/query/optimizer/framework/log_prop.cpp
     src/query/optimizer/framework/cost_model.cpp
     src/query/optimizer/framework/physical_expr.cpp

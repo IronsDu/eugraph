@@ -9,7 +9,7 @@
 #include "query/catalog/catalog.hpp"
 #include "query/function/function_registry.hpp"
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
-#include "query/optimizer/logical_optimizer.hpp"
+#include "query/optimizer/query_optimizer.hpp"
 #include "query/parser/index_ddl_parser.hpp"
 #include "query/physical_plan/explain/explain_symbols.hpp"
 #include "query/physical_plan/physical_operator_base.hpp"
@@ -273,7 +273,6 @@ QueryExecutor::prepareStream(const std::string& cypher_query, const std::unorder
         .scoped_var_slots = {},
         .alias_map = {},
         .slot_allocator = {},
-        .fresh_expands = {},
         .func_registry = ctx->func_registry.get(),
         .deferred_slots = std::nullopt,
     };
@@ -337,16 +336,17 @@ QueryExecutor::prepareStream(const std::string& cypher_query, const std::unorder
     // 2.5. Logical optimization. Projection pushdown is a pre-Cascades
     // optimizer pass: the binder collected semantic property references, the
     // optimizer turns them into scan/expand property demand.
-    optimizer::LogicalOptimizer logical_optimizer;
-    logical_optimizer.optimize(bound_stmt->plan, ctx->catalog.get(), &binder.ctx().slot_semantics, effective_counts);
+    optimizer::QueryOptimizer query_optimizer;
+    auto chosen_plan =
+        query_optimizer.optimize(bound_stmt->plan, ctx->catalog.get(), &binder.ctx().slot_semantics, effective_counts);
 
     // 3. Physical planning. Try CBO-chosen plan first (Phase 4); fall back
     // to planBound (RBO over the optimized logical tree) when no winner.
     PhysicalPlanner physical_planner;
     std::variant<std::unique_ptr<PhysicalOperator>, std::string> phys_result = std::string("");
     bool used_cbo = false;
-    if (bound_stmt->plan.chosen) {
-        phys_result = physical_planner.planChosen(*bound_stmt->plan.chosen, query_data, async_meta_, plan_ctx);
+    if (chosen_plan) {
+        phys_result = physical_planner.planChosen(*chosen_plan, query_data, async_meta_, plan_ctx);
         used_cbo = !std::holds_alternative<std::string>(phys_result);
         if (std::holds_alternative<std::string>(phys_result)) {
             // planChosen failed — log and fall through to planBound rather than
@@ -356,7 +356,7 @@ QueryExecutor::prepareStream(const std::string& cypher_query, const std::unorder
             phys_result = std::string("");
         }
     }
-    if (!bound_stmt->plan.chosen || std::holds_alternative<std::string>(phys_result)) {
+    if (!chosen_plan || std::holds_alternative<std::string>(phys_result)) {
         phys_result = physical_planner.planBound(bound_stmt->plan, query_data, async_meta_, plan_ctx);
     }
     if (std::holds_alternative<std::string>(phys_result)) {

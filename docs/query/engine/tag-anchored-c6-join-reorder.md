@@ -37,7 +37,7 @@ join operator is needed. `t` (the known-tag pattern variable) is replaced by the
 
 ## Guard
 
-The rewrite runs in `LogicalOptimizer::optimize` before memoization and matches
+The rewrite runs in `QueryOptimizer::optimize` before memoization and matches
 all of:
 
 - the exact c6 chain: `Filter(t.id=knownTagId) -> Expand(post->t, HAS_TAG, Tag)
@@ -53,7 +53,7 @@ patterns, path variables and writes are not matched.
 
 ## Stats plumbing
 
-`LogicalOptimizer::optimize` now accepts an optional
+`QueryOptimizer::optimize` now accepts an optional
 `label_vertex_counts` map. `QueryExecutor` passes the same snapshot that
 `optimizer/analysis::analyzeExpandStrategy` uses for the Expand dst-label
 strategies; no catalog mutation and no CBO cost change for other queries.
@@ -80,7 +80,7 @@ reorder:       62 /   64 /   66 ms   (~33-35x vs D1)
 
 - 原实现 `src/query/optimizer/rules/logical/tag_anchored_join_reorder.{hpp,cpp}`
   （已删除；当前用通用 HashJoin/物理规划）
-- `src/query/optimizer/logical_optimizer.cpp` (call + stats parameter)
+- `src/query/optimizer/query_optimizer.cpp` (call + stats parameter)
 - `src/query/executor/query_executor.cpp` (pass label counts)
 - `tests/test_query_executor.cpp` (`C6TagAnchoredReorder`)
 

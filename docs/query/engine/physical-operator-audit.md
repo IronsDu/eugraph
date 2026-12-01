@@ -134,11 +134,11 @@ PropertyExtract 与 Enricher 的核心差异：
 > **职责边界**：此逻辑 100% 运行在 `PhysicalPlanner`（物理优化阶段），不是 Binder（逻辑计划生成）。
 > Binder 的职责是 AST → `BoundLogicalPlan`（纯语义映射，不涉及物理算子选择）。
 > 需求反向传播、Enricher 注入、列裁剪等属于 **物理优化与算子改写**，是 PhysicalPlanner 的职责。
-> `LogicalOptimizer` 在此之前完成 Filter 下推等逻辑等价变换，但不接触物理算子。
+> `QueryOptimizer` 在此之前完成 Filter 下推等逻辑等价变换，但不接触物理算子。
 >
 > 完整流水线：
 > ```
-> Binder → BoundLogicalPlan → LogicalOptimizer → ColumnResolver → PhysicalPlanner（本架构） → PhysicalOperator 树 → Executor
+> Binder → BoundLogicalPlan → QueryOptimizer → ColumnResolver → PhysicalPlanner（本架构） → PhysicalOperator 树 → Executor
 > ```
 
 将"从 Root 向下逆向收集需求"落地为可实现的 PhysicalPlanner 架构，需要拆分为三个明确的阶段。

@@ -228,35 +228,6 @@ PlanOperatorResult dispatchProjectionExtract(PlanOperatorResult&& child_result, 
             emitted_slots.insert(pi.type_slot_id);
             any_load = true;
         }
-
-        // If a descendant Expand reintroduced `var` as a fresh binding,
-        // the name-based slotForName above may have returned the alias-
-        // chain slot. The fresh slot has its own PEPlan (from
-        // collectPlanRequirements) — also emit a Construct column here
-        // so RETURN-level consumers get a fully constructed object from
-        // the correct source column (§6.2).
-        auto fresh_it = ctx.fresh_expands.find(var);
-        if (fresh_it != ctx.fresh_expands.end()) {
-            binder::SlotId fresh_slot = fresh_it->second;
-            binder::SlotId fresh_canon = optimizer::getCanonicalSlot(ctx.alias_map, fresh_slot);
-            if (fresh_canon != passthrough_slot && fresh_canon != binder::INVALID_SLOT_ID) {
-                auto fi = info.find(fresh_canon);
-                if (fi != info.end() && fi->second.object_slot_id != binder::INVALID_SLOT_ID &&
-                    fi->second.object_slot_id != fi->second.source_slot_id &&
-                    !emitted_slots.count(fi->second.object_slot_id) && !is_deferred(fi->second.object_slot_id)) {
-                    ColumnSpec s;
-                    s.kind = ColumnSpec::Kind::ConstructVertex;
-                    s.output_name = peName(fi->second.object_slot_id);
-                    s.output_type = binder::BoundType::Vertex();
-                    s.source_col = col;
-                    s.slot_id = fi->second.object_slot_id;
-                    ctx.var_slots[s.output_name] = fi->second.object_slot_id;
-                    emitSpec(std::move(s));
-                    emitted_slots.insert(fi->second.object_slot_id);
-                    any_load = true;
-                }
-            }
-        }
     }
 
     if (!any_load)

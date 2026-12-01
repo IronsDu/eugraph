@@ -89,11 +89,6 @@ struct PlanContext {
     optimizer::AliasSlotMap alias_map;
     /// Slot allocator for ProjectionExtract-appended columns.
     binder::SlotAllocator slot_allocator;
-    /// Fresh Expand bindings (name → planner slot) collected by
-    /// buildFreshExpandMap. dispatchProjectionExtract uses this to also
-    /// emit Construct columns for names that canonicalForName would
-    /// conflate with an alias chain (§6.2).
-    optimizer::NameSlotMap fresh_expands;
     /// Built-in function catalog, used by dbms.functions() procedure rows.
     const function::FunctionRegistry* func_registry = nullptr;
 

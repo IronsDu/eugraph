@@ -51,7 +51,7 @@
     - `BoundVarLenExpandOp`: `dst_slot_id/edge_slot_id`、`dst_label_ids`。
     - `BoundMergeOp`: `on_create_items`、`on_match_items`。
     - `BoundCallOp` hash 漏 `output_types`（eq 已比较）。
-  - 规划器内部字段 `planner_*_slot_id` 不在逻辑等价键中，保持排除。
+  - 历史规划器内部字段 `planner_*_slot_id` 已随 binder→optimizer 解耦删除（2026-12-01），不再存在于逻辑等价键讨论中。
   - 用例：`MemoContentHashTest.DistinctColumnRefSlotsDoNotMerge`、
     `MemoContentHashTest.DistinctExpandDstLabelsDoNotMerge`、
     `MemoContentHashTest.DistinctMergeSetItemsDoNotMerge`、
@@ -73,7 +73,7 @@
 - [x] **P1-7 全对象 Enricher（Vertex/Edge/PathEnrich）lowering 对 alias/预绑定变量尚不安全**
   - 表现：`QueryExecutorTest.TckWith7Scenario1BoundEndpoint` 在启用 CBO chosen 后返回错误端点；
     RBO 路径通过。根因在 `planChosen` 的全对象 Enricher 下推逻辑与别名/预绑定 edge 的相互作用。
-  - 处置（**2026-11-29 更新**）：原先的“chosen 树含全对象 Enricher → 清空 `plan.chosen`、
+  - 处置（**2026-11-29 更新**）：原先的“chosen 树含全对象 Enricher → 清空 `optimize()` 返回值、
     回退 `planBound`”gate 已移除；根因改为 `collectOpRequirements` 只在**查询输出链**
     （root … Limit/Sort/Project/Union）声明 `need_entire`，中间 `WITH n` 转发按 VertexRef
     传递，根需求经 O_INPUTS 下推。CBO 因此不再需要该 gate，c4 从 1143 ms 回到 42 ms，
@@ -90,7 +90,7 @@
 - [x] **P2-6 `ImplUnionRule` 使用 `CrossProduct` tag**（新增 `PhysicalOpTag::Union`；BinaryJoin 执行路径仍为 CrossProduct）。
 
 - [ ] **P2-7 BINDERY 多 binding / rule subsumption mask 未实现**（`OptRule::fullMatch` 当前无调用）。
-- [x] **P2-8 `LogicalOptimizer` 重复调用会重复注册 rules 并复用 Memo**（optimize 入口重置 memo/rules）。
+- [x] **P2-8 `QueryOptimizer` 重复调用会重复注册 rules 并复用 Memo**（optimize 入口重置 memo/rules）。
 
 ## 剩余两项待办的深度说明
 

@@ -2,7 +2,7 @@
 
 > 状态：**2026-12-01 审计完成 + P1.1/V2/V4/V5 已归位 + V3 资格上移**。A–E 类全部归位/删除；
 > P1.1（用户 slot 分配）已落地（[user-slot-ownership-design.md](user-slot-ownership-design.md) §11），
-> physical 不再调用 `resolveSlotReferences`（原 `allocateAllSlots`）、不再分配用户槽；
+> physical/binder 均不再调用 `resolveSlotReferences`（原 `allocateAllSlots`）、不再分配用户槽；
 > V2/V4/V5 与 V3 的资格判定均已迁入 `optimizer/analysis`；V3 的“full-edge-scan
 > 计划形态”仍缺规则候选 + 同机 A/B。其余为 §2.5 的长期/组织项。
 > 新问题与优先级统一在 [optimizer-next-steps.md](optimizer-next-steps.md) §3 跟踪；

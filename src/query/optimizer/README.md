@@ -39,7 +39,7 @@ rules/
   physical/    logical -> physical implementation rules (tags/attributes only)
 
 
-logical_optimizer.*  pipeline entry: copy-in, task queue, CBO extract, RBO fallback
+query_optimizer.*  pipeline entry: copy-in, task queue, CBO extract, RBO fallback
 ```
 
 ## Contracts
@@ -70,7 +70,7 @@ logical_optimizer.*  pipeline entry: copy-in, task queue, CBO extract, RBO fallb
 
 1. Add a `NormalizationPass` subclass under `normalization/`.
 2. Make it idempotent and independent of cost/statistics.
-3. Register it in `LogicalOptimizer::optimize()`'s pipeline.
+3. Register it in `QueryOptimizer::optimize()`'s pipeline.
 4. Add a focused test; normalizations do not need a CBO alternative test.
 
 ## Adding a rule
@@ -78,8 +78,8 @@ logical_optimizer.*  pipeline entry: copy-in, task queue, CBO extract, RBO fallb
 1. Add a `OptRule` subclass under `rules/logical` or `rules/physical`.
 2. Implement `pattern()`/`condition()`/`substitute()`; keep `substitute`
    purely functional (do not mutate the source expression).
-3. Register it in `LogicalOptimizer::initRules()`, or pass it through
-   `LogicalOptimizer::addRule()` for an extension experiment.
+3. Register it in `QueryOptimizer::initRules()`, or pass it through
+   `QueryOptimizer::addRule()` for an extension experiment.
 4. Add a plan-shape test and an execution/result test. Transformation rules
    must produce an equivalent plan; CBO chooses between alternatives.
 

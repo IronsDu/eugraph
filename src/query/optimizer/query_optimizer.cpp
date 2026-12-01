@@ -1,4 +1,4 @@
-#include "query/optimizer/logical_optimizer.hpp"
+#include "query/optimizer/query_optimizer.hpp"
 #include "common/config/env_vars.hpp"
 
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
@@ -30,10 +30,10 @@ namespace optimizer {
 
 namespace {} // namespace
 
-void LogicalOptimizer::optimize(binder::BoundLogicalPlan& plan, const catalog::Catalog* catalog,
-                                const binder::SlotSemanticMap* slot_semantics,
-                                const std::unordered_map<LabelId, uint64_t>* label_vertex_counts) {
-    // A LogicalOptimizer instance may be reused. Reset per-query state before
+std::unique_ptr<ChosenPlan> QueryOptimizer::optimize(binder::BoundLogicalPlan& plan, const catalog::Catalog* catalog,
+                                                     const binder::SlotSemanticMap* slot_semantics,
+                                                     const std::unordered_map<LabelId, uint64_t>* label_vertex_counts) {
+    // A QueryOptimizer instance may be reused. Reset per-query state before
     // building a fresh search space; otherwise rules_ accumulates duplicate
     // rule indices and memo_ cross-query deduplicates unrelated plans.
     memo_ = Memo{};
@@ -94,11 +94,11 @@ void LogicalOptimizer::optimize(binder::BoundLogicalPlan& plan, const catalog::C
     memo_.finalizeWinners();
 
     // CBO Phase 4: extract chosen physical plan. Null if any group lacks a winner.
-    plan.chosen = memo_.extractChosen(root_gid, PhysProp{});
+    auto chosen = memo_.extractChosen(root_gid, PhysProp{});
     if (const char* force_rbo = std::getenv(config::kEnvOptimizerForceRbo); force_rbo != nullptr && *force_rbo == '1') {
-        plan.chosen.reset();
+        chosen.reset();
     }
-    if (!plan.chosen)
+    if (!chosen)
         spdlog::debug("[optimizer] no CBO winner; using RBO logical plan");
 
     // Always populate plan.root as RBO fallback. The RBO tree is not inside
@@ -106,9 +106,10 @@ void LogicalOptimizer::optimize(binder::BoundLogicalPlan& plan, const catalog::C
     // explicitly; the CBO chosen path gets this through PhysProp/PropertyExtract.
     plan.root = memo_.copyOut(root_gid, PhysProp{});
     // TODO experiment: no fallback property pushdown
+    return chosen;
 }
 
-void LogicalOptimizer::initRules() {
+void QueryOptimizer::initRules() {
     // Transformation rules
     rules_.addRule(std::make_unique<GenerateIndexScanRule>());
     rules_.addRule(std::make_unique<GenerateIndexJoinRule>());

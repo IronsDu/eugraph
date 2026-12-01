@@ -142,19 +142,11 @@ PhysicalPlanner::planBound(binder::BoundLogicalPlan& bound_plan, IAsyncGraphData
     optimizer::lowerPredicateRefs(bound_plan.root, ctx.var_slots);
     ctx.alias_map = optimizer::collectAliasSlotMap(bound_plan.root, ctx.var_slots);
 
-    // Collect fresh Expand bindings (dst/edge_slot_id == INVALID) so
-    // requirements and source-type collection can add PEPlans for names
-    // that canonicalForName would otherwise conflate with an alias chain
-    // (§6.2).
-    ctx.fresh_expands = optimizer::buildFreshExpandMap(bound_plan.root);
-    const auto& fresh_expands = ctx.fresh_expands;
-
     // Phase 1: Scan the bound plan once to collect per-slot requirements
     // from every downstream consumer (Project / Filter / Sort / Aggregate /
     // Set / Remove / Delete / Merge). Variable references are canonicalized
     // through alias_map before keying the result.
-    ctx.requirements =
-        optimizer::collectPlanRequirements(bound_plan.root, ctx.resolver(), &fresh_expands, &ctx.label_defs);
+    ctx.requirements = optimizer::collectPlanRequirements(bound_plan.root, ctx.resolver(), &ctx.label_defs);
     // Representation demand (C2): a collected entity that is never observed as
     // an object may stay at the topology stage. The guard and the suppression
     // both live in optimizer/extraction so every plan path applies them.
@@ -164,7 +156,7 @@ PhysicalPlanner::planBound(binder::BoundLogicalPlan& bound_plan, IAsyncGraphData
     // source_types tells the Decide phase which source columns are already
     // constructed objects (VERTEX/EDGE) so it can skip allocating a redundant
     // $obj slot — dispatchProjectionExtract then skips the matching Construct.
-    auto source_types = optimizer::collectSourceTypes(bound_plan.root, ctx.resolver(), &fresh_expands);
+    auto source_types = optimizer::collectSourceTypes(bound_plan.root, ctx.resolver());
     ctx.split_pe_plans =
         optimizer::buildExtractionPlans(ctx.requirements, source_types, ctx.resolver(),
                                         optimizer::analyzePlan(bound_plan.root).property, ctx.slot_allocator);
@@ -230,7 +222,7 @@ PhysicalPlanner::planChosen(const optimizer::ChosenPlan& chosen, IAsyncGraphData
     optimizer::lowerEdgeUniquenessRefs(materialized, ctx.var_slots);
     optimizer::lowerPredicateRefs(materialized, ctx.var_slots);
     ctx.alias_map = optimizer::collectAliasSlotMap(materialized, ctx.var_slots);
-    ctx.requirements = optimizer::collectPlanRequirements(materialized, ctx.resolver(), nullptr, &ctx.label_defs);
+    ctx.requirements = optimizer::collectPlanRequirements(materialized, ctx.resolver(), &ctx.label_defs);
     // Same representation demand as the RBO path: the collected-list element
     // guard must not depend on which extraction path produced the plan.
     optimizer::suppressTopologyOnlyCollectedDemand(ctx.requirements, materialized, ctx.resolver(), ctx.read_only);

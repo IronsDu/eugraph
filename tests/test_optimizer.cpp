@@ -16,8 +16,8 @@
 #include "query/optimizer/framework/operator_hash.hpp"
 #include "query/optimizer/framework/opt_rule.hpp"
 #include "query/optimizer/framework/physical_expr.hpp"
-#include "query/optimizer/logical_optimizer.hpp"
 #include "query/optimizer/normalization/plan_normalizations.hpp"
+#include "query/optimizer/query_optimizer.hpp"
 #include "query/optimizer/rules/logical/edge_uniqueness_pushdown.hpp"
 #include "query/optimizer/rules/logical/filter_pushdown.hpp"
 #include "query/optimizer/rules/logical/generate_index_probe.hpp"
@@ -265,7 +265,7 @@ TEST(FilterPushdownTest, FilterThroughExpand) {
     BoundLogicalPlan plan;
     plan.root = BoundLogicalOperator(std::move(filter));
 
-    LogicalOptimizer optimizer;
+    QueryOptimizer optimizer;
     optimizer.optimize(plan);
 
     // Result: Expand → Filter → LabelScan
@@ -303,7 +303,7 @@ TEST(FilterPushdownTest, FilterThroughPathBuildExpand) {
     BoundLogicalPlan plan;
     plan.root = BoundLogicalOperator(std::move(filter));
 
-    LogicalOptimizer optimizer;
+    QueryOptimizer optimizer;
     optimizer.optimize(plan);
 
     // Result: PathBuild → Expand → Filter → LabelScan
@@ -400,7 +400,7 @@ TEST(FilterPushdownTest, FilterAboveProjectNotPushed) {
     BoundLogicalPlan plan;
     plan.root = BoundLogicalOperator(std::move(filter));
 
-    LogicalOptimizer optimizer;
+    QueryOptimizer optimizer;
     optimizer.optimize(plan);
 
     // Filter stays above Project
@@ -448,13 +448,13 @@ TEST(FilterPushdownTest, FilterAboveFilterIsPushed) {
     BoundLogicalPlan plan;
     plan.root = BoundLogicalOperator(std::move(outer));
 
-    LogicalOptimizer optimizer;
-    optimizer.optimize(plan);
+    QueryOptimizer optimizer;
+    auto chosen_plan = optimizer.optimize(plan);
 
     // Optimizer must remain stable with adjacent filters; exact root winner is
     // cost-dependent, so only require a valid optimized plan here.
     ASSERT_FALSE(plan.root.valueless_by_exception());
-    ASSERT_NE(plan.chosen, nullptr);
+    ASSERT_NE(chosen_plan, nullptr);
 }
 
 TEST(FilterPushdownTest, FilterAboveLimitNotPushed) {
@@ -490,18 +490,18 @@ TEST(FilterPushdownTest, FilterAboveLimitNotPushed) {
     BoundLogicalPlan plan;
     plan.root = BoundLogicalOperator(std::move(filter));
 
-    LogicalOptimizer optimizer;
-    optimizer.optimize(plan);
+    QueryOptimizer optimizer;
+    auto chosen_plan = optimizer.optimize(plan);
 
     // Filter must stay above Limit in both the RBO tree and the CBO winner.
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BoundFilterOp>>(plan.root));
     auto& filt = std::get<std::unique_ptr<BoundFilterOp>>(plan.root);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BoundLimitOp>>(filt->child));
 
-    ASSERT_NE(plan.chosen, nullptr);
-    EXPECT_EQ(plan.chosen->tag, PhysicalOpTag::Filter);
-    ASSERT_EQ(plan.chosen->children.size(), 1u);
-    EXPECT_EQ(plan.chosen->children[0]->tag, PhysicalOpTag::Limit);
+    ASSERT_NE(chosen_plan, nullptr);
+    EXPECT_EQ(chosen_plan->tag, PhysicalOpTag::Filter);
+    ASSERT_EQ(chosen_plan->children.size(), 1u);
+    EXPECT_EQ(chosen_plan->children[0]->tag, PhysicalOpTag::Limit);
 }
 
 TEST(FilterPushdownTest, FilterAboveSkipNotPushed) {
@@ -536,18 +536,18 @@ TEST(FilterPushdownTest, FilterAboveSkipNotPushed) {
     BoundLogicalPlan plan;
     plan.root = BoundLogicalOperator(std::move(filter));
 
-    LogicalOptimizer optimizer;
-    optimizer.optimize(plan);
+    QueryOptimizer optimizer;
+    auto chosen_plan = optimizer.optimize(plan);
 
     // Filter must stay above Skip in both the RBO tree and the CBO winner.
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BoundFilterOp>>(plan.root));
     auto& filt = std::get<std::unique_ptr<BoundFilterOp>>(plan.root);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BoundSkipOp>>(filt->child));
 
-    ASSERT_NE(plan.chosen, nullptr);
-    EXPECT_EQ(plan.chosen->tag, PhysicalOpTag::Filter);
-    ASSERT_EQ(plan.chosen->children.size(), 1u);
-    EXPECT_EQ(plan.chosen->children[0]->tag, PhysicalOpTag::Skip);
+    ASSERT_NE(chosen_plan, nullptr);
+    EXPECT_EQ(chosen_plan->tag, PhysicalOpTag::Filter);
+    ASSERT_EQ(chosen_plan->children.size(), 1u);
+    EXPECT_EQ(chosen_plan->children[0]->tag, PhysicalOpTag::Skip);
 }
 
 TEST(FilterPushdownTest, SubstituteEnumeratesAllPenetrableChildExprs) {
@@ -596,7 +596,7 @@ TEST(FilterPushdownTest, NoFilterNoChange) {
     BoundLogicalPlan plan;
     plan.root = BoundLogicalOperator(std::move(project));
 
-    LogicalOptimizer optimizer;
+    QueryOptimizer optimizer;
     optimizer.optimize(plan);
 
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BoundProjectOp>>(plan.root));
@@ -613,7 +613,7 @@ TEST(FilterPushdownTest, FilterDirectlyAboveScanNotPushed) {
     BoundLogicalPlan plan;
     plan.root = BoundLogicalOperator(std::move(filter));
 
-    LogicalOptimizer optimizer;
+    QueryOptimizer optimizer;
     optimizer.optimize(plan);
 
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BoundFilterOp>>(plan.root));
@@ -651,7 +651,7 @@ TEST(FilterPushdownTest, FilterNotAtRoot) {
     BoundLogicalPlan plan;
     plan.root = BoundLogicalOperator(std::move(project));
 
-    LogicalOptimizer optimizer;
+    QueryOptimizer optimizer;
     optimizer.optimize(plan);
 
     // Result: Project → PathBuild → Expand → Filter → LabelScan
@@ -906,7 +906,7 @@ TEST(CBOPlumbingTest, RootContextCreatedAfterOptimize) {
     BoundLogicalPlan plan;
     plan.root = BoundLogicalOperator(std::move(filter));
 
-    LogicalOptimizer optimizer;
+    QueryOptimizer optimizer;
     optimizer.optimize(plan);
 
     // Plan must be valid after optimization
@@ -925,8 +925,8 @@ TEST(CBOPlumbingTest, CopyOutWithPhysPropReturnsCompletePlan) {
     BoundLogicalPlan plan;
     plan.root = BoundLogicalOperator(std::move(project));
 
-    { // Via LogicalOptimizer path (uses CBO copyOut with PhysProp{})
-        LogicalOptimizer optimizer;
+    { // Via QueryOptimizer path (uses CBO copyOut with PhysProp{})
+        QueryOptimizer optimizer;
         optimizer.optimize(plan);
 
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BoundProjectOp>>(plan.root));
@@ -971,7 +971,7 @@ TEST(CBOPlumbingTest, MultiLevelPlanRunsCBOWithoutCrash) {
     BoundLogicalPlan plan;
     plan.root = BoundLogicalOperator(std::move(filter));
 
-    LogicalOptimizer optimizer;
+    QueryOptimizer optimizer;
     optimizer.optimize(plan);
 
     // Result: Expand → Filter → LabelScan (filter pushed through expand)
@@ -1485,12 +1485,12 @@ TEST(ChosenPlanTest, OptimizePopulatesChosenForLabelScan) {
     BoundLogicalPlan plan;
     plan.root = makeLabelScanWithLabel("n", 0, LabelId{1});
 
-    LogicalOptimizer optimizer;
-    optimizer.optimize(plan);
+    QueryOptimizer optimizer;
+    auto chosen_plan = optimizer.optimize(plan);
 
-    ASSERT_NE(plan.chosen, nullptr);
-    EXPECT_EQ(plan.chosen->tag, PhysicalOpTag::LabelScan);
-    EXPECT_TRUE(plan.chosen->children.empty());
+    ASSERT_NE(chosen_plan, nullptr);
+    EXPECT_EQ(chosen_plan->tag, PhysicalOpTag::LabelScan);
+    EXPECT_TRUE(chosen_plan->children.empty());
 }
 
 TEST(ChosenPlanTest, OptimizePopulatesChosenForFilterScanChain) {
@@ -1504,17 +1504,17 @@ TEST(ChosenPlanTest, OptimizePopulatesChosenForFilterScanChain) {
     BoundLogicalPlan plan;
     plan.root = BoundLogicalOperator(std::move(filter));
 
-    LogicalOptimizer optimizer;
-    optimizer.optimize(plan);
+    QueryOptimizer optimizer;
+    auto chosen_plan = optimizer.optimize(plan);
 
-    ASSERT_NE(plan.chosen, nullptr);
-    EXPECT_EQ(plan.chosen->tag, PhysicalOpTag::Filter);
-    ASSERT_EQ(plan.chosen->children.size(), 1u);
-    EXPECT_EQ(plan.chosen->children[0]->tag, PhysicalOpTag::LabelScan);
+    ASSERT_NE(chosen_plan, nullptr);
+    EXPECT_EQ(chosen_plan->tag, PhysicalOpTag::Filter);
+    ASSERT_EQ(chosen_plan->children.size(), 1u);
+    EXPECT_EQ(chosen_plan->children[0]->tag, PhysicalOpTag::LabelScan);
 }
 
 TEST(ChosenPlanTest, ChosenPlanMaterializesRoundTrip) {
-    // After optimization, plan.chosen should describe the same plan as
+    // After optimization, chosen_plan should describe the same plan as
     // plan.root (modulo physical-vs-logical distinction). The structure
     // (root op variant + child variant) must match.
     auto filter = std::make_unique<BoundFilterOp>();
@@ -1524,13 +1524,13 @@ TEST(ChosenPlanTest, ChosenPlanMaterializesRoundTrip) {
     BoundLogicalPlan plan;
     plan.root = BoundLogicalOperator(std::move(filter));
 
-    LogicalOptimizer optimizer;
-    optimizer.optimize(plan);
+    QueryOptimizer optimizer;
+    auto chosen_plan = optimizer.optimize(plan);
 
-    ASSERT_NE(plan.chosen, nullptr);
-    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BoundFilterOp>>(plan.chosen->op));
-    ASSERT_EQ(plan.chosen->children.size(), 1u);
-    ASSERT_TRUE(std::holds_alternative<BoundLabelScanOp>(plan.chosen->children[0]->op));
+    ASSERT_NE(chosen_plan, nullptr);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BoundFilterOp>>(chosen_plan->op));
+    ASSERT_EQ(chosen_plan->children.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<BoundLabelScanOp>(chosen_plan->children[0]->op));
 
     // Cross-check: plan.root should also be Filter→LabelScan
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BoundFilterOp>>(plan.root));
@@ -1556,16 +1556,16 @@ TEST(ChosenPlanTest, ThreeLevelPlanProducesThreeLevelChosen) {
     BoundLogicalPlan plan;
     plan.root = BoundLogicalOperator(std::move(filter));
 
-    LogicalOptimizer optimizer;
-    optimizer.optimize(plan);
+    QueryOptimizer optimizer;
+    auto chosen_plan = optimizer.optimize(plan);
 
     // Chosen plan may be null if FilterPushdown fires and reshapes the tree
     // mid-optimization (changed flag invalidates the winner). When present,
     // it must describe the full three-level chain.
-    if (plan.chosen != nullptr) {
-        ASSERT_EQ(plan.chosen->children.size(), 1u);
+    if (chosen_plan != nullptr) {
+        ASSERT_EQ(chosen_plan->children.size(), 1u);
         // Root is Filter or Expand depending on whether filter pushdown fired
-        EXPECT_GE(plan.chosen->children.size(), 1u);
+        EXPECT_GE(chosen_plan->children.size(), 1u);
     }
 }
 
@@ -1581,15 +1581,15 @@ TEST(OptimizerReuseTest, SecondRunProducesUsablePlan) {
         return plan;
     };
 
-    LogicalOptimizer optimizer;
+    QueryOptimizer optimizer;
     BoundLogicalPlan first = make_plan();
     optimizer.optimize(first);
     BoundLogicalPlan second = make_plan();
-    optimizer.optimize(second);
+    auto chosen_second = optimizer.optimize(second);
 
     ASSERT_FALSE(second.root.valueless_by_exception());
-    ASSERT_NE(second.chosen, nullptr);
-    EXPECT_EQ(second.chosen->tag, PhysicalOpTag::Filter);
+    ASSERT_NE(chosen_second, nullptr);
+    EXPECT_EQ(chosen_second->tag, PhysicalOpTag::Filter);
 }
 
 // ==================== Framework Property Tests ====================
@@ -1635,11 +1635,11 @@ TEST(FrameworkPropertyTest, OptimizeTerminatesOnDeepNestedPlan) {
     BoundLogicalPlan plan;
     plan.root = std::move(current);
 
-    LogicalOptimizer optimizer;
-    optimizer.optimize(plan);
+    QueryOptimizer optimizer;
+    auto chosen_plan = optimizer.optimize(plan);
 
     EXPECT_FALSE(plan.root.valueless_by_exception());
-    ASSERT_NE(plan.chosen, nullptr);
+    ASSERT_NE(chosen_plan, nullptr);
 }
 
 TEST(FrameworkPropertyTest, MemoHoldsNoDuplicateExprsAfterOptimize) {
@@ -1725,15 +1725,15 @@ TEST(FrameworkPropertyTest, OptimizeIsDeterministicAcrossRuns) {
     BoundLogicalPlan plan1 = make_plan();
     BoundLogicalPlan plan2 = make_plan();
 
-    LogicalOptimizer o1, o2;
-    o1.optimize(plan1);
-    o2.optimize(plan2);
+    QueryOptimizer o1, o2;
+    auto chosen_plan1 = o1.optimize(plan1);
+    auto chosen_plan2 = o2.optimize(plan2);
 
     ASSERT_EQ(plan1.root.index(), plan2.root.index());
-    ASSERT_NE(plan1.chosen, nullptr);
-    ASSERT_NE(plan2.chosen, nullptr);
-    EXPECT_EQ(plan1.chosen->tag, plan2.chosen->tag);
-    EXPECT_EQ(plan1.chosen->children.size(), plan2.chosen->children.size());
+    ASSERT_NE(chosen_plan1, nullptr);
+    ASSERT_NE(chosen_plan2, nullptr);
+    EXPECT_EQ(chosen_plan1->tag, chosen_plan2->tag);
+    EXPECT_EQ(chosen_plan1->children.size(), chosen_plan2->children.size());
 }
 
 TEST(FrameworkPropertyTest, WinnerChainReferencesValidExprs) {
@@ -2775,19 +2775,19 @@ TEST(EnricherE2ETest, OptimizerEmitsVertexEnrichForPropertyAccess) {
     BoundLogicalPlan plan;
     plan.root = BoundLogicalOperator(std::move(filter));
 
-    LogicalOptimizer optimizer;
-    optimizer.optimize(plan);
+    QueryOptimizer optimizer;
+    auto chosen_plan = optimizer.optimize(plan);
 
     // The optimizer should have produced a ChosenPlan with a VertexEnrich
     // node in the LabelScan group's winner chain.
-    ASSERT_NE(plan.chosen, nullptr);
-    EXPECT_EQ(plan.chosen->tag, PhysicalOpTag::Filter);
-    ASSERT_EQ(plan.chosen->children.size(), 1u);
+    ASSERT_NE(chosen_plan, nullptr);
+    EXPECT_EQ(chosen_plan->tag, PhysicalOpTag::Filter);
+    ASSERT_EQ(chosen_plan->children.size(), 1u);
 
     // The Filter's child should be a VertexPropertyExtract wrapping the LabelScan.
     // Since the query only needs n.age (not the entire vertex), the optimizer
     // inserts a flat extractor instead of a heavy VertexEnricher.
-    const ChosenPlan& filter_child = *plan.chosen->children[0];
+    const ChosenPlan& filter_child = *chosen_plan->children[0];
     EXPECT_EQ(filter_child.tag, PhysicalOpTag::VertexPropertyExtract);
     EXPECT_EQ(filter_child.enrich_variable, "n");
     ASSERT_EQ(filter_child.children.size(), 1u);
@@ -2803,7 +2803,7 @@ TEST(EnricherE2ETest, MultiVariableJoinProducesChosenPlan) {
     // the left child, b for the right child), materialize each side, and still
     // produce a ChosenPlan. Before the fix the full parent requirement was
     // pushed into both join inputs and no join winner was registered, so
-    // plan.chosen was null.
+    // chosen_plan was null.
     auto join = std::make_unique<BoundBinaryJoinOp>();
     join->join_type = JoinType::Cross;
     join->left = makeLabelScanWithLabel("a", 0, LabelId{1});
@@ -2835,16 +2835,16 @@ TEST(EnricherE2ETest, MultiVariableJoinProducesChosenPlan) {
     BoundLogicalPlan plan;
     plan.root = BoundLogicalOperator(std::move(filter));
 
-    LogicalOptimizer optimizer;
-    optimizer.optimize(plan);
+    QueryOptimizer optimizer;
+    auto chosen_plan = optimizer.optimize(plan);
 
-    ASSERT_NE(plan.chosen, nullptr);
-    EXPECT_EQ(plan.chosen->tag, PhysicalOpTag::Filter);
+    ASSERT_NE(chosen_plan, nullptr);
+    EXPECT_EQ(chosen_plan->tag, PhysicalOpTag::Filter);
 
     // Filter's input is the materialized form of the join: a combined
     // VertexPropertyExtract enforcer carrying BOTH a and b requirements.
-    ASSERT_EQ(plan.chosen->children.size(), 1u);
-    const ChosenPlan& materialized = *plan.chosen->children[0];
+    ASSERT_EQ(chosen_plan->children.size(), 1u);
+    const ChosenPlan& materialized = *chosen_plan->children[0];
     EXPECT_EQ(materialized.tag, PhysicalOpTag::VertexPropertyExtract);
     EXPECT_TRUE(materialized.enrich_output.count("a"));
     EXPECT_TRUE(materialized.enrich_output.count("b"));
@@ -2865,13 +2865,13 @@ TEST(EnricherE2ETest, NoEnricherWhenNoPropertyAccess) {
     BoundLogicalPlan plan;
     plan.root = BoundLogicalOperator(std::move(filter));
 
-    LogicalOptimizer optimizer;
-    optimizer.optimize(plan);
+    QueryOptimizer optimizer;
+    auto chosen_plan = optimizer.optimize(plan);
 
-    ASSERT_NE(plan.chosen, nullptr);
-    EXPECT_EQ(plan.chosen->tag, PhysicalOpTag::Filter);
-    ASSERT_EQ(plan.chosen->children.size(), 1u);
-    EXPECT_EQ(plan.chosen->children[0]->tag, PhysicalOpTag::LabelScan);
+    ASSERT_NE(chosen_plan, nullptr);
+    EXPECT_EQ(chosen_plan->tag, PhysicalOpTag::Filter);
+    ASSERT_EQ(chosen_plan->children.size(), 1u);
+    EXPECT_EQ(chosen_plan->children[0]->tag, PhysicalOpTag::LabelScan);
 }
 
 TEST(PropertyDemandTest, ClassifiesOutputOnlySlotsAboveLimit) {
@@ -3454,15 +3454,15 @@ TEST(ChosenPlanTest, EquiJoinProducesHashJoinCandidate) {
     catalog::Catalog catalog;
     catalog.load(schema);
 
-    LogicalOptimizer optimizer;
-    optimizer.optimize(plan, &catalog);
+    QueryOptimizer optimizer;
+    auto chosen_plan = optimizer.optimize(plan, &catalog);
 
-    ASSERT_NE(plan.chosen, nullptr);
-    ASSERT_EQ(plan.chosen->tag, PhysicalOpTag::Filter);
-    ASSERT_EQ(plan.chosen->children.size(), 1u);
-    EXPECT_EQ(plan.chosen->children[0]->tag, PhysicalOpTag::HashJoin);
-    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BoundBinaryJoinOp>>(plan.chosen->children[0]->op));
-    const auto& chosen_join = std::get<std::unique_ptr<BoundBinaryJoinOp>>(plan.chosen->children[0]->op);
+    ASSERT_NE(chosen_plan, nullptr);
+    ASSERT_EQ(chosen_plan->tag, PhysicalOpTag::Filter);
+    ASSERT_EQ(chosen_plan->children.size(), 1u);
+    EXPECT_EQ(chosen_plan->children[0]->tag, PhysicalOpTag::HashJoin);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BoundBinaryJoinOp>>(chosen_plan->children[0]->op));
+    const auto& chosen_join = std::get<std::unique_ptr<BoundBinaryJoinOp>>(chosen_plan->children[0]->op);
     ASSERT_NE(chosen_join, nullptr);
     EXPECT_EQ(chosen_join->join_conditions.size(), 1u);
 }
@@ -3492,14 +3492,14 @@ TEST(ChosenPlanTest, EquiJoinCboChoosesCrossWhenCheaper) {
     catalog::Catalog catalog;
     catalog.load(schema);
 
-    LogicalOptimizer optimizer;
-    optimizer.optimize(plan, &catalog);
+    QueryOptimizer optimizer;
+    auto chosen_plan = optimizer.optimize(plan, &catalog);
 
-    ASSERT_NE(plan.chosen, nullptr);
-    ASSERT_EQ(plan.chosen->tag, PhysicalOpTag::Filter);
-    ASSERT_EQ(plan.chosen->children.size(), 1u);
+    ASSERT_NE(chosen_plan, nullptr);
+    ASSERT_EQ(chosen_plan->tag, PhysicalOpTag::Filter);
+    ASSERT_EQ(chosen_plan->children.size(), 1u);
     // 1×3：HashJoin 4 > CrossProduct 3，CBO 必须选 CrossProduct。
-    EXPECT_EQ(plan.chosen->children[0]->tag, PhysicalOpTag::CrossProduct);
+    EXPECT_EQ(chosen_plan->children[0]->tag, PhysicalOpTag::CrossProduct);
 }
 
 TEST(JoinCommuteRuleTest, SwapsCrossJoinChildrenWhenSafe) {
@@ -3888,19 +3888,19 @@ TEST(IndexProbeCascadeTest, ChoosesProbeJoinForLabelledDestination) {
         // (forward Filter(Expand) plan), isolating rule/cost failures below.
         BoundLogicalPlan no_catalog_plan;
         no_catalog_plan.root = makeFilterOverExpandPlan(/*explicit_destination_label=*/true);
-        LogicalOptimizer optimizer;
-        optimizer.optimize(no_catalog_plan);
-        ASSERT_TRUE(no_catalog_plan.chosen) << "forward plan must still have a winner";
-        EXPECT_EQ(no_catalog_plan.chosen->tag, PhysicalOpTag::Filter);
+        QueryOptimizer optimizer;
+        auto chosen_no_catalog_plan = optimizer.optimize(no_catalog_plan);
+        ASSERT_TRUE(chosen_no_catalog_plan) << "forward plan must still have a winner";
+        EXPECT_EQ(chosen_no_catalog_plan->tag, PhysicalOpTag::Filter);
     }
     binder::SlotSemanticMap semantics;
-    LogicalOptimizer optimizer;
-    optimizer.optimize(plan, &catalog, &semantics, nullptr);
+    QueryOptimizer optimizer;
+    auto chosen_plan = optimizer.optimize(plan, &catalog, &semantics, nullptr);
 
-    ASSERT_TRUE(plan.chosen) << "CBO should have a winner";
-    EXPECT_EQ(plan.chosen->tag, PhysicalOpTag::IndexProbeJoin);
-    ASSERT_GE(plan.chosen->children.size(), 2u);
-    EXPECT_EQ(plan.chosen->children[1]->tag, PhysicalOpTag::IndexProbe);
+    ASSERT_TRUE(chosen_plan) << "CBO should have a winner";
+    EXPECT_EQ(chosen_plan->tag, PhysicalOpTag::IndexProbeJoin);
+    ASSERT_GE(chosen_plan->children.size(), 2u);
+    EXPECT_EQ(chosen_plan->children[1]->tag, PhysicalOpTag::IndexProbe);
 }
 
 TEST(GenerateIndexProbeRuleTest, RejectsPredicatesItCannotConsumeWhole) {

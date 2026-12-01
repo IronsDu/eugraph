@@ -1,5 +1,4 @@
 #include "query/planner/binder.hpp"
-#include "query/optimizer/extraction/projection_extraction.hpp"
 #include "query/planner/binder/join_equality.hpp"
 #include "query/planner/logical_plan/operator/bound_binary_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_call_op.hpp"
@@ -494,7 +493,6 @@ std::optional<BoundStatement> Binder::bind(const cypher::Statement& stmt) {
         if (binding.slot != INVALID_SLOT_ID)
             ctx_.var_slots.emplace(binding.name, binding.slot);
     }
-    optimizer::resolveSlotReferences(bound_result->plan.root, ctx_.var_slots, ctx_.slot_allocator);
     // The final symbol table reflects the latest scope. Re-assert it over the
     // name map after allocation, which may have retained an earlier alias slot.
     for (const auto& [name, info] : ctx_.symbols) {

@@ -18,7 +18,7 @@ Shell/Client（src/program/shell/）
     → QueryExecutor（src/query/executor/）：编排全流程
       → CypherQueryParser（src/query/parser/）：字符串 → AST
       → Binder（src/query/planner/）：AST → BoundStatement（语义绑定，符号解析，类型推断）
-      → LogicalOptimizer（src/query/optimizer/）：Cascades 逻辑优化（Filter 下推等）
+      → QueryOptimizer（src/query/optimizer/）：Cascades 逻辑优化（Filter 下推等）
       → ColumnResolver（src/query/planner/）：BoundVariableRef → BoundColumnRef（名称→列索引）
       → PhysicalPlanner（src/query/physical_plan/）：BoundLogicalPlan → PhysicalPlan
       → 协程执行器（Pull-based 火山模型，1024 行/批）
@@ -46,7 +46,7 @@ DDL 操作（CREATE GRAPH / DROP LABEL 等）由 `EuGraphHandler` 直接协调�
 | 线程基础设施 | NUMA 拓扑发现与线程绑节点（可选，默认关闭） | `NumaTopology`, `NumaThreadFactory` | `src/common/thread/` | [architecture/system-architecture.md] |
 | Cypher 解析器 | ANTLR4 语法，Parse Tree → AST | `CypherQueryParser`, `AstBuilder` | `src/query/parser/` | [query/syntax/cypher-parser-design.md] |
 | 语义绑定 | AST → `BoundStatement`（符号解析，类型推断） | `Binder`, `BoundLogicalOperator`, `ColumnResolver` | `src/query/planner/`, `src/query/planner/binder/` | [query/engine/query-engine-design.md] |
-| 逻辑优化 | Cascades 框架逻辑优化（Filter 下推等） | `LogicalOptimizer`, `Memo`, `OptRule`, `TaskQueue` | `src/query/optimizer/` | [query/optimizer/cascades-optimizer.md] |
+| 逻辑优化 | Cascades 框架逻辑优化（Filter 下推等） | `QueryOptimizer`, `Memo`, `OptRule`, `TaskQueue` | `src/query/optimizer/` | [query/optimizer/cascades-optimizer.md] |
 | 物理计划 | BoundLogicalPlan → 物理算子（ID 解析、存储引用绑定、索引扫描优化） | `PhysicalPlanner`, `PhysicalOperator` | `src/query/physical_plan/` | [query/engine/query-engine-design.md] |
 | 表达式求值 | 向量化表达式求值 | `VectorizedEvaluator` | `src/query/evaluator/` | [query/engine/query-engine-design.md] |
 | 数据容器 | 列存数据块、运行时值类型 | `DataChunk`, `Column`, `Value` | `src/query/dataset/` | [query/engine/query-engine-design.md] |

@@ -10,7 +10,7 @@
 namespace eugraph {
 namespace optimizer {
 
-class LogicalOptimizer {
+class QueryOptimizer {
 public:
     /// Register an extension rule. Built-in rules are registered first; custom
     /// rules are appended when this optimizer instance runs. One optimizer is
@@ -21,9 +21,14 @@ public:
 
     /// Optimize the logical plan. The catalog provides cardinality statistics
     /// for LogProp derivation; nullptr uses default estimates.
-    void optimize(binder::BoundLogicalPlan& plan, const catalog::Catalog* catalog = nullptr,
-                  const binder::SlotSemanticMap* slot_semantics = nullptr,
-                  const std::unordered_map<LabelId, uint64_t>* label_vertex_counts = nullptr);
+    ///
+    /// Returns the CBO-chosen physical plan, or nullptr when no candidate won
+    /// (the caller falls back to `plan.root`, which is always refreshed as the
+    /// RBO tree). Ownership lives here instead of in the binder output type so
+    /// the binder does not depend on optimizer framework types.
+    std::unique_ptr<ChosenPlan> optimize(binder::BoundLogicalPlan& plan, const catalog::Catalog* catalog = nullptr,
+                                         const binder::SlotSemanticMap* slot_semantics = nullptr,
+                                         const std::unordered_map<LabelId, uint64_t>* label_vertex_counts = nullptr);
 
 private:
     Memo memo_;

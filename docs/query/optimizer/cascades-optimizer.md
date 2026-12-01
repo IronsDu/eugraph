@@ -13,7 +13,7 @@
 
 ## 一、背景与动机
 
-查询执行管线为 `Binder → LogicalOptimizer → PhysicalPlanner`，优化器插入位置在 `query_executor.cpp` 的 `binder.bind()` 之后、`physical_planner.planBound()` 之前。
+查询执行管线为 `Binder → QueryOptimizer → PhysicalPlanner`，优化器插入位置在 `query_executor.cpp` 的 `binder.bind()` 之后、`physical_planner.planBound()` 之前。
 
 引入优化器解决的问题：
 
@@ -45,12 +45,12 @@
 ## 二、整体管线
 
 ```
-Binder → LogicalOptimizer (Cascades) → PhysicalPlanner
+Binder → QueryOptimizer (Cascades) → PhysicalPlanner
 ```
 
 ```
                                ┌──────────────────┐
-                               │  LogicalOptimizer │
+                               │  QueryOptimizer │
                                └────────┬─────────┘
                                         │
                 ┌───────────────────────┼───────────────────────┐
@@ -66,8 +66,8 @@ Binder → LogicalOptimizer (Cascades) → PhysicalPlanner
 ```cpp
 // 2.5. Logical optimization
 // projection pushdown 是 optimizer 的 pre-Cascades pass，binder 只记录语义引用
-optimizer::LogicalOptimizer logical_optimizer;
-logical_optimizer.optimize(bound_stmt->plan, ctx->catalog.get());
+optimizer::QueryOptimizer query_optimizer;
+query_optimizer.optimize(bound_stmt->plan, ctx->catalog.get());
 ```
 
 ---
@@ -255,7 +255,7 @@ OInputsTask(ExprId, ContextId)
 ### 5.2 优化循环
 
 ```cpp
-void LogicalOptimizer::optimize(BoundLogicalPlan& plan) {
+void QueryOptimizer::optimize(BoundLogicalPlan& plan) {
     initRules();
     auto root_gid = memo_.copyIn(plan.root);
 
@@ -378,7 +378,7 @@ src/query/optimizer/
 ├── rules/
 │   ├── logical/              # FilterPushdown, EdgeUniquenessPushdown
 │   └── physical/             # Impl*Rule
-└── logical_optimizer.{hpp,cpp}  # copyIn → tasks → CBO extract / RBO fallback
+└── query_optimizer.{hpp,cpp}  # copyIn → tasks → CBO extract / RBO fallback
 ```
 
 测试：`tests/test_optimizer.cpp`
@@ -396,7 +396,7 @@ src/query/optimizer/
 | EdgeIndexScanSubstitution | Implementation | Filter(Expand) → EdgeIndexScan |
 | CostBasedExpandOrder | CBO | 基于统计信息选择最优展开顺序 |
 
-扩展方式：继承 `OptRule`，在 `LogicalOptimizer::initRules()` 中注册即可，框架代码无需修改。
+扩展方式：继承 `OptRule`，在 `QueryOptimizer::initRules()` 中注册即可，框架代码无需修改。
 
 CBO 扩展需要增加 `E_GROUP` Task（探索子 Group 的所有等价表达式）和 `O_INPUTS` Task（递归优化物理输入并累计代价），Group 内增加 Winner 结构按物理属性缓存最优物理计划。Task 驱动循环不变，只是注册更多规则、Task 种类更丰富。
 
@@ -422,7 +422,7 @@ CBO 扩展需要增加 `E_GROUP` Task（探索子 Group 的所有等价表达式
 
 让 CBO 真正跑起来：根 context 构造、O_INPUTS 多次触发、winner-based copyOut。
 
-- `logical_optimizer.cpp` — 构造根 `Context{PhysProp{}, Cost::infinity()}`，`OGroupTask` 带 `root_ctx_id`，收尾走 `copyOut(root_gid, PhysProp{})`
+- `query_optimizer.cpp` — 构造根 `Context{PhysProp{}, Cost::infinity()}`，`OGroupTask` 带 `root_ctx_id`，收尾走 `copyOut(root_gid, PhysProp{})`
 - `memo.{hpp,cpp}` — 新增 `copyOut(GroupId, const PhysProp&)`：按 PhysProp 查 winner，命中走 winner.plan，未命中回退 RBO
 - `task.cpp` — `OInputsTask::perform` 重写为 Columbia 多次触发模式（`input_no_`/`prev_input_no_`/`input_cost_[]`）；`OGroupTask` 重置 `changed`；`~OExprTask` 检查 `group.changed` 决定是否标记 winner done
 - `Group::newWinner` 移除错误的 `changed = true`（代价更新不应触发表达式变更标记）
@@ -436,7 +436,7 @@ CBO 扩展需要增加 `E_GROUP` Task（探索子 Group 的所有等价表达式
 - 新增 `cost_model.{hpp,cpp}` — `PhysicalOpTag` 枚举（20 种）+ `findLocalCost`：Scan=output_card、Filter=input_card、HashJoin=build+probe、NLJoin=left×right、Sort=n·log₂(n)
 - `catalog.{hpp,cpp}` — 统计访问器 `setLabelStats`/`setEdgeLabelStats`/`getVertexCount`/`getAvgOutDegree`/`hasIndex`，独立于 `LabelDef` 避免破坏序列化
 - `memo.{hpp,cpp}` — Group 新增 `log_prop_`/`log_prop_valid_`/`parents_`，懒推导 `getLogProp()` + 递归失效 `invalidateLogProp()`，`insertExpr`/`mergeGroups` 触发失效
-- `logical_optimizer.{hpp,cpp}` — `optimize()` 接受可选 `const catalog::Catalog*`
+- `query_optimizer.{hpp,cpp}` — `optimize()` 接受可选 `const catalog::Catalog*`
 - 测试：`LogPropTest.*` 11 例（cardinality/schema/懒推导/失效传播）+ `CostModelTest.*` 7 例（公式验证）
 
 ### 待实施（Phase 4 — 端到端管线已接通，CBO 物理选择已生效）
@@ -451,7 +451,7 @@ CBO 扩展需要增加 `E_GROUP` Task（探索子 Group 的所有等价表达式
 - 新增 `rules/impl/impl_rules.{hpp,cpp}` — 19 个实现规则：Singleton、CorrelatedSource、Scan、LabelScan、Filter、Project、Expand、VarLenExpand、Sort、Limit、Skip、Distinct、Aggregate、PathBuild、Unwind、BinaryJoin、LeftJoin、SemiJoin、Union。每个 override `isImplementation() → true`，`substitute` 克隆源逻辑算子到 PhysicalExpr
 - `memo.{hpp,cpp}` — `GroupExpr` 新增 `is_physical_` + `unique_ptr<PhysicalExpr> phys_op_` + 物理构造函数；`computePhysHash`/`findPhysDuplicate` dispatch；`extractChosen(GroupId, PhysProp)` 递归提取 ChosenPlan；`copyOut` 对物理 winner 用 `physOp().source`
 - `task.cpp` — `ApplyRuleTask` dispatch dedup on `isPhysical`；`OInputsTask` 重写为无状态单次扫描（检查所有输入 winner，未就绪则 push O_GROUP + re-push self）
-- `logical_optimizer.{hpp,cpp}` — `initRules` 注册 19 个 impl 规则 + FilterPushdownRule；`optimize` 调用 `extractChosen` 填充 `plan.chosen`
+- `query_optimizer.{hpp,cpp}` — `initRules` 注册 19 个 impl 规则 + FilterPushdownRule；`optimize` 调用 `extractChosen` 并返回 `std::unique_ptr<ChosenPlan>`（nullptr = 无 winner；executor 持有，`plan.root` 仍是 RBO 回退树）
 - `bound_logical_plan.{hpp,cpp}` — 新增 `unique_ptr<ChosenPlan> chosen` 字段（PIMPL 模式，out-of-line 特殊成员函数）；新增 `bound_logical_plan.cpp` 放析构函数
 - `cost_model.{hpp}` — PhysicalOpTag 新增 `Singleton`、`CorrelatedSource`
 - `physical_planner.{hpp,cpp}` — 新增 `planChosen(const ChosenPlan&, ...)`：内部 `materializeChosen` 把 ChosenPlan 树克隆为 `BoundLogicalOperator` 树（处理 unary `child` 与 binary `left`/`right`），然后委托 `planBoundOperator` 复用全部算子分派
@@ -472,7 +472,7 @@ CBO 扩展需要增加 `E_GROUP` Task（探索子 Group 的所有等价表达式
 - 新增 `FrameworkPropertyTest` 5 例：copyIn/copyOut 结构保持、deep plan 收敛、dedup 不变性、确定性、winner 引用合法性
 
 **后续修复（框架正确性对齐）**：
-- `Memo::copyOut(gid, prop)` 子节点递归改用 `copyOut(child_gid, PhysProp{})`（先前是无 prop 版本，命中 winner 后子树会回退 RBO，使 plan.root 与 plan.chosen 结构不一致）
+- `Memo::copyOut(gid, prop)` 子节点递归改用 `copyOut(child_gid, PhysProp{})`（先前是无 prop 版本，命中 winner 后子树会回退 RBO，使 plan.root 与返回的 ChosenPlan 结构不一致）
 
 ### ✅ 已完成（Phase B — Cascades PhysProp + Enforcer 框架）
 
@@ -545,7 +545,7 @@ CBO 扩展需要增加 `E_GROUP` Task（探索子 Group 的所有等价表达式
 
 - `src/query/optimizer/memo.{hpp,cpp}`
 - `src/query/optimizer/framework/task.cpp`（Phase 2/4）
-- `src/query/optimizer/logical_optimizer.cpp`（Phase 2/4）
+- `src/query/optimizer/query_optimizer.cpp`（Phase 2/4）
 - `src/query/optimizer/framework/cbo.hpp`（Phase 3）
 - `src/query/physical_plan/physical_planner.cpp`（Phase 4）
 

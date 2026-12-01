@@ -52,7 +52,7 @@ using BoundLogicalOperator =
                  std::unique_ptr<BoundLeftJoinOp>, std::unique_ptr<BoundSemiJoinOp>, std::unique_ptr<BoundUnwindOp>,
                  std::unique_ptr<BoundUnionOp>, std::unique_ptr<BoundMergeOp>,
                  std::unique_ptr<BoundPatternComprehensionApplyOp>, std::unique_ptr<BoundCallOp>,
-                 // Appended last on purpose: optimizer::nodeTypeFromVariantIndex maps
+                 // Appended last on purpose: the optimizer maps variant index to OptNodeType
                  // variant index -> OptNodeType positionally, so inserting an operator
                  // anywhere but the end silently shifts every later entry.
                  std::unique_ptr<BoundForeachOp>, std::unique_ptr<BoundPathCountOp>, std::unique_ptr<BoundIndexJoinOp>,

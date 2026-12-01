@@ -318,7 +318,7 @@ public:
         return static_cast<int>(contexts_.size()) - 1;
     }
 
-    // Catalog for LogProp derivation. Set by LogicalOptimizer::optimize so
+    // Catalog for LogProp derivation. Set by QueryOptimizer::optimize so
     // Group::getLogProp callers (e.g. OInputsTask) can fetch cardinality
     // statistics without threading the pointer through every call site.
     // nullptr → default estimates (LogPropDeriver::kDefaultVertexCount etc.).

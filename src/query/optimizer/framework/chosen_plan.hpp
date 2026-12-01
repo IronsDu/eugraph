@@ -21,9 +21,9 @@ namespace optimizer {
 // data (cloned). Consumed by PhysicalPlanner::planChosen to build
 // the executable PhysicalOperator tree.
 //
-// Null plan.chosen means CBO didn't produce a physical winner (e.g.
-// no implementation rules fired for some group); fall back to
-// plan.root → planBound path.
+// A null QueryOptimizer::optimize() result means CBO didn't produce a
+// physical winner (e.g. no implementation rules fired for some group);
+// the executor falls back to plan.root → planBound.
 //
 // Phase B additions for Enricher enforcers:
 //   enrich_variable — non-empty when tag is VertexEnrich/EdgeEnrich/

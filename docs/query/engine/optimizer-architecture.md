@@ -25,7 +25,7 @@ regression case). The scope is logical-operator metadata, not Memo context, so
 clone/equality/hash include it and the Memo remains context-free.
 
 Property demand is modelled as a Cascades **required physical property**:
-`LogicalOptimizer` derives `VarRequirements` from the logical plan, puts them
+`QueryOptimizer` derives `VarRequirements` from the logical plan, puts them
 in the root `PhysProp`, and lets `OInputsTask` insert `VertexPropertyExtract` /
 `EdgePropertyExtract` / `PathPropertyExtract` enforcers. `materializeChosen`
 folds the enforcer's `enrich_output` into the topology source's
@@ -105,7 +105,7 @@ Known framework debt:
    being hidden as rules. `OptRule::substitute` still cannot rewrite nested
    child-group metadata; extending Memo with a child-group normalization API
    would let `JoinConditionNormalization` become a true rule if desired.
-4. RuleSet registration is explicit in `initRules`; `LogicalOptimizer::addRule`
+4. RuleSet registration is explicit in `initRules`; `QueryOptimizer::addRule`
    is the extension hook for experiments (one optimizer instance per query).
 
 ## 4. Verification
