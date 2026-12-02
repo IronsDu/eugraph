@@ -40,6 +40,10 @@ enum class PhysicalOpTag {
     // edge's endpoints per left row (linear instead of left x right).
     CorrelatedVertexProbe,
     SemiJoin,
+    // Correlated EXISTS answered by probing adjacency until the first matching
+    // destination. The descriptor is chosen by ImplExistsProbeRule; lowering
+    // only instantiates it.
+    ExistsProbe,
     LeftJoin,
     Union,
     // Streaming

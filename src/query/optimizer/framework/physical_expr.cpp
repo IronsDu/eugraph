@@ -13,6 +13,12 @@ uint64_t hashPhysicalExpr(const PhysicalExpr& phys) {
     uint64_t h = static_cast<uint64_t>(phys.tag);
     h ^= phys.build_left ? 1u : 0u;
     h ^= phys.batch_shortest_path ? 2u : 0u;
+    if (phys.exists_probe) {
+        h ^= static_cast<uint64_t>(phys.exists_probe->edge_label) + 0x9e3779b97f4a7c15ULL;
+        h ^= static_cast<uint64_t>(phys.exists_probe->direction);
+        for (LabelId lid : phys.exists_probe->dst_labels)
+            h ^= static_cast<uint64_t>(lid);
+    }
     h ^= hashBoundLogicalOperator(phys.source);
     h *= 1099511628211ULL; // FNV prime
     h ^= std::hash<std::string>{}(phys.enrich_variable);
@@ -49,6 +55,14 @@ bool equalPhysicalExpr(const PhysicalExpr& a, const PhysicalExpr& b) {
         return false;
     if (a.batch_shortest_path != b.batch_shortest_path)
         return false;
+    if (a.exists_probe.has_value() != b.exists_probe.has_value())
+        return false;
+    if (a.exists_probe) {
+        if (a.exists_probe->edge_label != b.exists_probe->edge_label ||
+            a.exists_probe->direction != b.exists_probe->direction ||
+            a.exists_probe->dst_labels != b.exists_probe->dst_labels)
+            return false;
+    }
     if (a.enrich_variable != b.enrich_variable)
         return false;
     if (a.output_mat != b.output_mat)
@@ -67,6 +81,7 @@ PhysicalExpr clonePhysicalExpr(const PhysicalExpr& src) {
     result.tag = src.tag;
     result.build_left = src.build_left;
     result.batch_shortest_path = src.batch_shortest_path;
+    result.exists_probe = src.exists_probe;
     result.source = cloneBoundLogicalOperator(src.source);
     result.enrich_variable = src.enrich_variable;
     result.output_mat = src.output_mat; // map/set copy

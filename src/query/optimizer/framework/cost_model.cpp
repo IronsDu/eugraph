@@ -134,6 +134,13 @@ Cost findLocalCost(PhysicalOpTag tag, const LogProp& group_lp, const std::vector
         // larger than the budget.
         return Cost(input1Card() * 0.5 + input0Card());
 
+    // Correlated EXISTS probe: one adjacency probe per left row, stopping at the
+    // first matching destination. The ordinary SemiJoin pays for the whole
+    // right side; the probe is therefore priced at the left cardinality. P3
+    // degree/selectivity statistics will refine the expected first-match cost.
+    case PhysicalOpTag::ExistsProbe:
+        return Cost(input0Card());
+
     // Semi/left join: dominated by probe
     case PhysicalOpTag::SemiJoin:
     case PhysicalOpTag::LeftJoin:

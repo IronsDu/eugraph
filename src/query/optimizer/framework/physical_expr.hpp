@@ -1,10 +1,12 @@
 #pragma once
 
+#include "query/optimizer/analysis/exists_probe.hpp"
 #include "query/optimizer/analysis/materialization_req.hpp"
 #include "query/optimizer/framework/cost_model.hpp"
 #include "query/planner/bound_logical_plan_fwd.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -50,6 +52,10 @@ struct PhysicalExpr {
     /// per-row bidirectional search needs source-NDV / degree statistics, so the
     /// second candidate and the cost comparison arrive with the P3 statistics.
     bool batch_shortest_path = false;
+    /// ExistsProbe only: edge/destination descriptor produced by the analysis
+    /// and selected by ImplExistsProbeRule. Lowering forwards it; it must not
+    /// re-derive it from the source shape.
+    std::optional<ExistsProbeDesc> exists_probe;
     binder::BoundLogicalOperator source;
 
     // Enricher-only: target variable name.

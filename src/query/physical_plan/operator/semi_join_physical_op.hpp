@@ -1,20 +1,33 @@
 #pragma once
 
 #include "query/dataset/data_chunk.hpp"
+#include "query/parser/ast.hpp"
 #include "query/physical_plan/operator/correlated_source_physical_op.hpp"
 #include "query/physical_plan/physical_operator_base.hpp"
 #include "query/planner/bound_type.hpp"
+#include "storage/data/i_async_graph_data_store.hpp"
 
 #include <folly/coro/AsyncGenerator.h>
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace eugraph {
 namespace compute {
+
+/// A guarded, execution-only fast path for `EXISTS { (src)-[:R]->(dst:Label) }`
+/// where the right side is exactly one correlated Expand with a single edge
+/// label and destination labels. It checks the adjacency until the first
+/// matching destination instead of materialising every edge.
+struct ExistsProbeSpec {
+    EdgeLabelId edge_label = 0;
+    std::vector<LabelId> dst_labels;
+    cypher::RelationshipDirection direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+};
 
 /// Semi-join: emits rows from the left child that have at least one matching
 /// row in the right (EXISTS) sub-plan. Correlated variable values are extracted
@@ -24,11 +37,12 @@ public:
     SemiJoinPhysicalOp(std::unique_ptr<PhysicalOperator> left, std::unique_ptr<PhysicalOperator> right,
                        CorrelatedSourcePhysicalOp* correlated_source, std::vector<uint32_t> left_correlation_cols,
                        std::vector<uint32_t> right_correlation_cols, std::vector<binder::BoundType> right_corr_types,
-                       bool anti = false)
+                       bool anti = false, IAsyncGraphDataStore* store = nullptr,
+                       std::optional<ExistsProbeSpec> exists_probe = std::nullopt)
         : left_(std::move(left)), right_(std::move(right)), correlated_source_(correlated_source),
           left_correlation_cols_(std::move(left_correlation_cols)),
           right_correlation_cols_(std::move(right_correlation_cols)), right_corr_types_(std::move(right_corr_types)),
-          anti_(anti) {}
+          anti_(anti), store_(store), exists_probe_(std::move(exists_probe)) {}
 
     folly::coro::AsyncGenerator<DataChunk> executeChunk() override;
     std::string toString() const override {
@@ -46,12 +60,15 @@ public:
     void explain(ExplainNode& node, const ExplainContext&) const override {
         node.operator_name = anti_ ? "AntiSemiJoin" : "SemiJoin";
         node.details.push_back("correlation_columns=" + std::to_string(left_correlation_cols_.size()));
+        if (exists_probe_)
+            node.details.push_back("probe=exists");
     }
 
 private:
     folly::coro::AsyncGenerator<DataChunk> executePerRow();
     folly::coro::AsyncGenerator<DataChunk> executeBatch(std::vector<Row> left_rows,
                                                         std::vector<binder::BoundTypeKind> left_kinds);
+    folly::coro::Task<bool> probeExists(VertexId src);
 
     std::unique_ptr<PhysicalOperator> left_;
     std::unique_ptr<PhysicalOperator> right_;
@@ -60,6 +77,8 @@ private:
     std::vector<uint32_t> right_correlation_cols_;
     std::vector<binder::BoundType> right_corr_types_;
     bool anti_ = false;
+    IAsyncGraphDataStore* store_ = nullptr;
+    std::optional<ExistsProbeSpec> exists_probe_;
 };
 
 } // namespace compute

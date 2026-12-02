@@ -40,6 +40,11 @@ folly::coro::AsyncGenerator<DataChunk> SemiJoinPhysicalOp::executePerRow() {
         std::vector<bool> matched(n_left, false);
 
         for (size_t i = 0; i < n_left; ++i) {
+            if (exists_probe_ && !left_correlation_cols_.empty()) {
+                const VertexId src = sjVertexId(left_chunk->columns[left_correlation_cols_[0]].getValue(i));
+                matched[i] = co_await probeExists(src);
+                continue;
+            }
             correlated_source_->setRowFromChunk(*left_chunk, i, left_correlation_cols_);
 
             auto right_gen = cancellable(right_->executeChunkTraced());
@@ -92,7 +97,50 @@ folly::coro::AsyncGenerator<DataChunk> SemiJoinPhysicalOp::executePerRow() {
     }
 }
 
+folly::coro::Task<bool> SemiJoinPhysicalOp::probeExists(VertexId src) {
+    if (store_ == nullptr || !exists_probe_ || src == INVALID_VERTEX_ID)
+        co_return false;
+
+    auto scan_dir = [&](Direction dir) -> folly::coro::Task<bool> {
+        std::vector<ISyncGraphDataStore::EdgeIndexEntry> scratch;
+        auto edge_gen = cancellable(store_->scanEdges(src, dir, exists_probe_->edge_label, scratch));
+        while (auto batch = co_await edge_gen.next()) {
+            for (const auto& entry : *batch) {
+                if (exists_probe_->dst_labels.empty())
+                    co_return true;
+                auto labels = co_await store_->getVertexLabelsBatch({entry.neighbor_id});
+                if (labels.empty())
+                    continue;
+                bool all = true;
+                for (LabelId need : exists_probe_->dst_labels) {
+                    if (labels.front().find(need) == labels.front().end()) {
+                        all = false;
+                        break;
+                    }
+                }
+                if (all)
+                    co_return true;
+            }
+        }
+        co_return false;
+    };
+
+    if (exists_probe_->direction == cypher::RelationshipDirection::UNDIRECTED) {
+        if (co_await scan_dir(Direction::OUT))
+            co_return true;
+        co_return co_await scan_dir(Direction::IN);
+    }
+    co_return co_await scan_dir(
+        exists_probe_->direction == cypher::RelationshipDirection::RIGHT_TO_LEFT ? Direction::IN : Direction::OUT);
+}
+
 folly::coro::AsyncGenerator<DataChunk> SemiJoinPhysicalOp::executeChunk() {
+    if (exists_probe_) {
+        auto gen = executePerRow();
+        while (auto chunk = co_await gen.next())
+            co_yield std::move(*chunk);
+        co_return;
+    }
     const char* env = std::getenv(config::kEnvSemiJoinBatch);
     const size_t batch_limit = env ? std::strtoul(env, nullptr, 10) : 512;
     bool can_batch = batch_limit > 0 && correlated_source_ && !right_correlation_cols_.empty() &&

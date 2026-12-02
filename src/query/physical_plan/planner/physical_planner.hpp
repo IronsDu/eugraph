@@ -1,6 +1,7 @@
 #pragma once
 
 #include "query/dataset/row.hpp"
+#include "query/optimizer/analysis/exists_probe.hpp"
 #include "query/optimizer/analysis/expand_strategy.hpp"
 #include "query/optimizer/analysis/slot_representation.hpp"
 #include "query/optimizer/extraction/projection_extraction.hpp"
@@ -49,6 +50,9 @@ struct PlanContext {
     /// CBO-chosen VarLenExpand strategy attributes (bounded shortestPath batch),
     /// keyed by the materialized logical node address. Lowering only forwards them.
     std::unordered_map<const binder::BoundVarLenExpandOp*, bool> chosen_varlen_batch;
+    /// CBO-chosen EXISTS probe descriptors keyed by the materialized SemiJoin.
+    /// The decision/shape analysis lives in optimizer; lowering only forwards.
+    std::unordered_map<const binder::BoundSemiJoinOp*, optimizer::ExistsProbeDesc> chosen_exists_probes;
     /// CBO-chosen IndexProbeJoin build side (which input feeds the hash table),
     /// keyed by the materialized logical node address. Lowering only forwards it.
     std::unordered_map<const binder::BoundIndexProbeJoinOp*, bool> chosen_probe_join_build_left;

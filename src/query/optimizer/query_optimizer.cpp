@@ -167,6 +167,7 @@ void QueryOptimizer::initRules() {
     rules_.addRule(std::make_unique<ImplBinaryJoinRule>());
     rules_.addRule(std::make_unique<ImplLeftJoinRule>());
     rules_.addRule(std::make_unique<ImplSemiJoinRule>());
+    rules_.addRule(std::make_unique<ImplExistsProbeRule>());
     rules_.addRule(std::make_unique<ImplUnionRule>());
 }
 

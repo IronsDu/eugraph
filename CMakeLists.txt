@@ -384,6 +384,7 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/analysis/plan_refs.cpp
     src/query/optimizer/analysis/slot_validation.cpp
     src/query/optimizer/analysis/expand_strategy.cpp
+    src/query/optimizer/analysis/exists_probe.cpp
     src/query/optimizer/analysis/slot_representation.cpp
     src/query/optimizer/analysis/slot_refs.cpp
     src/query/optimizer/rules/logical/filter_pushdown.cpp

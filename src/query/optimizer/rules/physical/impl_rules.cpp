@@ -1,5 +1,7 @@
 #include "query/optimizer/rules/physical/impl_rules.hpp"
 
+#include "query/optimizer/analysis/exists_probe.hpp"
+
 #include "query/optimizer/framework/memo.hpp"
 
 #include "query/optimizer/framework/physical_expr.hpp"
@@ -23,13 +25,14 @@ namespace optimizer {
 // demands materialization that a child's topology-form winner cannot
 // provide, O_INPUTS inserts an Enricher to bridge the gap.
 // ============================================================
-static std::vector<std::unique_ptr<GroupExpr>> makePhysicalExpr(GroupExpr& expr, Memo& memo, PhysicalOpTag tag,
-                                                                bool build_left = false,
-                                                                bool batch_shortest_path = false) {
+static std::vector<std::unique_ptr<GroupExpr>>
+makePhysicalExpr(GroupExpr& expr, Memo& memo, PhysicalOpTag tag, bool build_left = false,
+                 bool batch_shortest_path = false, std::optional<ExistsProbeDesc> exists_probe = std::nullopt) {
     auto phys = std::make_unique<PhysicalExpr>();
     phys->tag = tag;
     phys->build_left = build_left;
     phys->batch_shortest_path = batch_shortest_path;
+    phys->exists_probe = std::move(exists_probe);
     phys->source = cloneBoundLogicalOperator(expr.op);
 
     // Each input must provide what this operator's own expressions need.
@@ -342,11 +345,69 @@ std::vector<std::unique_ptr<GroupExpr>> ImplLeftJoinRule::substitute(GroupExpr& 
     return makePhysicalExpr(expr, memo, PhysicalOpTag::LeftJoin);
 }
 
+namespace {
+std::optional<ExistsProbeDesc> existsProbeFor(const GroupExpr& expr, Memo& memo);
+} // namespace
+
 PatternNode ImplSemiJoinRule::pattern() const {
     return {OptNodeType::SemiJoin, {{}, {}}};
 }
+
+bool ImplSemiJoinRule::condition(GroupExpr& expr, Memo& memo) const {
+    // The exact correlated-EXISTS shape has a strictly better canonical
+    // implementation (ImplExistsProbe); do not offer a materialising SemiJoin
+    // candidate for it. Both remain rules; lowering only sees the winner.
+    return !existsProbeFor(expr, memo).has_value();
+}
+
 std::vector<std::unique_ptr<GroupExpr>> ImplSemiJoinRule::substitute(GroupExpr& expr, Memo& memo) const {
     return makePhysicalExpr(expr, memo, PhysicalOpTag::SemiJoin);
+}
+
+PatternNode ImplExistsProbeRule::pattern() const {
+    return {OptNodeType::SemiJoin, {{}, {}}};
+}
+
+namespace {
+
+/// The SemiJoin's `right` field can be a binder placeholder in a CBO group;
+/// the authoritative right plan is child group 1. Scan its logical
+/// alternatives for the exact EXISTS shape and return the analyzer descriptor.
+std::optional<ExistsProbeDesc> existsProbeFor(const GroupExpr& expr, Memo& memo) {
+    const auto* semi = std::get_if<std::unique_ptr<binder::BoundSemiJoinOp>>(&expr.op);
+    if (semi == nullptr || !*semi || expr.child_groups.size() < 2)
+        return std::nullopt;
+    const Group& right_group = memo.getGroup(expr.child_groups[1]);
+    // The descriptor is attached to the chosen SemiJoin, while the chosen right
+    // child comes from the right group. Require the right/child groups to have
+    // a single logical alternative so the descriptor and the child that would
+    // otherwise execute cannot diverge.
+    if (right_group.logical_exprs.size() != 1)
+        return std::nullopt;
+    const GroupExpr& right_expr = memo.getExpr(right_group.logical_exprs.front());
+    if (right_expr.child_groups.size() != 1)
+        return std::nullopt;
+    const Group& child_group = memo.getGroup(right_expr.child_groups[0]);
+    if (child_group.logical_exprs.size() != 1)
+        return std::nullopt;
+    const GroupExpr& child_expr = memo.getExpr(child_group.logical_exprs.front());
+    if (!std::holds_alternative<binder::BoundCorrelatedSourceOp>(child_expr.op))
+        return std::nullopt;
+    return analyzeExistsProbe(**semi, right_expr.op, child_expr.op);
+}
+
+} // namespace
+
+bool ImplExistsProbeRule::condition(GroupExpr& expr, Memo& memo) const {
+    return existsProbeFor(expr, memo).has_value();
+}
+
+std::vector<std::unique_ptr<GroupExpr>> ImplExistsProbeRule::substitute(GroupExpr& expr, Memo& memo) const {
+    auto desc = existsProbeFor(expr, memo);
+    if (!desc)
+        return {};
+    return makePhysicalExpr(expr, memo, PhysicalOpTag::ExistsProbe, /*build_left=*/false,
+                            /*batch_shortest_path=*/false, std::move(desc));
 }
 
 PatternNode ImplUnionRule::pattern() const {

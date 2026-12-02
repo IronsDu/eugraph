@@ -5540,6 +5540,17 @@ TEST_F(QueryExecutorTest, ExistsSingleHopFound) {
     ASSERT_EQ(result.rows.size(), 3u);
 }
 
+TEST_F(QueryExecutorTest, ExistsSingleHopUsesExistsProbe) {
+    insertExistsTestGraph(*sync_data_, PERSON_LABEL, KNOWS_LABEL);
+    const std::string plan =
+        getExplainPlanText(*executor_, "MATCH (n:Person) WHERE EXISTS { (n)-[:KNOWS]->(:Person) } RETURN n");
+    EXPECT_NE(plan.find("probe=exists"), std::string::npos) << plan;
+
+    auto result = execSync(*executor_, "MATCH (n:Person) WHERE EXISTS { (n)-[:KNOWS]->(:Person) } RETURN n");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 3u);
+}
+
 TEST_F(QueryExecutorTest, ExistsNoMatch) {
     insertExistsTestGraph(*sync_data_, PERSON_LABEL, KNOWS_LABEL);
     // Use LIVES_IN which is a registered edge type but has no edges in the test graph
