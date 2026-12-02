@@ -1,6 +1,7 @@
 #pragma once
 
-#include "query/optimizer/extraction/projection_extraction.hpp"
+#include "query/optimizer/extraction/plan_data.hpp"
+#include "query/planner/bound_logical_plan_fwd.hpp"
 
 #include <unordered_map>
 

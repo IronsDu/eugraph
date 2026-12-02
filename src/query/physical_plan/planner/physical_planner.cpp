@@ -7,7 +7,10 @@
 #include "query/optimizer/analysis/plan_refs.hpp"
 #include "query/optimizer/analysis/property_demand.hpp"
 #include "query/optimizer/analysis/slot_validation.hpp"
-#include "query/optimizer/extraction/projection_extraction.hpp"
+#include "query/optimizer/extraction/materialization_boundary.hpp"
+#include "query/optimizer/extraction/pe_plan_builder.hpp"
+#include "query/optimizer/extraction/requirement_collection.hpp"
+#include "query/optimizer/extraction/slot_lowering.hpp"
 #include "query/optimizer/framework/chosen_plan.hpp"
 #include "query/optimizer/framework/memo.hpp"
 #include "query/physical_plan/operator/apply_physical_op.hpp"
@@ -157,9 +160,8 @@ PhysicalPlanner::planBound(binder::BoundLogicalPlan& bound_plan, IAsyncGraphData
     // constructed objects (VERTEX/EDGE) so it can skip allocating a redundant
     // $obj slot — dispatchProjectionExtract then skips the matching Construct.
     auto source_types = optimizer::collectSourceTypes(bound_plan.root, ctx.resolver());
-    ctx.split_pe_plans =
-        optimizer::buildExtractionPlans(ctx.requirements, source_types, ctx.resolver(),
-                                        optimizer::analyzePlan(bound_plan.root).property, ctx.slot_allocator);
+    ctx.split_pe_plans = optimizer::buildExtractionPlans(
+        ctx.requirements, source_types, optimizer::analyzePlan(bound_plan.root).property, ctx.slot_allocator);
     ctx.extraction_info = ctx.split_pe_plans.all;
 
     // Phase 3 (Alias passthrough): For each Project item of the form
@@ -229,9 +231,8 @@ PhysicalPlanner::planChosen(const optimizer::ChosenPlan& chosen, IAsyncGraphData
     // guard must not depend on which extraction path produced the plan.
     optimizer::suppressTopologyOnlyCollectedDemand(ctx.requirements, materialized, ctx.resolver(), ctx.read_only);
     auto source_types = optimizer::collectSourceTypes(materialized, ctx.resolver());
-    ctx.split_pe_plans =
-        optimizer::buildExtractionPlans(ctx.requirements, source_types, ctx.resolver(),
-                                        optimizer::analyzePlan(materialized).property, ctx.slot_allocator);
+    ctx.split_pe_plans = optimizer::buildExtractionPlans(
+        ctx.requirements, source_types, optimizer::analyzePlan(materialized).property, ctx.slot_allocator);
     ctx.extraction_info = ctx.split_pe_plans.all;
     optimizer::lowerAliasPassthrough(materialized, ctx.extraction_info, ctx.var_slots, ctx.alias_map,
                                      ctx.projection_carriers);

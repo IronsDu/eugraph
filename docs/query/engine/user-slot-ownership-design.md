@@ -2,7 +2,9 @@
 
 > 状态：2026-11-30 **v2 已实现**（v1 "把 `allocateAllSlots` 搬进 binder" 的方案已废弃：
 > 那是把补偿机制固化，等于把第二身份永久化）。实现结果见 §11。
-> 本文按"每个概念只有一个归属"重写。
+> 本文按"每个概念只有一个归属"重写。R12-1/R12-2 后 extraction 已拆分为
+> `plan_data`/`slot_resolution`/`requirement_collection`/`pe_plan_builder`/
+> `materialization_boundary`/`slot_lowering` 等文件，文中链接已指向拆分后的对应实现。
 > 关联：[optimizer-next-steps.md](optimizer-next-steps.md) §3 P1.1、
 > [module-responsibilities.md](module-responsibilities.md)、[slot-id-design.md](slot-id-design.md)、
 > [pattern-join-planner-design.md](pattern-join-planner-design.md) §4.4。
@@ -26,9 +28,9 @@ Project 是**行形状 + 名字绑定**同时变化的唯一算子。它的每�
 
 1. 为每个别名再造一个 `alias_slot`（Q1 的第二份答案，且**覆盖** binder 的决定）；
 2. 记 `input_slot`（Q3），建 `alias_map`（Q3 的链）；
-3. 让"名字"变成权威（[projection_extraction.cpp:104-108](../../../src/query/optimizer/extraction/projection_extraction.cpp#L104-L108)：
+3. 让"名字"变成权威（[requirement_collection.cpp:45](../../../src/query/optimizer/extraction/requirement_collection.cpp#L45)：
    `// Names are authoritative for demand`），因为槽已经不可信；
-4. lowering 再把 `output_slot` 写回树、并顺手改 `expr.slot_id`（[projection_extraction.cpp:1687-1691](../../../src/query/optimizer/extraction/projection_extraction.cpp#L1687-L1691)）。
+4. lowering 再把 `output_slot` 写回树、并顺手改 `expr.slot_id`（[slot_lowering.cpp:428](../../../src/query/optimizer/extraction/slot_lowering.cpp#L428)）。
 
 **结论：`alias_slot` 是 Q1 的答案，但它现在是对 binder 答案的重复实现。**
 问题不在"它放在哪个文件"，在"Q1 的答案只有一个权威来源"。
@@ -76,7 +78,7 @@ Project 是**行形状 + 名字绑定**同时变化的唯一算子。它的每�
 
 - PE（ProjectionExtract）为**执行列**分配槽：`object_slot_id`、`prop_slot_ids`、
   `edge_prop_slot_ids`、`labels_slot_id`、`type_slot_id`，全部走 `nextInternal()`
-  （[projection_extraction.cpp:2121-2160](../../../src/query/optimizer/extraction/projection_extraction.cpp#L2121-L2160)），高位置位、`isInternalSlot()` 为真。
+  （[pe_plan_builder.cpp:31](../../../src/query/optimizer/extraction/pe_plan_builder.cpp#L31)），高位置位、`isInternalSlot()` 为真。
 - 这些槽是 lowering 自己的执行布局，**由 lowering 分配是对的**；错的是它们被写进
   `ProjectItem::output_slot`——那是逻辑树的字段。
 - 目标模型下 PE 槽只出现在 layout（`slot → column_index`）里：

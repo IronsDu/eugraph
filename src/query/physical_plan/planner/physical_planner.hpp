@@ -3,8 +3,9 @@
 #include "query/dataset/row.hpp"
 #include "query/optimizer/analysis/exists_probe.hpp"
 #include "query/optimizer/analysis/expand_strategy.hpp"
-#include "query/optimizer/analysis/slot_representation.hpp"
-#include "query/optimizer/extraction/projection_extraction.hpp"
+#include "query/optimizer/extraction/plan_data.hpp"
+#include "query/optimizer/extraction/slot_representation.hpp"
+#include "query/optimizer/extraction/slot_resolution.hpp"
 #include "query/optimizer/framework/cost_model.hpp"
 #include "query/physical_plan/physical_operator.hpp"
 #include "query/physical_plan/slot_layout.hpp"
@@ -77,7 +78,7 @@ struct PlanContext {
     /// which are promoted to that same slot, resolve. Derived items are
     /// labelled with their user identity (`ProjectItem::slot`). Lowering state,
     /// never written into the logical tree.
-    std::unordered_map<const binder::BoundProjectOp*, std::vector<binder::SlotId>> projection_carriers;
+    optimizer::ProjectionCarriers projection_carriers;
     /// optimizer/analysis-decided Expand strategies. Lowering forwards them; it
     /// must not infer strategy from the lowered operator tree.
     optimizer::ExpandStrategy expand_strategy;

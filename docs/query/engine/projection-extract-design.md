@@ -315,7 +315,7 @@ ProjectPhysicalOp(items=[BoundColumnRef(SLOT_N_NAME)])
 
 **风险**：低。当前实现不 crash，错误场景返回空结果或 null。方案 B' 已覆盖绝大多数实际查询。
 
-**相关文件**：`src/query/optimizer/extraction/projection_extraction.cpp`、`src/query/physical_plan/physical_planner.cpp`、`src/query/planner/slot_id.hpp`
+**相关文件**：`src/query/optimizer/extraction/slot_resolution.cpp`、`src/query/physical_plan/physical_planner.cpp`、`src/query/planner/slot_id.hpp`
 
 ### 5.2 SlotId 分配是 binder 后补丁
 
@@ -388,8 +388,14 @@ forum 只有 72k 个，且 `forum` 只被 `WITH forum` / `GROUP BY forum` 转发
 
 | 文件 | 角色 |
 |------|------|
-| `src/query/optimizer/extraction/projection_extraction.hpp` | PEPlan、VariableRequirement、SlotResolver、6 个 Pass 声明 |
-| `src/query/optimizer/extraction/projection_extraction.cpp` | 6 个 Pass 实现（~1400 行） |
+| `src/query/optimizer/extraction/plan_data.hpp` | `PEPlan`、`VariableRequirement`、`PEPlans`/`SplitPEPlans` 等纯数据契约（R12-1） |
+| `src/query/optimizer/extraction/plan_walk.hpp` | extraction 子树遍历（`IndexJoin` 为边界） |
+| `src/query/optimizer/extraction/slot_resolution.{hpp,cpp}` | `SlotResolver`、canonical slot、alias map、名字提取 |
+| `src/query/optimizer/extraction/requirement_collection.{hpp,cpp}` | per-slot demand、source types、topology-only guard |
+| `src/query/optimizer/extraction/pe_plan_builder.{hpp,cpp}` | PE 列计划 + internal PE slot 分配 |
+| `src/query/optimizer/extraction/materialization_boundary.{hpp,cpp}` | pre-LIMIT/deferred 拆分与逐节点边界 |
+| `src/query/optimizer/extraction/slot_lowering.{hpp,cpp}` | alias passthrough、column-index lowering（R12-3 移出） |
+| `src/query/optimizer/extraction/slot_representation.{hpp,cpp}` | slot → 运行期 `BoundType`（R12-1 从 analysis/ 迁入） |
 | `src/query/optimizer/analysis/requirement_collector.cpp` | `collectOpRequirements`（CBO 路径用） |
 | `src/query/physical_plan/physical_planner.cpp` | `planBound` 入口、`dispatchProjectionExtract`、`compileOperatorTree` |
 | `src/query/physical_plan/operator/projection_extract_physical_op.hpp` | `ColumnSpec`、`ProjectionExtractPhysicalOp` |

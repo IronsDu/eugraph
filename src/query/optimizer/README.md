@@ -29,8 +29,15 @@ normalization/ Pre-memo invariants/annotations; no Cascades alternatives
   plan_normalizations.*    join conditions, endpoint-probe annotations, join safety
 
 extraction/    Demand-pull extraction decisions + expression lowering
-  projection_extraction.*  PEPlan/requirements, slot allocation, alias/slot
-                           propagation, column-index lowering
+  plan_data.hpp            data contracts only (PEPlan/PEPlans, requirements,
+                           SplitPEPlans, SourceTypes, ProjectionCarriers, aliases)
+  plan_walk.hpp            extraction child traversal (IndexJoin is a boundary)
+  slot_resolution.*        SlotResolver / canonical slots / alias map / name lookup
+  requirement_collection.* per-slot demand + source types + topology-only guard
+  pe_plan_builder.*        PE columns and internal PE slot allocation
+  materialization_boundary.* pre-LIMIT/deferred split + per-node boundaries
+  slot_representation.*    slot -> runtime BoundType map consumed by lowering
+  slot_lowering.*          alias passthrough + column-index lowering (R12-3)
 
 rules/
   logical/     transformation rules (FilterPushdown, EdgeUniquenessPushdown,
@@ -61,10 +68,11 @@ query_optimizer.*  pipeline entry: copy-in, task queue, CBO extract, RBO fallbac
   (alternatives).
 - `extraction/` consumes the chosen/RBO logical plan and produces PE plans plus
   lowered slot references. It is not a rule layer.
-- `requirement_collector` and `projection_extraction` are intentionally
-  different: the former computes logical materialization demand for Cascades
-  Enrichers; the latter computes physical flat-property demand/PE columns.
-  They must not be merged without first unifying their output contracts.
+- `analysis/requirement_collector` and `extraction/requirement_collection` are
+  intentionally different: the former computes logical materialization demand
+  for Cascades Enrichers; the latter computes physical flat-property demand/PE
+  columns. They must not be merged without first unifying their output
+  contracts.
 
 ## Adding a normalization
 

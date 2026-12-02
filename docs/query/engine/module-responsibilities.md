@@ -1,6 +1,6 @@
 # 模块职责与代码归属
 
-> 状态：2026-12-01。新增/修改代码前先确认归属；边界不清时先问开发者，不要自行跨层放代码。
+> 状态：2026-12-02（R12-1 数据边界 + R12-2 实现拆分完成）。新增/修改代码前先确认归属；边界不清时先问开发者，不要自行跨层放代码。
 > optimizer 内部子目录的现状与待办见 §2.1。
 
 ## 1. 分层职责
@@ -62,12 +62,24 @@
   （ResolveIndexProbe/Prune*）。R13 负责明确分类，避免把三类语义混成一种“rule”。
 - `rules/physical`：每个 Impl 规则产出 `PhysicalOpTag`/属性候选；`impl_rules.cpp`
   当前是多规则单文件，R13 拆文件。
-- `extraction/`：**决策与 lowering 混合层**。PE/边界决策可留在这里，但
-  `lowerAliasPassthrough` / `lowerColumnIndices` / `lowerEdgeUniquenessRefs` /
-  `lowerPredicateRefs` 属于 expression lowering，应移出 optimizer（R12）。
-  当前 `analysis/slot_representation` 的输入是 extraction 的 `PEPlans` / `SourceTypes` /
-  `ProjectionCarriers`，属于 analysis→extraction 反向依赖；R12 时迁到 extraction 或
-  共享 plan-data header。
+- `extraction/`：单一职责的多个单元，依赖方向 data ← resolution ←
+  {requirement_collection, slot_lowering, materialization_boundary} ←
+  pe_plan_builder（无环）：
+  - `plan_data.hpp`：**纯数据契约**（`PEPlan` / `PEPlans` / `VariableRequirement` /
+    `PlanRequirements` / `SplitPEPlans` / `SourceTypes` / `ProjectionCarriers`
+    及简单 alias），只声明 extraction 决定什么、不声明怎么算；
+  - `plan_walk.hpp`：extraction 的子树遍历；`BoundIndexJoinOp` 是边界
+    （build side 由 `DynamicIndexJoin` 自己计划），与
+    `analysis/forEachLogicalChild` 有意不同，不能互换；
+  - `slot_resolution.*`：`SlotResolver`、canonical slot、alias map、名字提取；
+  - `requirement_collection.*`：per-slot demand、source types、topology-only guard；
+  - `pe_plan_builder.*`：PE 列计划 + internal PE slot 分配（唯一分配点）；
+  - `materialization_boundary.*`：pre-LIMIT/deferred 拆分与逐节点边界；
+  - `slot_representation.*`：slot → 运行期 `BoundType`（R12-1 从 analysis 迁入）；
+  - `slot_lowering.*`：alias passthrough 与 expression lowering
+    （`lowerAliasPassthrough` / `lowerColumnIndices` / `lowerEdgeUniquenessRefs` /
+    `lowerPredicateRefs`），R12-3 移出 optimizer。
+  analysis/explain 只依赖 `plan_data.hpp`，不反向 include extraction 实现头。
 - `query_optimizer.*`：只负责 normalize → Cascades → ChosenPlan/RBO fallback 编排。
 
 判断新代码位置：会改变计划/代价 → `rules`（或 analysis 提供事实，由规则/成本选择）；

@@ -1,4 +1,4 @@
-#include "query/optimizer/analysis/slot_representation.hpp"
+#include "query/optimizer/extraction/slot_representation.hpp"
 
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
 #include "query/planner/logical_plan/operator/bound_project_op.hpp"

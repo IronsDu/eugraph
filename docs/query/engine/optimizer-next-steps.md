@@ -1,7 +1,6 @@
 # Optimizer / Access Path 后续规划
 
-> 状态：2026-12-01（规则归位 PR #336 收尾 + P1.1 slot ownership 落地 + R5 第一批 explain 归位
-> + V2/V4/V5 Expand 策略归位 + PhysicalPlanner 拆分为 planner/ 子目录、V3 full-edge-scan 形态清理）。
+> 状态：2026-12-02（PR #341 PhysicalPlanner 纯度、PR #342 correlated EXISTS probe 已合并）。
 > 规则归位（P1–P5）、physical 遗留审计（A–F）与 P1.1 已完成；剩余待办集中在 §3。
 > 新会话请从 **§3（待办）** 与 **§5（如何继续）** 开始；历史细节见
 > [physical-planner-residue-audit.md](physical-planner-residue-audit.md)。
@@ -79,9 +78,10 @@ Physical planner
 
 ## 3. 待办优先级队列（新会话从这里开始）
 
-> **当前焦点**：PhysicalPlanner 已收口（PR #341）；接下来优先 **R12 extraction 分层** 与
-> **R13 rules 分类/组合性**。P2 成本化、R14/R6 策略候选化依赖 P3 统计，按顺序解锁。
-> 已完成的 V3 / actual kind / Phase E / deferred_slots 不再列入本表，记录见 §1。
+> **当前焦点**：先做 **R12-1 extraction 数据边界拆分**（行为不变），再按 §3.1 顺序推进
+> R12-2/R12-3；之后做 R13。P2 成本化、R14/R6 策略候选化依赖 P3 统计，按顺序解锁。
+> 已完成的 PhysicalPlanner 纯度、V3/actual kind/Phase E/deferred_slots、correlated
+> EXISTS probe 不再作为 pending，记录见 §1。
 
 | ID | 事项 | 前置 / 入口 | 验收 |
 |---|---|---|---|
@@ -90,6 +90,7 @@ Physical planner
 | **P4** | **c3 无标签父 label 索引**：loader 持久化派生标签（Post/Comment ⊂ Message）与边端点标签 → binder 收窄候选 → R2 覆盖判定 | IndexProbe 最后一块 | c3 ≤ ~150ms 且结果不变 |
 | **P5** | **EXPLAIN 全面使用 SlotSemantics**（IndexScan 属性名、Filter/Projection、Bolt/Web） | 部分完成 | 无 `<prop#N>` 泄漏 |
 | **P6** | **执行层性能**：c5 批量边属性/friends 下推、c14 共享邻居、c10 去相关、c12 VLE 早剪、c9/c3 统计后重评、PE/Expand 批量化 | 独立性能项 | 见 benchmark 表 |
+| **P7** | **Q1 correlated EXISTS 后续性能**：当前 5.2s = VLE 1..3 跳 ~2.8s + per-left EXISTS probe ~2.6s。候选：probe 批量化/目标 label 成员缓存（带预算与回退）或 LIKES→Comment 源集合候选；VLE 1..3 跳 top-N/批量化。必须 rule/descriptor 或 execution-local policy + 可观测性 + 短提案 | P3/R1/P6；先 profile + 提案 | Q1 结果逐行一致；有 rule/descriptor 与同机 A/B；不设硬目标直至设计确认 |
 | **R1** | **VLE 方向规则化**：从目的 label 反向开始作为带守卫的规则候选 + 成本（“源侧谓词/索引不可丢”）；c12 需要（~415→~165ms） | rules/logical + cost | c12 ≤ ~300ms，结果不变 |
 | **R2** | **IndexJoin 跨 label 索引守卫**：`find_idx` 在目标 label 无索引时遍历所有 label 借索引（可能漏行/错绑）；加“索引 label ∈ 目的 label 集合”守卫 + 回归测试，或禁用 fallback（J8 统计后重开） | **正确性风险**（优化器规则内） | 单测覆盖“借索引被拒”+ 正常候选择 |
 | **R3** | **c14 shared-anchor 规则化**（[Issue #338](https://github.com/IronsDu/eugraph/issues/338)）：863.1 vs 同机 main 586.7（1.47×）；正确修法是 optimizer 规则（fork/共享 anchor 候选 + 成本） | rules/logical + physical 支持 | c14 ≤ ~600ms，12 行不变 |
@@ -98,9 +99,54 @@ Physical planner
 | **R7** | **framework 与具体 Bound 变体解耦** | [Issue #293](https://github.com/IronsDu/eugraph/issues/293)（单独议题） | — |
 | **R8** | **B4 `planIndexJoin` 收尾**：dynamic-key/多跳链的 fallback 收敛（descriptor 化保持） | rules/logical | 无 lowering 侧形状判断 |
 | **R9** | **B1 第二步**：`join_conditions` 语义化 + 删除物理层 Filter-join 融合（Cypher 语义面，**T2 需评审**） | 开发者确认 | — |
-| **R12** | **extraction 分层**：把 PE 列/物化边界决策、expression lowering（`lowerAliasPassthrough`/`lowerColumnIndices`/`lowerEdgeUniquenessRefs`/`lowerPredicateRefs`）、slot 传播/内部分配拆开；lowering 移出 optimizer，PE/边界成为 optimizer 的显式计划属性。**新增**：`slot_representation` 目前放在 `optimizer/analysis`，但输入是 extraction 的 `PEPlans`/`SourceTypes`/`ProjectionCarriers`；R12 时迁到 `optimizer/extraction` 或共享 plan-data header，消除 analysis→extraction 的反向依赖；同时把 `explain_symbols` 只需要的 `PEPlan`/`SplitPEPlans` 抽成小数据头，避免 explain 依赖完整 extraction 头 | P2 前置 | 各文件单一职责；planner 不依赖 extraction lowering；analysis 不再 include extraction |
+| **R12** | **extraction 分层**：把 PE 列/物化边界决策、expression lowering（`lowerAliasPassthrough`/`lowerColumnIndices`/`lowerEdgeUniquenessRefs`/`lowerPredicateRefs`）、slot 传播/内部分配拆开；lowering 移出 optimizer，PE/边界成为 optimizer 的显式计划属性。**新增**：`slot_representation` 目前放在 `optimizer/analysis`，但输入是 extraction 的 `PEPlans`/`SourceTypes`/`ProjectionCarriers`；R12 时迁到 `optimizer/extraction` 或共享 plan-data header，消除 analysis→extraction 的反向依赖；同时把 `explain_symbols` 只需要的 `PEPlan`/`SplitPEPlans` 抽成小数据头，避免 explain 依赖完整 extraction 头。**Q2 计划宽度**：`__fwd_message_*` 与显式 `messageId/messageCreationDate` 重复，属于 `lowerAliasPassthroughOp` 的内部 forwarding 列，放 R12-3 收敛（Q2 1.7ms，不是性能问题）。**R12-1 数据边界/R12-2 实现拆分已完成（2026-12-02，见 §3.1）** | P2 前置 | 按 §3.1 分批；各文件单一职责；planner 不依赖 extraction lowering；analysis/explain 不再 include 完整 extraction |
 | **R13** | **rules 分类与可组合性**：`rules/logical` 拆 transformation 与 access-path 候选；`ResolveIndexProbe`/`Prune*` 明确为 refinement/prune；`FilterPushdown` 拆 Project-alias 与通用下推；`impl_rules.cpp` 按规则/族拆文件；去掉/文档化 `group.logical_exprs.size()==1` 的顺序依赖 | rules 维护 | 规则顺序无关（或显式声明 phase 依赖）；候选由 CBO 选 |
 | **R14** | **策略与标注的候选化**：`analysis/expand_strategy`（V2–V5）与 `normalization` 的 `probe_bound_dst`/endpoint probe 标注是 interim policy；P3 后升级为 Impl 候选/成本属性，analysis 只保留事实 | P3 统计 | 无“非 rule 隐藏选择”；EXPLAIN 可见 |
+
+### 3.1 R12 extraction 拆分顺序（当前优先，行为不变为主线）
+
+> 目标是“先边界、后实现、最后 lowering”，每批单独验证；不要一次重写 2133 行文件。
+
+1. **R12-1 数据边界（先做）— 已完成（2026-12-02）**
+   - 新增 `optimizer/extraction/plan_data.hpp`：只放 `PEPlan` / `PEPlans` /
+     `VariableRequirement` / `PlanRequirements` / `SplitPEPlans` / `SourceTypes` /
+     `ProjectionCarriers` 等数据契约；
+   - `projection_extraction.hpp` include 它并删除重复定义；
+   - `slot_representation` 从 `optimizer/analysis/` 迁到 `optimizer/extraction/`（或
+     plan-data 层），消除 analysis→extraction 反向依赖；
+   - `physical_plan/explain/explain_symbols.cpp` 只 include `plan_data.hpp`；
+   - 不搬函数、不改行为；验收：测试/EXPLAIN 0 diff，include 依赖收敛。
+   - **结果**：`slot_representation.hpp` 只依赖 `plan_data.hpp` + 逻辑计划 fwd；
+     `analysis/`、`explain/` 已无完整 `projection_extraction.hpp` include。
+     验证：optimizer_tests 184/184、query_executor_tests 700/700、
+     `ctest --preset release -E 'tck_tests|bolt_|web_console'` 1743
+     （1742 passed + 1 skipped）、同一 SF0.1 库上 29 条 LDBC interactive 语句
+     EXPLAIN 前后二进制逐字 0 diff、`check-format` 504 文件通过、无新增编译警告。
+
+2. **R12-2 实现拆分 — 已完成（2026-12-02）**
+   - 删除 `projection_extraction.{hpp,cpp}`，按职责拆成 `extraction/` 下的独立单元：
+     `plan_walk.hpp`（extraction 子树遍历；`IndexJoin` 是显式边界）、
+     `slot_resolution.*`（SlotResolver / canonical slot / alias map / 名字提取）、
+     `requirement_collection.*`（per-slot demand / source types / topology-only guard）、
+     `pe_plan_builder.*`（PE 列计划 + internal PE slot 分配）、
+     `materialization_boundary.*`（pre-LIMIT/deferred 与逐节点边界）、
+     `slot_lowering.*`（alias passthrough + column-index lowering，R12-3 移出）；
+   - 依赖方向 data ← resolution ← {requirements, boundary, lowering} ← builder，无环；
+     单测/planner 只 include 需要的单元，不再有“全功能”头；
+   - 顺带清理：`analysis/expression_slots.hpp` 的 header 函数补 `inline`
+     （新增第二个 includer 暴露的 ODR 问题）、删除未使用的 `rewriteExpression`
+     包装、去掉 `buildExtractionInfo/buildExtractionPlans` 未使用的 resolver 参数；
+   - **结果（2026-12-02）**：optimizer_tests 184/184、query_executor_tests 700/700、
+     `ctest --preset release -E 'tck_tests|bolt_|web_console'` 1743
+     （1742 passed + 1 skipped）、29 条 LDBC interactive 语句 EXPLAIN 前后逐字 0 diff、
+     `check-format` 通过、无新增编译警告。
+
+3. **R12-3 expression lowering + Q2 宽度**
+   - `lowerAliasPassthrough` / `lowerColumnIndices` / `lowerEdgeUniquenessRefs` /
+     `lowerPredicateRefs` 移出 optimizer（到 physical lowering 或独立 lowering 模块）；
+   - Q2 的 `__fwd_*` 重复列：优先跳过已被显式 ProjectItem 覆盖的 PE 列，或复用
+     PE flat slot；只做可证明等价的收敛，不做冒险的 object 化；
+   - 验收：Q2 仍 3 行/1.7ms 量级，EXPLAIN 宽度下降；planner 不依赖 extraction lowering。
 
 ## 4. 验收原则
 
@@ -112,14 +158,18 @@ Physical planner
 
 ## 5. 如何继续（新会话入口）
 
-- **分支 / PR**：`refactor/physical-planner-purity`（PR #341，ready，未 merge）；
-  PR #340 已合并。merge 永远由人点击；折叠/force-push 只在开发者明确要求时做。
+- **分支 / PR**：PR #340/#341/#342 均已合并；当前 main 为 `b6c378c2`。新任务从最新
+  `main` 建分支。merge 永远由人点击；折叠/force-push 只在开发者明确要求时做。
+- **当前待办入口**：R12-1/R12-2 已完成（2026-12-02，extraction 已按
+  data/resolution/requirements/boundary/lowering 拆分）；下一步 **R12-3**：
+  先把 `slot_lowering` 移出 optimizer 的落点写成短设计（physical lowering vs 独立
+  lowering 模块）并评审，再动 Q2 `__fwd_*` 宽度收敛。
 - **构建**：
   `cmake --build --preset release --target optimizer_tests query_executor_tests eugraph-server -j 6`；
   格式化 `./scripts/check-format.sh [--fix]`。
 - **验证阶梯**：
   1. 单测：`./build/release/optimizer_tests`、`./build/release/query_executor_tests`；
-  2. 全量单元：`ctest --preset release -E 'tck_tests|bolt_|web_console'`（~4 min，1742 条）；
+  2. 全量单元：`ctest --preset release -E 'tck_tests|bolt_|web_console'`（~4 min，1743 条：1742 passed + 1 skipped）；
   3. TCK 子集：`python3 tests/tck/run_tck.py --server-bin build/release/eugraph-server
      --tck-bin build/release/tests/tck/tck_tests --data-dir <disk 目录>
      --features third_party/openCypher/tck/features/<clause>`；

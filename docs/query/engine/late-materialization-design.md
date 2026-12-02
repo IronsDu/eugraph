@@ -86,8 +86,9 @@ next operator stores the ref into a VertexValue column and silently loses it.
 
 ## API changes
 
-- `projection_extraction` accepts `const PropertyDemand&`.
-- `buildExtractionInfo` produces both pre-limit and deferred PEPlans.
+- `materialization_boundary` accepts the analysis-owned `const PropertyDemand&`.
+- `pe_plan_builder` produces the PE columns; `materialization_boundary` splits them into
+  pre-limit and deferred PEPlans.
 - `physical_planner` receives the two PEPlans and lowers them; no local analysis.
 
 ## Acceptance

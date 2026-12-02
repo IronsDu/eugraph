@@ -368,7 +368,11 @@ add_library(eugraph_query_engine STATIC
     src/query/physical_plan/explain/label_order.cpp
     src/query/executor/query_executor.cpp
     src/query/optimizer/framework/memo.cpp
-    src/query/optimizer/extraction/projection_extraction.cpp
+    src/query/optimizer/extraction/slot_resolution.cpp
+    src/query/optimizer/extraction/requirement_collection.cpp
+    src/query/optimizer/extraction/pe_plan_builder.cpp
+    src/query/optimizer/extraction/materialization_boundary.cpp
+    src/query/optimizer/extraction/slot_lowering.cpp
     src/query/optimizer/framework/opt_rule.cpp
     src/query/optimizer/framework/task.cpp
     src/query/optimizer/query_optimizer.cpp
@@ -385,7 +389,7 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/analysis/slot_validation.cpp
     src/query/optimizer/analysis/expand_strategy.cpp
     src/query/optimizer/analysis/exists_probe.cpp
-    src/query/optimizer/analysis/slot_representation.cpp
+    src/query/optimizer/extraction/slot_representation.cpp
     src/query/optimizer/analysis/slot_refs.cpp
     src/query/optimizer/rules/logical/filter_pushdown.cpp
     src/query/optimizer/rules/logical/generate_index_scan.cpp
