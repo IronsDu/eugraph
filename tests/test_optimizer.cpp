@@ -22,6 +22,7 @@
 #include "query/optimizer/query_optimizer.hpp"
 #include "query/optimizer/rules/logical/edge_uniqueness_pushdown.hpp"
 #include "query/optimizer/rules/logical/filter_pushdown.hpp"
+#include "query/optimizer/rules/logical/generate_index_join.hpp"
 #include "query/optimizer/rules/logical/generate_index_probe.hpp"
 #include "query/optimizer/rules/logical/join_associate.hpp"
 #include "query/optimizer/rules/logical/join_commute.hpp"
@@ -4775,4 +4776,130 @@ TEST(ExpandStrategyTest, DstLabelFetchBudgetIsPricedFromCardinality) {
     catalog.setLabelStats(LabelId{7}, 0);
     EXPECT_EQ(analyzeExpandStrategy(plan, /*read_only=*/true, &catalog).dst_label_fetch_budget.at(expand->get()),
               kUnknownDstLabelFetchBudget);
+}
+
+// ==================== GenerateIndexJoin: cross-label index guard (R2) ====================
+
+static std::shared_ptr<GraphSchema> makeIndexJoinCatalogSchema(bool message_name_index) {
+    auto schema = std::make_shared<GraphSchema>();
+
+    auto make_name_property = [] {
+        PropertyDef name;
+        name.id = 1;
+        name.name = "name";
+        name.type = PropertyType::STRING;
+        return name;
+    };
+    auto add_name_index = [](LabelDef& label, uint32_t index_id, const std::string& index_name) {
+        LabelDef::IndexDef index;
+        index.index_id = index_id;
+        index.name = index_name;
+        IndexAccessorDef accessor;
+        accessor.is_strong = false;
+        accessor.property_name = "name";
+        index.accessors.push_back(accessor);
+        index.state = IndexState::PUBLIC;
+        index.encoding_version = 2;
+        label.indexes.push_back(index);
+    };
+
+    LabelDef message;
+    message.id = LabelId{10};
+    message.name = "Message";
+    message.properties.push_back(make_name_property());
+    if (message_name_index)
+        add_name_index(message, 31, "idx_Message_name");
+    schema->labels[LabelId{10}] = message;
+    schema->label_name_to_id["Message"] = LabelId{10};
+
+    LabelDef person;
+    person.id = LabelId{5};
+    person.name = "Person";
+    person.properties.push_back(make_name_property());
+    add_name_index(person, 42, "idx_Person_name");
+    schema->labels[LabelId{5}] = person;
+    schema->label_name_to_id["Person"] = LabelId{5};
+    return schema;
+}
+
+// Filter(dst.name = key) over Expand(src -> dst:Message), the dynamic-key shape
+// GenerateIndexJoinRule matches. `key` is a column ref (as in the LDBC c6 WITH
+// alias), which is what makes the candidate dynamic-key rather than static.
+static BoundLogicalOperator makeDynamicKeyIndexJoinPlan() {
+    BoundLabelScanOp scan;
+    scan.variable = "src";
+    scan.column_index = 0;
+    scan.label_ids = {LabelId{5}};
+
+    auto expand = std::make_unique<BoundExpandOp>();
+    expand->src_variable = "src";
+    expand->src_column_index = 0;
+    expand->dst_variable = "dst";
+    expand->dst_column_index = 2;
+    expand->edge_variable = "e";
+    expand->edge_column_index = 1;
+    expand->edge_label_ids = {EdgeLabelId{2}};
+    expand->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    expand->dst_label_ids = {LabelId{10}};
+    expand->child = BoundLogicalOperator(scan);
+
+    auto prop = std::make_unique<BoundPropertyRef>();
+    prop->property_name = "name";
+    prop->object = BoundVariableRef("dst", BoundType::Vertex());
+    BoundPropertyRef::ResolvedProperty cand;
+    cand.label_id = LabelId{10};
+    cand.prop_id = 1;
+    cand.type = BoundType::String();
+    prop->candidates.push_back(cand);
+    prop->result_type = BoundType::String();
+
+    auto predicate = std::make_unique<BoundBinaryOp>();
+    predicate->op = cypher::BinaryOperator::EQ;
+    predicate->left = BoundExpression(std::move(prop));
+    predicate->right = BoundColumnRef(0, BoundType::String(), "key");
+
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = BoundExpression(std::move(predicate));
+    filter->child = BoundLogicalOperator(std::move(expand));
+    return BoundLogicalOperator(std::move(filter));
+}
+
+TEST(GenerateIndexJoinRuleTest, RejectsIndexBorrowedFromUnrelatedLabel) {
+    auto schema = makeIndexJoinCatalogSchema(/*message_name_index=*/false);
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    auto root = makeDynamicKeyIndexJoinPlan();
+    Memo memo;
+    memo.setCommuteSafe(true);
+    memo.setCatalog(&catalog);
+    GroupId root_gid = memo.copyIn(root);
+    GroupExpr& filter_expr = memo.getExpr(memo.getGroup(root_gid).logical_exprs.at(0));
+
+    GenerateIndexJoinRule rule;
+    auto produced = rule.substitute(filter_expr, memo);
+    EXPECT_TRUE(produced.empty())
+        << "Person's name index must not be borrowed when the target variable is constrained to Message";
+}
+
+TEST(GenerateIndexJoinRuleTest, UsesIndexOnDestinationLabel) {
+    auto schema = makeIndexJoinCatalogSchema(/*message_name_index=*/true);
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    auto root = makeDynamicKeyIndexJoinPlan();
+    Memo memo;
+    memo.setCommuteSafe(true);
+    memo.setCatalog(&catalog);
+    GroupId root_gid = memo.copyIn(root);
+    GroupExpr& filter_expr = memo.getExpr(memo.getGroup(root_gid).logical_exprs.at(0));
+
+    GenerateIndexJoinRule rule;
+    auto produced = rule.substitute(filter_expr, memo);
+    ASSERT_EQ(produced.size(), 1u);
+    auto* index_join = std::get_if<std::unique_ptr<BoundIndexJoinOp>>(&produced[0]->op);
+    ASSERT_TRUE(index_join && *index_join);
+    EXPECT_TRUE((*index_join)->dynamic_key);
+    EXPECT_EQ((*index_join)->target_label, LabelId{10});
+    EXPECT_EQ((*index_join)->index_id, 31u);
 }

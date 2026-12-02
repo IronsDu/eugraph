@@ -223,12 +223,21 @@ std::vector<std::unique_ptr<GroupExpr>> GenerateIndexJoinRule::substitute(GroupE
                 }
     };
     find_idx(label);
-    if (!idx)
+    if (!idx) {
+        // R2: never borrow an index from a label the destination is not
+        // constrained to. The reverse index stream is keyed by the index
+        // label's vertices, so probing an unrelated label can miss rows of the
+        // target label or bind values to the wrong entity. Only labels in the
+        // destination label set are eligible; without an index there the
+        // generic forward plan remains the safe candidate.
         for (const auto& [lid, _] : memo.getCatalog()->allLabels()) {
+            if (std::find(outer.dst_label_ids.begin(), outer.dst_label_ids.end(), lid) == outer.dst_label_ids.end())
+                continue;
             find_idx(lid);
             if (idx)
                 break;
         }
+    }
     if (!idx)
         return {};
     out->index_id = idx;
