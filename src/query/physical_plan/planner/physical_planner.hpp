@@ -72,7 +72,7 @@ struct PlanContext {
     /// Extraction-owned split of PE columns into pre-LIMIT and deferred sets.
     optimizer::SplitPEPlans split_pe_plans;
     /// Per-Project output carrier slot (Q2), parallel to `items`, produced by
-    /// optimizer::lowerAliasPassthrough. A forwarded graph variable's output
+    /// lowering::lowerAliasPassthrough. A forwarded graph variable's output
     /// column is labelled with the slot its (rewritten) expression produces
     /// (PE object column, else canonical source column) so downstream refs,
     /// which are promoted to that same slot, resolve. Derived items are

@@ -13,6 +13,7 @@
 | `query/optimizer/rules` | 逻辑/物理候选规则，输出 `ChosenPlan` / descriptor；refinement/prune 必须显式标注 | 手工 lowering、执行期决策、分配用户 slot、依赖 group 单例的隐藏选择 |
 | `query/optimizer/normalization` | memo 前的语义规范化/标注（join conditions、endpoint probe、join safety）；不改选择、不读成本 | 产生 alternative、比成本、决定 access path |
 | `query/optimizer/extraction` | PE 列/物化边界决策、需求归并、internal PE slot 分配 | 创建 PhysicalOperator、决定 access path/join tag；**当前仍含 expression lowering，待拆（R12）** |
+| `query/lowering` | 消费已决定的 PE/alias/边界，把 bound tree 机械改写为 slot 引用（alias passthrough、column-index lowering） | 产生候选/比较成本/选择 access path；分配用户 slot；实例化物理算子 |
 | `query/optimizer/framework` | Memo/GroupExpr/Task/RuleSet、cost model、LogProp、ChosenPlan 类型 | 具体业务规则策略、physical lowering |
 | `query/physical_plan` | `ChosenPlan` → PhysicalOperator：schema/layout、column_index、表达式编译、PE/enforcer 实例化、internal PE slot | 选择 forward/reverse、决定 join tag、重新推断 property 语义、重新规划 access path |
 | `storage/data` | KV/index 编码、range cursor 的 start/end 与 inclusive 语义、IO/事务 | Cypher 语义、Filter 拆分、优化决策 |
@@ -63,7 +64,7 @@
 - `rules/physical`：每个 Impl 规则产出 `PhysicalOpTag`/属性候选；`impl_rules.cpp`
   当前是多规则单文件，R13 拆文件。
 - `extraction/`：单一职责的多个单元，依赖方向 data ← resolution ←
-  {requirement_collection, slot_lowering, materialization_boundary} ←
+  {requirement_normalization, requirement_collection, materialization_boundary} ←
   pe_plan_builder（无环）：
   - `plan_data.hpp`：**纯数据契约**（`PEPlan` / `PEPlans` / `VariableRequirement` /
     `PlanRequirements` / `SplitPEPlans` / `SourceTypes` / `ProjectionCarriers`
@@ -72,14 +73,17 @@
     （build side 由 `DynamicIndexJoin` 自己计划），与
     `analysis/forEachLogicalChild` 有意不同，不能互换；
   - `slot_resolution.*`：`SlotResolver`、canonical slot、alias map、名字提取；
+  - `requirement_normalization.*`：requirements 收集前的需求 shaping
+    （`normalizeEdgeUniquenessRefs` / `normalizePredicateRefs`；不消费 PEPlans、不分配 slot）；
   - `requirement_collection.*`：per-slot demand、source types、topology-only guard；
   - `pe_plan_builder.*`：PE 列计划 + internal PE slot 分配（唯一分配点）；
   - `materialization_boundary.*`：pre-LIMIT/deferred 拆分与逐节点边界；
-  - `slot_representation.*`：slot → 运行期 `BoundType`（R12-1 从 analysis 迁入）；
-  - `slot_lowering.*`：alias passthrough 与 expression lowering
-    （`lowerAliasPassthrough` / `lowerColumnIndices` / `lowerEdgeUniquenessRefs` /
-    `lowerPredicateRefs`），R12-3 移出 optimizer。
+  - `slot_representation.*`：slot → 运行期 `BoundType`（R12-1 从 analysis 迁入）。
   analysis/explain 只依赖 `plan_data.hpp`，不反向 include extraction 实现头。
+- `lowering/`：R12-3 起承接 expression lowering（`slot_lowering.*`：
+  `lowerAliasPassthrough` / `lowerColumnIndices`）。只做“已决定计划”的机械改写：
+  不产生候选、不比成本、不决定 access path/物化边界、不改用户 slot；
+  `physical_plan/planner` 调用它，但 lowering 不 include physical_plan。
 - `query_optimizer.*`：只负责 normalize → Cascades → ChosenPlan/RBO fallback 编排。
 
 判断新代码位置：会改变计划/代价 → `rules`（或 analysis 提供事实，由规则/成本选择）；

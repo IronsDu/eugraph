@@ -315,6 +315,9 @@ physical 允许的判断只有：descriptor 已明确给出策略后做结构合
 
 - 禁止直接在 `main` / `develop` 提交；分支命名 `feature/` `fix/` `docs/` `perf/` `refactor/`；
 - commit 按逻辑折叠，消息参考 `feat(scope): ...` `fix(scope): ...` `perf(scope): ...` `docs(scope): ...` `refactor(scope): ...` `chore(scope): ...`；
+- **commit message 不写临时任务编号/批次号**（如 `R12-3`、`P5`、`PR-A`、`S1`、`第一批`）：
+  这类编号只对当时的任务板有意义，进入仓库历史后没有信息量；用改动本身概括
+  （scope + 改变了什么/为什么）。Issue/PR 编号可在正文引用，但不要当标题主体；PR 标题同此原则；
 - 提交前完成“一、DoD”；预授权的 push/PR 按“四”自动执行。
 
 ### 5.9 编译并行度（强制）

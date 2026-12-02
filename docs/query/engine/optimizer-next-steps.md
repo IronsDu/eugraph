@@ -29,7 +29,7 @@
 判据：新代码若能让计划/代价变化，必须在 optimizer/analysis|rules 中可观测（候选/属性/标记）；
 lowering 只读不选，EXPLAIN/计数器能证明路径生效。
 
-## 1. 已完成（截至 2026-12-01）
+## 1. 已完成（截至 2026-12-02）
 
 | 阶段 | 内容 | 结果 |
 |---|---|---|
@@ -39,6 +39,8 @@ lowering 只读不选，EXPLAIN/计数器能证明路径生效。
 | P3 | `batch_shortest_path` 改为 `ChosenPlan` 属性（Impl 规则产出，lowering 只转发）；`join_conditions` 是语义事实 | 完成（成本化待 P3 统计） |
 | P5 | EXPLAIN 属性名全面走 SlotSemantics/catalog/PE 符号（IndexScan、EdgeIndexScan、Filter/Projection、Bolt/Web plan Details） | 完成（2026-12-02）：派生/共享 label 属性 fallback、edge-label 属性列表、EXPLAIN 矩阵与 Bolt plan 回归、29 条 LDBC EXPLAIN 0 diff；无 `<prop#N>`/`<eprop#N>` 泄漏 |
 | P4 / D2 | 删除 post-CBO 重写与 `PatternComprehensionFork` 管线 | 完成；c14 代价见 §3 R3 / [Issue #338](https://github.com/IronsDu/eugraph/issues/338) |
+| R2 | IndexJoin 跨 label 索引守卫：fallback 只接受目的 label 集合内的索引 | 完成（PR #346）：借索引被拒 + 正常候选择单测；29 条 LDBC EXPLAIN 0 diff |
+| R12-1/R12-2 | extraction 数据边界 + 实现拆分（plan_data / slot_resolution / requirement_collection / pe_plan_builder / materialization_boundary / slot_lowering） | 完成（PR #344）：依赖无环；analysis/explain 不再依赖完整 extraction 头 |
 | B1 / B2 / B3 / B5 | join 算法由 `join_conditions` + tag 决定；HashJoin build 侧、IndexProbeJoin build 侧是候选 + 成本 + 预算；`CorrelatedVertexProbe` 是 CBO 候选 | 完成 |
 | C1 / C2 / C3 | Limit/Filter 物化边界与 collected-list demand guard 迁入 optimizer/extraction；physical 只实例化 | 完成（C3 本身是 lowering） |
 | E1 / E2 | join-key descriptor 契约化；规划分析进 `optimizer/analysis`（`plan_refs` / `slot_refs`） | 完成 |
@@ -79,30 +81,32 @@ Physical planner
 
 ## 3. 待办优先级队列（新会话从这里开始）
 
-> **当前焦点**：先做 **R12-1 extraction 数据边界拆分**（行为不变），再按 §3.1 顺序推进
-> R12-2/R12-3；之后做 R13。P2 成本化、R14/R6 策略候选化依赖 P3 统计，按顺序解锁。
+> **当前焦点（2026-12-02）**：R12-1/R12-2 已合并（#344）；P5 已合并（#347）；
+> extraction lowering 已拆到独立 `query/lowering/`（本 PR），LDBC complex-2 的 `__fwd_*`
+> 宽度收敛为后续 PR。
+> 之后做 R13。P2 成本化、R14/R6 策略候选化依赖 P3 统计，按顺序解锁。
 > 已完成的 PhysicalPlanner 纯度、V3/actual kind/Phase E/deferred_slots、correlated
-> EXISTS probe 不再作为 pending，记录见 §1。
+> EXISTS probe、R2、R12-1/R12-2 记录见 §1。
 
-| ID | 事项 | 前置 / 入口 | 验收 |
-|---|---|---|---|
-| **P2** | **PE / LateMaterialize enforcer 成本化**：边界由 ChosenPlan/PhysProp 描述、CBO 可成本化。planner 侧 `deferred_slots` 状态已删除（PR #341），剩余是 optimizer 的 enforcer/成本形态 | 依赖 P1.1 | 边界决策可成本化；SF1 不回退 |
-| **P3** | **degree/selectivity 统计**（边数、in/out degree、index selectivity、StatsDelta/snapshot/journal/Catalog） | **先设计评审**；解锁 probe/batch 成本化、J8 收尾、部分 IndexJoin 候选 | 统计可用且有回退 |
-| **P4** | **c3 无标签父 label 索引**：loader 持久化派生标签（Post/Comment ⊂ Message）与边端点标签 → binder 收窄候选 → R2 覆盖判定 | IndexProbe 最后一块 | c3 ≤ ~150ms 且结果不变 |
-| **P5** | **EXPLAIN 全面使用 SlotSemantics**（IndexScan 属性名、Filter/Projection、Bolt/Web） | **完成（2026-12-02，见 §1）**；实现：属性名解析叠加派生/共享 label fallback、`EdgeIndexScan` 走 edge-label 属性空间、EXPLAIN 矩阵 + Bolt plan Details 回归 | 无 `<prop#N>` 泄漏 |
-| **P6** | **执行层性能**：c5 批量边属性/friends 下推、c14 共享邻居、c10 去相关、c12 VLE 早剪、c9/c3 统计后重评、PE/Expand 批量化 | 独立性能项 | 见 benchmark 表 |
-| **P7** | **Q1 correlated EXISTS 后续性能**：当前 5.2s = VLE 1..3 跳 ~2.8s + per-left EXISTS probe ~2.6s。候选：probe 批量化/目标 label 成员缓存（带预算与回退）或 LIKES→Comment 源集合候选；VLE 1..3 跳 top-N/批量化。必须 rule/descriptor 或 execution-local policy + 可观测性 + 短提案 | P3/R1/P6；先 profile + 提案 | Q1 结果逐行一致；有 rule/descriptor 与同机 A/B；不设硬目标直至设计确认 |
-| **R1** | **VLE 方向规则化**：从目的 label 反向开始作为带守卫的规则候选 + 成本（“源侧谓词/索引不可丢”）；c12 需要（~415→~165ms） | rules/logical + cost | c12 ≤ ~300ms，结果不变 |
-| **R2** | **IndexJoin 跨 label 索引守卫**：`find_idx` 在目标 label 无索引时遍历所有 label 借索引（可能漏行/错绑）；加“索引 label ∈ 目的 label 集合”守卫 + 回归测试，或禁用 fallback（J8 统计后重开） | **正确性风险**（优化器规则内） | 单测覆盖“借索引被拒”+ 正常候选择 |
-| **R3** | **c14 shared-anchor 规则化**（[Issue #338](https://github.com/IronsDu/eugraph/issues/338)）：863.1 vs 同机 main 586.7（1.47×）；正确修法是 optimizer 规则（fork/共享 anchor 候选 + 成本） | rules/logical + physical 支持 | c14 ≤ ~600ms，12 行不变 |
-| **R4** | **A2/A3 probe descriptor 恢复**：list/correlated-driven probe 的规则 + descriptor（UNWIND 逐 key、Q12 形状）；当前 CrossProduct+Filter 保证正确性 | rules/logical | 形状恢复且不回退 |
-| **R6** | **`probe_bound_dst` 策略标注** → Impl 属性（与 batch/build 侧同一模式） | 依赖 P3 统计 | — |
-| **R7** | **framework 与具体 Bound 变体解耦** | [Issue #293](https://github.com/IronsDu/eugraph/issues/293)（单独议题） | — |
-| **R8** | **B4 `planIndexJoin` 收尾**：dynamic-key/多跳链的 fallback 收敛（descriptor 化保持） | rules/logical | 无 lowering 侧形状判断 |
-| **R9** | **B1 第二步**：`join_conditions` 语义化 + 删除物理层 Filter-join 融合（Cypher 语义面，**T2 需评审**） | 开发者确认 | — |
-| **R12** | **extraction 分层**：把 PE 列/物化边界决策、expression lowering（`lowerAliasPassthrough`/`lowerColumnIndices`/`lowerEdgeUniquenessRefs`/`lowerPredicateRefs`）、slot 传播/内部分配拆开；lowering 移出 optimizer，PE/边界成为 optimizer 的显式计划属性。**新增**：`slot_representation` 目前放在 `optimizer/analysis`，但输入是 extraction 的 `PEPlans`/`SourceTypes`/`ProjectionCarriers`；R12 时迁到 `optimizer/extraction` 或共享 plan-data header，消除 analysis→extraction 的反向依赖；同时把 `explain_symbols` 只需要的 `PEPlan`/`SplitPEPlans` 抽成小数据头，避免 explain 依赖完整 extraction 头。**Q2 计划宽度**：`__fwd_message_*` 与显式 `messageId/messageCreationDate` 重复，属于 `lowerAliasPassthroughOp` 的内部 forwarding 列，放 R12-3 收敛（Q2 1.7ms，不是性能问题）。**R12-1 数据边界/R12-2 实现拆分已完成（2026-12-02，见 §3.1）** | P2 前置 | 按 §3.1 分批；各文件单一职责；planner 不依赖 extraction lowering；analysis/explain 不再 include 完整 extraction |
-| **R13** | **rules 分类与可组合性**：`rules/logical` 拆 transformation 与 access-path 候选；`ResolveIndexProbe`/`Prune*` 明确为 refinement/prune；`FilterPushdown` 拆 Project-alias 与通用下推；`impl_rules.cpp` 按规则/族拆文件；去掉/文档化 `group.logical_exprs.size()==1` 的顺序依赖 | rules 维护 | 规则顺序无关（或显式声明 phase 依赖）；候选由 CBO 选 |
-| **R14** | **策略与标注的候选化**：`analysis/expand_strategy`（V2–V5）与 `normalization` 的 `probe_bound_dst`/endpoint probe 标注是 interim policy；P3 后升级为 Impl 候选/成本属性，analysis 只保留事实 | P3 统计 | 无“非 rule 隐藏选择”；EXPLAIN 可见 |
+| ID | 事项 | 状态 | 前置 / 入口 | 验收 |
+|---|---|---|---|---|
+| **P2** | **PE / LateMaterialize enforcer 成本化**：边界由 ChosenPlan/PhysProp 描述、CBO 可成本化。planner 侧 `deferred_slots` 状态已删除（PR #341），剩余是 optimizer 的 enforcer/成本形态 | 待办（前置 P1.1 已就绪） | 依赖 P1.1 | 边界决策可成本化；SF1 不回退 |
+| **P3** | **degree/selectivity 统计**（边数、in/out degree、index selectivity、StatsDelta/snapshot/journal/Catalog） | 待办（先设计评审） | **先设计评审**；解锁 probe/batch 成本化、J8 收尾、部分 IndexJoin 候选 | 统计可用且有回退 |
+| **P4** | **c3 无标签父 label 索引**：loader 持久化派生标签（Post/Comment ⊂ Message）与边端点标签 → binder 收窄候选 → R2 覆盖判定 | 待办 | IndexProbe 最后一块 | c3 ≤ ~150ms 且结果不变 |
+| **P5** | **EXPLAIN 全面使用 SlotSemantics**（IndexScan 属性名、Filter/Projection、Bolt/Web） | 完成（PR #347 已合并） | — | 无 `<prop#N>` 泄漏 |
+| **P6** | **执行层性能**：c5 批量边属性/friends 下推、c14 共享邻居、c10 去相关、c12 VLE 早剪、c9/c3 统计后重评、PE/Expand 批量化 | 待办（独立性能项） | 独立性能项 | 见 benchmark 表 |
+| **P7** | **Q1 correlated EXISTS 后续性能**：当前 5.2s = VLE 1..3 跳 ~2.8s + per-left EXISTS probe ~2.6s。候选：probe 批量化/目标 label 成员缓存（带预算与回退）或 LIKES→Comment 源集合候选；VLE 1..3 跳 top-N/批量化。必须 rule/descriptor 或 execution-local policy + 可观测性 + 短提案 | 待办（前置 P3/R1/P6） | P3/R1/P6；先 profile + 提案 | Q1 结果逐行一致；有 rule/descriptor 与同机 A/B；不设硬目标直至设计确认 |
+| **R1** | **VLE 方向规则化**：从目的 label 反向开始作为带守卫的规则候选 + 成本（“源侧谓词/索引不可丢”）；c12 需要（~415→~165ms） | 待办 | rules/logical + cost | c12 ≤ ~300ms，结果不变 |
+| **R2** | **IndexJoin 跨 label 索引守卫**：`find_idx` 在目标 label 无索引时遍历所有 label 借索引（可能漏行/错绑）；加“索引 label ∈ 目的 label 集合”守卫 + 回归测试，或禁用 fallback（J8 统计后重开） | 完成（PR #346 已合并） | **正确性风险**（优化器规则内） | 单测覆盖“借索引被拒”+ 正常候选择 |
+| **R3** | **c14 shared-anchor 规则化**（[Issue #338](https://github.com/IronsDu/eugraph/issues/338)）：863.1 vs 同机 main 586.7（1.47×）；正确修法是 optimizer 规则（fork/共享 anchor 候选 + 成本） | 待办（Issue #338） | rules/logical + physical 支持 | c14 ≤ ~600ms，12 行不变 |
+| **R4** | **A2/A3 probe descriptor 恢复**：list/correlated-driven probe 的规则 + descriptor（UNWIND 逐 key、Q12 形状）；当前 CrossProduct+Filter 保证正确性 | 待办 | rules/logical | 形状恢复且不回退 |
+| **R6** | **`probe_bound_dst` 策略标注** → Impl 属性（与 batch/build 侧同一模式） | 待办（依赖 P3） | 依赖 P3 统计 | — |
+| **R7** | **framework 与具体 Bound 变体解耦** | 待办（Issue #293） | [Issue #293](https://github.com/IronsDu/eugraph/issues/293)（单独议题） | — |
+| **R8** | **B4 `planIndexJoin` 收尾**：dynamic-key/多跳链的 fallback 收敛（descriptor 化保持） | 待办 | rules/logical | 无 lowering 侧形状判断 |
+| **R9** | **B1 第二步**：`join_conditions` 语义化 + 删除物理层 Filter-join 融合（Cypher 语义面，**T2 需评审**） | 待办（T2 需评审） | 开发者确认 | — |
+| **R12** | **extraction 分层**：R12-1 数据边界（`plan_data`、`slot_representation`、analysis/explain 依赖收敛）与 R12-2 实现拆分（`slot_resolution`/`requirement_collection`/`pe_plan_builder`/`materialization_boundary`）已完成；expression lowering 已移到 `query/lowering/`，需求 shaping 归 `requirement_normalization`（设计见 [extraction-lowering-placement-design.md](extraction-lowering-placement-design.md)）；LDBC complex-2 的 `__fwd_*` 宽度收敛待办 | 部分完成（R12-1/2 #344 已合并；lowering 拆分本 PR；宽度收敛待办） | P2 前置 | planner 不依赖 extraction lowering；各文件单一职责；complex-2 3 行/1.7ms、EXPLAIN 宽度下降 |
+| **R13** | **rules 分类与可组合性**：`rules/logical` 拆 transformation 与 access-path 候选；`ResolveIndexProbe`/`Prune*` 明确为 refinement/prune；`FilterPushdown` 拆 Project-alias 与通用下推；`impl_rules.cpp` 按规则/族拆文件；去掉/文档化 `group.logical_exprs.size()==1` 的顺序依赖 | 待办（R12-3 后） | rules 维护 | 规则顺序无关（或显式声明 phase 依赖）；候选由 CBO 选 |
+| **R14** | **策略与标注的候选化**：`analysis/expand_strategy`（V2–V5）与 `normalization` 的 `probe_bound_dst`/endpoint probe 标注是 interim policy；P3 后升级为 Impl 候选/成本属性，analysis 只保留事实 | 待办（依赖 P3） | P3 统计 | 无“非 rule 隐藏选择”；EXPLAIN 可见 |
 
 ### 3.1 R12 extraction 拆分顺序（当前优先，行为不变为主线）
 
@@ -142,9 +146,15 @@ Physical planner
      （1742 passed + 1 skipped）、29 条 LDBC interactive 语句 EXPLAIN 前后逐字 0 diff、
      `check-format` 通过、无新增编译警告。
 
-3. **R12-3 expression lowering + Q2 宽度**
-   - `lowerAliasPassthrough` / `lowerColumnIndices` / `lowerEdgeUniquenessRefs` /
-     `lowerPredicateRefs` 移出 optimizer（到 physical lowering 或独立 lowering 模块）；
+3. **R12-3 expression lowering + Q2 宽度 — lowering 拆分已完成（2026-12-02），宽度收敛待办**
+   - 已评审：采用方案 B（新建 `query/lowering/`）；设计见
+     [extraction-lowering-placement-design.md](extraction-lowering-placement-design.md)；
+   - **本次拆分（本 PR）**：`lowerAliasPassthrough` / `lowerColumnIndices` 移到
+     `query/lowering/slot_lowering.*`；`lowerEdgeUniquenessRefs` / `lowerPredicateRefs`
+     作为需求 shaping 留在 extraction，改名 `normalizeEdgeUniquenessRefs` /
+     `normalizePredicateRefs`（`requirement_normalization.*`）；planner 不再 include
+     extraction lowering 头；
+   - **后续（待办）**：LDBC complex-2 的 `__fwd_*` 宽度收敛（设计 §6）；
    - Q2 的 `__fwd_*` 重复列：优先跳过已被显式 ProjectItem 覆盖的 PE 列，或复用
      PE flat slot；只做可证明等价的收敛，不做冒险的 object 化；
    - 验收：Q2 仍 3 行/1.7ms 量级，EXPLAIN 宽度下降；planner 不依赖 extraction lowering。
@@ -161,10 +171,10 @@ Physical planner
 
 - **分支 / PR**：PR #340/#341/#342 均已合并；当前 main 为 `b6c378c2`。新任务从最新
   `main` 建分支。merge 永远由人点击；折叠/force-push 只在开发者明确要求时做。
-- **当前待办入口**：R12-1/R12-2 已完成（2026-12-02，extraction 已按
-  data/resolution/requirements/boundary/lowering 拆分）；下一步 **R12-3**：
-  先把 `slot_lowering` 移出 optimizer 的落点写成短设计（physical lowering vs 独立
-  lowering 模块）并评审，再动 Q2 `__fwd_*` 宽度收敛。
+- **当前待办入口**：R12-1/R12-2 已完成（2026-12-02）；R12-3 的 lowering 拆分已完成
+  （`query/lowering/`，本 PR）；下一步是 LDBC complex-2 的 `__fwd_*` 宽度收敛
+  （[extraction-lowering-placement-design.md](extraction-lowering-placement-design.md) §6），
+  之后进入 R13。
 - **构建**：
   `cmake --build --preset release --target optimizer_tests query_executor_tests eugraph-server -j 6`；
   格式化 `./scripts/check-format.sh [--fix]`。

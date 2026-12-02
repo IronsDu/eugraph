@@ -1,15 +1,25 @@
-#include "query/optimizer/extraction/slot_lowering.hpp"
+#include "query/lowering/slot_lowering.hpp"
+
 #include "query/optimizer/extraction/plan_walk.hpp"
 #include "query/planner/binder/join_equality.hpp"
 #include "query/planner/bound_expression/bound_expression_walk.hpp"
+
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace eugraph {
-namespace optimizer {
+namespace lowering {
 
 using binder::forEachSubExpr;
+using optimizer::AliasSlotMap;
+using optimizer::forEachExtractionChild;
+using optimizer::NameSlotMap;
+using optimizer::PEPlan;
+using optimizer::PEPlans;
+using optimizer::ProjectionCarriers;
+using optimizer::SlotResolver;
+using optimizer::varNameFromObject;
 
 namespace {
 
@@ -551,94 +561,9 @@ void lowerAliasPassthrough(binder::BoundLogicalOperator& root, const PEPlans& pl
     lowerAliasPassthroughOp(root, plans, name_to_slot, alias_map, carriers);
 }
 
-std::string describeBoundExpression(const binder::BoundExpression& expr) {
-    std::string out;
-    std::visit(
-        [&](const auto& ptr) {
-            using T = std::decay_t<decltype(ptr)>;
-            if constexpr (std::is_same_v<T, binder::BoundColumnRef>) {
-                out = "ColRef(" + ptr.name + " slot=" + std::to_string(ptr.slot_id) +
-                      " kind=" + std::to_string(static_cast<int>(ptr.type.kind)) + ")";
-            } else if constexpr (std::is_same_v<T, binder::BoundLiteral>) {
-                out = "Literal";
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPropertyRef>>) {
-                out = "PropRef(" + (ptr ? ptr->property_name : std::string("?")) +
-                      " cands=" + std::to_string(ptr ? ptr->candidates.size() : 0) +
-                      " obj=" + (ptr ? describeBoundExpression(ptr->object) : std::string("?")) + ")";
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundBinaryOp>>) {
-                out = "Binary(" + std::to_string(ptr ? static_cast<int>(ptr->op) : -1) + ", " +
-                      (ptr ? describeBoundExpression(ptr->left) : std::string("?")) + ", " +
-                      (ptr ? describeBoundExpression(ptr->right) : std::string("?")) + ")";
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundFunctionCall>>) {
-                out = "Func(" + (ptr && ptr->func_def ? ptr->func_def->name : std::string("?")) + ")";
-            } else {
-                out = "expr#" + std::to_string(expr.index());
-            }
-        },
-        expr);
-    return out;
-}
-
-void lowerEdgeUniquenessRefs(binder::BoundLogicalOperator& op, const NameSlotMap& var_slots) {
-    std::visit(
-        [&](auto& v) {
-            using T = std::decay_t<decltype(v)>;
-            if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundFilterOp>>) {
-                if (!v)
-                    return;
-                auto* call = std::get_if<std::unique_ptr<binder::BoundFunctionCall>>(&v->predicate);
-                if (!call || !*call || !(*call)->func_def || (*call)->func_def->name != "__edge_unique")
-                    return;
-                for (auto& arg : (*call)->args) {
-                    auto* ref = std::get_if<binder::BoundColumnRef>(&arg);
-                    if (!ref || ref->type.kind != binder::BoundTypeKind::EDGE)
-                        continue;
-                    auto it = var_slots.find(ref->name);
-                    if (it == var_slots.end())
-                        continue;
-                    ref->slot_id = it->second;
-                    ref->type = binder::BoundType::EdgeKey();
-                }
-            }
-        },
-        op);
-    forEachExtractionChild(op, [&](auto& child) { lowerEdgeUniquenessRefs(child, var_slots); });
-}
-
-void lowerPredicateRefs(binder::BoundLogicalOperator& op, const NameSlotMap& var_slots) {
-    std::visit(
-        [&](auto& v) {
-            using T = std::decay_t<decltype(v)>;
-            if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundFilterOp>>) {
-                if (!v)
-                    return;
-                auto* bin = std::get_if<std::unique_ptr<binder::BoundBinaryOp>>(&v->predicate);
-                if (!bin || !*bin || (*bin)->op != cypher::BinaryOperator::IN)
-                    return;
-                auto* ref = std::get_if<binder::BoundColumnRef>(&(*bin)->left);
-                if (!ref)
-                    return;
-                binder::BoundType lowered;
-                if (ref->type.kind == binder::BoundTypeKind::VERTEX)
-                    lowered = binder::BoundType::VertexRef();
-                else if (ref->type.kind == binder::BoundTypeKind::EDGE)
-                    lowered = binder::BoundType::EdgeKey();
-                else
-                    return;
-                auto it = var_slots.find(ref->name);
-                if (it == var_slots.end())
-                    return;
-                ref->slot_id = it->second;
-                ref->type = lowered;
-            }
-        },
-        op);
-    forEachExtractionChild(op, [&](auto& child) { lowerPredicateRefs(child, var_slots); });
-}
-
 void lowerColumnIndices(binder::BoundLogicalOperator& op, const PEPlans& plans, const SlotResolver& resolver) {
     rewriteOp(op, plans, resolver);
 }
 
-} // namespace optimizer
+} // namespace lowering
 } // namespace eugraph
