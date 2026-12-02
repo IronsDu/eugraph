@@ -1,6 +1,6 @@
 #include "query/physical_plan/explain/explain_symbols.hpp"
 
-#include "query/optimizer/extraction/projection_extraction.hpp"
+#include "query/optimizer/extraction/plan_data.hpp"
 #include "query/physical_plan/explain/explain.hpp"
 
 #include <string>

@@ -98,4 +98,7 @@ binder 的逻辑计划，不是物理层的硬编码。
 - 多 edge label、多跳 EXISTS、带 edge property/filter 的 EXISTS 仍走普通
   SemiJoin；
 - P3 后做成本化并评估首命中较晚的数据分布；
+- Q1 后续性能（probe 批量化/目标 label 成员缓存、VLE top-N）记入
+  [optimizer-next-steps.md](optimizer-next-steps.md) §3 **P7**；
+- Q2 的 `__fwd_*` 内部列宽度收敛记入 R12-3（Q2 本身 1.7ms，不是性能问题）；
 - 相关执行细节（批量 probe、label 批查）属于后续性能项，不改变本文的边界。

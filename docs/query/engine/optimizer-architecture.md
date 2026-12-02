@@ -42,7 +42,15 @@ See [src/query/optimizer/README.md](../../../src/query/optimizer/README.md).
 - `analysis/` — `requirement_collector` + materialization model；`index_condition`
   （可索引条件/range 合并）、`property_demand`、`plan_analysis`、`plan_refs`
   （PlanRefIndex / 引用计数）、`slot_refs`（slot 引用遍历）。
-- `extraction/` — `projection_extraction` (PEPlan, slot and expression lowering).
+- `extraction/` — 按职责拆分为：`plan_data.hpp`（纯数据契约）、`slot_resolution`
+  （SlotResolver/canonical slot/alias map/名字提取）、`requirement_collection`
+  （per-slot demand、source types、topology-only guard）、`pe_plan_builder`
+  （PE 列计划 + internal PE slot 分配）、`materialization_boundary`
+  （pre-LIMIT/deferred 与逐节点边界）、`slot_lowering`（alias passthrough +
+  expression lowering，R12-3 移出 optimizer）、`slot_representation`
+  （slot → 运行期 `BoundType`）。依赖方向：data ← resolution ←
+  {requirement_collection, slot_lowering, materialization_boundary} ←
+  pe_plan_builder；analysis/explain 只依赖 `plan_data.hpp`。
 - `normalization/` — `NormalizationPipeline`：`JoinConditionNormalization`、
   `JoinSafetyNormalization`、`AnnotateCorrelatedEndpointProbeNormalization`、
   `AnnotateEndpointProbeNormalization`（endpoint-probe 语义事实）；
@@ -98,9 +106,11 @@ Known framework debt:
    `PlanRequirements` for PE) traverse expressions separately. They have
    different output contracts, so they are kept in `analysis/` and
    `extraction/` rather than merged; sharing the AST walk is a future cleanup.
-2. `projection_extraction` is still a large unit (PE demand + PEPlan + slot
-   lowering). The directory now separates it from rules/analysis, but a future
-   split into `property_demand` and `slot_lowering` is desirable.
+2. `slot_lowering` is still the largest extraction unit (alias passthrough +
+   expression rewriting). R12-1 moved the data contracts to `plan_data.hpp`;
+   R12-2 split requirement collection, PE plan building, materialization
+   boundaries and slot resolution into their own units. R12-3 moves
+   `slot_lowering` out of the optimizer.
 3. Mandatory normalizations are now separated into `normalization/` rather than
    being hidden as rules. `OptRule::substitute` still cannot rewrite nested
    child-group metadata; extending Memo with a child-group normalization API

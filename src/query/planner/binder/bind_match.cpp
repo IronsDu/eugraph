@@ -2248,8 +2248,8 @@ Binder::bindPatternComprehension(const cypher::PatternComprehension& pc, BoundLo
 
     // Allocate output slot and wrap in the Apply op. The unique name ties
     // together: the scoped binding entry, the Apply op's Output struct (used by
-    // projection_extraction to register the slot for downstream name resolution), and
-    // the placeholder's output_name (used by projection_extraction to rewrite the
+    // extraction lowering to register the slot for downstream name resolution), and
+    // the placeholder's output_name (used by extraction lowering to rewrite the
     // placeholder to a BoundColumnRef).
     out_name = "__pc_" + std::to_string(nextAnonId());
     out_slot = allocateNamedSlot(out_name);

@@ -2238,7 +2238,7 @@ std::optional<BoundLogicalOperator> Binder::bindReturn(const cypher::ReturnClaus
     // node above `child` so each list result is precomputed as a column before
     // any projection / aggregate sees it. The patch_map lets later-bound
     // projection expressions rewrite their BoundPatternComprehension
-    // placeholders into BoundColumnRef via projection_extraction.cpp.
+    // placeholders into BoundColumnRef via extraction lowering.
     std::unordered_map<const cypher::PatternComprehension*, std::tuple<binder::SlotId, std::string, binder::BoundType>>
         pc_patch_map;
     {

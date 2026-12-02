@@ -6,7 +6,7 @@
 namespace eugraph {
 namespace optimizer {
 namespace detail {
-void collectExprSlots(const binder::BoundExpression& expr, std::unordered_set<binder::SlotId>& out) {
+inline void collectExprSlots(const binder::BoundExpression& expr, std::unordered_set<binder::SlotId>& out) {
     std::visit(
         [&](const auto& val) {
             using T = std::decay_t<decltype(val)>;
