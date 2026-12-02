@@ -392,9 +392,10 @@ forum 只有 72k 个，且 `forum` 只被 `WITH forum` / `GROUP BY forum` 转发
 | `src/query/optimizer/extraction/plan_walk.hpp` | extraction 子树遍历（`IndexJoin` 为边界） |
 | `src/query/optimizer/extraction/slot_resolution.{hpp,cpp}` | `SlotResolver`、canonical slot、alias map、名字提取 |
 | `src/query/optimizer/extraction/requirement_collection.{hpp,cpp}` | per-slot demand、source types、topology-only guard |
+| `src/query/optimizer/extraction/requirement_normalization.{hpp,cpp}` | requirements 收集前的需求 shaping（`normalize*Refs`） |
 | `src/query/optimizer/extraction/pe_plan_builder.{hpp,cpp}` | PE 列计划 + internal PE slot 分配 |
 | `src/query/optimizer/extraction/materialization_boundary.{hpp,cpp}` | pre-LIMIT/deferred 拆分与逐节点边界 |
-| `src/query/optimizer/extraction/slot_lowering.{hpp,cpp}` | alias passthrough、column-index lowering（R12-3 移出） |
+| `src/query/lowering/slot_lowering.{hpp,cpp}` | alias passthrough、column-index lowering（R12-3 移出 optimizer） |
 | `src/query/optimizer/extraction/slot_representation.{hpp,cpp}` | slot → 运行期 `BoundType`（R12-1 从 analysis/ 迁入） |
 | `src/query/optimizer/analysis/requirement_collector.cpp` | `collectOpRequirements`（CBO 路径用） |
 | `src/query/physical_plan/physical_planner.cpp` | `planBound` 入口、`dispatchProjectionExtract`、`compileOperatorTree` |

@@ -13,7 +13,13 @@
 #include "query/physical_plan/operator/projection_extract_physical_op.hpp"
 #include "query/physical_plan/operator/shortest_path_physical_op.hpp"
 #include "query/physical_plan/physical_operator_base.hpp"
+#include "query/physical_plan/planner/bound_expression_debug.hpp"
 #include "query/physical_plan/query_context.hpp"
+#include "query/planner/bound_expression/bound_binary_op.hpp"
+#include "query/planner/bound_expression/bound_function_call.hpp"
+#include "query/planner/bound_expression/bound_list.hpp"
+#include "query/planner/bound_expression/bound_literal.hpp"
+#include "query/planner/bound_expression/bound_property_ref.hpp"
 #include "storage/data/async_graph_data_store.hpp"
 #include "storage/data/sync_graph_data_store.hpp"
 #include "storage/io_scheduler.hpp"
@@ -2038,6 +2044,38 @@ TEST(ExplainPropertyNameTest, EdgeIndexPropertiesUseEdgeLabels) {
     ctx.schema = &schema;
     EXPECT_EQ(explainEdgePropertyList(EdgeLabelId{2}, {5}, ctx), "since");
     EXPECT_EQ(explainEdgePropertyList(EdgeLabelId{2}, {99}, ctx), "<eprop#99>");
+}
+
+TEST(DescribeBoundExpressionTest, RendersAllDebugShapes) {
+    binder::BoundExpression column = binder::BoundColumnRef(0, binder::BoundType::Int64(), "n", 7);
+    EXPECT_NE(compute::describeBoundExpression(column).find("ColRef(n slot=7"), std::string::npos);
+
+    binder::BoundExpression literal = binder::BoundLiteral(int64_t{1});
+    EXPECT_EQ(compute::describeBoundExpression(literal), "Literal");
+
+    auto prop = std::make_unique<binder::BoundPropertyRef>();
+    prop->property_name = "name";
+    prop->object = binder::BoundVariableRef("n", binder::BoundType::Vertex());
+    binder::BoundExpression prop_expr(std::move(prop));
+    EXPECT_NE(compute::describeBoundExpression(prop_expr).find("PropRef(name cands=0 obj="), std::string::npos);
+
+    auto binary = std::make_unique<binder::BoundBinaryOp>();
+    binary->op = cypher::BinaryOperator::ADD;
+    binary->left = binder::BoundLiteral(int64_t{1});
+    binary->right = binder::BoundLiteral(int64_t{2});
+    binder::BoundExpression binary_expr(std::move(binary));
+    EXPECT_NE(compute::describeBoundExpression(binary_expr).find("Binary("), std::string::npos);
+
+    function::FunctionDef fn;
+    fn.name = "abs";
+    auto call = std::make_unique<binder::BoundFunctionCall>();
+    call->func_def = &fn;
+    call->args.push_back(binder::BoundLiteral(int64_t{1}));
+    binder::BoundExpression call_expr(std::move(call));
+    EXPECT_EQ(compute::describeBoundExpression(call_expr), "Func(abs)");
+
+    binder::BoundExpression list_expr(std::make_unique<binder::BoundList>());
+    EXPECT_NE(compute::describeBoundExpression(list_expr).find("expr#"), std::string::npos);
 }
 
 TEST_F(QueryExecutorTest, FullEdgeScanExplainAndExecution) {

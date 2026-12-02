@@ -43,14 +43,17 @@ See [src/query/optimizer/README.md](../../../src/query/optimizer/README.md).
   （可索引条件/range 合并）、`property_demand`、`plan_analysis`、`plan_refs`
   （PlanRefIndex / 引用计数）、`slot_refs`（slot 引用遍历）。
 - `extraction/` — 按职责拆分为：`plan_data.hpp`（纯数据契约）、`slot_resolution`
-  （SlotResolver/canonical slot/alias map/名字提取）、`requirement_collection`
+  （SlotResolver/canonical slot/alias map/名字提取）、`requirement_normalization`
+  （requirements 收集前的需求 shaping：`normalize*Refs`）、`requirement_collection`
   （per-slot demand、source types、topology-only guard）、`pe_plan_builder`
   （PE 列计划 + internal PE slot 分配）、`materialization_boundary`
-  （pre-LIMIT/deferred 与逐节点边界）、`slot_lowering`（alias passthrough +
-  expression lowering，R12-3 移出 optimizer）、`slot_representation`
+  （pre-LIMIT/deferred 与逐节点边界）、`slot_representation`
   （slot → 运行期 `BoundType`）。依赖方向：data ← resolution ←
-  {requirement_collection, slot_lowering, materialization_boundary} ←
+  {requirement_normalization, requirement_collection, materialization_boundary} ←
   pe_plan_builder；analysis/explain 只依赖 `plan_data.hpp`。
+- `lowering/` — `slot_lowering.{hpp,cpp}`：`lowerAliasPassthrough` /
+  `lowerColumnIndices`；消费 extraction 已决定的 `PEPlans`/alias map，只做机械改写，
+  不产生候选、不比成本；`physical_plan/planner` 调用它，optimizer 不依赖它。
 - `normalization/` — `NormalizationPipeline`：`JoinConditionNormalization`、
   `JoinSafetyNormalization`、`AnnotateCorrelatedEndpointProbeNormalization`、
   `AnnotateEndpointProbeNormalization`（endpoint-probe 语义事实）；
@@ -106,11 +109,12 @@ Known framework debt:
    `PlanRequirements` for PE) traverse expressions separately. They have
    different output contracts, so they are kept in `analysis/` and
    `extraction/` rather than merged; sharing the AST walk is a future cleanup.
-2. `slot_lowering` is still the largest extraction unit (alias passthrough +
-   expression rewriting). R12-1 moved the data contracts to `plan_data.hpp`;
-   R12-2 split requirement collection, PE plan building, materialization
-   boundaries and slot resolution into their own units. R12-3 moves
-   `slot_lowering` out of the optimizer.
+2. R12-1 moved the extraction data contracts to `plan_data.hpp`; R12-2 split
+   requirement collection, PE plan building, materialization boundaries and
+   slot resolution into their own units; R12-3 moved expression lowering to
+   `query/lowering` (planner no longer depends on extraction lowering). The
+   remaining extraction unit is `requirement_collection` (demand facts), which
+   is intentionally separate from `analysis/requirement_collector`.
 3. Mandatory normalizations are now separated into `normalization/` rather than
    being hidden as rules. `OptRule::substitute` still cannot rewrite nested
    child-group metadata; extending Memo with a child-group normalization API

@@ -30,7 +30,7 @@ Project 是**行形状 + 名字绑定**同时变化的唯一算子。它的每�
 2. 记 `input_slot`（Q3），建 `alias_map`（Q3 的链）；
 3. 让"名字"变成权威（[requirement_collection.cpp:45](../../../src/query/optimizer/extraction/requirement_collection.cpp#L45)：
    `// Names are authoritative for demand`），因为槽已经不可信；
-4. lowering 再把 `output_slot` 写回树、并顺手改 `expr.slot_id`（[slot_lowering.cpp:428](../../../src/query/optimizer/extraction/slot_lowering.cpp#L428)）。
+4. lowering 再把 `output_slot` 写回树、并顺手改 `expr.slot_id`（[slot_lowering.cpp:440](../../../src/query/lowering/slot_lowering.cpp#L440)）。
 
 **结论：`alias_slot` 是 Q1 的答案，但它现在是对 binder 答案的重复实现。**
 问题不在"它放在哪个文件"，在"Q1 的答案只有一个权威来源"。

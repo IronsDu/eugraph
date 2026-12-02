@@ -2,6 +2,7 @@
 
 #include "common/config/env_vars.hpp"
 #include "common/types/graph_types.hpp"
+#include "query/lowering/slot_lowering.hpp"
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
 #include "query/optimizer/analysis/plan_analysis.hpp"
 #include "query/optimizer/analysis/plan_refs.hpp"
@@ -10,7 +11,7 @@
 #include "query/optimizer/extraction/materialization_boundary.hpp"
 #include "query/optimizer/extraction/pe_plan_builder.hpp"
 #include "query/optimizer/extraction/requirement_collection.hpp"
-#include "query/optimizer/extraction/slot_lowering.hpp"
+#include "query/optimizer/extraction/requirement_normalization.hpp"
 #include "query/optimizer/framework/chosen_plan.hpp"
 #include "query/optimizer/framework/memo.hpp"
 #include "query/physical_plan/operator/apply_physical_op.hpp"
@@ -40,6 +41,7 @@
 #include "query/physical_plan/operator/union_physical_op.hpp"
 #include "query/physical_plan/operator/unwind_physical_op.hpp"
 #include "query/physical_plan/operator/varlen_expand_physical_op.hpp"
+#include "query/physical_plan/planner/bound_expression_debug.hpp"
 #include "query/physical_plan/planner/plan_internal.hpp"
 #include "query/planner/bound_expression/bound_expression_walk.hpp"
 #include "query/planner/bound_logical_plan.hpp"
@@ -141,8 +143,8 @@ PhysicalPlanner::planBound(binder::BoundLogicalPlan& bound_plan, IAsyncGraphData
     // Phase 0: slot identities are assigned by the binder (ProjectItem::slot,
     // Every user SlotId exists before planning). Lowering only derives the
     // alias → canonical-slot map by scanning Project items; nothing allocates.
-    optimizer::lowerEdgeUniquenessRefs(bound_plan.root, ctx.var_slots);
-    optimizer::lowerPredicateRefs(bound_plan.root, ctx.var_slots);
+    optimizer::normalizeEdgeUniquenessRefs(bound_plan.root, ctx.var_slots);
+    optimizer::normalizePredicateRefs(bound_plan.root, ctx.var_slots);
     ctx.alias_map = optimizer::collectAliasSlotMap(bound_plan.root, ctx.var_slots);
 
     // Phase 1: Scan the bound plan once to collect per-slot requirements
@@ -167,8 +169,8 @@ PhysicalPlanner::planBound(binder::BoundLogicalPlan& bound_plan, IAsyncGraphData
     // Phase 3 (Alias passthrough): For each Project item of the form
     // `BoundVariableRef(X) AS Y`, propagate X's derived PE columns through Y
     // so downstream consumers of Y can reference them via the alias slot.
-    optimizer::lowerAliasPassthrough(bound_plan.root, ctx.extraction_info, ctx.var_slots, ctx.alias_map,
-                                     ctx.projection_carriers);
+    lowering::lowerAliasPassthrough(bound_plan.root, ctx.extraction_info, ctx.var_slots, ctx.alias_map,
+                                    ctx.projection_carriers);
     ctx.slot_representations = optimizer::analyzeSlotRepresentations(bound_plan.root, ctx.split_pe_plans.all,
                                                                      source_types, ctx.projection_carriers);
     // (the per-LIMIT split is computed after lowerColumnIndices below)
@@ -176,7 +178,7 @@ PhysicalPlanner::planBound(binder::BoundLogicalPlan& bound_plan, IAsyncGraphData
     // Phase 4 (Lower): Rewrite BoundPropertyRef → BoundColumnRef using the
     // slot_ids allocated above. No base_col / ProjectResetMap machinery —
     // slot_ids are stable across schema-changing operators.
-    optimizer::lowerColumnIndices(bound_plan.root, ctx.extraction_info, ctx.resolver());
+    lowering::lowerColumnIndices(bound_plan.root, ctx.extraction_info, ctx.resolver());
     // Same optimizer-owned boundary decisions as the CBO path.
     optimizer::computeMaterializationBoundaries(bound_plan.root, ctx.extraction_info, ctx.resolver(),
                                                 ctx.split_pe_plans);
@@ -193,7 +195,7 @@ PhysicalPlanner::planBound(binder::BoundLogicalPlan& bound_plan, IAsyncGraphData
             if (!o)
                 return;
             if (auto* f = dynamic_cast<const FilterPhysicalOp*>(o))
-                spdlog::info("[PRED] filter pred={}", optimizer::describeBoundExpression(f->predicate()));
+                spdlog::info("[PRED] filter pred={}", describeBoundExpression(f->predicate()));
             for (const auto* c : o->children())
                 dump_pred(c);
         };
@@ -223,8 +225,8 @@ PhysicalPlanner::planChosen(const optimizer::ChosenPlan& chosen, IAsyncGraphData
     if (auto audit_error = auditPlanSlots(materialized, ctx, "planChosen"); !audit_error.empty())
         return audit_error;
     ctx.expand_strategy = optimizer::analyzeExpandStrategy(materialized, ctx.read_only, ctx.eval_ctx.catalog);
-    optimizer::lowerEdgeUniquenessRefs(materialized, ctx.var_slots);
-    optimizer::lowerPredicateRefs(materialized, ctx.var_slots);
+    optimizer::normalizeEdgeUniquenessRefs(materialized, ctx.var_slots);
+    optimizer::normalizePredicateRefs(materialized, ctx.var_slots);
     ctx.alias_map = optimizer::collectAliasSlotMap(materialized, ctx.var_slots);
     ctx.requirements = optimizer::collectPlanRequirements(materialized, ctx.resolver(), &ctx.label_defs);
     // Same representation demand as the RBO path: the collected-list element
@@ -234,11 +236,11 @@ PhysicalPlanner::planChosen(const optimizer::ChosenPlan& chosen, IAsyncGraphData
     ctx.split_pe_plans = optimizer::buildExtractionPlans(
         ctx.requirements, source_types, optimizer::analyzePlan(materialized).property, ctx.slot_allocator);
     ctx.extraction_info = ctx.split_pe_plans.all;
-    optimizer::lowerAliasPassthrough(materialized, ctx.extraction_info, ctx.var_slots, ctx.alias_map,
-                                     ctx.projection_carriers);
+    lowering::lowerAliasPassthrough(materialized, ctx.extraction_info, ctx.var_slots, ctx.alias_map,
+                                    ctx.projection_carriers);
     ctx.slot_representations = optimizer::analyzeSlotRepresentations(materialized, ctx.split_pe_plans.all, source_types,
                                                                      ctx.projection_carriers);
-    optimizer::lowerColumnIndices(materialized, ctx.extraction_info, ctx.resolver());
+    lowering::lowerColumnIndices(materialized, ctx.extraction_info, ctx.resolver());
     // Late-materialisation boundaries (Limit + Filter) are an optimizer
     // decision; the demand walk needs the alias-resolved refs, so it runs here.
     optimizer::computeMaterializationBoundaries(materialized, ctx.extraction_info, ctx.resolver(), ctx.split_pe_plans);

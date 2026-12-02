@@ -363,6 +363,7 @@ add_library(eugraph_query_engine STATIC
     src/query/physical_plan/planner/plan_projection_operators.cpp
     src/query/physical_plan/planner/plan_dml_operators.cpp
     src/query/physical_plan/planner/plan_misc_operators.cpp
+    src/query/physical_plan/planner/bound_expression_debug.cpp
     src/query/physical_plan/explain/explain.cpp
     src/query/physical_plan/explain/explain_symbols.cpp
     src/query/physical_plan/explain/label_order.cpp
@@ -372,7 +373,8 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/extraction/requirement_collection.cpp
     src/query/optimizer/extraction/pe_plan_builder.cpp
     src/query/optimizer/extraction/materialization_boundary.cpp
-    src/query/optimizer/extraction/slot_lowering.cpp
+    src/query/optimizer/extraction/requirement_normalization.cpp
+    src/query/lowering/slot_lowering.cpp
     src/query/optimizer/framework/opt_rule.cpp
     src/query/optimizer/framework/task.cpp
     src/query/optimizer/query_optimizer.cpp

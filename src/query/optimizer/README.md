@@ -28,16 +28,20 @@ normalization/ Pre-memo invariants/annotations; no Cascades alternatives
   normalization_pass.hpp   NormalizationPass/Pipeline/Context
   plan_normalizations.*    join conditions, endpoint-probe annotations, join safety
 
-extraction/    Demand-pull extraction decisions + expression lowering
+extraction/    Demand-pull extraction decisions (no expression lowering)
   plan_data.hpp            data contracts only (PEPlan/PEPlans, requirements,
                            SplitPEPlans, SourceTypes, ProjectionCarriers, aliases)
   plan_walk.hpp            extraction child traversal (IndexJoin is a boundary)
   slot_resolution.*        SlotResolver / canonical slots / alias map / name lookup
+  requirement_normalization.* demand shaping before collection (normalize* refs)
   requirement_collection.* per-slot demand + source types + topology-only guard
   pe_plan_builder.*        PE columns and internal PE slot allocation
   materialization_boundary.* pre-LIMIT/deferred split + per-node boundaries
   slot_representation.*    slot -> runtime BoundType map consumed by lowering
-  slot_lowering.*          alias passthrough + column-index lowering (R12-3)
+
+lowering/      Mechanical rewriting of an already-decided plan (R12-3)
+  slot_lowering.*          alias passthrough + column-index lowering; consumes
+                           extraction PEPlans, produces slot-ref bound tree
 
 rules/
   logical/     transformation rules (FilterPushdown, EdgeUniquenessPushdown,
@@ -66,8 +70,11 @@ query_optimizer.*  pipeline entry: copy-in, task queue, CBO extract, RBO fallbac
   shared-anchor candidate under `rules/`, not a returning post-CBO rewrite.
   Optimizer-owned rewrites belong in `normalization/` (semantics) or `rules/`
   (alternatives).
-- `extraction/` consumes the chosen/RBO logical plan and produces PE plans plus
-  lowered slot references. It is not a rule layer.
+- `extraction/` consumes the chosen/RBO logical plan and produces PE plans and
+  requirements. It is not a rule layer and no longer contains expression lowering.
+- `lowering/` rewrites a plan whose decisions are already made (PE plans, alias
+  map, materialization boundaries) into slot references. It produces no
+  candidate, reads no cost, and must not be included by `optimizer/`.
 - `analysis/requirement_collector` and `extraction/requirement_collection` are
   intentionally different: the former computes logical materialization demand
   for Cascades Enrichers; the latter computes physical flat-property demand/PE
