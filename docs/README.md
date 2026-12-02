@@ -133,6 +133,7 @@ DDL 操作（CREATE GRAPH / DROP LABEL 等）由 `EuGraphHandler` 直接协调�
 | [Optimizer / Access Path 后续规划](query/engine/optimizer-next-steps.md) | 2026-12-02 待办：R12-1/R12-2 已完成，当前 R12-3（lowering 落点 + Q2 宽度）；§3 含 P7 Q1 后续性能与 Q2 计划宽度归属，§3.1 是 R12 拆分顺序，§5 是新会话入口 |
 | [Extraction lowering 落点设计（R12-3）](query/engine/extraction-lowering-placement-design.md) | `slot_lowering` 移出 optimizer 的落点对比（physical_plan/lowering vs 新建 query/lowering）、职责划分、迁移步骤、Q2 宽度后续方案与验收 |
 | [PatternComprehensionApply batching](query/engine/pattern-comprehension-batching.md) | 相关子计划按 batch key 分组、一次执行并分发列表；c10 sf0.1 41→20ms，existence-only 回退逐行 |
+| [Pattern comprehension shared-prefix fork 设计](query/engine/pattern-comprehension-shared-prefix-design.md) | c14 规则化：把两个 PC 的共享前缀延长到端点 Filter/target 之后，optimizer 候选 + fork IR + physical lowering；模块边界、等价性守卫、验收与实施顺序 |
 | [Late materialization 设计](query/engine/late-materialization-design.md) | 输出/LIMIT 延迟物化；whole-object 需求规则（含 `collect` 列表仅 size/pattern 消费时保持拓扑阶段） |
 | [相关端点：绑定目的端与集合探针](query/engine/correlated-endpoint-set-probe.md) | c10 sf1 490→366ms：把 `id(dst)=id(saved)` 折进 Expand、批量精确 seek、按批物化目的端邻接做成员判定；预算回退与语义不变量 |
 | [c6 tag-anchored join reorder](query/engine/tag-anchored-c6-join-reorder.md) | 受基数门控的 c6 专用 join 重排：knownTag 锚点驱动 pattern，sf1 2.1s → 56ms；规则位置、守卫与 A/B |

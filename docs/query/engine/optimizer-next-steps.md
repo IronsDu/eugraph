@@ -98,7 +98,7 @@ Physical planner
 | **P7** | **Q1 correlated EXISTS 后续性能**：当前 5.2s = VLE 1..3 跳 ~2.8s + per-left EXISTS probe ~2.6s。候选：probe 批量化/目标 label 成员缓存（带预算与回退）或 LIKES→Comment 源集合候选；VLE 1..3 跳 top-N/批量化。必须 rule/descriptor 或 execution-local policy + 可观测性 + 短提案 | 待办（前置 P3/R1/P6） | P3/R1/P6；先 profile + 提案 | Q1 结果逐行一致；有 rule/descriptor 与同机 A/B；不设硬目标直至设计确认 |
 | **R1** | **VLE 方向规则化**：从目的 label 反向开始作为带守卫的规则候选 + 成本（“源侧谓词/索引不可丢”）；c12 需要（~415→~165ms） | 待办 | rules/logical + cost | c12 ≤ ~300ms，结果不变 |
 | **R2** | **IndexJoin 跨 label 索引守卫**：`find_idx` 在目标 label 无索引时遍历所有 label 借索引（可能漏行/错绑）；加“索引 label ∈ 目的 label 集合”守卫 + 回归测试，或禁用 fallback（J8 统计后重开） | 完成（PR #346 已合并） | **正确性风险**（优化器规则内） | 单测覆盖“借索引被拒”+ 正常候选择 |
-| **R3** | **c14 shared-anchor 规则化**（[Issue #338](https://github.com/IronsDu/eugraph/issues/338)）：863.1 vs 同机 main 586.7（1.47×）；正确修法是 optimizer 规则（fork/共享 anchor 候选 + 成本） | 待办（Issue #338） | rules/logical + physical 支持 | c14 ≤ ~600ms，12 行不变 |
+| **R3** | **c14 shared-anchor 规则化**（[Issue #338](https://github.com/IronsDu/eugraph/issues/338)）：863.1 vs 同机 main 586.7（1.47×）；设计已改为 shared-prefix fork（共享到端点 Filter 之后），见 [设计](pattern-comprehension-shared-prefix-design.md) | 待办（设计已定，Issue #338） | rules/logical + physical 支持 | c14 ≤ ~600ms，12 行不变 |
 | **R4** | **A2/A3 probe descriptor 恢复**：list/correlated-driven probe 的规则 + descriptor（UNWIND 逐 key、Q12 形状）；当前 CrossProduct+Filter 保证正确性 | 待办 | rules/logical | 形状恢复且不回退 |
 | **R6** | **`probe_bound_dst` 策略标注** → Impl 属性（与 batch/build 侧同一模式） | 待办（依赖 P3） | 依赖 P3 统计 | — |
 | **R7** | **framework 与具体 Bound 变体解耦** | 待办（Issue #293） | [Issue #293](https://github.com/IronsDu/eugraph/issues/293)（单独议题） | — |

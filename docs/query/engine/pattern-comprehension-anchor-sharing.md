@@ -32,6 +32,8 @@ fork 是真实的性能回退，已记入
   shared-anchor 做成 **optimizer 规则 + 成本候选**（逻辑上产出共享 anchor 的 fork/union
   形状，physical 只 lowering）。见
   [optimizer-next-steps.md](optimizer-next-steps.md) §3 **R3**。
+- 2026-12-02 的进一步 profiling 表明只共享短 anchor 收益不足；新设计把共享前缀延长到端点
+  Filter 之后，见 [pattern-comprehension-shared-prefix-design.md](pattern-comprehension-shared-prefix-design.md)。
 
 ## 历史内容索引
 
