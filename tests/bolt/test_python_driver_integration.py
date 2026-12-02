@@ -763,6 +763,12 @@ class TestExplain:
 
             nodes = list(walk(summary.plan))
             assert any(node.get("operatorType") in ("NodeByLabelScan", "IndexScan", "AllNodeScan") for node in nodes)
+
+            # P5: Bolt/Web consume the same ExplainNode details as text EXPLAIN;
+            # property names must be semantic there too, never placeholders.
+            details = " ".join(str(node.get("args", {}).get("Details", "")) for node in nodes)
+            assert "<prop#" not in details, details
+            assert "<eprop#" not in details, details
         finally:
             driver.close()
 

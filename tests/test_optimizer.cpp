@@ -30,6 +30,7 @@
 #include "query/optimizer/rules/logical/prune_varlen_or_filters.hpp"
 #include "query/optimizer/rules/logical/resolve_index_probe.hpp"
 #include "query/optimizer/rules/physical/impl_rules.hpp"
+#include "query/physical_plan/explain/explain_symbols.hpp"
 #include "query/planner/bound_expression/bound_dynamic_property_ref.hpp"
 #include "query/planner/bound_logical_plan.hpp"
 #include "query/planner/logical_plan/operator/bound_correlated_source_op.hpp"
@@ -4902,4 +4903,77 @@ TEST(GenerateIndexJoinRuleTest, UsesIndexOnDestinationLabel) {
     EXPECT_TRUE((*index_join)->dynamic_key);
     EXPECT_EQ((*index_join)->target_label, LabelId{10});
     EXPECT_EQ((*index_join)->index_id, 31u);
+}
+
+// ==================== ExplainSymbols: derived-label property names ====================
+
+TEST(ExplainSymbolsTest, ResolvesVertexPropertySharedAcrossLabelHierarchy) {
+    LabelDef post;
+    post.id = LabelId{10};
+    post.name = "Post";
+    LabelDef message;
+    message.id = LabelId{20};
+    message.name = "Message";
+    PropertyDef creation_date;
+    creation_date.id = 2;
+    creation_date.name = "creationDate";
+    creation_date.type = PropertyType::INT64;
+    message.properties.push_back(creation_date);
+
+    std::unordered_map<LabelId, LabelDef> label_defs;
+    label_defs.emplace(LabelId{10}, post);
+    label_defs.emplace(LabelId{20}, message);
+    std::unordered_map<EdgeLabelId, EdgeLabelDef> edge_defs;
+
+    optimizer::PEPlan plan;
+    plan.source_slot_id = 1;
+    plan.prop_order.push_back({LabelId{10}, 2});
+    plan.prop_slot_ids.push_back(0x80000001U);
+    optimizer::SplitPEPlans split;
+    split.all.emplace(1, plan);
+
+    std::unordered_map<std::string, binder::SlotId> var_slots{{"post", 1}};
+    auto symbols = compute::buildExplainSymbols(var_slots, split, label_defs, edge_defs);
+    const auto it = symbols.find(0x80000001U);
+    ASSERT_NE(it, symbols.end());
+    EXPECT_EQ(it->second.property, "creationDate");
+    EXPECT_EQ(it->second.display, "post.creationDate");
+}
+
+TEST(ExplainSymbolsTest, ResolvesEdgePropertySharedAcrossLabels) {
+    LabelDef person;
+    person.id = LabelId{5};
+    person.name = "Person";
+
+    EdgeLabelDef knows;
+    knows.id = EdgeLabelId{2};
+    knows.name = "KNOWS";
+    EdgeLabelDef likes;
+    likes.id = EdgeLabelId{3};
+    likes.name = "LIKES";
+    PropertyDef since;
+    since.id = 7;
+    since.name = "since";
+    since.type = PropertyType::INT64;
+    likes.properties.push_back(since);
+
+    std::unordered_map<LabelId, LabelDef> label_defs;
+    label_defs.emplace(LabelId{5}, person);
+    std::unordered_map<EdgeLabelId, EdgeLabelDef> edge_defs;
+    edge_defs.emplace(EdgeLabelId{2}, knows);
+    edge_defs.emplace(EdgeLabelId{3}, likes);
+
+    optimizer::PEPlan plan;
+    plan.source_slot_id = 1;
+    plan.edge_prop_order.push_back({EdgeLabelId{2}, 7});
+    plan.edge_prop_slot_ids.push_back(0x80000002U);
+    optimizer::SplitPEPlans split;
+    split.all.emplace(1, plan);
+
+    std::unordered_map<std::string, binder::SlotId> var_slots{{"r", 1}};
+    auto symbols = compute::buildExplainSymbols(var_slots, split, label_defs, edge_defs);
+    const auto it = symbols.find(0x80000002U);
+    ASSERT_NE(it, symbols.end());
+    EXPECT_EQ(it->second.property, "since");
+    EXPECT_EQ(it->second.display, "r.since");
 }

@@ -37,6 +37,7 @@ lowering 只读不选，EXPLAIN/计数器能证明路径生效。
 | A1–A5 | 边索引捷径、per-key probe、ListIndexJoin、VLE OR 剪枝、静态 label 裁剪移出 physical | 完成；A5 顶点侧删除（弱空间），边侧成 `PruneExpandEdgeLabels` |
 | P2 / D1 | correlated 端点形状由 binder 生成（`dst=bound`）；normalization 只标注 probe 策略 | 完成 |
 | P3 | `batch_shortest_path` 改为 `ChosenPlan` 属性（Impl 规则产出，lowering 只转发）；`join_conditions` 是语义事实 | 完成（成本化待 P3 统计） |
+| P5 | EXPLAIN 属性名全面走 SlotSemantics/catalog/PE 符号（IndexScan、EdgeIndexScan、Filter/Projection、Bolt/Web plan Details） | 完成（2026-12-02）：派生/共享 label 属性 fallback、edge-label 属性列表、EXPLAIN 矩阵与 Bolt plan 回归、29 条 LDBC EXPLAIN 0 diff；无 `<prop#N>`/`<eprop#N>` 泄漏 |
 | P4 / D2 | 删除 post-CBO 重写与 `PatternComprehensionFork` 管线 | 完成；c14 代价见 §3 R3 / [Issue #338](https://github.com/IronsDu/eugraph/issues/338) |
 | B1 / B2 / B3 / B5 | join 算法由 `join_conditions` + tag 决定；HashJoin build 侧、IndexProbeJoin build 侧是候选 + 成本 + 预算；`CorrelatedVertexProbe` 是 CBO 候选 | 完成 |
 | C1 / C2 / C3 | Limit/Filter 物化边界与 collected-list demand guard 迁入 optimizer/extraction；physical 只实例化 | 完成（C3 本身是 lowering） |
@@ -88,7 +89,7 @@ Physical planner
 | **P2** | **PE / LateMaterialize enforcer 成本化**：边界由 ChosenPlan/PhysProp 描述、CBO 可成本化。planner 侧 `deferred_slots` 状态已删除（PR #341），剩余是 optimizer 的 enforcer/成本形态 | 依赖 P1.1 | 边界决策可成本化；SF1 不回退 |
 | **P3** | **degree/selectivity 统计**（边数、in/out degree、index selectivity、StatsDelta/snapshot/journal/Catalog） | **先设计评审**；解锁 probe/batch 成本化、J8 收尾、部分 IndexJoin 候选 | 统计可用且有回退 |
 | **P4** | **c3 无标签父 label 索引**：loader 持久化派生标签（Post/Comment ⊂ Message）与边端点标签 → binder 收窄候选 → R2 覆盖判定 | IndexProbe 最后一块 | c3 ≤ ~150ms 且结果不变 |
-| **P5** | **EXPLAIN 全面使用 SlotSemantics**（IndexScan 属性名、Filter/Projection、Bolt/Web） | 部分完成 | 无 `<prop#N>` 泄漏 |
+| **P5** | **EXPLAIN 全面使用 SlotSemantics**（IndexScan 属性名、Filter/Projection、Bolt/Web） | **完成（2026-12-02，见 §1）**；实现：属性名解析叠加派生/共享 label fallback、`EdgeIndexScan` 走 edge-label 属性空间、EXPLAIN 矩阵 + Bolt plan Details 回归 | 无 `<prop#N>` 泄漏 |
 | **P6** | **执行层性能**：c5 批量边属性/friends 下推、c14 共享邻居、c10 去相关、c12 VLE 早剪、c9/c3 统计后重评、PE/Expand 批量化 | 独立性能项 | 见 benchmark 表 |
 | **P7** | **Q1 correlated EXISTS 后续性能**：当前 5.2s = VLE 1..3 跳 ~2.8s + per-left EXISTS probe ~2.6s。候选：probe 批量化/目标 label 成员缓存（带预算与回退）或 LIKES→Comment 源集合候选；VLE 1..3 跳 top-N/批量化。必须 rule/descriptor 或 execution-local policy + 可观测性 + 短提案 | P3/R1/P6；先 profile + 提案 | Q1 结果逐行一致；有 rule/descriptor 与同机 A/B；不设硬目标直至设计确认 |
 | **R1** | **VLE 方向规则化**：从目的 label 反向开始作为带守卫的规则候选 + 成本（“源侧谓词/索引不可丢”）；c12 需要（~415→~165ms） | rules/logical + cost | c12 ≤ ~300ms，结果不变 |

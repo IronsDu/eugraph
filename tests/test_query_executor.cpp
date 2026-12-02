@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "common/schema/graph_schema.hpp"
 #include "common/types/graph_types.hpp"
 #include "common/types/query_error.hpp"
 #include "common/types/temporal_value.hpp"
@@ -7,6 +8,7 @@
 
 #include "query/evaluator/expression_evaluator.hpp"
 #include "query/executor/query_executor.hpp"
+#include "query/physical_plan/explain/explain.hpp"
 #include "query/physical_plan/operator/expand_physical_op.hpp"
 #include "query/physical_plan/operator/projection_extract_physical_op.hpp"
 #include "query/physical_plan/operator/shortest_path_physical_op.hpp"
@@ -1972,6 +1974,70 @@ TEST_F(QueryExecutorTest, ExplainUsesSlotAndPeSymbols) {
     EXPECT_NE(plan.find("n.name"), std::string::npos) << plan;
     EXPECT_EQ(plan.find("<prop#"), std::string::npos) << plan;
     EXPECT_NE(plan.find("ProjectionExtract"), std::string::npos) << plan;
+}
+
+TEST_F(QueryExecutorTest, ExplainHasNoPropertyPlaceholdersAcrossOperators) {
+    ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name: 'alice'})-[:KNOWS]->(b:Person {name: 'bob'}), "
+                                     "(b)-[:LIVES_IN]->(c:City {name: 'Paris'})")
+                    .error.empty());
+    ASSERT_TRUE(execSync(*executor_, "CREATE INDEX idx_person_name_explain FOR (n:Person) ON (n.name)").error.empty());
+
+    const std::vector<std::string> queries = {
+        "MATCH (n:Person {name: 'alice'}) RETURN n.name",
+        "MATCH (n:Person) WHERE n.name > 'a' RETURN n.name",
+        "MATCH (n:Person) WHERE n.name <> 'x' RETURN n.name",
+        "MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN b.name",
+        "MATCH (a:Person)-[:LIVES_IN]->(c:City) RETURN c.name",
+        "MATCH (n:Person) WITH n.name AS name RETURN name ORDER BY name",
+        "MATCH (n:Person) RETURN count(n)",
+        "MATCH (a:Person)-[:KNOWS*1..2]->(b:Person) RETURN b.name",
+        "MATCH (a:Person) OPTIONAL MATCH (a)-[:KNOWS]->(b:Person) RETURN a.name, b.name",
+        "MATCH (n:Person) RETURN labels(n)",
+        "MATCH ()-[r:KNOWS]->() RETURN type(r)",
+        "MATCH ()-[r:KNOWS]->() RETURN startNode(r).name",
+        "MATCH (n:Person) RETURN n['name']",
+        "UNWIND [1, 2] AS x RETURN x",
+        "MATCH (n:Person) RETURN n.name AS n UNION MATCH (c:City) RETURN c.name AS n",
+    };
+    for (const auto& query : queries) {
+        auto result = execSync(*executor_, "EXPLAIN " + query);
+        ASSERT_TRUE(result.error.empty()) << query << ": " << result.error;
+        std::string plan;
+        for (const auto& row : result.rows)
+            if (!row.empty() && std::holds_alternative<std::string>(row[0]))
+                plan += std::get<std::string>(row[0]) + "\n";
+        EXPECT_FALSE(plan.empty()) << query;
+        EXPECT_EQ(plan.find("<prop#"), std::string::npos) << query << "\n" << plan;
+        EXPECT_EQ(plan.find("<eprop#"), std::string::npos) << query << "\n" << plan;
+    }
+}
+
+TEST(ExplainPropertyNameTest, EdgeIndexPropertiesUseEdgeLabels) {
+    GraphSchema schema;
+    LabelDef person;
+    person.id = LabelId{5};
+    person.name = "Person";
+    PropertyDef name;
+    name.id = 5;
+    name.name = "name";
+    name.type = PropertyType::STRING;
+    person.properties.push_back(name);
+    schema.labels[LabelId{5}] = person;
+
+    EdgeLabelDef knows;
+    knows.id = EdgeLabelId{2};
+    knows.name = "KNOWS";
+    PropertyDef since;
+    since.id = 5;
+    since.name = "since";
+    since.type = PropertyType::INT64;
+    knows.properties.push_back(since);
+    schema.edge_labels[EdgeLabelId{2}] = knows;
+
+    ExplainContext ctx;
+    ctx.schema = &schema;
+    EXPECT_EQ(explainEdgePropertyList(EdgeLabelId{2}, {5}, ctx), "since");
+    EXPECT_EQ(explainEdgePropertyList(EdgeLabelId{2}, {99}, ctx), "<eprop#99>");
 }
 
 TEST_F(QueryExecutorTest, FullEdgeScanExplainAndExecution) {

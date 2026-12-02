@@ -184,7 +184,7 @@ void EdgeIndexScanPhysicalOp::explain(ExplainNode& node, const ExplainContext& c
         node.details.push_back("edge=" + explainVariableName(edge_var_));
     node.details.push_back("label=" + explainEdgeLabelName(label_id_, local));
     if (!prop_ids_.empty())
-        node.details.push_back("properties=[" + explainPropertyList(INVALID_LABEL_ID, prop_ids_, local) + "]");
+        node.details.push_back("properties=[" + explainEdgePropertyList(label_id_, prop_ids_, local) + "]");
     node.details.push_back(std::string("mode=") + (mode_ == ScanMode::EQUALITY ? "eq" : "range"));
     if (schema_ != nullptr && label_id_ != INVALID_EDGE_LABEL_ID) {
         auto it = schema_->edge_labels.find(label_id_);

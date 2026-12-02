@@ -72,6 +72,8 @@ std::string explainEdgePropertyName(EdgeLabelId label_id, uint16_t prop_id, cons
 std::string explainLabelList(const std::vector<LabelId>& ids, const ExplainContext& ctx);
 std::string explainEdgeLabelList(const std::vector<EdgeLabelId>& ids, const ExplainContext& ctx);
 std::string explainPropertyList(LabelId label_id, const std::vector<uint16_t>& prop_ids, const ExplainContext& ctx);
+std::string explainEdgePropertyList(EdgeLabelId label_id, const std::vector<uint16_t>& prop_ids,
+                                    const ExplainContext& ctx);
 std::string formatExplainPropertyValue(const PropertyValue& value);
 
 } // namespace compute
