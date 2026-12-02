@@ -23,7 +23,27 @@ ExplainSymbolMap buildExplainSymbols(const std::unordered_map<std::string, binde
             for (const auto& pd : it->second.properties)
                 if (pd.id == prop)
                     return pd.name;
+        // Base-label properties are not repeated on every derived label. Fall
+        // back to the whole label table before exposing an opaque <prop#N>.
+        for (const auto& [_, def] : label_defs) {
+            for (const auto& pd : def.properties)
+                if (pd.id == prop)
+                    return pd.name;
+        }
         return "<prop#" + std::to_string(prop) + ">";
+    };
+    auto edgePropertyName = [&](EdgeLabelId label, uint16_t prop) -> std::string {
+        auto it = edge_label_defs.find(label);
+        if (it != edge_label_defs.end())
+            for (const auto& pd : it->second.properties)
+                if (pd.id == prop)
+                    return pd.name;
+        for (const auto& [_, def] : edge_label_defs) {
+            for (const auto& pd : def.properties)
+                if (pd.id == prop)
+                    return pd.name;
+        }
+        return "<eprop#" + std::to_string(prop) + ">";
     };
     ExplainSymbolMap symbols;
     auto put = [&](binder::SlotId slot, ExplainSymbol sym) {
@@ -59,14 +79,7 @@ ExplainSymbolMap buildExplainSymbols(const std::unordered_map<std::string, binde
         }
         for (size_t i = 0; i < plan.edge_prop_slot_ids.size() && i < plan.edge_prop_order.size(); ++i) {
             const auto& [label, prop] = plan.edge_prop_order[i];
-            std::string pname = "<eprop#" + std::to_string(prop) + ">";
-            auto eit = edge_label_defs.find(label);
-            if (eit != edge_label_defs.end())
-                for (const auto& pd : eit->second.properties)
-                    if (pd.id == prop) {
-                        pname = pd.name;
-                        break;
-                    }
+            std::string pname = edgePropertyName(label, prop);
             ExplainSymbol sym;
             sym.kind = ExplainSymbol::Kind::Property;
             sym.property = pname;

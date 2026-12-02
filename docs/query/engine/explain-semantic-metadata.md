@@ -45,6 +45,7 @@ BoundColumnRef(internal PE prop)   → owner.property
 BoundColumnRef(whole object)       → owner
 IndexScan properties               → catalog property name
 IndexScanValues                    → label + index + property name
+EdgeIndexScan properties           → edge-label property name
 ProjectionExtract load/materialize → owner.property
 ```
 
@@ -74,6 +75,16 @@ Project(mapping=[message.id AS postOrCommentId, coalesce(message.content, messag
 - `<prop#N>` 占位符：3 → **0**；
 - `index_id=N` 未解析索引：6 → **0**；
 - 29 条 interactive 语句（含 update）全部成功生成计划。
+
+P5 收口（2026-12-02）：
+
+- 顶点/边 PE 符号在派生 label（如 Post ⊂ Message）或共享 edge label 上找不到属性时，
+  回退到整张 label 表解析，不再输出 `<prop#N>` / `<eprop#N>`；
+- `EdgeIndexScan` 的属性名走 edge-label 属性空间（`explainEdgePropertyList`），
+  不再用顶点 label 的 property id 误解析；
+- 回归覆盖：15 种算子形状的 EXPLAIN 矩阵、`buildExplainSymbols` 派生 label/edge
+  共享属性单测、Bolt plan `Details`（Web 同一 `ExplainNode`）无占位符；
+- 29 条 LDBC interactive EXPLAIN 逐字不变（0 diff）。
 
 ## 4. alias / 匿名变量清理
 
@@ -107,13 +118,23 @@ after:  "__" 0 次，[internal] 39 次，edge_uniqueness 15 次
 - 新 PE 列：在 `physical_plan/explain/explain_symbols.cpp` 的 `buildExplainSymbols` 注册
   internal slot（输入显式参数，不依赖 planner）；
 - 新索引/属性来源：扩展 `explainPropertyName` / `explainEdgePropertyName`；
+  属性列表统一走 `explainPropertyList` / `explainEdgePropertyList`（不要手拼 id）；
 - operator 只在 `explain()` 中追加语义 detail，不解析 slot。
 
 ## 6. 验证
 
 ```text
-query_executor_tests  687/687 passed
-ExplainUsesSlotAndPeSymbols
-```
+optimizer_tests       188/188 passed
+query_executor_tests  702/702 passed
+ctest --preset release -E 'tck_tests|bolt_|web_console'
+                      1749/1749，1 skipped（1748 passed + 1 skipped）
 
-新增测试断言 `n.name` 出现且不存在 `<prop#`。
+新增/覆盖：
+- ExplainUsesSlotAndPeSymbols（n.name，无 `<prop#`）；
+- ExplainHasNoPropertyPlaceholdersAcrossOperators（15 种算子形状矩阵，无
+  `<prop#` / `<eprop#`）；
+- ExplainSymbolsTest.ResolvesVertexPropertySharedAcrossLabelHierarchy /
+  ResolvesEdgePropertySharedAcrossLabels（派生 label / 共享 edge label）；
+- ExplainPropertyNameTest.EdgeIndexPropertiesUseEdgeLabels；
+- Bolt TestExplain：plan Details 无 `<prop#` / `<eprop#`（Web 同一 ExplainNode）。
+```

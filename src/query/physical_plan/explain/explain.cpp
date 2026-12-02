@@ -244,6 +244,14 @@ std::string explainEdgePropertyName(EdgeLabelId label_id, uint16_t prop_id, cons
                 if (prop.id == prop_id)
                     return prop.name;
         }
+        // Edge property ids can be shared across edge labels (the catalog does
+        // not repeat a base property on every label). Resolve through the whole
+        // edge-label table before exposing an opaque <eprop#N>.
+        for (const auto& [_, def] : ctx.schema->edge_labels) {
+            for (const auto& prop : def.properties)
+                if (prop.id == prop_id)
+                    return prop.name;
+        }
     }
     return "<eprop#" + std::to_string(prop_id) + ">";
 }
@@ -274,6 +282,17 @@ std::string explainPropertyList(LabelId label_id, const std::vector<uint16_t>& p
         if (i > 0)
             out += ", ";
         out += explainPropertyName(label_id, prop_ids[i], ctx);
+    }
+    return out;
+}
+
+std::string explainEdgePropertyList(EdgeLabelId label_id, const std::vector<uint16_t>& prop_ids,
+                                    const ExplainContext& ctx) {
+    std::string out;
+    for (size_t i = 0; i < prop_ids.size(); ++i) {
+        if (i > 0)
+            out += ", ";
+        out += explainEdgePropertyName(label_id, prop_ids[i], ctx);
     }
     return out;
 }
