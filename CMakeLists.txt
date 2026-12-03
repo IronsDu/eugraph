@@ -341,6 +341,7 @@ add_library(eugraph_query_engine STATIC
     src/query/physical_plan/operator/remove_physical_op.cpp
     src/query/physical_plan/operator/semi_join_physical_op.cpp
     src/query/physical_plan/operator/pattern_comprehension_apply_physical_op.cpp
+    src/query/physical_plan/operator/pattern_comprehension_fork_physical_op.cpp
     src/query/physical_plan/operator/set_physical_op.cpp
     src/query/physical_plan/operator/singleton_physical_op.cpp
     src/query/physical_plan/operator/skip_physical_op.cpp
@@ -374,7 +375,9 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/extraction/pe_plan_builder.cpp
     src/query/optimizer/extraction/materialization_boundary.cpp
     src/query/optimizer/extraction/requirement_normalization.cpp
+    src/query/optimizer/extraction/endpoint_hoist_plan.cpp
     src/query/lowering/slot_lowering.cpp
+    src/query/lowering/endpoint_hoist_lowering.cpp
     src/query/optimizer/framework/opt_rule.cpp
     src/query/optimizer/framework/task.cpp
     src/query/optimizer/query_optimizer.cpp
@@ -390,6 +393,7 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/analysis/plan_refs.cpp
     src/query/optimizer/analysis/slot_validation.cpp
     src/query/optimizer/analysis/expand_strategy.cpp
+    src/query/optimizer/analysis/endpoint_hoist.cpp
     src/query/optimizer/analysis/exists_probe.cpp
     src/query/optimizer/extraction/slot_representation.cpp
     src/query/optimizer/analysis/slot_refs.cpp
@@ -403,6 +407,7 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/rules/logical/edge_uniqueness_pushdown.cpp
     src/query/optimizer/rules/logical/path_count_fusion.cpp
     src/query/optimizer/rules/logical/join_commute.cpp
+    src/query/optimizer/rules/logical/pattern_comprehension_shared_prefix.cpp
     src/query/optimizer/rules/logical/join_associate.cpp
     src/query/optimizer/normalization/plan_normalizations.cpp
     src/query/optimizer/rules/physical/impl_rules.cpp

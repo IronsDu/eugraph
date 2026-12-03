@@ -75,6 +75,10 @@ enum class PhysicalOpTag {
     IndexJoin,
     // Pattern comprehension correlated apply.
     PatternComprehensionApply,
+    // Shared-prefix pattern comprehension fork (optimizer candidate). One
+    // anchor execution feeds several branches; its input costs already count
+    // the anchor once and every branch once.
+    PatternComprehensionFork,
     // Destination index probe: index-range scan of the target label followed by
     // one reverse edge step back to the join key. Its own group; the probe join
     // consumes this descriptor.

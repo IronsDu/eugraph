@@ -336,7 +336,8 @@ QueryExecutor::prepareStream(const std::string& cypher_query, const std::unorder
     // optimizer pass: the binder collected semantic property references, the
     // optimizer turns them into scan/expand property demand.
     optimizer::QueryOptimizer query_optimizer;
-    auto chosen_plan = query_optimizer.optimize(bound_stmt->plan, ctx->catalog.get(), &binder.ctx().slot_semantics);
+    auto chosen_plan = query_optimizer.optimize(bound_stmt->plan, ctx->catalog.get(), &binder.ctx().slot_semantics,
+                                                ctx->func_registry.get());
 
     // 3. Physical planning. Try CBO-chosen plan first (Phase 4); fall back
     // to planBound (RBO over the optimized logical tree) when no winner.

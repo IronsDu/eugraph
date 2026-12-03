@@ -1,5 +1,9 @@
 #include "query/physical_plan/planner/physical_planner.hpp"
 
+#include "query/lowering/endpoint_hoist_lowering.hpp"
+#include "query/optimizer/analysis/endpoint_hoist.hpp"
+#include "query/optimizer/extraction/endpoint_hoist_plan.hpp"
+
 #include "common/config/env_vars.hpp"
 #include "common/types/graph_types.hpp"
 #include "query/lowering/slot_lowering.hpp"
@@ -147,6 +151,15 @@ PhysicalPlanner::planBound(binder::BoundLogicalPlan& bound_plan, IAsyncGraphData
     optimizer::normalizePredicateRefs(bound_plan.root, ctx.var_slots);
     ctx.alias_map = optimizer::collectAliasSlotMap(bound_plan.root, ctx.var_slots);
 
+    // Endpoint-id hoisting: analysis finds the facts, extraction allocates the
+    // internal columns, lowering materialises them on the chosen plan. It must
+    // run before requirement collection so the correlation columns and the
+    // rewritten endpoint filter are part of the demand walk.
+    if (auto facts = optimizer::collectEndpointHoistFacts(bound_plan.root); !facts.empty()) {
+        auto plans = optimizer::buildEndpointHoistPlans(std::move(facts), ctx.slot_allocator);
+        lowering::lowerEndpointHoists(bound_plan.root, std::move(plans), ctx.var_slots);
+    }
+
     // Phase 1: Scan the bound plan once to collect per-slot requirements
     // from every downstream consumer (Project / Filter / Sort / Aggregate /
     // Set / Remove / Delete / Merge). Variable references are canonicalized
@@ -228,6 +241,10 @@ PhysicalPlanner::planChosen(const optimizer::ChosenPlan& chosen, IAsyncGraphData
     optimizer::normalizeEdgeUniquenessRefs(materialized, ctx.var_slots);
     optimizer::normalizePredicateRefs(materialized, ctx.var_slots);
     ctx.alias_map = optimizer::collectAliasSlotMap(materialized, ctx.var_slots);
+    if (auto facts = optimizer::collectEndpointHoistFacts(materialized); !facts.empty()) {
+        auto plans = optimizer::buildEndpointHoistPlans(std::move(facts), ctx.slot_allocator);
+        lowering::lowerEndpointHoists(materialized, std::move(plans), ctx.var_slots);
+    }
     ctx.requirements = optimizer::collectPlanRequirements(materialized, ctx.resolver(), &ctx.label_defs);
     // Same representation demand as the RBO path: the collected-list element
     // guard must not depend on which extraction path produced the plan.

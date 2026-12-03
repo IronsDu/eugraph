@@ -94,6 +94,22 @@ public:
     std::vector<std::unique_ptr<GroupExpr>> substitute(GroupExpr& expr, Memo& memo) const override;
 };
 
+/// Tags an optimizer-produced shared-prefix fork as the executable candidate.
+/// The logical rule already decided the shared prefix and branch split; this
+/// rule only attaches the physical descriptor (the cost model then compares it
+/// with the two-Apply alternative).
+class ImplPatternComprehensionForkRule : public OptRule {
+public:
+    std::string name() const override {
+        return "ImplPatternComprehensionFork";
+    }
+    bool isImplementation() const override {
+        return true;
+    }
+    PatternNode pattern() const override;
+    std::vector<std::unique_ptr<GroupExpr>> substitute(GroupExpr& expr, Memo& memo) const override;
+};
+
 /// Correlated vertex probe: `CrossProduct(CorrelatedSource(edge), LabelScan(v))`
 /// where the right side is correlation-invariant and the filters above restrict
 /// `v` to the edge's endpoints. The optimizer chooses it (shape + cost); lowering

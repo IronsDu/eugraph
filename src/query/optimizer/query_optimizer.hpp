@@ -8,6 +8,11 @@
 #include "query/planner/bound_logical_plan_fwd.hpp"
 
 namespace eugraph {
+
+namespace function {
+class FunctionRegistry;
+}
+
 namespace optimizer {
 
 class QueryOptimizer {
@@ -26,13 +31,19 @@ public:
     /// (the caller falls back to `plan.root`, which is always refreshed as the
     /// RBO tree). Ownership lives here instead of in the binder output type so
     /// the binder does not depend on optimizer framework types.
+    /// `func_registry` resolves function definitions a rule needs to build a
+    /// predicate from scratch (the shared-prefix fork's branch label filter
+    /// uses labels(vertex)). Null disables such rules; no rule fabricates a
+    /// FunctionDef.
     std::unique_ptr<ChosenPlan> optimize(binder::BoundLogicalPlan& plan, const catalog::Catalog* catalog = nullptr,
-                                         const binder::SlotSemanticMap* slot_semantics = nullptr);
+                                         const binder::SlotSemanticMap* slot_semantics = nullptr,
+                                         const function::FunctionRegistry* func_registry = nullptr);
 
 private:
     Memo memo_;
     RuleSet rules_;
     std::vector<std::unique_ptr<OptRule>> custom_rules_;
+    const function::FunctionRegistry* func_registry_ = nullptr;
     void initRules();
 };
 

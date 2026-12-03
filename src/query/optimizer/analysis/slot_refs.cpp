@@ -173,6 +173,19 @@ void collectOpSlots(const binder::BoundLogicalOperator& op, std::unordered_set<b
                     collectOpSlots(v->left, out, has_write);
                     collectOpSlots(v->right, out, has_write);
                 }
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPatternComprehensionForkOp>>) {
+                if (v) {
+                    for (const auto& corr : v->correlation) {
+                        if (corr.left_slot != binder::INVALID_SLOT_ID)
+                            out.insert(corr.left_slot);
+                        if (corr.right_slot != binder::INVALID_SLOT_ID)
+                            out.insert(corr.right_slot);
+                    }
+                    collectOpSlots(v->left, out, has_write);
+                    collectOpSlots(v->anchor, out, has_write);
+                    for (const auto& branch : v->branches)
+                        collectOpSlots(branch, out, has_write);
+                }
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundIndexProbeJoinOp>>) {
                 // The probe is a descriptor leaf (no slots); only the anchor is
                 // a logical subtree that must be walked.
@@ -233,7 +246,8 @@ bool planContainsPatternComprehension(const binder::BoundLogicalOperator& op) {
     std::visit(
         [&](const auto& val) {
             using T = std::decay_t<decltype(val)>;
-            if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPatternComprehensionApplyOp>>) {
+            if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPatternComprehensionApplyOp>> ||
+                          std::is_same_v<T, std::unique_ptr<binder::BoundPatternComprehensionForkOp>>) {
                 found = static_cast<bool>(val);
             }
         },

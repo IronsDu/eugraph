@@ -1,9 +1,39 @@
 #include "query/physical_plan/planner/physical_planner.hpp"
 
+#include "query/optimizer/analysis/logical_plan_walk.hpp"
 #include "query/physical_plan/planner/plan_internal.hpp"
 
 namespace eugraph {
 namespace compute {
+
+namespace {
+
+/// Locate the `BoundCorrelatedSourceOp` leaf a fork anchor/branch consumes.
+/// The shared-prefix rule re-roots every branch on an (initially empty)
+/// correlated source; lowering fills in the anchor's schema before planning the
+/// branch so downstream operators resolve their columns through slots.
+binder::BoundCorrelatedSourceOp* findForkBranchSource(binder::BoundLogicalOperator& op) {
+    if (auto* cs = std::get_if<binder::BoundCorrelatedSourceOp>(&op))
+        return cs;
+    binder::BoundCorrelatedSourceOp* found = nullptr;
+    optimizer::forEachLogicalChild(op, [&found](binder::BoundLogicalOperator& child) {
+        if (!found)
+            found = findForkBranchSource(child);
+    });
+    return found;
+}
+
+CorrelatedSourcePhysicalOp* findPhysicalCorrelatedSource(PhysicalOperator* node) {
+    if (auto* cs = dynamic_cast<CorrelatedSourcePhysicalOp*>(node))
+        return cs;
+    for (auto* child : node->children()) {
+        if (auto* cs = findPhysicalCorrelatedSource(const_cast<PhysicalOperator*>(child)))
+            return cs;
+    }
+    return nullptr;
+}
+
+} // namespace
 
 FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperator& op, IAsyncGraphDataStore& store,
                                                      IAsyncGraphMetaStore& meta, PlanContext& ctx,
@@ -422,6 +452,142 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                 // `size(list) > 0`, so the operator may stop at the first
                 // correlated match instead of collecting every one of them.
                 result->setExistenceOnly(v.existence_only);
+                result->setEvalContext(ctx.eval_ctx);
+                return PlanOperatorResult{std::move(result), std::move(output_schema), std::move(output_types),
+                                          std::move(out_layout)};
+
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPatternComprehensionForkOp>>) {
+                if (!val)
+                    return std::string("internal error: null operator in plan");
+                auto& v = *val;
+
+                auto left_result = planBoundOperator(v.left, store, meta, ctx, input_schema, input_types, deferred);
+                if (std::holds_alternative<std::string>(left_result))
+                    return std::get<std::string>(left_result);
+                auto lr = extractChildResult(std::move(left_result));
+                ensureSlotLayout(lr, ctx);
+
+                // The anchor and the branch tails are lateral correlated
+                // sub-plans: each is planned with its own demand model, exactly
+                // like the right side of a PatternComprehensionApply.
+                Schema sub_input_schema;
+                std::vector<binder::BoundType> sub_input_types;
+                auto anchor_result =
+                    planBoundOperator(v.anchor, store, meta, ctx, sub_input_schema, sub_input_types, nullptr);
+                if (std::holds_alternative<std::string>(anchor_result))
+                    return std::get<std::string>(anchor_result);
+                auto ar = extractChildResult(std::move(anchor_result));
+
+                if (v.correlation.empty())
+                    return std::string("PatternComprehensionFork: empty correlation is unsupported");
+                if (v.branches.size() != v.outputs.size())
+                    return std::string("PatternComprehensionFork: branch/output count mismatch");
+
+                CorrelatedSourcePhysicalOp* anchor_source = findPhysicalCorrelatedSource(ar.op.get());
+                if (anchor_source == nullptr)
+                    return std::string("PatternComprehensionFork: no CorrelatedSource in anchor sub-plan");
+                auto* anchor_leaf = findForkBranchSource(v.anchor);
+                if (anchor_leaf == nullptr)
+                    return std::string("PatternComprehensionFork: no correlated source in anchor sub-plan");
+
+                // The anchor's injected-value plan comes from the anchor
+                // sub-plan's own source schema: every correlated-source column
+                // is either fed by a left output column (resolved by
+                // name/slot) or is the batch key (-1). Deriving it from the
+                // schema means the column order cannot drift from what the
+                // anchor pipeline expects.
+                std::vector<int32_t> anchor_value_columns;
+                anchor_value_columns.reserve(anchor_leaf->variables.size());
+                for (const auto& var : anchor_leaf->variables) {
+                    if (!v.batch_var.empty() && var == v.batch_var) {
+                        anchor_value_columns.push_back(-1); // batch index
+                        continue;
+                    }
+                    int pos = -1;
+                    for (const auto& corr : v.correlation) {
+                        if (corr.left_var != var)
+                            continue;
+                        pos = static_cast<int>(corr.left_column);
+                        if (pos < 0 || static_cast<size_t>(pos) >= lr.output_schema.size() ||
+                            lr.output_schema[pos] != corr.left_var)
+                            pos = lr.slot_layout.getColumnIndex(corr.left_slot);
+                        if (pos < 0)
+                            pos = findColumn(lr.output_schema, corr.left_var);
+                        break;
+                    }
+                    if (pos < 0)
+                        pos = findColumn(lr.output_schema, var);
+                    if (pos < 0)
+                        return std::string("PatternComprehensionFork: anchor source column '" + var +
+                                           "' is not correlated from the left input");
+                    anchor_value_columns.push_back(pos);
+                }
+
+                // Plan every branch against the anchor's output schema. The
+                // branch leaf was planned with an empty schema; filling it in
+                // here lets the branch's filter/project/collect resolve the
+                // replayed columns through their SlotIds.
+                std::vector<std::unique_ptr<PhysicalOperator>> branch_ops;
+                std::vector<CorrelatedSourcePhysicalOp*> branch_sources;
+                std::vector<int> branch_batch_cols;
+                std::vector<size_t> branch_list_cols;
+                branch_ops.reserve(v.branches.size());
+                branch_sources.reserve(v.branches.size());
+                branch_batch_cols.reserve(v.branches.size());
+                branch_list_cols.reserve(v.branches.size());
+                for (auto& branch : v.branches) {
+                    auto* leaf = findForkBranchSource(branch);
+                    if (leaf == nullptr)
+                        return std::string("PatternComprehensionFork: branch has no correlated source leaf");
+                    leaf->variables = ar.output_schema;
+                    leaf->types = ar.output_types;
+                    leaf->column_indices.resize(ar.output_schema.size());
+                    for (size_t i = 0; i < leaf->column_indices.size(); ++i)
+                        leaf->column_indices[i] = static_cast<uint32_t>(i);
+                    leaf->slot_ids.clear();
+                    leaf->slot_ids.reserve(ar.output_schema.size());
+                    for (size_t i = 0; i < ar.output_schema.size(); ++i)
+                        leaf->slot_ids.push_back(ar.slot_layout.slotAt(i));
+
+                    auto branch_result =
+                        planBoundOperator(branch, store, meta, ctx, sub_input_schema, sub_input_types, nullptr);
+                    if (std::holds_alternative<std::string>(branch_result))
+                        return std::get<std::string>(branch_result);
+                    auto br = extractChildResult(std::move(branch_result));
+                    CorrelatedSourcePhysicalOp* branch_source = findPhysicalCorrelatedSource(br.op.get());
+                    if (branch_source == nullptr)
+                        return std::string("PatternComprehensionFork: branch has no correlated source");
+                    int batch_col = v.batch_enabled ? findColumn(br.output_schema, v.batch_var) : -1;
+                    size_t list_col = batch_col >= 0 ? static_cast<size_t>(batch_col) + 1 : 0;
+                    if (list_col >= br.output_schema.size())
+                        list_col = br.output_schema.empty() ? 0 : br.output_schema.size() - 1;
+                    branch_sources.push_back(branch_source);
+                    branch_batch_cols.push_back(batch_col);
+                    branch_list_cols.push_back(list_col);
+                    branch_ops.push_back(std::move(br.op));
+                }
+
+                // Output schema: left columns + one LIST column per branch.
+                std::vector<binder::BoundType> list_elem_types;
+                list_elem_types.reserve(v.outputs.size());
+                Schema output_schema = lr.output_schema;
+                std::vector<binder::BoundType> output_types = lr.output_types;
+                TupleSlotLayout out_layout = lr.slot_layout;
+                std::vector<binder::SlotId> output_slots;
+                output_slots.reserve(v.outputs.size());
+                for (auto& out : v.outputs) {
+                    output_schema.push_back(out.name);
+                    output_types.push_back(binder::BoundType::List(out.element_type));
+                    list_elem_types.push_back(out.element_type);
+                    out_layout.append(out.slot_id);
+                    output_slots.push_back(out.slot_id);
+                }
+
+                auto result = std::make_unique<PatternComprehensionForkPhysicalOp>(
+                    std::move(lr.op), std::move(ar.op), anchor_source, std::move(branch_ops), std::move(branch_sources),
+                    std::move(anchor_value_columns), std::move(list_elem_types), std::move(branch_batch_cols),
+                    std::move(branch_list_cols));
+                result->setOutputSlots(std::move(output_slots));
                 result->setEvalContext(ctx.eval_ctx);
                 return PlanOperatorResult{std::move(result), std::move(output_schema), std::move(output_types),
                                           std::move(out_layout)};

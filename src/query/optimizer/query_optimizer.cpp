@@ -13,6 +13,7 @@
 #include "query/optimizer/rules/logical/join_associate.hpp"
 #include "query/optimizer/rules/logical/join_commute.hpp"
 #include "query/optimizer/rules/logical/path_count_fusion.hpp"
+#include "query/optimizer/rules/logical/pattern_comprehension_shared_prefix.hpp"
 #include "query/optimizer/rules/logical/prune_expand_edge_labels.hpp"
 #include "query/optimizer/rules/logical/prune_varlen_or_filters.hpp"
 #include "query/optimizer/rules/logical/resolve_index_probe.hpp"
@@ -31,12 +32,14 @@ namespace optimizer {
 namespace {} // namespace
 
 std::unique_ptr<ChosenPlan> QueryOptimizer::optimize(binder::BoundLogicalPlan& plan, const catalog::Catalog* catalog,
-                                                     const binder::SlotSemanticMap* slot_semantics) {
+                                                     const binder::SlotSemanticMap* slot_semantics,
+                                                     const function::FunctionRegistry* func_registry) {
     // A QueryOptimizer instance may be reused. Reset per-query state before
     // building a fresh search space; otherwise rules_ accumulates duplicate
     // rule indices and memo_ cross-query deduplicates unrelated plans.
     memo_ = Memo{};
     rules_ = RuleSet{};
+    func_registry_ = func_registry;
     initRules();
 
     // Normalization：建立逻辑计划不变量/标注，不产生 Cascades alternative。
@@ -133,6 +136,9 @@ void QueryOptimizer::initRules() {
     rules_.addRule(std::make_unique<JoinAssociateRule>());
     rules_.addRule(std::make_unique<EdgeUniquenessPushdownRule>());
     rules_.addRule(std::make_unique<PathCountFusionRule>());
+    // Shared-prefix fork candidate for stacked pattern comprehensions. Pure
+    // structural equivalence; CBO prices it against the two-apply plan.
+    rules_.addRule(std::make_unique<PatternComprehensionSharedPrefixRule>(func_registry_));
 
     for (auto& rule : custom_rules_)
         rules_.addRule(std::move(rule));
@@ -145,6 +151,7 @@ void QueryOptimizer::initRules() {
     rules_.addRule(std::make_unique<ImplLabelScanRule>());
     rules_.addRule(std::make_unique<ImplIndexScanRule>());
     rules_.addRule(std::make_unique<ImplPatternComprehensionApplyRule>());
+    rules_.addRule(std::make_unique<ImplPatternComprehensionForkRule>());
     rules_.addRule(std::make_unique<ImplIndexJoinRule>());
     if (std::getenv(config::kEnvDisableProbeRules) == nullptr) {
         rules_.addRule(std::make_unique<ImplIndexProbeRule>());

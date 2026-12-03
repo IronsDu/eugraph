@@ -24,6 +24,7 @@
 #include "query/planner/logical_plan/operator/bound_path_build_op.hpp"
 #include "query/planner/logical_plan/operator/bound_path_count_op.hpp"
 #include "query/planner/logical_plan/operator/bound_pattern_comprehension_apply_op.hpp"
+#include "query/planner/logical_plan/operator/bound_pattern_comprehension_fork_op.hpp"
 #include "query/planner/logical_plan/operator/bound_project_op.hpp"
 #include "query/planner/logical_plan/operator/bound_remove_op.hpp"
 #include "query/planner/logical_plan/operator/bound_scan_op.hpp"
@@ -721,6 +722,28 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                 if (!av || !bv)
                     return !av && !bv;
                 if (av->correlation != bv->correlation)
+                    return false;
+                if (av->outputs.size() != bv->outputs.size())
+                    return false;
+                for (size_t i = 0; i < av->outputs.size(); ++i) {
+                    if (av->outputs[i].slot_id != bv->outputs[i].slot_id)
+                        return false;
+                    if (av->outputs[i].name != bv->outputs[i].name)
+                        return false;
+                    if (!eqBoundType(av->outputs[i].element_type, bv->outputs[i].element_type))
+                        return false;
+                }
+                return true;
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPatternComprehensionForkOp>>) {
+                if (!av || !bv)
+                    return !av && !bv;
+                // Sub-plan payloads are child groups, not operator data; only
+                // the fork descriptor is compared here.
+                if (av->correlation != bv->correlation)
+                    return false;
+                if (av->batch_enabled != bv->batch_enabled)
+                    return false;
+                if (av->batch_slot_id != bv->batch_slot_id || av->batch_var != bv->batch_var)
                     return false;
                 if (av->outputs.size() != bv->outputs.size())
                     return false;

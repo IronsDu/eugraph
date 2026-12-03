@@ -40,6 +40,7 @@ struct BoundPathCountOp;
 struct BoundIndexJoinOp;
 struct BoundIndexProbeOp;
 struct BoundIndexProbeJoinOp;
+struct BoundPatternComprehensionForkOp;
 
 using BoundLogicalOperator =
     std::variant<BoundSingletonOp, BoundCorrelatedSourceOp, BoundScanOp, BoundLabelScanOp,
@@ -56,7 +57,9 @@ using BoundLogicalOperator =
                  // variant index -> OptNodeType positionally, so inserting an operator
                  // anywhere but the end silently shifts every later entry.
                  std::unique_ptr<BoundForeachOp>, std::unique_ptr<BoundPathCountOp>, std::unique_ptr<BoundIndexJoinOp>,
-                 std::unique_ptr<BoundIndexProbeOp>, std::unique_ptr<BoundIndexProbeJoinOp>>;
+                 std::unique_ptr<BoundIndexProbeOp>, std::unique_ptr<BoundIndexProbeJoinOp>,
+                 // Optimizer-produced shared-prefix fork (binder never creates it).
+                 std::unique_ptr<BoundPatternComprehensionForkOp>>;
 
 struct BoundLogicalPlan;
 

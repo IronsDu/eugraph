@@ -438,6 +438,19 @@ void collectExprReqs(const binder::BoundExpression& expr, PlanRequirements& reqs
     });
 }
 
+/// True when the subtree contains an optimizer-produced shared-prefix fork.
+/// Used only by the PatternComprehensionApply right-side rule: the apply
+/// normally drops right-side demand, but a fork's branch label filter is a
+/// genuine consumer of the anchor's labels column.
+bool containsPatternComprehensionFork(const binder::BoundLogicalOperator& root) {
+    bool found = false;
+    optimizer::forEachPlanNode(root, [&](const binder::BoundLogicalOperator& node) {
+        if (!found && std::holds_alternative<std::unique_ptr<binder::BoundPatternComprehensionForkOp>>(node))
+            found = true;
+    });
+    return found;
+}
+
 /// Walk the BoundLogicalOperator tree and accumulate requirements. Keyed by
 /// canonical slot (variable refs canonicalized through resolver).
 void collectOpReqs(const binder::BoundLogicalOperator& op, PlanRequirements& reqs, const SlotResolver& resolver,
@@ -535,6 +548,13 @@ void collectOpReqs(const binder::BoundLogicalOperator& op, PlanRequirements& req
                 // whole-object demand it would raise on the outer variables it
                 // names, which no consumer reads.
                 collectOpReqs(v->left, reqs, resolver, label_defs);
+                // A shared-prefix fork inside the correlated sub-plan is the
+                // one shape whose right side carries a real demand: each
+                // branch filters on `labels(target)`, which must be
+                // materialised by the anchor's Expand. Skipping the whole
+                // right side would leave that call on a VertexRef at runtime.
+                if (containsPatternComprehensionFork(v->right))
+                    collectOpReqs(v->right, reqs, resolver, label_defs);
                 return;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundSetOp>>) {
                 if (v) {

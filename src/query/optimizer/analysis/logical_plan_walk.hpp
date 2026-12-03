@@ -63,6 +63,14 @@ template <typename OpRef, typename Visit> void forEachLogicalChild(OpRef&& op, V
                     visit(v->left);
                     visit(v->right);
                 }
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPatternComprehensionForkOp>>) {
+                // N-ary shared-prefix fork: left, anchor, then one branch each.
+                if (v) {
+                    visit(v->left);
+                    visit(v->anchor);
+                    for (auto& branch : v->branches)
+                        visit(branch);
+                }
             }
         },
         op);

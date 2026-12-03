@@ -85,6 +85,12 @@ Cost findLocalCost(PhysicalOpTag tag, const LogProp& group_lp, const std::vector
     // falls back when no usable index/chain exists.
     case PhysicalOpTag::PatternComprehensionApply:
         return Cost(group_lp.cardinality);
+    case PhysicalOpTag::PatternComprehensionFork:
+        // Per-left-row assembly overhead (spool/replay + output layout). The
+        // duplicated prefix this candidate removes is priced in the child
+        // costs: the two-Apply alternative pays the shared anchor twice, the
+        // fork pays it once (child_groups[1]) plus one cheap branch per side.
+        return Cost(group_lp.cardinality);
     case PhysicalOpTag::IndexJoin: {
         // Only the dynamic-key reverse path remains a candidate (static reverse
         // paths need index distribution statistics to be priced; see

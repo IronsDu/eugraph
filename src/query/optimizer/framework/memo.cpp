@@ -12,6 +12,7 @@
 #include "query/planner/logical_plan/operator/bound_foreach_op.hpp"
 #include "query/planner/logical_plan/operator/bound_index_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_left_join_op.hpp"
+#include "query/planner/logical_plan/operator/bound_pattern_comprehension_fork_op.hpp"
 #include "query/planner/logical_plan/operator/bound_semi_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_unwind_op.hpp"
 #include "query/planner/logical_plan/operator/bound_varlen_expand_op.hpp"
@@ -56,6 +57,7 @@ void setChild(binder::BoundLogicalOperator& op, binder::BoundLogicalOperator chi
                                  std::is_same_v<T, std::unique_ptr<binder::BoundLeftJoinOp>> ||
                                  std::is_same_v<T, std::unique_ptr<binder::BoundSemiJoinOp>> ||
                                  std::is_same_v<T, std::unique_ptr<binder::BoundPatternComprehensionApplyOp>> ||
+                                 std::is_same_v<T, std::unique_ptr<binder::BoundPatternComprehensionForkOp>> ||
                                  std::is_same_v<T, std::unique_ptr<binder::BoundForeachOp>> ||
                                  std::is_same_v<T, std::unique_ptr<binder::BoundUnionOp>>) {
                 // Binary/multi-input operators carry their inputs in their own
@@ -101,6 +103,11 @@ int getChildCount(const binder::BoundLogicalOperator& op) {
                 // anchor group + probe group (the probe is a logical leaf that
                 // gets its own group so rules can refine it independently).
                 return val ? static_cast<int>(binder::BoundIndexProbeJoinOp::kChildCount) : 0;
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPatternComprehensionForkOp>>) {
+                // left + anchor + one group per branch.
+                return val ? static_cast<int>(
+                                 binder::BoundPatternComprehensionForkOp::childCountFor(val->branchCount()))
+                           : 0;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundCreateNodeOp>>) {
                 return (val && val->child.has_value()) ? 1 : 0;
             } else {
@@ -166,7 +173,26 @@ GroupId Memo::copyIn(binder::BoundLogicalOperator& op) {
     // Recursively insert children first (bottom-up)
     std::vector<GroupId> child_groups;
     int n_children = getChildCount(op);
-    if (n_children == 1) {
+    if (std::holds_alternative<std::unique_ptr<binder::BoundPatternComprehensionForkOp>>(op)) {
+        // N-ary operator: left + anchor + one branch per group. Each field is
+        // moved into its own group and replaced by a leaf placeholder so the
+        // memo payload only carries the operator's own descriptor.
+        auto& fork = std::get<std::unique_ptr<binder::BoundPatternComprehensionForkOp>>(op);
+        if (fork) {
+            auto take = [&](binder::BoundLogicalOperator& field) {
+                auto child = std::make_unique<binder::BoundLogicalOperator>(std::move(field));
+                field = binder::BoundScanOp{};
+                child_groups.push_back(copyIn(*child));
+            };
+            take(fork->left);
+            take(fork->anchor);
+            for (auto& branch : fork->branches) {
+                auto child = std::make_unique<binder::BoundLogicalOperator>(std::move(branch));
+                branch = binder::BoundScanOp{};
+                child_groups.push_back(copyIn(*child));
+            }
+        }
+    } else if (n_children == 1) {
         // 子节点在**堆**上持有：Create4 "Many CREATE clauses" 会产生 100+ 层的
         // 单子链；若每层递归都在栈上放完整 BoundLogicalOperator 变体，ASan 放大
         // 栈帧后会 SEGV（栈溢出）。堆持有把每帧缩到指针大小，语义不变。
@@ -182,6 +208,7 @@ GroupId Memo::copyIn(binder::BoundLogicalOperator& op) {
                                      std::is_same_v<T, std::unique_ptr<binder::BoundLeftJoinOp>> ||
                                      std::is_same_v<T, std::unique_ptr<binder::BoundSemiJoinOp>> ||
                                      std::is_same_v<T, std::unique_ptr<binder::BoundPatternComprehensionApplyOp>> ||
+                                     std::is_same_v<T, std::unique_ptr<binder::BoundPatternComprehensionForkOp>> ||
                                      std::is_same_v<T, std::unique_ptr<binder::BoundForeachOp>> ||
                                      std::is_same_v<T, std::unique_ptr<binder::BoundUnionOp>> ||
                                      std::is_same_v<T, std::unique_ptr<binder::BoundIndexProbeJoinOp>>) {
@@ -314,7 +341,12 @@ binder::BoundLogicalOperator Memo::copyOut(GroupId root_gid) {
     // the RBO fallback a valid plan.
     ExprId eid = group.logical_exprs.back();
     for (auto it = group.logical_exprs.rbegin(); it != group.logical_exprs.rend(); ++it) {
-        if (std::holds_alternative<std::unique_ptr<binder::BoundIndexProbeJoinOp>>(getExpr(*it).op))
+        // CBO-only alternatives are not part of the RBO plan: an unresolved
+        // probe has no RBO lowering, and the shared-prefix fork must be a CBO
+        // candidate so that "not chosen" leaves the binder plan untouched.
+        const auto& candidate = getExpr(*it).op;
+        if (std::holds_alternative<std::unique_ptr<binder::BoundIndexProbeJoinOp>>(candidate) ||
+            std::holds_alternative<std::unique_ptr<binder::BoundPatternComprehensionForkOp>>(candidate))
             continue;
         eid = *it;
         break;
@@ -329,7 +361,15 @@ binder::BoundLogicalOperator Memo::copyOut(GroupId root_gid) {
     binder::BoundLogicalOperator result = cloneBoundLogicalOperator(expr.op);
 
     // Recursively rebuild children
-    if (expr.child_groups.size() == 1) {
+    if (std::holds_alternative<std::unique_ptr<binder::BoundPatternComprehensionForkOp>>(result) &&
+        expr.child_groups.size() >= 2) {
+        auto& fork = *std::get<std::unique_ptr<binder::BoundPatternComprehensionForkOp>>(result);
+        fork.left = copyOut(expr.child_groups[0]);
+        fork.anchor = copyOut(expr.child_groups[1]);
+        fork.branches.resize(expr.child_groups.size() - 2);
+        for (size_t i = 2; i < expr.child_groups.size(); ++i)
+            fork.branches[i - 2] = copyOut(expr.child_groups[i]);
+    } else if (expr.child_groups.size() == 1) {
         auto child = copyOut(expr.child_groups[0]);
         setChild(result, std::move(child));
     } else if (expr.child_groups.size() == 2) {
@@ -390,7 +430,15 @@ binder::BoundLogicalOperator Memo::copyOut(GroupId root_gid, const PhysProp& pro
         // materialization requirements itself. Keep child recursion at
         // "any" here; extracting the CBO winner chain with per-input
         // properties is extractChosen's responsibility.
-        if (expr.child_groups.size() == 1) {
+        if (std::holds_alternative<std::unique_ptr<binder::BoundPatternComprehensionForkOp>>(result) &&
+            expr.child_groups.size() >= 2) {
+            auto& fork = *std::get<std::unique_ptr<binder::BoundPatternComprehensionForkOp>>(result);
+            fork.left = copyOut(expr.child_groups[0], PhysProp{});
+            fork.anchor = copyOut(expr.child_groups[1], PhysProp{});
+            fork.branches.resize(expr.child_groups.size() - 2);
+            for (size_t i = 2; i < expr.child_groups.size(); ++i)
+                fork.branches[i - 2] = copyOut(expr.child_groups[i], PhysProp{});
+        } else if (expr.child_groups.size() == 1) {
             auto child = copyOut(expr.child_groups[0], PhysProp{});
             setChild(result, std::move(child));
         } else if (expr.child_groups.size() == 2) {
@@ -1164,6 +1212,16 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
                 // tree still describes the access path. `anchor` is restored
                 // from the memo's child groups by copyOut.
                 c->probe = val->probe;
+                return c;
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPatternComprehensionForkOp>>) {
+                // Only the fork descriptor is operator data; left/anchor/
+                // branches are restored from the memo's child groups.
+                auto c = std::make_unique<binder::BoundPatternComprehensionForkOp>();
+                c->correlation = val->correlation;
+                c->batch_enabled = val->batch_enabled;
+                c->batch_slot_id = val->batch_slot_id;
+                c->batch_var = val->batch_var;
+                c->outputs = val->outputs;
                 return c;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundIndexProbeOp>>) {
                 auto c = std::make_unique<binder::BoundIndexProbeOp>();
