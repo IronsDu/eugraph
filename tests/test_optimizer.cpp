@@ -189,6 +189,56 @@ TEST(MemoTest, PatternComprehensionForkCopyInCopyOut) {
     EXPECT_EQ((*cloned_fork)->batch_var, "__pc_batch");
 }
 
+TEST(OperatorEqTest, PatternComprehensionForkDescriptor) {
+    auto make_fork = []() {
+        auto fork = std::make_unique<BoundPatternComprehensionForkOp>();
+        fork->left = makeLabelScan("l", 0);
+        fork->anchor = makeLabelScan("anch", 1);
+        fork->branches.push_back(makeLabelScan("b0", 2));
+
+        BoundPatternComprehensionApplyOp::Correlation corr;
+        corr.left_slot = 101;
+        corr.left_column = 4;
+        corr.left_var = "r";
+        corr.right_slot = 102;
+        fork->correlation.push_back(corr);
+
+        BoundPatternComprehensionApplyOp::Output out;
+        out.slot_id = 201;
+        out.name = "__pc_a";
+        out.element_type = BoundType::Double();
+        fork->outputs.push_back(out);
+
+        fork->batch_enabled = true;
+        fork->batch_slot_id = 300;
+        fork->batch_var = "__pc_batch";
+        return BoundLogicalOperator(std::move(fork));
+    };
+
+    BoundLogicalOperator a = make_fork();
+    BoundLogicalOperator b = make_fork();
+    EXPECT_TRUE(equalBoundLogicalOperator(a, b));
+    EXPECT_EQ(hashBoundLogicalOperator(a), hashBoundLogicalOperator(b));
+
+    // Descriptor fields participate in both equality and the hash: two forks
+    // that share children but differ in correlation/outputs/batch must stay in
+    // different groups (otherwise the memo would merge two distinct branches).
+    auto fork_of = [](BoundLogicalOperator& op) -> BoundPatternComprehensionForkOp& {
+        return *std::get<std::unique_ptr<BoundPatternComprehensionForkOp>>(op);
+    };
+    fork_of(b).batch_var = "__other";
+    EXPECT_FALSE(equalBoundLogicalOperator(a, b));
+    EXPECT_NE(hashBoundLogicalOperator(a), hashBoundLogicalOperator(b));
+
+    b = make_fork();
+    fork_of(b).outputs[0].name = "__pc_b";
+    EXPECT_FALSE(equalBoundLogicalOperator(a, b));
+
+    b = make_fork();
+    fork_of(b).correlation[0].left_slot = 999;
+    EXPECT_FALSE(equalBoundLogicalOperator(a, b));
+}
+
 // ==================== IndexProbe / ProbeJoin Tests ====================
 //
 // BoundIndexProbeJoinOp keeps the anchor and the probe in two child groups.
