@@ -80,6 +80,16 @@ template <typename OpRef, typename Visit> void forEachExtractionChild(OpRef&& op
                 // consumed by physical lowering, not a logical sub-plan.
                 if (v)
                     visit(v->anchor);
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPatternComprehensionForkOp>>) {
+                // Shared-prefix fork: the left pipeline plus the correlated
+                // anchor and branch sub-plans. The branch label filter is a
+                // real materialization consumer, so every pass must see it.
+                if (v) {
+                    visit(v->left);
+                    visit(v->anchor);
+                    for (auto& branch : v->branches)
+                        visit(branch);
+                }
             }
             // Leaves: BoundScanOp / BoundLabelScanOp / BoundSingletonOp /
             // BoundCorrelatedSourceOp / BoundCallOp / BoundIndexJoinOp — no children.

@@ -3,6 +3,7 @@
 #include "query/catalog/catalog.hpp"
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
 #include "query/planner/logical_plan/operator/bound_pattern_comprehension_apply_op.hpp"
+#include "query/planner/logical_plan/operator/bound_pattern_comprehension_fork_op.hpp"
 
 namespace eugraph {
 namespace optimizer {
@@ -31,6 +32,17 @@ bool walk(const binder::BoundLogicalOperator& op, bool read_only, const catalog:
         const bool left_has = walk((*apply)->left, read_only, catalog, inside_correlated_subplan, out);
         const bool right_has = walk((*apply)->right, read_only, catalog, /*inside_correlated_subplan=*/true, out);
         return left_has || right_has;
+    }
+
+    // A shared-prefix fork is one outer pipeline with correlated sub-plans:
+    // only `left` keeps the current scope; the anchor and every branch are
+    // re-executed per outer row exactly like a comprehension's right side.
+    if (const auto* fork = std::get_if<std::unique_ptr<binder::BoundPatternComprehensionForkOp>>(&op); fork && *fork) {
+        bool any = walk((*fork)->left, read_only, catalog, inside_correlated_subplan, out);
+        any = walk((*fork)->anchor, read_only, catalog, /*inside_correlated_subplan=*/true, out) || any;
+        for (const auto& branch : (*fork)->branches)
+            any = walk(branch, read_only, catalog, /*inside_correlated_subplan=*/true, out) || any;
+        return any;
     }
 
     bool child_has_expand = false;

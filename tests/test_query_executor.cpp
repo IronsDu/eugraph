@@ -9,7 +9,9 @@
 #include "query/evaluator/expression_evaluator.hpp"
 #include "query/executor/query_executor.hpp"
 #include "query/physical_plan/explain/explain.hpp"
+#include "query/physical_plan/operator/correlated_source_physical_op.hpp"
 #include "query/physical_plan/operator/expand_physical_op.hpp"
+#include "query/physical_plan/operator/pattern_comprehension_fork_physical_op.hpp"
 #include "query/physical_plan/operator/projection_extract_physical_op.hpp"
 #include "query/physical_plan/operator/shortest_path_physical_op.hpp"
 #include "query/physical_plan/physical_operator_base.hpp"
@@ -11955,6 +11957,146 @@ private:
 
 } // namespace
 
+// ==================== pattern comprehension fork spool/replay ====================
+
+namespace {
+
+/// Left pipeline: one INT64 column `r` with `rows` rows (one chunk).
+class ForkTestLeftOp : public PhysicalOperator {
+public:
+    explicit ForkTestLeftOp(size_t rows) : rows_(rows) {}
+    folly::coro::AsyncGenerator<DataChunk> executeChunk() override {
+        DataChunk chunk;
+        chunk.columns.push_back(Column::flat(binder::BoundTypeKind::INT64, rows_));
+        for (size_t i = 0; i < rows_; ++i)
+            chunk.columns[0].setValue(i, static_cast<int64_t>(i));
+        chunk.count = rows_;
+        chunk.sel = SelectionVector::identity(rows_);
+        co_yield std::move(chunk);
+    }
+    std::string toString() const override {
+        return "ForkTestLeft";
+    }
+
+private:
+    size_t rows_;
+};
+
+/// Branch: replays the fork's anchor spool through its CorrelatedSource and
+/// emits [batch_key, [r]] per spooled row. This is the physical contract the
+/// real branch collect relies on (rows are routed back by the batch key).
+class ForkTestBranchOp : public PhysicalOperator {
+public:
+    explicit ForkTestBranchOp(std::unique_ptr<CorrelatedSourcePhysicalOp> source) : source_(std::move(source)) {}
+    folly::coro::AsyncGenerator<DataChunk> executeChunk() override {
+        auto gen = cancellable(source_->executeChunkTraced());
+        DataChunk out;
+        out.columns.push_back(Column::flat(binder::BoundTypeKind::INT64, 0));
+        out.columns.push_back(Column::flat(binder::BoundTypeKind::LIST, 0));
+        out.reserve(256);
+        while (auto in = co_await gen.next()) {
+            if (!in)
+                break;
+            for (size_t i = 0; i < in->numRows(); ++i) {
+                const auto batch = std::get<int64_t>(in->columns[1].getValue(i));
+                const auto r = std::get<int64_t>(in->columns[0].getValue(i));
+                out.columns[0].setValue(out.count, batch);
+                ListValue lv;
+                lv.elements.push_back(ValueStorage{Value(r)});
+                out.columns[1].setValue(out.count, Value(mk<ListValue>(std::move(lv))));
+                ++out.count;
+            }
+        }
+        out.sel = SelectionVector::identity(out.count);
+        co_yield std::move(out);
+    }
+    std::string toString() const override {
+        return "ForkTestBranch";
+    }
+    std::vector<const PhysicalOperator*> children() const override {
+        return {source_.get()};
+    }
+
+private:
+    std::unique_ptr<CorrelatedSourcePhysicalOp> source_;
+};
+
+/// Builds a fork over `rows` left rows whose anchor is the correlated source
+/// itself (spool rows) and one branch that turns each spool row into [r].
+std::unique_ptr<PatternComprehensionForkPhysicalOp> makeTestFork(size_t rows,
+                                                                 CorrelatedSourcePhysicalOp** anchor_source_out) {
+    auto anchor = std::make_unique<CorrelatedSourcePhysicalOp>(
+        std::vector<std::string>{"r", "__batch"},
+        std::vector<binder::BoundType>{binder::BoundType::Int64(), binder::BoundType::Int64()});
+    auto* anchor_source = anchor.get();
+    *anchor_source_out = anchor_source;
+
+    auto branch_source = std::make_unique<CorrelatedSourcePhysicalOp>(
+        std::vector<std::string>{"r", "__batch"},
+        std::vector<binder::BoundType>{binder::BoundType::Int64(), binder::BoundType::Int64()});
+    auto* branch_source_ptr = branch_source.get();
+    auto branch = std::make_unique<ForkTestBranchOp>(std::move(branch_source));
+
+    std::vector<std::unique_ptr<PhysicalOperator>> branches;
+    branches.push_back(std::move(branch));
+    std::vector<CorrelatedSourcePhysicalOp*> branch_sources{branch_source_ptr};
+
+    auto fork = std::make_unique<PatternComprehensionForkPhysicalOp>(
+        std::make_unique<ForkTestLeftOp>(rows), std::move(anchor), anchor_source, std::move(branches),
+        std::move(branch_sources), std::vector<int32_t>{0, -1},
+        std::vector<binder::BoundType>{binder::BoundType::Int64()}, std::vector<int>{0}, std::vector<size_t>{1});
+    fork->setOutputSlots({9001});
+    return fork;
+}
+
+} // namespace
+
+/// 600 left rows cross the 256-row batch boundary: the anchor must run once per
+/// batch (3 times), and every branch row must land on its own left row by batch
+/// key (not by emit order).
+TEST(PatternComprehensionForkPhysicalTest, BatchBoundaryAndSpoolReplay) {
+    CorrelatedSourcePhysicalOp* anchor_source = nullptr;
+    auto fork = makeTestFork(600, &anchor_source);
+    auto gen = fork->executeChunk();
+    size_t rows = 0;
+    while (auto chunk = blockingWait(gen.next())) {
+        for (size_t i = 0; i < chunk->numRows(); ++i, ++rows) {
+            const Value r = chunk->columns[0].getValue(i);
+            ASSERT_TRUE(std::holds_alternative<int64_t>(r));
+            EXPECT_EQ(std::get<int64_t>(r), static_cast<int64_t>(rows));
+            Value list_value = chunk->columns[1].getValue(i);
+            const auto* list = std::get_if<ListValuePtr>(&list_value);
+            ASSERT_TRUE(list != nullptr && *list != nullptr);
+            ASSERT_EQ((*list)->elements.size(), 1u);
+            // The branch emitted the spool row's `r`, routed back by the batch
+            // key. A wrong routing would land a different r on this row.
+            EXPECT_EQ(std::get<int64_t>((*list)->elements[0].value), static_cast<int64_t>(rows));
+        }
+    }
+    EXPECT_EQ(rows, 600u);
+    EXPECT_EQ(fork->anchorExecutions(), 3u);
+    EXPECT_EQ(fork->maxSpoolRowsObserved(), 256u);
+}
+
+/// The spool budget fails the query fast instead of materialising an unbounded
+/// batch.
+TEST(PatternComprehensionForkPhysicalTest, SpoolBudgetFailsFast) {
+    setenv("EUGRAPH_FORK_SPOOL_MAX_ROWS", "1", 1);
+    CorrelatedSourcePhysicalOp* anchor_source = nullptr;
+    auto fork = makeTestFork(3, &anchor_source);
+    auto gen = fork->executeChunk();
+    bool threw = false;
+    try {
+        while (auto chunk = blockingWait(gen.next()))
+            (void)chunk;
+    } catch (const std::runtime_error& e) {
+        threw = true;
+        EXPECT_NE(std::string(e.what()).find("spool exceeded"), std::string::npos) << e.what();
+    }
+    unsetenv("EUGRAPH_FORK_SPOOL_MAX_ROWS");
+    EXPECT_TRUE(threw) << "exceeding EUGRAPH_FORK_SPOOL_MAX_ROWS must fail fast";
+}
+
 TEST(OperatorTraceTest, SiblingChildrenAttachToTheirOwnParent) {
     setenv("EUGRAPH_OP_TRACE", "1", 1);
     auto ctx = std::make_shared<QueryContext>();
@@ -12271,6 +12413,16 @@ RETURN reduce(w = 0.0, v IN weight1 | w + v) AS weight1,
 } // namespace
 
 TEST_F(QueryExecutorTest, PatternComprehensionTwoWeightsOverOnePathPrefix) {
+    // Declare the LDBC `id` property so the endpoint predicate is strongly
+    // typed (INT64). That enables the endpoint-id hoisting normalization
+    // (`startNode(r).id` computed once per r) — with an ANY-typed `id` the
+    // hoist conservatively stays off and this test would only cover the
+    // unfolded predicate.
+    blockingWait(async_meta_->addVertexLabelProperties("Person", {{"id", PropertyType::INT64}}));
+    compute::QueryExecutor::Config config;
+    executor_ = std::make_unique<QueryExecutor>(*async_data_, *async_meta_, *session_pool_, config);
+    executor_->setSchemaGenerationTracker(std::make_shared<SchemaGenerationTracker>());
+
     // Extra labels/edges for the complex-14 pattern.
     auto comment = blockingWait(async_meta_->createLabel("Comment"));
     auto post = blockingWait(async_meta_->createLabel("Post"));
@@ -12304,7 +12456,20 @@ TEST_F(QueryExecutorTest, PatternComprehensionTwoWeightsOverOnePathPrefix) {
 
     const std::string plan = getExplainPlanText(*executor_, kTwoComprehensionWeightsQuery);
     ASSERT_FALSE(plan.empty());
-    EXPECT_NE(plan.find("PatternComprehensionApply"), std::string::npos) << plan;
+    // The two comprehensions differ only by one destination label and one
+    // constant weight, so the optimizer replaces them with one shared-prefix
+    // fork. Exactly one Apply remains: the merged outer comprehension.
+    EXPECT_NE(plan.find("PatternComprehensionFork"), std::string::npos) << plan;
+    // The endpoint predicate compares hoisted columns: the plan carries the
+    // once-per-r `startNode(r).id` / `endNode(r).id` project above the driving
+    // UNWIND, and the endpoint Filter references `hoist_*` columns.
+    EXPECT_NE(plan.find("hoist_start_id"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("a.id = hoist_start_id"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("branches=2"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("PatternComprehensionApply"), plan.rfind("PatternComprehensionApply")) << plan;
+    EXPECT_EQ(plan.find("dstLabels=[Post]"), std::string::npos)
+        << "shared REPLY_OF Expand must not keep a label filter\n"
+        << plan;
 
     auto result = execSync(*executor_, kTwoComprehensionWeightsQuery);
     ASSERT_TRUE(result.error.empty()) << result.error;
@@ -12312,6 +12477,216 @@ TEST_F(QueryExecutorTest, PatternComprehensionTwoWeightsOverOnePathPrefix) {
     ASSERT_EQ(result.rows[0].size(), 2u);
     // One shared prefix expansion feeds both weights: 1.0 through :Post, 0.5
     // through :Comment.
+    ASSERT_TRUE(std::holds_alternative<double>(result.rows[0][0]));
+    ASSERT_TRUE(std::holds_alternative<double>(result.rows[0][1]));
+    EXPECT_DOUBLE_EQ(std::get<double>(result.rows[0][0]), 1.0);
+    EXPECT_DOUBLE_EQ(std::get<double>(result.rows[0][1]), 0.5);
+}
+
+// A shared-prefix fork must keep per-relationship list order: the outer
+// per-r list is order-sensitive here (`reduce(w*10+v)`), so a swapped fork
+// output would change the result even though both branches have the same
+// number of matches.
+TEST_F(QueryExecutorTest, PatternComprehensionSharedPrefixKeepsListOrder) {
+    auto comment = blockingWait(async_meta_->createLabel("Comment"));
+    auto post = blockingWait(async_meta_->createLabel("Post"));
+    auto has_creator = blockingWait(async_meta_->createEdgeLabel("HAS_CREATOR"));
+    auto reply_of = blockingWait(async_meta_->createEdgeLabel("REPLY_OF"));
+    ASSERT_NE(comment, INVALID_LABEL_ID);
+    ASSERT_NE(post, INVALID_LABEL_ID);
+    ASSERT_NE(has_creator, INVALID_EDGE_LABEL_ID);
+    ASSERT_NE(reply_of, INVALID_EDGE_LABEL_ID);
+    blockingWait(async_meta_->addVertexLabelProperties("Comment", {{"id", PropertyType::INT64}}));
+    blockingWait(async_meta_->addVertexLabelProperties("Post", {{"id", PropertyType::INT64}}));
+    blockingWait(async_data_->createLabel(comment));
+    blockingWait(async_data_->createLabel(post));
+    blockingWait(async_data_->createEdgeLabel(has_creator));
+    blockingWait(async_data_->createEdgeLabel(reply_of));
+
+    // a(1) -KNOWS-> b(2) -KNOWS-> c(3)
+    // a creates c1, c1 replies to post1 created by b   (r1 = a->b, weight1 hit)
+    // b creates c2, c2 replies to c3 created by c     (r2 = b->c, weight2 hit)
+    ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {id: 1}), (b:Person {id: 2}), (c:Person {id: 3}), "
+                                     "(c1:Comment {id: 11}), (c2:Comment {id: 12}), (c3:Comment {id: 13}), "
+                                     "(p1:Post {id: 21})")
+                    .error.empty());
+    ASSERT_TRUE(
+        execSync(*executor_, "MATCH (a:Person {id: 1}), (b:Person {id: 2}) CREATE (a)-[:KNOWS]->(b)").error.empty());
+    ASSERT_TRUE(
+        execSync(*executor_, "MATCH (b:Person {id: 2}), (c:Person {id: 3}) CREATE (b)-[:KNOWS]->(c)").error.empty());
+    ASSERT_TRUE(execSync(*executor_, "MATCH (a:Person {id: 1}), (b:Person {id: 2}), (c:Person {id: 3}), "
+                                     "(c1:Comment {id: 11}), (c2:Comment {id: 12}), (c3:Comment {id: 13}), "
+                                     "(p1:Post {id: 21}) "
+                                     "CREATE (c1)-[:HAS_CREATOR]->(a), (c2)-[:HAS_CREATOR]->(b), "
+                                     "(p1)-[:HAS_CREATOR]->(b), (c3)-[:HAS_CREATOR]->(c), "
+                                     "(c1)-[:REPLY_OF]->(p1), (c2)-[:REPLY_OF]->(c3)")
+                    .error.empty());
+
+    const char* query = R"(
+MATCH path = allShortestPaths((p1:Person {id: 1})-[:KNOWS*0..]-(p3:Person {id: 3}))
+WITH collect(path) AS paths
+UNWIND paths AS path
+WITH path, relationships(path) AS rels_in_path
+WITH
+  [r IN rels_in_path | reduce(w = 0.0, v IN [
+      (a:Person)<-[:HAS_CREATOR]-(:Comment)-[:REPLY_OF]->(:Post)-[:HAS_CREATOR]->(b:Person)
+      WHERE (a.id = startNode(r).id AND b.id = endNode(r).id)
+         OR (a.id = endNode(r).id AND b.id = startNode(r).id)
+      | 1.0] | w * 10.0 + v)] AS weight1,
+  [r IN rels_in_path | reduce(w = 0.0, v IN [
+      (a:Person)<-[:HAS_CREATOR]-(:Comment)-[:REPLY_OF]->(:Comment)-[:HAS_CREATOR]->(b:Person)
+      WHERE (a.id = startNode(r).id AND b.id = endNode(r).id)
+         OR (a.id = endNode(r).id AND b.id = startNode(r).id)
+      | 1.0] | w * 10.0 + v)] AS weight2
+RETURN reduce(w = 0.0, v IN weight1 | w * 10.0 + v) AS weight1,
+       reduce(w = 0.0, v IN weight2 | w * 10.0 + v) AS weight2
+)";
+
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("PatternComprehensionFork"), std::string::npos) << plan;
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_EQ(result.rows[0].size(), 2u);
+    // Both weights are 1.0 here. r1 hits the Post branch, r2 the Comment
+    // branch. The order-sensitive outer reduce sees weight1 = [1.0, 0.0]
+    // -> 1*10+0 = 10 and weight2 = [0.0, 1.0] -> 0*10+1 = 1. A fork that
+    // mis-assigned branch rows to the wrong relationship would swap either
+    // sequence (0*10+1 = 1 / 1*10+0 = 10) and change both results.
+    ASSERT_TRUE(std::holds_alternative<double>(result.rows[0][0]));
+    ASSERT_TRUE(std::holds_alternative<double>(result.rows[0][1]));
+    EXPECT_DOUBLE_EQ(std::get<double>(result.rows[0][0]), 10.0);
+    EXPECT_DOUBLE_EQ(std::get<double>(result.rows[0][1]), 1.0);
+}
+
+// One branch has no match at all: the shared fork must emit an empty list for
+// that branch (the reduce then contributes 0).
+TEST_F(QueryExecutorTest, PatternComprehensionSharedPrefixEmptyBranch) {
+    auto comment = blockingWait(async_meta_->createLabel("Comment"));
+    auto post = blockingWait(async_meta_->createLabel("Post"));
+    auto has_creator = blockingWait(async_meta_->createEdgeLabel("HAS_CREATOR"));
+    auto reply_of = blockingWait(async_meta_->createEdgeLabel("REPLY_OF"));
+    ASSERT_NE(comment, INVALID_LABEL_ID);
+    ASSERT_NE(post, INVALID_LABEL_ID);
+    ASSERT_NE(has_creator, INVALID_EDGE_LABEL_ID);
+    ASSERT_NE(reply_of, INVALID_EDGE_LABEL_ID);
+    blockingWait(async_meta_->addVertexLabelProperties("Comment", {{"id", PropertyType::INT64}}));
+    blockingWait(async_meta_->addVertexLabelProperties("Post", {{"id", PropertyType::INT64}}));
+    blockingWait(async_data_->createLabel(comment));
+    blockingWait(async_data_->createLabel(post));
+    blockingWait(async_data_->createEdgeLabel(has_creator));
+    blockingWait(async_data_->createEdgeLabel(reply_of));
+
+    // a(1) -KNOWS-> b(2); a creates c1 which replies to c3 (created by b).
+    // Only the Comment-target branch matches; the Post-target branch is empty.
+    ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {id: 1}), (b:Person {id: 2}), "
+                                     "(c1:Comment {id: 11}), (c3:Comment {id: 13})")
+                    .error.empty());
+    ASSERT_TRUE(
+        execSync(*executor_, "MATCH (a:Person {id: 1}), (b:Person {id: 2}) CREATE (a)-[:KNOWS]->(b)").error.empty());
+    ASSERT_TRUE(execSync(*executor_, "MATCH (a:Person {id: 1}), (b:Person {id: 2}), (c1:Comment {id: 11}), "
+                                     "(c3:Comment {id: 13}) "
+                                     "CREATE (c1)-[:HAS_CREATOR]->(a), (c3)-[:HAS_CREATOR]->(b), "
+                                     "(c1)-[:REPLY_OF]->(c3)")
+                    .error.empty());
+
+    const char* query = R"(
+MATCH path = allShortestPaths((p1:Person {id: 1})-[:KNOWS*0..]-(p2:Person {id: 2}))
+WITH collect(path) AS paths
+UNWIND paths AS path
+WITH path, relationships(path) AS rels_in_path
+WITH
+  [r IN rels_in_path | reduce(w = 0.0, v IN [
+      (a:Person)<-[:HAS_CREATOR]-(:Comment)-[:REPLY_OF]->(:Post)-[:HAS_CREATOR]->(b:Person)
+      WHERE (a.id = startNode(r).id AND b.id = endNode(r).id)
+         OR (a.id = endNode(r).id AND b.id = startNode(r).id)
+      | 1.0] | w + v)] AS weight1,
+  [r IN rels_in_path | reduce(w = 0.0, v IN [
+      (a:Person)<-[:HAS_CREATOR]-(:Comment)-[:REPLY_OF]->(:Comment)-[:HAS_CREATOR]->(b:Person)
+      WHERE (a.id = startNode(r).id AND b.id = endNode(r).id)
+         OR (a.id = endNode(r).id AND b.id = startNode(r).id)
+      | 0.5] | w + v)] AS weight2
+RETURN reduce(w = 0.0, v IN weight1 | w + v) AS weight1,
+       reduce(w = 0.0, v IN weight2 | w + v) AS weight2
+)";
+
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("PatternComprehensionFork"), std::string::npos) << plan;
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_EQ(result.rows[0].size(), 2u);
+    ASSERT_TRUE(std::holds_alternative<double>(result.rows[0][0]));
+    ASSERT_TRUE(std::holds_alternative<double>(result.rows[0][1]));
+    EXPECT_DOUBLE_EQ(std::get<double>(result.rows[0][0]), 0.0);
+    EXPECT_DOUBLE_EQ(std::get<double>(result.rows[0][1]), 0.5);
+}
+
+// A difference beyond the single destination-label set (here: an extra WHERE
+// conjunct in the second comprehension) must keep the original two-apply plan.
+TEST_F(QueryExecutorTest, PatternComprehensionSharedPrefixRejectsOtherDiffs) {
+    auto comment = blockingWait(async_meta_->createLabel("Comment"));
+    auto post = blockingWait(async_meta_->createLabel("Post"));
+    auto has_creator = blockingWait(async_meta_->createEdgeLabel("HAS_CREATOR"));
+    auto reply_of = blockingWait(async_meta_->createEdgeLabel("REPLY_OF"));
+    ASSERT_NE(comment, INVALID_LABEL_ID);
+    ASSERT_NE(post, INVALID_LABEL_ID);
+    ASSERT_NE(has_creator, INVALID_EDGE_LABEL_ID);
+    ASSERT_NE(reply_of, INVALID_EDGE_LABEL_ID);
+    blockingWait(async_meta_->addVertexLabelProperties("Comment", {{"id", PropertyType::INT64}}));
+    blockingWait(async_meta_->addVertexLabelProperties("Post", {{"id", PropertyType::INT64}}));
+    blockingWait(async_data_->createLabel(comment));
+    blockingWait(async_data_->createLabel(post));
+    blockingWait(async_data_->createEdgeLabel(has_creator));
+    blockingWait(async_data_->createEdgeLabel(reply_of));
+
+    ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {id: 1}), (b:Person {id: 2}), "
+                                     "(c1:Comment {id: 11}), (c2:Comment {id: 12}), (c3:Comment {id: 13}), "
+                                     "(p1:Post {id: 21})")
+                    .error.empty());
+    ASSERT_TRUE(
+        execSync(*executor_, "MATCH (a:Person {id: 1}), (b:Person {id: 2}) CREATE (a)-[:KNOWS]->(b)").error.empty());
+    ASSERT_TRUE(execSync(*executor_, "MATCH (a:Person {id: 1}), (b:Person {id: 2}), (c1:Comment {id: 11}), "
+                                     "(c2:Comment {id: 12}), (c3:Comment {id: 13}), (p1:Post {id: 21}) "
+                                     "CREATE (c1)-[:HAS_CREATOR]->(a), (c2)-[:HAS_CREATOR]->(a), "
+                                     "(p1)-[:HAS_CREATOR]->(b), (c3)-[:HAS_CREATOR]->(b), "
+                                     "(c1)-[:REPLY_OF]->(p1), (c2)-[:REPLY_OF]->(c3)")
+                    .error.empty());
+
+    const char* query = R"(
+MATCH path = allShortestPaths((p1:Person {id: 1})-[:KNOWS*0..]-(p2:Person {id: 2}))
+WITH collect(path) AS paths
+UNWIND paths AS path
+WITH path, relationships(path) AS rels_in_path
+WITH
+  [r IN rels_in_path | reduce(w = 0.0, v IN [
+      (a:Person)<-[:HAS_CREATOR]-(:Comment)-[:REPLY_OF]->(:Post)-[:HAS_CREATOR]->(b:Person)
+      WHERE (a.id = startNode(r).id AND b.id = endNode(r).id)
+         OR (a.id = endNode(r).id AND b.id = startNode(r).id)
+      | 1.0] | w + v)] AS weight1,
+  [r IN rels_in_path | reduce(w = 0.0, v IN [
+      (a:Person)<-[:HAS_CREATOR]-(:Comment)-[:REPLY_OF]->(:Comment)-[:HAS_CREATOR]->(b:Person)
+      WHERE ((a.id = startNode(r).id AND b.id = endNode(r).id)
+         OR (a.id = endNode(r).id AND b.id = startNode(r).id))
+        AND startNode(r).id >= 0
+      | 0.5] | w + v)] AS weight2
+RETURN reduce(w = 0.0, v IN weight1 | w + v) AS weight1,
+       reduce(w = 0.0, v IN weight2 | w + v) AS weight2
+)";
+
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_EQ(plan.find("PatternComprehensionFork"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("PatternComprehensionApply"), std::string::npos) << plan;
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_EQ(result.rows[0].size(), 2u);
     ASSERT_TRUE(std::holds_alternative<double>(result.rows[0][0]));
     ASSERT_TRUE(std::holds_alternative<double>(result.rows[0][1]));
     EXPECT_DOUBLE_EQ(std::get<double>(result.rows[0][0]), 1.0);

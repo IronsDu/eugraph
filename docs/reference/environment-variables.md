@@ -24,6 +24,10 @@
 | 变量 | 默认值 | 读取点 | 作用 | 备注 |
 |---|---:|---|---|---|
 | `EUGRAPH_OPTIMIZER_FORCE_RBO` | 关闭 | 优化器 | 值为 `1` 时跳过 CBO，强制 RBO 计划 | A/B 诊断用 |
+| `EUGRAPH_SHARED_PREFIX_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 pattern-comprehension shared-prefix fork 候选 | 同二进制交错 A/B 用；结果不变，只影响计划选择 |
+| `EUGRAPH_SHARED_PREFIX_DEBUG` | 关闭 | 优化器 | 值为任意非空时输出 shared-prefix 规则的候选/放弃原因 | 诊断用；只影响日志 |
+| `EUGRAPH_ENDPOINT_HOIST_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 `startNode(r).id`/`endNode(r).id` 的 post-CBO 提升 | A/B 诊断；结果不变 |
+| `EUGRAPH_FORK_SPOOL_MAX_ROWS` | 8000000 | PatternComprehensionFork 执行 | 单个 outer batch 的 anchor spool 行数上限；超过则 fail-fast 报错 | 防止无界 batch 物化；仅限制单批锚点行数 |
 | `EUGRAPH_LJ_BATCH` | 512 | LeftJoin 执行 | 相关 LeftJoin 的批大小；0 关闭批处理 | 建议 <1024；会受 chunk capacity 影响 |
 | `EUGRAPH_SJ_BATCH` | 512 | SemiJoin 执行 | 相关 SemiJoin 的批大小；0 关闭批处理 | 仅相关列可批处理时生效 |
 | `EUGRAPH_CACHE_MAX_EDGES_PER_SOURCE` | 16384 | Expand 执行 | 单个 source 的邻接缓存上限；超过则绕过 | 0 或非法值回退默认 |

@@ -36,7 +36,15 @@ binder::BoundLogicalOperator materializeChosen(const optimizer::ChosenPlan& chos
     // Non-Enricher nodes: materialize conventionally.
     binder::BoundLogicalOperator result = optimizer::cloneBoundLogicalOperator(chosen.op);
 
-    if (chosen.children.size() == 1) {
+    if (std::holds_alternative<std::unique_ptr<binder::BoundPatternComprehensionForkOp>>(result) &&
+        chosen.children.size() >= 2) {
+        auto& fork = *std::get<std::unique_ptr<binder::BoundPatternComprehensionForkOp>>(result);
+        fork.left = materializeChosen(*chosen.children[0], ctx);
+        fork.anchor = materializeChosen(*chosen.children[1], ctx);
+        fork.branches.resize(chosen.children.size() - 2);
+        for (size_t i = 2; i < chosen.children.size(); ++i)
+            fork.branches[i - 2] = materializeChosen(*chosen.children[i], ctx);
+    } else if (chosen.children.size() == 1) {
         optimizer::setChild(result, materializeChosen(*chosen.children[0], ctx));
     } else if (chosen.children.size() == 2) {
         if (std::holds_alternative<std::unique_ptr<binder::BoundBinaryJoinOp>>(result)) {

@@ -116,6 +116,129 @@ TEST(MemoTest, CopyInCopyOutThreeLevel) {
     ASSERT_TRUE(std::holds_alternative<BoundLabelScanOp>(filt->child));
 }
 
+TEST(MemoTest, PatternComprehensionForkCopyInCopyOut) {
+    // The fork is an optimizer-produced N-ary operator: the memo must split
+    // left/anchor/branches into child groups and restore them on copyOut while
+    // keeping the descriptor (correlation/outputs/batch key) intact.
+    auto fork = std::make_unique<BoundPatternComprehensionForkOp>();
+    fork->left = makeLabelScan("l", 0);
+    fork->anchor = makeLabelScan("anch", 1);
+    fork->branches.push_back(makeLabelScan("b0", 2));
+    fork->branches.push_back(makeLabelScan("b1", 3));
+
+    BoundPatternComprehensionApplyOp::Correlation corr;
+    corr.left_slot = 101;
+    corr.left_column = 4;
+    corr.left_var = "r";
+    corr.right_slot = 102;
+    fork->correlation.push_back(corr);
+
+    BoundPatternComprehensionApplyOp::Output out0;
+    out0.slot_id = 201;
+    out0.name = "__pc_a";
+    out0.element_type = BoundType::Double();
+    BoundPatternComprehensionApplyOp::Output out1;
+    out1.slot_id = 202;
+    out1.name = "__pc_b";
+    out1.element_type = BoundType::Double();
+    fork->outputs.push_back(out0);
+    fork->outputs.push_back(out1);
+
+    fork->batch_enabled = true;
+    fork->batch_slot_id = 300;
+    fork->batch_var = "__pc_batch";
+
+    BoundLogicalOperator op(std::move(fork));
+    EXPECT_EQ(getChildCount(op), 4);
+
+    Memo memo;
+    auto gid = memo.copyIn(op);
+    auto out = memo.copyOut(gid);
+
+    auto* restored = std::get_if<std::unique_ptr<BoundPatternComprehensionForkOp>>(&out);
+    ASSERT_TRUE(restored != nullptr && *restored != nullptr);
+    EXPECT_EQ(getChildCount(out), 4);
+    ASSERT_EQ((*restored)->correlation.size(), 1u);
+    EXPECT_EQ((*restored)->correlation[0].left_slot, 101u);
+    EXPECT_EQ((*restored)->correlation[0].left_column, 4u);
+    EXPECT_EQ((*restored)->correlation[0].left_var, "r");
+    EXPECT_EQ((*restored)->correlation[0].right_slot, 102u);
+    ASSERT_EQ((*restored)->outputs.size(), 2u);
+    EXPECT_EQ((*restored)->outputs[0].slot_id, 201u);
+    EXPECT_EQ((*restored)->outputs[1].slot_id, 202u);
+    EXPECT_TRUE((*restored)->batch_enabled);
+    EXPECT_EQ((*restored)->batch_slot_id, 300u);
+    EXPECT_EQ((*restored)->batch_var, "__pc_batch");
+
+    // Children come back in child_groups order: left, anchor, branches.
+    ASSERT_TRUE(std::holds_alternative<BoundLabelScanOp>((*restored)->left));
+    EXPECT_EQ(std::get<BoundLabelScanOp>((*restored)->left).variable, "l");
+    ASSERT_TRUE(std::holds_alternative<BoundLabelScanOp>((*restored)->anchor));
+    EXPECT_EQ(std::get<BoundLabelScanOp>((*restored)->anchor).variable, "anch");
+    ASSERT_EQ((*restored)->branches.size(), 2u);
+    ASSERT_TRUE(std::holds_alternative<BoundLabelScanOp>((*restored)->branches[0]));
+    EXPECT_EQ(std::get<BoundLabelScanOp>((*restored)->branches[0]).variable, "b0");
+    ASSERT_TRUE(std::holds_alternative<BoundLabelScanOp>((*restored)->branches[1]));
+    EXPECT_EQ(std::get<BoundLabelScanOp>((*restored)->branches[1]).variable, "b1");
+
+    // A payload clone keeps the descriptor; sub-plans are memo children.
+    auto cloned = cloneBoundLogicalOperator(out);
+    auto* cloned_fork = std::get_if<std::unique_ptr<BoundPatternComprehensionForkOp>>(&cloned);
+    ASSERT_TRUE(cloned_fork != nullptr && *cloned_fork != nullptr);
+    EXPECT_EQ((*cloned_fork)->outputs.size(), 2u);
+    EXPECT_EQ((*cloned_fork)->batch_var, "__pc_batch");
+}
+
+TEST(OperatorEqTest, PatternComprehensionForkDescriptor) {
+    auto make_fork = []() {
+        auto fork = std::make_unique<BoundPatternComprehensionForkOp>();
+        fork->left = makeLabelScan("l", 0);
+        fork->anchor = makeLabelScan("anch", 1);
+        fork->branches.push_back(makeLabelScan("b0", 2));
+
+        BoundPatternComprehensionApplyOp::Correlation corr;
+        corr.left_slot = 101;
+        corr.left_column = 4;
+        corr.left_var = "r";
+        corr.right_slot = 102;
+        fork->correlation.push_back(corr);
+
+        BoundPatternComprehensionApplyOp::Output out;
+        out.slot_id = 201;
+        out.name = "__pc_a";
+        out.element_type = BoundType::Double();
+        fork->outputs.push_back(out);
+
+        fork->batch_enabled = true;
+        fork->batch_slot_id = 300;
+        fork->batch_var = "__pc_batch";
+        return BoundLogicalOperator(std::move(fork));
+    };
+
+    BoundLogicalOperator a = make_fork();
+    BoundLogicalOperator b = make_fork();
+    EXPECT_TRUE(equalBoundLogicalOperator(a, b));
+    EXPECT_EQ(hashBoundLogicalOperator(a), hashBoundLogicalOperator(b));
+
+    // Descriptor fields participate in both equality and the hash: two forks
+    // that share children but differ in correlation/outputs/batch must stay in
+    // different groups (otherwise the memo would merge two distinct branches).
+    auto fork_of = [](BoundLogicalOperator& op) -> BoundPatternComprehensionForkOp& {
+        return *std::get<std::unique_ptr<BoundPatternComprehensionForkOp>>(op);
+    };
+    fork_of(b).batch_var = "__other";
+    EXPECT_FALSE(equalBoundLogicalOperator(a, b));
+    EXPECT_NE(hashBoundLogicalOperator(a), hashBoundLogicalOperator(b));
+
+    b = make_fork();
+    fork_of(b).outputs[0].name = "__pc_b";
+    EXPECT_FALSE(equalBoundLogicalOperator(a, b));
+
+    b = make_fork();
+    fork_of(b).correlation[0].left_slot = 999;
+    EXPECT_FALSE(equalBoundLogicalOperator(a, b));
+}
+
 // ==================== IndexProbe / ProbeJoin Tests ====================
 //
 // BoundIndexProbeJoinOp keeps the anchor and the probe in two child groups.

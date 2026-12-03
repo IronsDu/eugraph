@@ -9,6 +9,7 @@
 #include "query/planner/logical_plan/operator/bound_correlated_source_op.hpp"
 #include "query/planner/logical_plan/operator/bound_index_probe_op.hpp"
 #include "query/planner/logical_plan/operator/bound_label_scan_op.hpp"
+#include "query/planner/logical_plan/operator/bound_pattern_comprehension_fork_op.hpp"
 #include "query/planner/logical_plan/operator/bound_varlen_expand_op.hpp"
 
 namespace eugraph {
@@ -104,6 +105,14 @@ PatternNode ImplPatternComprehensionApplyRule::pattern() const {
 std::vector<std::unique_ptr<GroupExpr>> ImplPatternComprehensionApplyRule::substitute(GroupExpr& expr,
                                                                                       Memo& memo) const {
     return makePhysicalExpr(expr, memo, PhysicalOpTag::PatternComprehensionApply);
+}
+
+PatternNode ImplPatternComprehensionForkRule::pattern() const {
+    return {OptNodeType::PatternComprehensionFork, {}};
+}
+std::vector<std::unique_ptr<GroupExpr>> ImplPatternComprehensionForkRule::substitute(GroupExpr& expr,
+                                                                                     Memo& memo) const {
+    return makePhysicalExpr(expr, memo, PhysicalOpTag::PatternComprehensionFork);
 }
 
 PatternNode ImplIndexProbeRule::pattern() const {

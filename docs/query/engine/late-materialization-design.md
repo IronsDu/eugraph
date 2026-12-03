@@ -13,6 +13,11 @@ rows after LIMIT, without duplicating policy decisions in the physical planner.
   (`SplitPEPlans::limit_deferrals` / `filter_deferrals`, keyed by the boundary
   node) from demand; `optimizer/analysis/slot_refs` provides the slot-reference
   walk this needs.
+  Fork exception: a shared-prefix fork's `anchor`/`branches` are plain correlated
+  sub-plans, not an Apply right side, so they are walked with
+  `pc_statement=false`. This lets the branch labels PE be materialised above the
+  anchor's endpoint Filter (c14: 152,440 → 426 rows, −158 ms); see
+  [pattern-comprehension-shared-prefix-design.md](pattern-comprehension-shared-prefix-design.md) §13.5.
 - `physical_plan`: lowers the chosen plan only; it looks each boundary up and
   must not recompute demand (the former `computeDeferredSlots` /
   `computeFilterDeferredSlots` fallbacks and their context flags are gone).

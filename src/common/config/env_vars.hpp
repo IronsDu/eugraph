@@ -15,6 +15,17 @@ inline constexpr const char* kEnvPredDebug = "EUGRAPH_PRED_DEBUG";
 inline constexpr const char* kEnvDplDebug = "EUGRAPH_DPL_DEBUG";
 inline constexpr const char* kEnvOptimizerForceRbo = "EUGRAPH_OPTIMIZER_FORCE_RBO";
 inline constexpr const char* kEnvDisableProbeRules = "EUGRAPH_DISABLE_PROBE_RULES";
+/// A/B diagnostic: disable the shared-prefix pattern-comprehension fork
+/// candidate so the same binary can serve both plans in an interleaved run.
+inline constexpr const char* kEnvSharedPrefixOff = "EUGRAPH_SHARED_PREFIX_OFF";
+/// Diagnostic: log the shared-prefix rule's candidate/bail reasons.
+inline constexpr const char* kEnvSharedPrefixDebug = "EUGRAPH_SHARED_PREFIX_DEBUG";
+/// A/B diagnostic: disable the post-CBO endpoint-id hoisting
+/// (`startNode(r).id` / `endNode(r).id` computed once per r).
+inline constexpr const char* kEnvEndpointHoistOff = "EUGRAPH_ENDPOINT_HOIST_OFF";
+/// Per-batch row budget for the shared-prefix fork's anchor spool. Exceeding it
+/// fails the query fast instead of silently materialising an unbounded batch.
+inline constexpr const char* kEnvForkSpoolMaxRows = "EUGRAPH_FORK_SPOOL_MAX_ROWS";
 /// Per-candidate CBO cost trace (local cost, input cards, winner registration).
 inline constexpr const char* kEnvCboTrace = "EUGRAPH_CBO_TRACE";
 inline constexpr const char* kEnvLeftJoinBatch = "EUGRAPH_LJ_BATCH";

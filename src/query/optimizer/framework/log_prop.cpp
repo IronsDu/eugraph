@@ -20,6 +20,7 @@
 #include "query/planner/logical_plan/operator/bound_path_build_op.hpp"
 #include "query/planner/logical_plan/operator/bound_path_count_op.hpp"
 #include "query/planner/logical_plan/operator/bound_pattern_comprehension_apply_op.hpp"
+#include "query/planner/logical_plan/operator/bound_pattern_comprehension_fork_op.hpp"
 #include "query/planner/logical_plan/operator/bound_project_op.hpp"
 #include "query/planner/logical_plan/operator/bound_remove_op.hpp"
 #include "query/planner/logical_plan/operator/bound_scan_op.hpp"
@@ -109,6 +110,24 @@ LogProp LogPropDeriver::derive(const binder::BoundLogicalOperator& op, const std
                 return deriveSemiJoin(*val, input_lps.at(0), input_lps.at(1));
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPatternComprehensionApplyOp>>) {
                 return derivePatternComprehensionApply(*val, input_lps.at(0), input_lps.at(1));
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPatternComprehensionForkOp>>) {
+                // One output row per left row: left schema + one LIST column per
+                // branch output. Anchor/branch inputs only affect cost, never the
+                // fork's cardinality or schema.
+                if (input_lps.empty())
+                    return LogProp{};
+                LogProp lp;
+                lp.cardinality = input_lps[0].cardinality;
+                lp.columns = input_lps[0].columns;
+                for (const auto& out : val->outputs) {
+                    ColumnInfo ci;
+                    ci.variable = out.name;
+                    ci.column_index = out.slot_id;
+                    ci.type_kind = binder::BoundTypeKind::LIST;
+                    lp.columns.push_back(std::move(ci));
+                }
+                lp.valid = true;
+                return lp;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundUnionOp>>) {
                 return deriveUnion(*val, input_lps.at(0), input_lps.at(1));
             }

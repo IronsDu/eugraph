@@ -202,6 +202,21 @@ void walkMaterializationBoundaries(const binder::BoundLogicalOperator& node, con
         walkMaterializationBoundaries((*apply)->right, plans, resolver, split, pc_statement, {}, suppress_filter);
         return;
     }
+    if (const auto* fork = std::get_if<std::unique_ptr<binder::BoundPatternComprehensionForkOp>>(&node);
+        fork && *fork) {
+        walkMaterializationBoundaries((*fork)->left, plans, resolver, split, pc_statement, inherited, suppress_filter);
+        // The fork's anchor/branches are plain correlated sub-plans, not an
+        // Apply right side: the branch label filter consumes `labels(target)`
+        // only after the anchor's endpoint Filter, so the labels PE column may
+        // be materialised above that Filter. Without this, the whole statement
+        // is flagged as a PC statement and every Filter boundary is disabled,
+        // materialising labels for every pre-filter row.
+        walkMaterializationBoundaries((*fork)->anchor, plans, resolver, split, /*pc_statement=*/false, {},
+                                      suppress_filter);
+        for (const auto& branch : (*fork)->branches)
+            walkMaterializationBoundaries(branch, plans, resolver, split, /*pc_statement=*/false, {}, suppress_filter);
+        return;
+    }
     forEachLogicalChild(node, [&](const binder::BoundLogicalOperator& child) {
         walkMaterializationBoundaries(child, plans, resolver, split, pc_statement, inherited, suppress_filter);
     });

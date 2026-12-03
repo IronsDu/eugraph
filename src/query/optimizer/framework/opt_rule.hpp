@@ -43,6 +43,7 @@ enum class OptNodeType {
     IndexJoin,                 // 29
     IndexProbe,                // 30
     IndexProbeJoin,            // 31
+    PatternComprehensionFork,  // 32 (optimizer-produced shared-prefix fork)
     Unknown                    // out-of-range / future operator
 };
 

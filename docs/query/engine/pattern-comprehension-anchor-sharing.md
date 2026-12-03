@@ -32,6 +32,11 @@ fork 是真实的性能回退，已记入
   shared-anchor 做成 **optimizer 规则 + 成本候选**（逻辑上产出共享 anchor 的 fork/union
   形状，physical 只 lowering）。见
   [optimizer-next-steps.md](optimizer-next-steps.md) §3 **R3**。
+- 2026-12-02 的进一步 profiling 表明只共享短 anchor 收益不足；新设计把共享前缀延长到端点
+  Filter 之后，见 [pattern-comprehension-shared-prefix-design.md](pattern-comprehension-shared-prefix-design.md)。
+- 2026-12-02：该设计已按规则化方案实现（`optimizer/rules/logical/pattern_comprehension_shared_prefix.cpp`
+  + `BoundPatternComprehensionForkOp` + CBO `PatternComprehensionFork` tag），未恢复
+  `optimizer/post_cbo/`；实现记录见设计文档 §13。
 
 ## 历史内容索引
 
