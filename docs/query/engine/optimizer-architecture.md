@@ -41,19 +41,24 @@ See [src/query/optimizer/README.md](../../../src/query/optimizer/README.md).
 - `framework/` — memo/tasks/rules/CBO.
 - `analysis/` — `requirement_collector` + materialization model；`index_condition`
   （可索引条件/range 合并）、`property_demand`、`plan_analysis`、`plan_refs`
-  （PlanRefIndex / 引用计数）、`slot_refs`（slot 引用遍历）。
+  （PlanRefIndex / 引用计数）、`slot_refs`（slot 引用遍历）、`endpoint_hoist`
+  （只读事实：pattern comprehension 端点谓词可提升为 driving UNWIND 之上的一对列；
+  不发 slot、不改计划）。
 - `extraction/` — 按职责拆分为：`plan_data.hpp`（纯数据契约）、`slot_resolution`
   （SlotResolver/canonical slot/alias map/名字提取）、`requirement_normalization`
   （requirements 收集前的需求 shaping：`normalize*Refs`）、`requirement_collection`
   （per-slot demand、source types、topology-only guard）、`pe_plan_builder`
-  （PE 列计划 + internal PE slot 分配）、`materialization_boundary`
+  （PE 列计划 + internal PE slot 分配）、`endpoint_hoist_plan`（endpoint-id hoist 的
+  internal slot 分配 + 列计划）、`materialization_boundary`
   （pre-LIMIT/deferred 与逐节点边界）、`slot_representation`
   （slot → 运行期 `BoundType`）。依赖方向：data ← resolution ←
   {requirement_normalization, requirement_collection, materialization_boundary} ←
   pe_plan_builder；analysis/explain 只依赖 `plan_data.hpp`。
 - `lowering/` — `slot_lowering.{hpp,cpp}`：`lowerAliasPassthrough` /
-  `lowerColumnIndices`；消费 extraction 已决定的 `PEPlans`/alias map，只做机械改写，
-  不产生候选、不比成本；`physical_plan/planner` 调用它，optimizer 不依赖它。
+  `lowerColumnIndices`；`endpoint_hoist_lowering`：消费 extraction 的
+  `EndpointHoistPlan`（driving UNWIND 上加 Project、补 correlation/pattern source、
+  改写端点谓词；slot 在 extraction 分配）；只做机械改写，不产生候选、不比成本；
+  `physical_plan/planner` 调用它，optimizer 不依赖它。
 - `normalization/` — `NormalizationPipeline`：`JoinConditionNormalization`、
   `JoinSafetyNormalization`、`AnnotateCorrelatedEndpointProbeNormalization`、
   `AnnotateEndpointProbeNormalization`（endpoint-probe 语义事实）；
@@ -69,14 +74,17 @@ See [src/query/optimizer/README.md](../../../src/query/optimizer/README.md).
 - `rules/logical/` — `FilterPushdown`、`EdgeUniquenessPushdown`、`PathCountFusion`、
   `JoinCommute`、`JoinAssociate`、`GenerateIndexScan`、`GenerateIndexJoin`、
   `GenerateIndexProbe`、`ResolveIndexProbe`、`PruneExpandEdgeLabels`、
-  `PruneVarlenOrFilters`；不包含按 LDBC label/关系名特判的规则。
+  `PruneVarlenOrFilters`、`PatternComprehensionSharedPrefix`（stacked pattern
+  comprehension 的共享前缀 fork 候选，纯结构等价 + CBO 选择）；不包含按 LDBC
+  label/关系名特判的规则。
 - `rules/physical/` — implementation rules.
 - `post_cbo/` — removed (2026-11-28, P4): the shared-anchor fork rewrite it
   contained. **Correction (2026-11-30)**: the “0 ms” A/B was measured on an
   already-degraded build (781 vs 784 ms); the same-machine comparison now shows
   c14 586.7 → 863.1 ms (1.47×, [Issue #338](https://github.com/IronsDu/eugraph/issues/338)).
-  The fix is a rule-based shared-anchor candidate under `rules/`, not restoring
-  the post-CBO rewrite.
+  The rule-based replacement landed 2026-12-02
+  (`PatternComprehensionSharedPrefixRule` + `PhysicalOpTag::PatternComprehensionFork`);
+  the post-CBO rewrite stays deleted.
 
 ## 3. Columbia mapping and gaps
 

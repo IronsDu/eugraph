@@ -1,7 +1,8 @@
 # Pattern comprehension shared-prefix fork（c14 规则化设计）
 
-Status: **2026-12-02 design draft**，未实现。本文是 c14（LDBC complex-14）性能优化的
-实施依据，替代“恢复历史短 anchor fork”的方案。历史背景见
+Status: **2026-12-02 已实现（optimizer 候选 + fork IR + physical lowering）**；c14 SF1
+同机 A/B 与 ≤600 ms 目标仍待 Phase 3 测量（见 §13）。本文是 c14（LDBC complex-14）性能
+优化的实施依据，替代“恢复历史短 anchor fork”的方案。历史背景见
 [pattern-comprehension-anchor-sharing.md](pattern-comprehension-anchor-sharing.md)、
 [Issue #338](https://github.com/IronsDu/eugraph/issues/338)。
 
@@ -301,3 +302,196 @@ ctest 1750（1749 passed + 1 skipped）；新增测试后数量会增加。
 
 第一轮先给 5 行归属声明 + 文件级计划，再开始实现；不要先恢复短 anchor fork，也不要在
 binder/physical 里临时特判。
+
+## 13. 实现记录（2026-12-02）
+
+### 13.1 落地范围
+
+| 产物 | 位置 |
+|---|---|
+| `BoundPatternComprehensionForkOp` | `src/query/planner/logical_plan/operator/bound_pattern_comprehension_fork_op.hpp`（variant 末尾追加） |
+| 逻辑规则 | `src/query/optimizer/rules/logical/pattern_comprehension_shared_prefix.{hpp,cpp}` |
+| Impl tag / cost | `rules/physical/impl_rules.{hpp,cpp}`（`ImplPatternComprehensionForkRule`）、`framework/cost_model.{hpp,cpp}`（`PatternComprehensionFork`） |
+| memo/clone/hash/equal/child | `framework/memo.cpp`（N-child `copyIn`/`copyOut`/clone）、`operator_eq.cpp`、`operator_hash.cpp`、`log_prop.cpp`、`opt_rule.{hpp,cpp}` |
+| analysis/extraction | `logical_plan_walk.hpp`、`plan_walk.hpp`、`requirement_collector.cpp`、`requirement_collection.cpp`、`slot_refs.cpp`、`plan_refs.cpp`、`expand_strategy.cpp`、`materialization_boundary.cpp` |
+| physical | `physical_plan/operator/pattern_comprehension_fork_physical_op.{hpp,cpp}`、`correlated_source_physical_op.*`（spool replay）、`chosen_plan_materialization.cpp`、`plan_projection_operators.cpp` |
+
+规则以 `QueryOptimizer::optimize` 注入的 `FunctionRegistry` 解析 `labels(vertex)`
+（不伪造 `FunctionDef`）；fork 候选插入外层 Apply 所在 group，由 CBO 与两段 Apply
+比较；physical 只在 `get_if<ForkOp>` 后实例化。
+
+### 13.2 与设计文字的差异（实现裁决）
+
+1. **共享 Expand 的 dst label 不是并集，而是清空**（§5.3 允许的第二种写法）。
+   `BoundExpandOp::dst_label_ids` 是 **AND** 语义（`ExpandPhysicalOp::filterDstLabels`
+   要求全部命中），写并集等于要求目标同时具备 Post 与 Comment。实现改为清空该约束，
+   由 branch 的 `IN(label, labels(target))` 精确收窄；c14 的 REPLY_OF 目标本就只有
+   Post/Comment，不产生额外行。
+2. **branch label filter 需要一个 labels 列**：`labels(target)` 由 extraction 在共享
+   anchor 的 REPLY_OF Expand 上追加 `LoadVertexLabels` PE 列（内部 slot）。
+   fork 自身不分配 slot：输出复用原 inner Apply 的 list slot（§4.1）。
+3. **Apply 右侧需求抑制的例外**：`requirement_collection.collectOpReqs` 对
+   `PatternComprehensionApply` 右侧整体跳过（避免把 outer 变量标成 whole-object）。
+   merged Apply 的右侧含 fork 时，branch 的 `labels(target)` 是真实需求，因此只在
+   “右侧子树包含 fork”时继续遍历右侧；其余计划行为不变。
+4. **pre-rename 比较顺序**：inner correlation 引用每个 comprehension 自己的 UNWIND
+   变量，必须先做 name/slot/scope/column_index 归一化再比较（历史 post-CBO 代码的
+   顺序）。column_index 是 binder 的 scope 工件，归一化到 canonical 侧；physical
+   lowering 仍按 SlotId 重新解析。
+5. **branch labels PE 在 anchor 端点 Filter 之后物化**：`labels(target)` 的 PE 列原本
+   在共享 REPLY_OF Expand 处物化（位于端点 Filter 之前，152,440 行），实测 158 ms；
+   但消费它的 branch label filter 只处理 Filter 之后的 426 行。实现让
+   `computeMaterializationBoundaries` 对 fork 的 anchor/branches 按“非 PC Apply 右侧”
+   处理（`pc_statement=false`），使现有 Filter 边界机制把 labels PE 推到锚点顶部：
+   该 PE 变为 426 行 / 2.3 ms，c14 min 从 834.3 → **637.6 ms**。
+6. **诊断开关**：`EUGRAPH_SHARED_PREFIX_OFF=1` 关闭候选（同二进制 A/B）；
+   `EUGRAPH_FORK_SPOOL_MAX_ROWS`（默认 8M）限制单 batch anchor spool，超限 fail-fast。
+
+### 13.3 规则守卫（不产出候选 → 原计划不变）
+
+- 两侧都必须是 `outer Apply(keys=[] collect) → inner Apply(batch collect) →
+  Project(literal weight, batch key) → pattern` 形态；`existence_only` /
+  `size_only_output` / 外层 batching / 多输出一律不匹配；
+- outer correlation、inner correlation sources、inner batch key 必须一致；
+- 归一化后两个 inner driving 子计划（UNWIND）与 inner collect 完全一致；
+- pattern 树除**恰好一个** Expand 的 `dst_label_ids` 外必须完全一致；
+- 权重 Project 的 literal 只在各 branch 内保留（值可不同），alias/result type 必须
+  一致；batch Project item 必须完全一致；
+- 两侧 destination label 必须能解析为目录中的名字，`labels(Vertex)` 必须可解析。
+
+### 13.4 验证
+
+- `optimizer_tests`：189/189（含新增 `MemoTest.PatternComprehensionForkCopyInCopyOut`：
+  N-child copyIn/copyOut 恢复 left/anchor/branches 与 descriptor；clone 保留
+  outputs/batch，子计划走 memo child groups）。
+- `query_executor_tests`：**708/708**（2m09s）。新增：
+  - `PatternComprehensionTwoWeightsOverOnePathPrefix`（既有 c14 形态，现在断言
+    EXPLAIN 出现 `PatternComprehensionFork(branches=2)`，且共享 REPLY_OF Expand
+    不再保留 `dstLabels`；结果 1.0/0.5 不变）；
+  - `PatternComprehensionSharedPrefixKeepsListOrder`（2 条路径关系 + 顺序敏感的
+    `reduce(w*10+v)`：weight1=[1,0]→10、weight2=[0,1]→1，验证 fork 的 branch 行
+    按 batch key 回到正确 left row）；
+  - `PatternComprehensionSharedPrefixEmptyBranch`（branch 无匹配 → 空 list，结果 0.0/0.5）；
+  - `PatternComprehensionSharedPrefixRejectsOtherDiffs`（第二个 comprehension 多一个
+    WHERE 合取 → 规则不产出候选，EXPLAIN 无 fork，结果不变）；
+  - `PatternComprehensionForkPhysicalTest.BatchBoundaryAndSpoolReplay`（600 left rows
+    跨 256-row batch：anchor 执行 3 次，600 行按 batch key 各回原位）；
+  - `PatternComprehensionForkPhysicalTest.SpoolBudgetFailsFast`
+    （`EUGRAPH_FORK_SPOOL_MAX_ROWS=1` → 明确报错，不静默改结果）。
+- 受影响 TCK 子集（reduce / exists-projection / exists-nested /
+  correlated-endpoint-and-size-list-regressions / path）：**36 scenarios / 189 steps 全过**，
+  含 “Pattern comprehension in a reduce body is evaluated per element” 与
+  “multiple correlated pattern comprehensions in one reduce body”。
+- RBO fallback：`EUGRAPH_OPTIMIZER_FORCE_RBO=1` 下同一查询通过 `planBound` 正常返回；
+  fork 作为 CBO-only candidate 在纯 RBO 选择中被跳过（`Memo::copyOut`），
+  “not chosen” 时保持 binder 计划。
+- 同二进制 A/B 开关：`EUGRAPH_SHARED_PREFIX_OFF=1` 关闭候选（诊断用，不改变语义）。
+
+### 13.5 性能（SF1，2026-12-02）
+
+同机 release、`eugraph-data-sf1`（graph `sf1`）、
+`compute-threads=8 / storage-io-threads=4 / wt-cache-size-mb=4096 / wt-txn-sync=none`；
+c14 person1Id=933/person2Id=1129，3 轮交错，每轮 warmup 3 + iters 5（ms）：
+
+| 轮次 | fork ON min / median | fork OFF min / median |
+|---|---|---|
+| 1 | 641.9 / 649.8 | 876.2 / 891.2 |
+| 2 | 637.6 / 651.9 | 861.5 / 883.1 |
+| 3 | 650.8 / 654.2 | 892.7 / 897.7 |
+| **min** | **637.6** | **861.5** |
+
+**增益 −223.9 ms（约 −26% min）；12 行结果与 OFF 逐行完全一致**（`json` 对比相等）。
+仍比 ≤600 ms 目标高 37.6 ms（6.3%）。
+
+PROFILE（fork ON + labels 延迟物化，execution 647.5 ms；fork 子树 601.3 ms）：
+
+| 部分 | self | 说明 |
+|---|---:|---|
+| `a ←[:HAS_CREATOR]- comment` Expand | 41.5 | 旧计划两段合计 ~82；真实重复已消除 |
+| `comment -[:REPLY_OF]-> target` Expand | 77.2 | 旧计划两段合计 ~208（各扫一遍 REPLY_OF 边 + label 过滤）；现在只扫一遍 |
+| target labels PE（延迟后） | **2.3** | 426 行 / 340 次 label fetch；延迟前为 158 ms（152,440 行） |
+| `target -[:HAS_CREATOR]-> b` Expand | 68.2 | 旧两段合计 ~70；目标集合按 label 互斥，非重复工作 |
+| `b` 属性 PE | 136.9 | 旧两段合计 ~148；同上 |
+| 端点 Filter | 263.9 | prefetch 1,219,520 次 = 旧两段 604,832 + 614,688，**总量完全相同** |
+| branch replay + collect | ~1.7 | spool/replay 本身很便宜 |
+
+**归因（关键）**：
+
+1. 两个 branch 的目标集合按 label **互斥**（Post vs Comment），因此端点 Filter /
+   `target→b` / `b` PE 的总行数本来就是两段之和：共享前缀不会减少它们的总工作量。
+   PROFILE 交叉验证：端点 Filter 的 prefetch 总数两方案都是 1,219,520；b PE 行数
+   都是 152,440。
+2. 真正被消除的重复只有 label split 之前的 `a←comment` 展开与 REPLY_OF 边扫描
+   （合计约 170 ms）；labels PE 若在 Filter 前物化会抵消掉它（158 ms）——这是实现
+   中修正的边界决策。
+3. 修正后净收益约 240 ms（888 → 647），与 A/B 的 −224 ms 一致。
+4. 剩余 647 ms 中端点 Filter 264 ms（41%）最大，其成本是逐行 `startNode(r).id` /
+   `endNode(r).id` 的动态属性 prefetch。设计 §3 明确把 endpoint-id hoisting 列为
+   non-goal；要达到 ≤600 ms 需要另立设计（预计可再降 150–200 ms）。
+
+**计划不变量**：ON/OFF 对 29 个 LDBC interactive 查询做 EXPLAIN 逐字对比，只有
+`interactive-complex-14` 不同；`PatternComprehensionFork` 只出现在 c14 的计划里。
+
+> §14 在其上追加 endpoint-id hoisting，c14 最终 ~390 ms（≤600 ms 目标达成）。
+
+## 14. 后续实现：endpoint-id hoisting（2026-12-03）
+
+§13.5 显示共享前缀完成后仍有 637.6 ms，其中端点 Filter 占 **264 ms**（152,440 行 ×
+1,219,520 次 `startNode(r).id` / `endNode(r).id` 动态属性求值）。§3 曾把它列为
+non-goal；后续按框架职责拆成三步实现，c14 降到 **~378 ms**。
+
+### 14.1 归属（analysis → extraction → lowering，均为 CBO 之后）
+
+| 步骤 | 模块 | 职责 | 产物 |
+|---|---|---|---|
+| 发现 | `optimizer/analysis/endpoint_hoist` | 只读事实：driving UNWIND、pattern source、endpoint 表达式、paired 类型；不发 slot、不改计划 | `EndpointHoistFact` |
+| 分配 | `optimizer/extraction/endpoint_hoist_plan` | 决定是否启用（`EUGRAPH_ENDPOINT_HOIST_OFF`）、分配两个 **internal slot**、命名列 | `EndpointHoistPlan` |
+| 落地 | `query/lowering/endpoint_hoist_lowering` | 纯机械改写：driving UNWIND 上加 Project、补 correlation/pattern source、改写端点谓词、注册内部列名 | 修改后的逻辑树 |
+
+- **在 CBO 选定计划之后执行**（`planChosen`/`planBound` 的 extraction 阶段，早于
+  requirement collection）：fork 规则完全看不到 hoist，只做共享前缀结构匹配；两条
+  执行路径（fork / 两段 Apply）统一由 extraction/lowering 处理。
+- **位置**：Project 加在 **driving UNWIND 之上**（Apply 的 left；fork 后即 fork.left），
+  **不能**加在 anchor 内部（CorrelatedSource 与 vertex probe 之间）：实测该位置会破坏
+  probe/materialization 布局，hoist 列取不到已物化的 r，c14 返回 0 权重（本次实现中
+  的失败尝试，历史 post-CBO 注释也记录过同样约束）。
+- **列身份**：内部 slot 由 extraction 的 `SlotAllocator` 分配；lowering 把内部列名注册进
+  它自己拥有的 `var_slots`（PE 布局按名重建时保持 SlotId）。optimizer 不再接收
+  `SlotAllocator`/`var_slots`，binder/user slot 模型不变。
+- **相关性**：把两个 id 追加到容器的 `correlation`（在 batch key 之前），并在 pattern 的
+  `CorrelatedSource` 变量中插入两列；端点 Filter 的 `startNode(r).id`/`endNode(r).id`
+  改写为指向这两列的 ColumnRef。
+- **类型**：动态 `.id` 绑定为 ANY；用谓词另一侧（如 `a.id`）的静态类型（INT64）
+  作为 hoist 列和表达式的类型，保证走 typed comparison kernel（ANY 列比较会静默失配）。
+
+### 14.2 守卫与回退
+
+- 仅当 Apply `batch_enabled` / Fork、driving 是 `Unwind(CorrelatedSource)`、pattern 中
+  存在 `startNode(r).id`/`endNode(r).id` 的**成对**比较、且另一侧有具体类型时才生效；
+- 两侧 stacked comprehension 是两条独立事实，各自分配内部列（无需跨侧共享 slot）；
+- `EUGRAPH_ENDPOINT_HOIST_OFF=1` 在 extraction 决策处关闭（同二进制 A/B 诊断）；
+- 每一步都按节点地址/形状做 fail-safe 检查：计划在 extraction 后未变、driving/psttern
+  source 对不上时跳过。
+
+### 14.3 性能（SF1，2026-12-03，warmup 3 + iters 5，同二进制）
+
+| 配置 | min / median (ms) |
+|---|---|
+| fork + hoist（默认） | **377.9 / 380.0**（原型期 396.6 / 404.2；重复复测 388–394） |
+| fork only（`HOIST_OFF`） | 613.7 / 623.1 |
+| hoist only（`PREFIX_OFF`） | 609.2 / 615.5 |
+| 两者都关（基线） | 842.7 / 849.2 |
+
+- 两个机制各自约 −220 ms，合计 **−465 ms（约 −55%）**；
+- 12 行结果与基线逐行一致；≤600 ms 目标达成；
+- 端点 Filter self 从 264 ms 降到 ~25 ms，hoist Project 本身约 2 ms；
+- 29 个 LDBC interactive 查询 EXPLAIN 对比（hoist ON/OFF）：只有 c14 的计划变化。
+
+### 14.4 验证
+
+- `query_executor_tests` **708/708**、`optimizer_tests` **189/189**（含 c14 fixture：
+  声明 Person.id 后走 hoist 路径，断言 EXPLAIN 有 `hoist_start_id` 列、fork 选中、
+  结果 1.0/0.5）；
+- c14 SF1 行值逐行对比（CBO 路径与强制 RBO 路径都与基线一致）；
+- 实现过程中失败尝试的教训：hoist 必须落在 driving pipeline，进 anchor 会破坏
+  probe/物化布局。
