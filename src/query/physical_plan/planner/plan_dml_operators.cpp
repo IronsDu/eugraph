@@ -167,7 +167,7 @@ FamilyResult PhysicalPlanner::planDmlOperator(binder::BoundLogicalOperator& op, 
                         break;
                     }
                     bsi.var_name = si.target_variable;
-                    bsi.object_col = resolveMutationColumn(ctx, cr.slot_layout, si.target_variable);
+                    bsi.object_col = resolveMutationColumn(ctx, cr.slot_layout, si.target_slot, si.target_variable);
                     bsi.prop_name = si.prop_name;
                     bsi.strong_mode = si.strong_mode;
                     bsi.is_add_assign = si.is_add_assign;
@@ -215,7 +215,7 @@ FamilyResult PhysicalPlanner::planDmlOperator(binder::BoundLogicalOperator& op, 
                                    ? RemovePhysicalOp::BoundRemoveItem::Kind::LABEL
                                    : RemovePhysicalOp::BoundRemoveItem::Kind::PROPERTY;
                     bri.var_name = ri.target_variable;
-                    bri.object_col = resolveMutationColumn(ctx, cr.slot_layout, ri.target_variable);
+                    bri.object_col = resolveMutationColumn(ctx, cr.slot_layout, ri.target_slot, ri.target_variable);
                     bri.name = ri.prop_name;
                     bri.strong_mode = ri.strong_mode;
                     bri.resolved_label_id = ri.label_id;
@@ -251,7 +251,8 @@ FamilyResult PhysicalPlanner::planDmlOperator(binder::BoundLogicalOperator& op, 
                                           ? DeletePhysicalOp::TargetKind::VERTEX
                                           : DeletePhysicalOp::TargetKind::EDGE;
                         target.var_name = dt.variable_name;
-                        target.object_col = resolveMutationColumn(ctx, cr.slot_layout, dt.variable_name);
+                        target.object_col =
+                            resolveMutationColumn(ctx, cr.slot_layout, dt.variable_slot, dt.variable_name);
                     } else {
                         target.expr = std::move(dt.expr);
                     }
@@ -306,7 +307,7 @@ FamilyResult PhysicalPlanner::planDmlOperator(binder::BoundLogicalOperator& op, 
                             break;
                         }
                         bsi.var_name = si.target_variable;
-                        bsi.object_col = resolveMutationColumn(ctx, cr.slot_layout, si.target_variable);
+                        bsi.object_col = resolveMutationColumn(ctx, cr.slot_layout, si.target_slot, si.target_variable);
                         bsi.prop_name = si.prop_name;
                         bsi.strong_mode = si.strong_mode;
                         bsi.is_add_assign = si.is_add_assign;
@@ -361,7 +362,27 @@ FamilyResult PhysicalPlanner::planDmlOperator(binder::BoundLogicalOperator& op, 
                     meta, *ctx.mutable_label_defs, ctx.label_name_to_id, *ctx.mutable_edge_label_defs,
                     ctx.edge_label_name_to_id, std::move(child_op));
                 result->setEvalContext(ctx.eval_ctx);
-                TupleSlotLayout merge_layout = makeSlotLayout(output_schema, ctx);
+                // Append-only layout: the Merge passes its child columns through
+                // (including PE object/property columns appended below) and adds
+                // the variables it introduces. Rebuilding it from the output
+                // names (makeSlotLayout) would re-key `a` to its user slot and
+                // drop the PE object column that `a.id` reads.
+                TupleSlotLayout merge_layout = cr.slot_layout;
+                if (merge_layout.size() != child_schema.size())
+                    merge_layout = makeSlotLayout(child_schema, ctx);
+                auto appendVar = [&](const std::string& var) {
+                    if (!var.empty())
+                        merge_layout.append(userSlotForColumn(ctx, var));
+                };
+                if (!v.start_pre_bound)
+                    appendVar(v.start_var);
+                if (v.has_relationship) {
+                    if (!v.end_pre_bound)
+                        appendVar(v.end_var);
+                    appendVar(v.edge_var);
+                }
+                if (v.path_variable)
+                    appendVar(*v.path_variable);
                 return PlanOperatorResult{std::move(result), std::move(output_schema), std::move(output_types),
                                           std::move(merge_layout)};
 

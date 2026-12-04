@@ -393,6 +393,7 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/analysis/plan_refs.cpp
     src/query/optimizer/analysis/slot_validation.cpp
     src/query/optimizer/analysis/expand_strategy.cpp
+    src/query/optimizer/analysis/varlen_or_conditions.cpp
     src/query/optimizer/analysis/endpoint_hoist.cpp
     src/query/optimizer/analysis/exists_probe.cpp
     src/query/optimizer/extraction/slot_representation.cpp
@@ -404,6 +405,7 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/rules/logical/resolve_index_probe.cpp
     src/query/optimizer/rules/logical/prune_expand_edge_labels.cpp
     src/query/optimizer/rules/logical/prune_varlen_or_filters.cpp
+    src/query/optimizer/rules/logical/split_varlen_or_by_index.cpp
     src/query/optimizer/rules/logical/edge_uniqueness_pushdown.cpp
     src/query/optimizer/rules/logical/path_count_fusion.cpp
     src/query/optimizer/rules/logical/join_commute.cpp

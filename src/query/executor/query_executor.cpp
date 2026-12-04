@@ -369,8 +369,9 @@ QueryExecutor::prepareStream(const std::string& cypher_query, const std::unorder
     if (is_explain) {
         // Presentation-only: explain builds its symbol map from explicit plan
         // and catalog inputs instead of planner-owned state.
-        const auto explain_symbols = buildExplainSymbols(plan_ctx.var_slots, plan_ctx.split_pe_plans,
-                                                         plan_ctx.label_defs, plan_ctx.edge_label_defs);
+        const auto explain_symbols =
+            buildExplainSymbols(plan_ctx.var_slots, plan_ctx.split_pe_plans, plan_ctx.label_defs,
+                                plan_ctx.edge_label_defs, &binder.ctx().slot_semantics);
         ExplainContext explain_ctx;
         explain_ctx.schema = schema_version.get();
         explain_ctx.plan_source = used_cbo ? "CBO" : "RBO";

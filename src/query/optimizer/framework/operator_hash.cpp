@@ -167,6 +167,7 @@ uint64_t hashOptExpr(uint64_t seed, const std::optional<binder::BoundExpression>
 uint64_t hashSetItem(uint64_t seed, const binder::BoundSetOp::SetItem& it) {
     seed = combine(seed, static_cast<uint64_t>(it.kind));
     seed = hashBytes(seed, it.target_variable);
+    seed = combine(seed, it.target_slot);
     seed = hashBytes(seed, it.prop_name);
     seed = hashBytes(seed, it.label);
     seed = combine(seed, it.prop_id.has_value() ? static_cast<uint64_t>(*it.prop_id) : 0xFFFFu);
@@ -360,9 +361,11 @@ uint64_t hashBoundLogicalOperator(const binder::BoundLogicalOperator& op) {
             } else if constexpr (std::is_same_v<T, binder::BoundScanOp>) {
                 seed = hashBytes(seed, val.variable);
                 seed = combine(seed, val.column_index);
+                seed = combine(seed, val.slot_id);
             } else if constexpr (std::is_same_v<T, binder::BoundLabelScanOp>) {
                 seed = hashBytes(seed, val.variable);
                 seed = combine(seed, val.column_index);
+                seed = combine(seed, val.slot_id);
                 for (auto l : val.label_ids)
                     seed = combine(seed, static_cast<uint64_t>(l));
                 for (const auto& n : val.label_names)
@@ -370,6 +373,7 @@ uint64_t hashBoundLogicalOperator(const binder::BoundLogicalOperator& op) {
                 seed = combine(seed, val.index_scan ? 1 : 0);
                 seed = combine(seed, val.index_prefix ? 1 : 0);
                 seed = combine(seed, val.index_id);
+                seed = combine(seed, static_cast<uint64_t>(std::hash<double>{}(val.cost_cardinality_hint)));
                 for (auto p : val.index_prop_ids)
                     seed = combine(seed, p);
                 for (const auto& v : val.index_eq_values)
@@ -464,6 +468,8 @@ uint64_t hashBoundLogicalOperator(const binder::BoundLogicalOperator& op) {
                     return;
                 seed = hashBytes(seed, val->src_variable);
                 seed = combine(seed, val->src_column_index);
+                seed = combine(seed, val->src_slot_id);
+                seed = combine(seed, static_cast<uint64_t>(std::hash<double>{}(val->cost_cardinality_hint)));
                 seed = hashBytes(seed, val->dst_variable);
                 seed = combine(seed, val->dst_column_index);
                 seed = combine(seed, val->dst_slot_id);
@@ -556,6 +562,7 @@ uint64_t hashBoundLogicalOperator(const binder::BoundLogicalOperator& op) {
                 if (!val)
                     return;
                 seed = hashBytes(seed, val->variable);
+                seed = combine(seed, val->variable_slot);
                 for (auto l : val->label_ids)
                     seed = combine(seed, static_cast<uint64_t>(l));
                 for (const auto& n : val->label_names)
@@ -575,6 +582,7 @@ uint64_t hashBoundLogicalOperator(const binder::BoundLogicalOperator& op) {
                 if (!val)
                     return;
                 seed = hashBytes(seed, val->variable);
+                seed = combine(seed, val->variable_slot);
                 seed = combine(seed, val->label_id.has_value() ? static_cast<uint64_t>(*val->label_id) : 0u);
                 if (val->label_name)
                     seed = hashBytes(seed, *val->label_name);
@@ -599,6 +607,7 @@ uint64_t hashBoundLogicalOperator(const binder::BoundLogicalOperator& op) {
                 for (const auto& it : val->items) {
                     seed = combine(seed, static_cast<uint64_t>(it.kind));
                     seed = hashBytes(seed, it.target_variable);
+                    seed = combine(seed, it.target_slot);
                     seed = hashBytes(seed, it.prop_name);
                     seed = combine(seed, it.prop_id);
                     seed = combine(seed, it.label_id.has_value() ? static_cast<uint64_t>(*it.label_id) : 0u);
@@ -611,6 +620,7 @@ uint64_t hashBoundLogicalOperator(const binder::BoundLogicalOperator& op) {
                 for (const auto& t : val->targets) {
                     seed = combine(seed, static_cast<uint64_t>(t.kind.has_value() ? static_cast<int>(*t.kind) : 0));
                     seed = hashBytes(seed, t.variable_name);
+                    seed = combine(seed, t.variable_slot);
                     if (t.expr)
                         seed = combine(seed, hashBoundExpression(*t.expr));
                 }
@@ -680,6 +690,7 @@ uint64_t hashBoundLogicalOperator(const binder::BoundLogicalOperator& op) {
                 if (val->path_variable)
                     seed = hashBytes(seed, *val->path_variable);
                 seed = hashBytes(seed, val->start_var);
+                seed = combine(seed, val->start_slot);
                 seed = combine(seed, val->start_pre_bound ? 1u : 0u);
                 for (auto l : val->start_labels)
                     seed = combine(seed, static_cast<uint64_t>(l));
@@ -693,6 +704,7 @@ uint64_t hashBoundLogicalOperator(const binder::BoundLogicalOperator& op) {
                 }
                 seed = combine(seed, val->has_relationship ? 1u : 0u);
                 seed = hashBytes(seed, val->edge_var);
+                seed = combine(seed, val->edge_slot);
                 seed = combine(seed, val->edge_label_id.has_value() ? static_cast<uint64_t>(*val->edge_label_id) : 0u);
                 if (val->edge_label_name)
                     seed = hashBytes(seed, *val->edge_label_name);
@@ -706,6 +718,7 @@ uint64_t hashBoundLogicalOperator(const binder::BoundLogicalOperator& op) {
                     seed = combine(seed, hashBoundExpression(expr));
                 }
                 seed = hashBytes(seed, val->end_var);
+                seed = combine(seed, val->end_slot);
                 seed = combine(seed, val->end_pre_bound ? 1u : 0u);
                 for (auto l : val->end_labels)
                     seed = combine(seed, static_cast<uint64_t>(l));

@@ -112,20 +112,27 @@
 | complex-9 | 69.10 | 29.33 | 🟡 慢 2.36× |
 | complex-10 | 11.70 | 11.18 | 🟡 慢 1.05× |
 | complex-11 | 3.10 | 4.47 | 🟢 快 1.44× |
-| complex-12 | 183.80 | 101.08 | 🟡 慢 1.82× |
+| complex-12 | 12.15 | 101.08 | 🟢 快 8.3×* |
 | complex-13 | 0.60 | 2.79 | 🟢 快 4.65× |
 | complex-14 | 29.90 | 18.02 | 🟡 慢 1.66× |
 
 > 本轮（2026-12-03）eugraph 为 **warmup 3 + 15 轮取 min**（neo4j 列为 2026-11-13 同机数据，未重跑）；
 > eugraph 为带默认 tcmalloc + 默认同池存储调度的 Release 构建（`perf/c14-shared-prefix-fork`）。
-> complex 合计 **581.10 ms vs 337.77 ms（1.72×）**；加 short 后 **586.80 ms vs 348.46 ms（1.68×）**。
+> complex 合计 **409.45 ms vs 337.77 ms（1.21×）**；加 short 后 **415.15 ms vs 348.46 ms（1.19×）**。
 > c3/c4、short-7 两边都是 0 行，耗时只代表扫描/过滤成本。c14 的 `ORDER BY pathWeight desc`
 > 在并列权重时输出顺序可能不同（同多重集，见 §4）。
 >
 > **与 2026-11-13 的差异**：c14 43.40 → 29.90 ms（shared-prefix fork + endpoint-id hoisting）；
-> short 合计 8.50 → 5.70 ms。**c12 27.46 → 183.80 ms 是明显回退，待定位**（同数据同参数，
-> 与 c14 优化无关）；c3 66.55 → 74.60、c9 66.96 → 69.10、c5 191.64 → 190.30 基本持平，
-> c1/c2/c4/c6/c7/c8/c11/c13 多数更快。c5/c9/c3/c12 仍是剩余主缺口。
+> short 合计 8.50 → 5.70 ms。c3 66.55 → 74.60、c9 66.96 → 69.10、c5 191.64 → 190.30 基本持平，
+> c1/c2/c4/c6/c7/c8/c11/c13 多数更快。
+>
+> **2026-12-03 c12 回退修复（#350 index-anchored OR split，`perf/c12-index-anchored-or`）**：
+> c12 **183.80 → 12.15 ms（min）/ 12.38（median）**，3 行值不变（tagNames 集合归一与
+> baseline `30fb8c91` 逐行一致）。同二进制 ON/OFF 交错 3 轮 × 5 次：
+> ON min 12.09 / median 12.76 ms，OFF min 193.07 / median 203.57 ms（`EUGRAPH_VLE_OR_SPLIT_OFF=1`），
+> 行值完全一致。计划变化：`LabelScan(Tag) → VLE` 变为 `UnionAll(IndexScan idx_Tag_name →
+> forward VLE) ∪ (IndexScan idx_TagClass_name → reverse VLE direction=IN)`。上表 c12 行已更新为
+> split 后值；`*` 表示 neo4j 列为 2026-11-13 旧值，8.3× 仅作跨轮参考。c5/c9/c3 仍是剩余主缺口。
 
 ### 2.3 Updates
 
@@ -231,7 +238,10 @@ SF1 同机对比 c14 现为 1.47× 回退，见 [Issue #338](https://github.com/
 优先级按“差距 + 下一步可执行性”综合：complex-10/14 仍是绝对差距最大的两条；短查询的
 差距已经从“值不值”变成“固定开销”，需要单独定位，不应混入 evaluator 优化。
 
-### 3.2 complex-12 VLE 批量化（2026-11-02）
+### 3.2 complex-12 VLE 批量化（2026-11-02，历史）
+
+> 2026-12-03：c12 已改为 index-anchored OR split（见 §2.2），本节保留为 VLE 批量化
+> 的历史优化记录，不再代表当前计划。
 
 `complex-12` 的 VLE `HAS_TYPE|IS_SUBCLASS_OF*0..` 在 65,380 行上产生了 47,787 次
 `ioDispatches`。优化分两层：

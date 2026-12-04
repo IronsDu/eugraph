@@ -488,6 +488,7 @@ std::optional<BoundLogicalOperator> Binder::bindMatch(const cypher::MatchClause&
         auto vle = std::make_unique<BoundVarLenExpandOp>();
         vle->src_variable = start_name;
         vle->src_column_index = start_info->column_index;
+        vle->src_slot_id = start_info->slot_id;
         vle->dst_variable = end_name;
         vle->dst_column_index = end_info->column_index;
         vle->dst_slot_id = end_info->slot_id;
@@ -633,6 +634,8 @@ std::optional<BoundLogicalOperator> Binder::bindMatch(const cypher::MatchClause&
             BoundLabelScanOp scan;
             scan.variable = start_var;
             scan.column_index = start_col;
+            if (const auto* info = ctx_.lookup(start_var))
+                scan.slot_id = info->slot_id;
             scan.label_ids = start_labels;
             scan.label_names = element.node.labels;
             current = scan;
@@ -640,6 +643,8 @@ std::optional<BoundLogicalOperator> Binder::bindMatch(const cypher::MatchClause&
             BoundScanOp scan;
             scan.variable = start_var;
             scan.column_index = start_col;
+            if (const auto* info = ctx_.lookup(start_var))
+                scan.slot_id = info->slot_id;
             current = scan;
         }
 
@@ -816,6 +821,8 @@ std::optional<BoundLogicalOperator> Binder::bindMatch(const cypher::MatchClause&
                 auto varlen = std::make_unique<BoundVarLenExpandOp>();
                 varlen->src_variable = start_var;
                 varlen->src_column_index = start_col;
+                if (const auto* sinfo = ctx_.lookup(start_var))
+                    varlen->src_slot_id = sinfo->slot_id;
                 varlen->dst_variable = dst_var;
                 varlen->dst_column_index = dst_col;
                 if (auto* dinfo = ctx_.lookup(dst_var))
@@ -851,6 +858,10 @@ std::optional<BoundLogicalOperator> Binder::bindMatch(const cypher::MatchClause&
                         varlen->path_column_index = nextColumnIndex();
                         varlen->path_handled_by_varlen = true;
                         ctx_.symbols[varlen->path_variable] = makeColumnInfo(varlen->path_variable, BoundType::Path());
+                        // makeColumnInfo allocates the binding's SlotId; the
+                        // layout must publish that same slot, not a second one
+                        // from an earlier allocateNamedSlot call.
+                        varlen->path_slot_id = ctx_.symbols[varlen->path_variable].slot_id;
                     }
                 }
 
@@ -873,9 +884,10 @@ std::optional<BoundLogicalOperator> Binder::bindMatch(const cypher::MatchClause&
                         varlen->edge_slot_id = edge_existing->slot_id;
                     } else {
                         varlen->edge_column_index = nextColumnIndex();
-                        varlen->edge_slot_id = allocateNamedSlot(*edge_var);
                         ctx_.symbols[varlen->edge_variable] =
                             makeColumnInfo(varlen->edge_variable, BoundType::List(BoundType::Edge()));
+                        // Publish the binding's actual SlotId (see path above).
+                        varlen->edge_slot_id = ctx_.symbols[varlen->edge_variable].slot_id;
                     }
                 }
 
@@ -1635,6 +1647,8 @@ std::optional<BoundLogicalOperator> Binder::bindExistsSubPlan(const cypher::Exis
             BoundLabelScanOp scan;
             scan.variable = start_var_name;
             scan.column_index = sub_idx;
+            if (const auto* info = ctx_.lookup(start_var_name))
+                scan.slot_id = info->slot_id;
             scan.label_ids = std::move(start_labels);
             scan.label_names = first_node.labels;
             return BoundLogicalOperator(scan);
@@ -1642,6 +1656,8 @@ std::optional<BoundLogicalOperator> Binder::bindExistsSubPlan(const cypher::Exis
         BoundScanOp scan;
         scan.variable = start_var_name;
         scan.column_index = sub_idx;
+        if (const auto* info = ctx_.lookup(start_var_name))
+            scan.slot_id = info->slot_id;
         return BoundLogicalOperator(scan);
     };
 

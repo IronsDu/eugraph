@@ -3,6 +3,7 @@
 #include "common/types/graph_types.hpp"
 #include "query/planner/bound_expression/bound_expression_fwd.hpp"
 #include "query/planner/bound_logical_plan_fwd.hpp"
+#include "query/planner/slot_id.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -15,6 +16,8 @@ namespace binder {
 
 struct BoundCreateNodeOp {
     std::string variable;
+    /// Binder-assigned SlotId of the created binding (identity for demand).
+    SlotId variable_slot = INVALID_SLOT_ID;
     std::vector<LabelId> label_ids;
     /// Original label names from the AST. Used by the physical operator to
     /// auto-create labels that were not in the catalog snapshot at bind time

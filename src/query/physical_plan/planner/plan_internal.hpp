@@ -68,7 +68,11 @@ inline LabelId resolveAnonLabelId(const PlanContext& ctx) {
 binder::BoundType propertyTypeToBoundType(PropertyType pt);
 binder::SlotId userSlotForColumn(PlanContext& ctx, const std::string& name);
 TupleSlotLayout makeSlotLayout(const Schema& output_schema, PlanContext& ctx);
-int resolveMutationColumn(PlanContext& ctx, const TupleSlotLayout& layout, const std::string& var);
+/// Layout for a single-column operator that carries its binder SlotId
+/// (Scan / LabelScan). Never resolves the column identity by name when the
+/// binder slot is present.
+TupleSlotLayout slotLayoutForVariable(binder::SlotId slot, const Schema& output_schema, PlanContext& ctx);
+int resolveMutationColumn(PlanContext& ctx, const TupleSlotLayout& layout, binder::SlotId slot, const std::string& var);
 
 PlanOperatorResult dispatchProjectionExtract(PlanOperatorResult&& child_result, IAsyncGraphDataStore& store,
                                              PlanContext& ctx, bool as_late_materialize,

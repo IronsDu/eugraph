@@ -57,6 +57,20 @@ binder::SlotId userSlotForColumn(PlanContext& ctx, const std::string& name) {
     return ctx.slot_allocator.nextInternal();
 }
 
+/// Layout for a column whose Binder SlotId is known on the operator itself
+/// (Scan / LabelScan). Falls back to the name map only for pre-identity walkers
+/// that leave the field INVALID.
+TupleSlotLayout slotLayoutForVariable(binder::SlotId slot, const Schema& output_schema, PlanContext& ctx) {
+    TupleSlotLayout layout;
+    if (output_schema.empty())
+        return layout;
+    if (slot != binder::INVALID_SLOT_ID && output_schema.size() == 1) {
+        layout.append(slot);
+        return layout;
+    }
+    return makeSlotLayout(output_schema, ctx);
+}
+
 TupleSlotLayout makeSlotLayout(const Schema& output_schema, PlanContext& ctx) {
     TupleSlotLayout layout;
     for (size_t i = 0; i < output_schema.size(); ++i) {
@@ -78,9 +92,10 @@ TupleSlotLayout makeSlotLayout(const Schema& output_schema, PlanContext& ctx) {
 /// (PEPlan present but object_slot_id invalid; resolved slot missing from the
 /// child layout) so silent regressions of the append-only / mutation
 /// integration contract are observable.
-int resolveMutationColumn(PlanContext& ctx, const TupleSlotLayout& layout, const std::string& var) {
+int resolveMutationColumn(PlanContext& ctx, const TupleSlotLayout& layout, binder::SlotId slot,
+                          const std::string& var) {
     auto resolver = ctx.resolver();
-    binder::SlotId target_slot = resolver.slotForName(var);
+    binder::SlotId target_slot = slot != binder::INVALID_SLOT_ID ? slot : resolver.slotForName(var);
     if (target_slot == binder::INVALID_SLOT_ID)
         return -1;
     binder::SlotId canon = resolver.canonicalOf(target_slot);

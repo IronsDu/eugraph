@@ -24,6 +24,17 @@ PEPlans buildExtractionInfo(const PlanRequirements& reqs, const SourceTypes& sou
             source_type_it != source_types.end() && (source_type_it->second == binder::BoundTypeKind::VERTEX ||
                                                      source_type_it->second == binder::BoundTypeKind::EDGE);
 
+        // A created/merged entity arrives as a full VertexValue/EdgeValue and
+        // never gets a ProjectionExtract above it, so every property access on
+        // it must stay a runtime access on that object column. Publishing flat
+        // per-label property slots here would point at columns that are never
+        // emitted (e.g. `WITH m.id AS m` read NULL).
+        if (source_already_object) {
+            pi.object_slot_id = pi.source_slot_id;
+            plans[slot] = std::move(pi);
+            continue;
+        }
+
         if (r.need_whole_vertex || r.need_whole_edge) {
             if (source_already_object) {
                 pi.object_slot_id = pi.source_slot_id;

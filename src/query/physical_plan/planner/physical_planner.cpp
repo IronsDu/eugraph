@@ -268,6 +268,9 @@ PhysicalPlanner::planChosen(const optimizer::ChosenPlan& chosen, IAsyncGraphData
         return std::get<std::string>(result);
     auto phys_op = finalizePlanResult(std::move(std::get<PlanOperatorResult>(result)));
     compileOperatorTree(phys_op.get(), ctx);
+    static const bool chosen_plan_debug = std::getenv(config::kEnvPlanDebug) != nullptr;
+    if (chosen_plan_debug)
+        dumpPhysicalPlan(phys_op.get(), 0);
     return phys_op;
 }
 

@@ -57,6 +57,21 @@ public:
                 }
             }
             compiler.compile(item.expr);
+            // Slot-first resolution is authoritative. If the physical layout
+            // has no entry for this bind-time slot (an operator that has not
+            // published the slot yet), fall back to the output name like the
+            // pre-slot-layout compiler did; name fallback is per-column and
+            // only reached when the identity lookup misses.
+            if (auto* ref = std::get_if<binder::BoundColumnRef>(&item.expr)) {
+                if (input_layout.getColumnIndex(ref->slot_id) < 0 && !ref->name.empty()) {
+                    for (size_t ci = 0; ci < input_schema_.size(); ++ci) {
+                        if (input_schema_[ci] == ref->name) {
+                            ref->column_index = static_cast<uint32_t>(ci);
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
     void deriveOutputLayout(const TupleSlotLayout& input_layout) override {

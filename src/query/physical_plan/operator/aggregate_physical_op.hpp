@@ -5,9 +5,11 @@
 #include "query/physical_plan/expression_compiler.hpp"
 #include "query/physical_plan/physical_operator_base.hpp"
 #include "query/planner/bound_expression/bound_expression.hpp"
+#include "query/planner/bound_expression/bound_expression_walk.hpp"
 
 #include <folly/coro/AsyncGenerator.h>
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -33,9 +35,9 @@ public:
 
     AggregatePhysicalOp(std::vector<GroupKey> group_keys, std::vector<AggregateExpr> aggregates,
                         std::unique_ptr<PhysicalOperator> child,
-                        std::vector<binder::BoundTypeKind> output_type_kinds = {})
+                        std::vector<binder::BoundTypeKind> output_type_kinds = {}, Schema input_schema = {})
         : group_keys_(std::move(group_keys)), aggregates_(std::move(aggregates)), child_(std::move(child)),
-          output_type_kinds_(std::move(output_type_kinds)) {}
+          output_type_kinds_(std::move(output_type_kinds)), input_schema_(std::move(input_schema)) {}
 
     folly::coro::AsyncGenerator<DataChunk> executeChunk() override;
 
@@ -48,6 +50,30 @@ public:
     }
 
     void compileExpressions(const TupleSlotLayout& input_layout) override {
+        // Aggregate outputs (group keys + aggregate aliases) are addressed by
+        // binder slots that the upstream layouts do not always carry. If a
+        // ref's slot is missing from the physical layout, fall back to its
+        // output name, exactly like the pre-slot-layout compiler: otherwise a
+        // PE inserted between the aggregate and its consumer leaves the
+        // bind-time column_index pointing at the wrong column.
+        std::function<void(binder::BoundExpression&)> fix_missing = [&](binder::BoundExpression& expr) {
+            forEachSubExpr(expr, [&](binder::BoundExpression& child) { fix_missing(child); });
+            if (auto* ref = std::get_if<binder::BoundColumnRef>(&expr)) {
+                if (!ref->name.empty() && input_layout.getColumnIndex(ref->slot_id) < 0) {
+                    for (size_t ci = 0; ci < input_schema_.size(); ++ci) {
+                        if (input_schema_[ci] == ref->name) {
+                            ref->column_index = static_cast<uint32_t>(ci);
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+        for (auto& k : group_keys_)
+            fix_missing(k.expr);
+        for (auto& a : aggregates_)
+            for (auto& arg : a.arguments)
+                fix_missing(arg);
         ExpressionCompiler compiler(input_layout);
         for (auto& k : group_keys_)
             compiler.compile(k.expr);
@@ -101,6 +127,7 @@ private:
     std::vector<AggregateExpr> aggregates_;
     std::unique_ptr<PhysicalOperator> child_;
     std::vector<binder::BoundTypeKind> output_type_kinds_;
+    Schema input_schema_;
 };
 
 } // namespace compute

@@ -384,24 +384,45 @@ std::optional<BoundLogicalOperator> Binder::bindMerge(const cypher::MergeClause&
     auto merge_op = std::make_unique<BoundMergeOp>();
     merge_op->path_variable = pp.variable;
     merge_op->start_var = start_var;
+    if (auto* info = ctx_.lookup(start_var))
+        merge_op->start_slot = info->slot_id;
     merge_op->start_pre_bound = start_pre_bound;
     merge_op->start_labels = std::move(start_labels);
     merge_op->start_prop_filters = std::move(start_prop_filters);
     merge_op->start_pending_props = std::move(start_pending_props);
     merge_op->has_relationship = has_relationship;
     merge_op->edge_var = edge_var;
+    if (auto* info = ctx_.lookup(edge_var))
+        merge_op->edge_slot = info->slot_id;
     merge_op->edge_label_id = edge_label_id;
     merge_op->edge_label_name = edge_label_name;
     merge_op->direction = direction;
     merge_op->edge_prop_filters = std::move(edge_prop_filters);
     merge_op->edge_pending_props = std::move(edge_pending_props);
     merge_op->end_var = end_var;
+    if (auto* info = ctx_.lookup(end_var))
+        merge_op->end_slot = info->slot_id;
     merge_op->end_pre_bound = end_pre_bound;
     merge_op->end_labels = std::move(end_labels);
     merge_op->end_prop_filters = std::move(end_prop_filters);
     merge_op->end_pending_props = std::move(end_pending_props);
     merge_op->on_create_items = std::move(on_create_items);
     merge_op->on_match_items = std::move(on_match_items);
+    // ON CREATE / ON MATCH SET items target the MERGE's own bindings.
+    auto mergeVarSlot = [&](const std::string& name) -> SlotId {
+        if (name == start_var)
+            return merge_op->start_slot;
+        if (name == edge_var)
+            return merge_op->edge_slot;
+        if (name == end_var)
+            return merge_op->end_slot;
+        if (auto* info = ctx_.lookup(name))
+            return info->slot_id;
+        return INVALID_SLOT_ID;
+    };
+    for (auto* items : {&merge_op->on_create_items, &merge_op->on_match_items})
+        for (auto& item : *items)
+            item.target_slot = mergeVarSlot(item.target_variable);
     merge_op->child = std::move(*child);
 
     // Register path variable in scope so RETURN / WHERE can reference it

@@ -60,7 +60,9 @@ FamilyResult PhysicalPlanner::planScanOperator(binder::BoundLogicalOperator& op,
                 auto result = std::make_unique<AllNodeScanPhysicalOp>(
                     val.variable, std::vector<binder::BoundType>(output_types), store, ctx.label_name_to_id, ctx.schema,
                     anon_id, std::unordered_map<LabelId, std::vector<uint16_t>>{});
-                TupleSlotLayout scan_layout = makeSlotLayout(output_schema, ctx);
+                // Publish the binder slot, never a name-resolved one: `variable`
+                // may be shadowed by a later binding of the same name.
+                TupleSlotLayout scan_layout = slotLayoutForVariable(val.slot_id, output_schema, ctx);
                 auto plan_result = PlanOperatorResult{std::move(result), std::move(output_schema),
                                                       std::move(output_types), std::move(scan_layout)};
                 plan_result = dispatchProjectionExtract(std::move(plan_result), store, ctx, false, deferred);
@@ -99,7 +101,7 @@ FamilyResult PhysicalPlanner::planScanOperator(binder::BoundLogicalOperator& op,
                         val.variable, val.label_ids, std::vector<binder::BoundType>(output_types), store, ctx.schema,
                         anon_id, std::unordered_map<LabelId, std::vector<uint16_t>>{});
                 }
-                TupleSlotLayout scan_layout = makeSlotLayout(output_schema, ctx);
+                TupleSlotLayout scan_layout = slotLayoutForVariable(val.slot_id, output_schema, ctx);
                 auto plan_result = PlanOperatorResult{std::move(result), std::move(output_schema),
                                                       std::move(output_types), std::move(scan_layout)};
                 plan_result = dispatchProjectionExtract(std::move(plan_result), store, ctx, false, deferred);

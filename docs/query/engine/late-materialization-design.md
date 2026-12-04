@@ -48,6 +48,14 @@ BoundLogicalPlan
 - Physical planner must not re-derive deferral sets (its former
   `computeDeferredSlots` / `computeFilterDeferredSlots` helpers are gone).
 - Alias/canonical slot resolution happens in extraction, not operators.
+- **A Filter may only defer PE columns whose source binding is introduced or
+  referenced inside the subtree it guards** (2026-12-03). PE plans are global;
+  without this guard a Filter in one correlated sub-plan deferred a sibling
+  sub-plan's `labels()` column, whose rematerialisation point is not under that
+  boundary, so the column was never emitted (c14 second comprehension returned
+  empty lists). Implemented as `collectIntroducedSlots` in
+  `materialization_boundary.cpp`; legacy plans whose operators carry no SlotId
+  keep the old behaviour.
 - **Whole-object demand (`need_entire`) is declared only on the query-output chain**
   (root … Limit/Sort/Project/Union); an intermediate `WITH n` forwards identity as a
   `VertexRef` and the root demand propagates down through O_INPUTS. Declaring it at

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/types/graph_types.hpp"
+#include "query/planner/slot_id.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -14,6 +15,11 @@ namespace binder {
 struct BoundLabelScanOp {
     std::string variable;
     uint32_t column_index;
+    /// Binder-assigned SlotId of `variable` in the scope where this scan was
+    /// bound. Physical layout must publish this slot verbatim: `variable` is a
+    /// presentation label and may be shadowed by another binding of the same
+    /// name, so resolving the scan's column identity by name is wrong.
+    SlotId slot_id = INVALID_SLOT_ID;
     std::vector<LabelId> label_ids;
     std::vector<std::string> label_names;
     // Set by the logical reorder rule: emit vertices from an index scan over
@@ -33,6 +39,14 @@ struct BoundLabelScanOp {
     std::optional<PropertyValue> index_upper;
     bool index_lower_inclusive = false;
     bool index_upper_inclusive = false;
+    /// Rule-owned cost descriptor: output cardinality this access path is
+    /// expected to produce. Set by a rule that knows the access path is
+    /// selective (index-anchored candidates); LogProp uses it verbatim instead
+    /// of the label's full vertex count. Negative = not provided. This is a
+    /// cost annotation, not a semantic identity: it participates in memo
+    /// equality only so a hint-bearing candidate is not merged into the
+    /// unhinted group (where the LogProp would lose the hint).
+    double cost_cardinality_hint = -1.0;
 };
 
 } // namespace binder
