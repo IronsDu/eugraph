@@ -397,9 +397,13 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                 // needed above the filter") does not hold inside the
                 // sub-plan, which may need the materialized representation
                 // for its pattern. Keep the outer set for the left/outer
-                // stream, but plan the correlated side without it.
-                auto right_result =
-                    planBoundOperator(v.right, store, meta, ctx, right_input_schema, right_input_types, nullptr);
+                // stream, but plan the correlated side without it. The
+                // extraction-built demand scope also hides PE columns only
+                // the outer stream reads.
+                auto right_result = [&]() {
+                    CorrelatedExtractionScope correlated_scope(ctx, op);
+                    return planBoundOperator(v.right, store, meta, ctx, right_input_schema, right_input_types, nullptr);
+                }();
                 if (std::holds_alternative<std::string>(right_result))
                     return std::get<std::string>(right_result);
                 auto rr = extractChildResult(std::move(right_result));

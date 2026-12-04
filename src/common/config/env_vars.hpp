@@ -29,6 +29,9 @@ inline constexpr const char* kEnvEndpointHoistOff = "EUGRAPH_ENDPOINT_HOIST_OFF"
 /// Per-batch row budget for the shared-prefix fork's anchor spool. Exceeding it
 /// fails the query fast instead of silently materialising an unbounded batch.
 inline constexpr const char* kEnvForkSpoolMaxRows = "EUGRAPH_FORK_SPOOL_MAX_ROWS";
+/// A/B diagnostic: disable the correlated right sub-plan demand scope
+/// (PE columns only the outer stream needs stay above the join).
+inline constexpr const char* kEnvCorrelatedScopeOff = "EUGRAPH_CORRELATED_SCOPE_OFF";
 /// Per-candidate CBO cost trace (local cost, input cards, winner registration).
 inline constexpr const char* kEnvCboTrace = "EUGRAPH_CBO_TRACE";
 inline constexpr const char* kEnvLeftJoinBatch = "EUGRAPH_LJ_BATCH";

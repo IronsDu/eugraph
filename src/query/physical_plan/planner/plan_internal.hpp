@@ -77,6 +77,34 @@ int resolveMutationColumn(PlanContext& ctx, const TupleSlotLayout& layout, binde
 PlanOperatorResult dispatchProjectionExtract(PlanOperatorResult&& child_result, IAsyncGraphDataStore& store,
                                              PlanContext& ctx, bool as_late_materialize,
                                              const DeferredSlotSet* deferred);
+
+/// While planning a correlated sub-plan, dispatchProjectionExtract must see
+/// only the PE columns that sub-plan actually consumes. Extraction produced
+/// that scoped view (`SplitPEPlans::correlated_scopes`, keyed by the join
+/// node); lowering only swaps it in for the duration of the sub-plan and
+/// restores the outer view. It never decides which columns are in the scope.
+class CorrelatedExtractionScope {
+public:
+    CorrelatedExtractionScope(PlanContext& ctx, const binder::BoundLogicalOperator& correlated_join) : ctx_(ctx) {
+        auto it = ctx.split_pe_plans.correlated_scopes.find(&correlated_join);
+        if (it == ctx.split_pe_plans.correlated_scopes.end())
+            return;
+        saved_ = std::move(ctx.extraction_info);
+        ctx.extraction_info = it->second;
+        active_ = true;
+    }
+    ~CorrelatedExtractionScope() {
+        if (active_)
+            ctx_.extraction_info = std::move(saved_);
+    }
+    CorrelatedExtractionScope(const CorrelatedExtractionScope&) = delete;
+    CorrelatedExtractionScope& operator=(const CorrelatedExtractionScope&) = delete;
+
+private:
+    PlanContext& ctx_;
+    optimizer::PEPlans saved_;
+    bool active_ = false;
+};
 PlanOperatorResult materializeDeferred(PlanOperatorResult&& input, PlanContext& ctx,
                                        const std::unordered_set<binder::SlotId>& deferred, IAsyncGraphDataStore& store,
                                        bool as_late_materialize);
