@@ -23,7 +23,7 @@
 | `EUGRAPH_IO_TRACE` | 非空 | 每条语句（`AsyncGraphDataStore` 实例） | 语句结束一行 `[io-trace]` | 每次 dispatch/seek 原子计数；日志只在计数非零时输出 |
 | `EUGRAPH_PLAN_DEBUG` | 非空 | 规划期 | `[PLAN]` 物理算子树（含 slot layout） | 只在 `planBound` 路径输出；Cascades 优化器路径可能看不到 |
 | `EUGRAPH_PRED_DEBUG` | 非空 | 规划期（`planBound` 完成后） | `[PRED]` 每个 Filter 的谓词描述 | 仅 Filter；每个谓词一行 |
-| `EUGRAPH_DPL_DEBUG` | 非空 | 规划期 requirements 收集 | `[DPL]` 每个 slot 的物化需求 | 用于解释“为什么整顶点被物化” |
+| `EUGRAPH_DPL_DEBUG` | 非空 | 规划期 requirements 收集 / correlated scope | `[DPL]` 每个 slot 的物化需求；`[SCOPE]` correlated 右侧子计划的 PE 作用域统计 | 用于解释“为什么整顶点被物化”/右侧子计划为什么少物化列 |
 | `EUGRAPH_LJ_BATCH` | 整数 | LeftJoin 批处理 | 无日志（调参） | 默认 512；0 关闭批处理；建议 <1024 |
 | `EUGRAPH_NUMA_BIND` | `1` | 线程创建时 | 无日志（行为开关） | 默认关闭；单 NUMA 节点上是 no-op |
 
