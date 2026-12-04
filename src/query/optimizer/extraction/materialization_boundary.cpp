@@ -69,6 +69,43 @@ std::unordered_set<binder::SlotId> allPEOutputSlots(const PEPlans& plans) {
     return out;
 }
 
+/// Bindings the subtree introduces (as opposed to bindings injected from an
+/// outer scope). Used to keep a Filter from "deferring" a PE column whose
+/// source binding does not exist below it: such a column has no
+/// rematerialisation point in this subtree, so it would silently disappear.
+void collectIntroducedSlots(const binder::BoundLogicalOperator& op, std::unordered_set<binder::SlotId>& out) {
+    std::visit(
+        [&](const auto& v) {
+            using T = std::decay_t<decltype(v)>;
+            auto add = [&](binder::SlotId s) {
+                if (s != binder::INVALID_SLOT_ID)
+                    out.insert(s);
+            };
+            if constexpr (std::is_same_v<T, binder::BoundScanOp> || std::is_same_v<T, binder::BoundLabelScanOp>) {
+                add(v.slot_id);
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundExpandOp>>) {
+                if (v) {
+                    add(v->dst_slot_id);
+                    add(v->edge_slot_id);
+                }
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundVarLenExpandOp>>) {
+                if (v) {
+                    add(v->dst_slot_id);
+                    add(v->edge_slot_id);
+                    add(v->path_slot_id);
+                }
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundUnwindOp>>) {
+                if (v)
+                    add(v->variable_slot_id);
+            } else if constexpr (std::is_same_v<T, binder::BoundCorrelatedSourceOp>) {
+                for (auto s : v.slot_ids)
+                    add(s);
+            }
+        },
+        op);
+    forEachLogicalChild(op, [&](const binder::BoundLogicalOperator& child) { collectIntroducedSlots(child, out); });
+}
+
 /// Columns a Filter may defer: PE columns that neither the predicate nor any
 /// operator below reads, and that no enclosing boundary already defers.
 std::unordered_set<binder::SlotId> computeFilterDeferral(const PEPlans& plans, const SlotResolver& resolver,
@@ -94,7 +131,48 @@ std::unordered_set<binder::SlotId> computeFilterDeferral(const PEPlans& plans, c
     collectOpSlots(filter.child, used_below, has_write);
     if (has_write)
         return {};
+    // Which binding feeds a PE output column. A Filter may only defer a column
+    // whose source is produced (or referenced) in the subtree it guards: PE
+    // plans are global, so without this a Filter in one correlated sub-plan can
+    // "defer" a sibling sub-plan's column. That column is skipped at its real
+    // materialisation point and the boundary here has no way to re-emit it
+    // (the source binding is not in this subtree), leaving it absent.
+    auto sourceBindingOf = [&](binder::SlotId out) -> binder::SlotId {
+        for (const auto& [canon, plan] : plans) {
+            if (plan.object_slot_id == out || plan.labels_slot_id == out || plan.type_slot_id == out)
+                return canon;
+            for (binder::SlotId s : plan.prop_slot_ids)
+                if (s == out)
+                    return canon;
+            for (binder::SlotId s : plan.edge_prop_slot_ids)
+                if (s == out)
+                    return canon;
+            for (const auto& [name, co] : plan.coalesce_vertices) {
+                (void)name;
+                if (co.slot_id == out)
+                    return canon;
+            }
+        }
+        return binder::INVALID_SLOT_ID;
+    };
+    auto inSet = [&](const std::unordered_set<binder::SlotId>& set, binder::SlotId binding) {
+        if (binding == binder::INVALID_SLOT_ID)
+            return false;
+        for (binder::SlotId s : set) {
+            if (same_binding(s, binding))
+                return true;
+        }
+        return false;
+    };
+    std::unordered_set<binder::SlotId> introduced_below;
+    collectIntroducedSlots(filter.child, introduced_below);
+    const bool has_producers = !introduced_below.empty();
     for (auto it = candidates.begin(); it != candidates.end();) {
+        const binder::SlotId source = sourceBindingOf(*it);
+        if (has_producers && !inSet(introduced_below, source) && !inSet(used_below, source)) {
+            it = candidates.erase(it);
+            continue;
+        }
         bool keep = true;
         for (binder::SlotId s : predicate_slots) {
             if (same_binding(*it, s)) {

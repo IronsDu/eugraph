@@ -403,6 +403,13 @@ DPL 接入：
 - `ensureSlotsInExpr`、`allocateSlotsInOp`、`rewriteExpr` 改用 resolver；
 - `__eq_left/right` 内部引用仍走 side-specific 解析（见下）。
 
+**实现状态（2026-12-03）**：SlotId 已发布到 `BoundScanOp`/`BoundLabelScanOp`/
+`BoundVarLenExpandOp`（`slot_id` / `src_slot_id` 等）；物理布局、ProjectionExtract
+的输入/输出 layout、demand 归属、lowering 的 scope-resolved PEPlan 查找均按 SlotId
+工作。名字歧义时 `planForName(name)` 不得回退到全局 last-write 表（会拿到另一个同名
+绑定的计划）。完整契约、规则成本描述符与 c12 验收见
+[shadowed-name-slot-identity-design.md](shadowed-name-slot-identity-design.md)。
+
 ### 4.5 `PhysicalCrossRefResolver`（保留并封装）
 
 文件：`src/query/physical_plan/cross_ref_resolver.{hpp,cpp}`

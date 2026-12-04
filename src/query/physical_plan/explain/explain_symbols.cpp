@@ -12,7 +12,8 @@ namespace compute {
 ExplainSymbolMap buildExplainSymbols(const std::unordered_map<std::string, binder::SlotId>& var_slots,
                                      const optimizer::SplitPEPlans& split_pe_plans,
                                      const std::unordered_map<LabelId, LabelDef>& label_defs,
-                                     const std::unordered_map<EdgeLabelId, EdgeLabelDef>& edge_label_defs) {
+                                     const std::unordered_map<EdgeLabelId, EdgeLabelDef>& edge_label_defs,
+                                     const binder::SlotSemanticMap* slot_semantics) {
     std::unordered_map<binder::SlotId, std::string> owner;
     for (const auto& [name, slot] : var_slots)
         if (slot != binder::INVALID_SLOT_ID)
@@ -56,6 +57,14 @@ ExplainSymbolMap buildExplainSymbols(const std::unordered_map<std::string, binde
         auto oit = owner.find(plan.source_slot_id);
         if (oit != owner.end())
             var = explainVariableName(oit->second);
+        // The global name map keeps only one slot per name, so a shadowed
+        // binding loses its name here. Slot semantics is slot-keyed and keeps
+        // the binder-assigned variable name for every binding.
+        if (var.empty() && slot_semantics != nullptr) {
+            auto sit = slot_semantics->find(plan.source_slot_id);
+            if (sit != slot_semantics->end() && !sit->second.name.empty())
+                var = explainVariableName(sit->second.name);
+        }
         if (plan.object_slot_id != binder::INVALID_SLOT_ID && !var.empty()) {
             ExplainSymbol sym;
             sym.kind = ExplainSymbol::Kind::WholeObject;

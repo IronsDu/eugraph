@@ -178,7 +178,8 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                     output_types.push_back(binder::BoundType::Any());
 
                 auto result = std::make_unique<AggregatePhysicalOp>(std::move(group_keys), std::move(aggregates),
-                                                                    std::move(child_op), std::move(output_type_kinds));
+                                                                    std::move(child_op), std::move(output_type_kinds),
+                                                                    Schema(cr.output_schema));
                 result->setEvalContext(ctx.eval_ctx);
                 TupleSlotLayout agg_layout = makeSlotLayout(output_schema, ctx);
                 auto plan_result = PlanOperatorResult{std::move(result), std::move(output_schema),
@@ -438,8 +439,14 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                 for (const auto& out : v.outputs)
                     output_slots.push_back(out.slot_id);
                 int batch_column = v.batch_enabled ? findColumn(rr.output_schema, v.batch_var) : -1;
-                if (v.batch_enabled && batch_column < 0 && !rr.output_schema.empty())
-                    batch_column = 0; // binder puts the batch key first
+                // "binder puts the batch key first" only holds when the right
+                // side actually emits a batch column plus a list column. An
+                // outer list-comprehension collect collapses the batch key
+                // (groupBy=[]), leaving a single list column; treating that
+                // column as the batch key made the list column index 1 and the
+                // whole comprehension read past the schema (silently empty).
+                if (v.batch_enabled && batch_column < 0 && rr.output_schema.size() >= 2)
+                    batch_column = 0;
                 const bool batch = batch_column >= 0 && !v.existence_only;
                 const size_t list_column_start = batch_column >= 0 ? static_cast<size_t>(batch_column) + 1 : 0;
                 auto result = std::make_unique<PatternComprehensionApplyPhysicalOp>(

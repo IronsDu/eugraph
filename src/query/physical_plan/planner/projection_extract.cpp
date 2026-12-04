@@ -25,6 +25,11 @@ namespace compute {
 PlanOperatorResult dispatchProjectionExtract(PlanOperatorResult&& child_result, IAsyncGraphDataStore& store,
                                              PlanContext& ctx, bool as_late_materialize,
                                              const DeferredSlotSet* deferred) {
+    // A PE-wrapped child never travels back through extractChildResult, so its
+    // physical operator would keep an empty schema/layout and compile-time
+    // slot resolution above it would fall back to the global name map. Publish
+    // the planned identity on the child before wrapping it.
+    child_result = extractChildResult(std::move(child_result));
     const auto& info = ctx.extraction_info;
     if (info.empty())
         return std::move(child_result);
@@ -70,10 +75,25 @@ PlanOperatorResult dispatchProjectionExtract(PlanOperatorResult&& child_result, 
         specs.push_back(std::move(s));
     };
 
+    // The identity of an input column is the slot the child published for its
+    // physical position. Falling back to the name map here re-introduces the
+    // shadowed-name bug the plan just got rid of (two bindings named `tag`
+    // share one global name→slot entry). Name lookup is only a fallback for
+    // children that do not publish an aligned layout.
+    const bool layout_aligned = child_result.slot_layout.size() == input_cols;
+    auto inputSlotAt = [&](size_t col) -> binder::SlotId {
+        if (layout_aligned) {
+            binder::SlotId sid = child_result.slot_layout.slotAt(col);
+            if (sid != binder::INVALID_SLOT_ID)
+                return sid;
+        }
+        return slotForName(child_result.output_schema[col]);
+    };
+
     // dedup across multiple PE calls in same pipeline — keyed by slot_id
     std::set<binder::SlotId> emitted_slots;
-    for (const auto& s : child_result.output_schema) {
-        binder::SlotId sid = slotForName(s);
+    for (size_t col = 0; col < input_cols; ++col) {
+        binder::SlotId sid = inputSlotAt(col);
         if (sid != binder::INVALID_SLOT_ID)
             emitted_slots.insert(sid);
     }
@@ -87,7 +107,7 @@ PlanOperatorResult dispatchProjectionExtract(PlanOperatorResult&& child_result, 
         pasm.output_name = var;
         pasm.output_type = child_result.output_types[col];
         pasm.source_col = col;
-        binder::SlotId passthrough_slot = slotForName(var);
+        binder::SlotId passthrough_slot = inputSlotAt(col);
         pasm.slot_id = passthrough_slot;
         emitSpec(std::move(pasm));
 
@@ -238,6 +258,14 @@ PlanOperatorResult dispatchProjectionExtract(PlanOperatorResult&& child_result, 
     edge_prop_counts.reserve(ctx.edge_label_defs.size());
     for (const auto& [eid, def] : ctx.edge_label_defs)
         edge_prop_counts.emplace(eid, def.properties.size());
+    // The output layout is exactly the per-spec slot list: passthrough keeps
+    // the child's binder slot, appended columns carry the PEPlan slots. Going
+    // back through makeSlotLayout (name → global slot) would re-key the
+    // passthrough column to whichever binding owns the name last.
+    // Build it BEFORE `specs` is moved into the operator.
+    TupleSlotLayout pe_layout;
+    for (const auto& spec : specs)
+        pe_layout.append(spec.slot_id);
     auto op = as_late_materialize
                   ? std::unique_ptr<PhysicalOperator>(std::make_unique<LateMaterializePhysicalOp>(
                         std::move(specs), store, std::move(vertex_label_names), std::move(edge_label_names),
@@ -247,13 +275,8 @@ PlanOperatorResult dispatchProjectionExtract(PlanOperatorResult&& child_result, 
                         std::move(specs), store, std::move(vertex_label_names), std::move(edge_label_names),
                         Schema(child_result.output_schema), std::vector<binder::BoundType>(child_result.output_types),
                         std::move(child_result.op), anon_label_id, std::move(edge_prop_counts)));
-    // NB: build the layout in a local BEFORE moving output_schema into the
-    // result. A braced-init-list evaluates left-to-right, so passing
-    // makeSlotLayout(output_schema) after std::move(output_schema) would read
-    // a moved-from (empty) schema.
     if (auto* pe = dynamic_cast<ProjectionExtractPhysicalOp*>(op.get()))
         pe->setReadOnly(ctx.read_only);
-    TupleSlotLayout pe_layout = makeSlotLayout(output_schema, ctx);
     return PlanOperatorResult{std::move(op), std::move(output_schema), std::move(output_types), std::move(pe_layout)};
 }
 

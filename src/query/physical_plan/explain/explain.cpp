@@ -371,7 +371,12 @@ std::string formatExplainExpression(const binder::BoundExpression& expr, const E
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundUnaryOp>>) {
                 if (val) {
                     auto operand = formatExplainExpression(val->operand, ctx);
-                    out = std::string(unarySymbol(val->op)) + operand;
+                    // IS NULL / IS NOT NULL are postfix in Cypher; NOT/negate
+                    // are prefix.
+                    const bool postfix =
+                        val->op == cypher::UnaryOperator::IS_NULL || val->op == cypher::UnaryOperator::IS_NOT_NULL;
+                    out = postfix ? operand + std::string(unarySymbol(val->op))
+                                  : std::string(unarySymbol(val->op)) + operand;
                 }
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundFunctionCall>>) {
                 if (val && val->func_def) {

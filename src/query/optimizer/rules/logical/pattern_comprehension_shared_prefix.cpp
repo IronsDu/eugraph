@@ -207,6 +207,13 @@ void collectNameSlots(const BoundLogicalOperator& op, std::unordered_map<std::st
                         add(v->dst_variable, v->dst_slot_id);
                         add(v->edge_variable, v->edge_slot_id);
                     }
+                } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundVarLenExpandOp>>) {
+                    if (v) {
+                        add(v->src_variable, v->src_slot_id);
+                        add(v->dst_variable, v->dst_slot_id);
+                        add(v->edge_variable, v->edge_slot_id);
+                        add(v->path_variable, v->path_slot_id);
+                    }
                 } else if constexpr (std::is_same_v<T, binder::BoundCorrelatedSourceOp>) {
                     for (size_t i = 0; i < v.variables.size() && i < v.slot_ids.size(); ++i)
                         add(v.variables[i], v.slot_ids[i]);
@@ -439,10 +446,9 @@ void renameSubtree(BoundLogicalOperator& op, const NameMap& map) {
                 }
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundVarLenExpandOp>>) {
                 if (val) {
-                    // VLE carries no src slot (the source is resolved by name).
-                    auto it = map.names.find(val->src_variable);
-                    if (it != map.names.end())
-                        val->src_variable = it->second;
+                    // The source is a bound variable, not introduced here, so
+                    // carry its binder slot through the rename as well.
+                    renameVars(val->src_variable, val->src_slot_id, map);
                     renameVars(val->dst_variable, val->dst_slot_id, map);
                     renameVars(val->edge_variable, val->edge_slot_id, map);
                     renameVars(val->path_variable, val->path_slot_id, map);
@@ -481,6 +487,9 @@ void renameSubtree(BoundLogicalOperator& op, const NameMap& map) {
                 auto it = map.names.find(val.variable);
                 if (it != map.names.end())
                     val.variable = it->second;
+                auto sit = map.slots.find(val.slot_id);
+                if (sit != map.slots.end())
+                    val.slot_id = sit->second;
             }
         },
         op);
@@ -510,6 +519,48 @@ bool collectNamePairs(BoundLogicalOperator& canonical, BoundLogicalOperator& oth
                 add(o->src_variable, c->src_variable, o->src_slot_id, c->src_slot_id);
                 add(o->dst_variable, c->dst_variable, o->dst_slot_id, c->dst_slot_id);
                 add(o->edge_variable, c->edge_variable, o->edge_slot_id, c->edge_slot_id);
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundVarLenExpandOp>>) {
+                auto& o = std::get<std::unique_ptr<binder::BoundVarLenExpandOp>>(other);
+                if (!c || !o)
+                    return;
+                auto add = [&map](const std::string& from, const std::string& to, SlotId from_slot, SlotId to_slot) {
+                    if (!from.empty() && from != to)
+                        map.names[from] = to;
+                    if (from_slot != binder::INVALID_SLOT_ID && to_slot != binder::INVALID_SLOT_ID &&
+                        from_slot != to_slot)
+                        map.slots[from_slot] = to_slot;
+                };
+                add(o->src_variable, c->src_variable, o->src_slot_id, c->src_slot_id);
+                add(o->dst_variable, c->dst_variable, o->dst_slot_id, c->dst_slot_id);
+                add(o->edge_variable, c->edge_variable, o->edge_slot_id, c->edge_slot_id);
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundVarLenExpandOp>>) {
+                auto& o = std::get<std::unique_ptr<binder::BoundVarLenExpandOp>>(other);
+                if (!c || !o)
+                    return;
+                auto add = [&map](const std::string& from, const std::string& to, SlotId from_slot, SlotId to_slot) {
+                    if (!from.empty() && from != to)
+                        map.names[from] = to;
+                    if (from_slot != binder::INVALID_SLOT_ID && to_slot != binder::INVALID_SLOT_ID &&
+                        from_slot != to_slot)
+                        map.slots[from_slot] = to_slot;
+                };
+                add(o->src_variable, c->src_variable, o->src_slot_id, c->src_slot_id);
+                add(o->dst_variable, c->dst_variable, o->dst_slot_id, c->dst_slot_id);
+                add(o->edge_variable, c->edge_variable, o->edge_slot_id, c->edge_slot_id);
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundVarLenExpandOp>>) {
+                auto& o = std::get<std::unique_ptr<binder::BoundVarLenExpandOp>>(other);
+                if (!c || !o)
+                    return;
+                auto add = [&map](const std::string& from, const std::string& to, SlotId from_slot, SlotId to_slot) {
+                    if (!from.empty() && from != to)
+                        map.names[from] = to;
+                    if (from_slot != binder::INVALID_SLOT_ID && to_slot != binder::INVALID_SLOT_ID &&
+                        from_slot != to_slot)
+                        map.slots[from_slot] = to_slot;
+                };
+                add(o->src_variable, c->src_variable, o->src_slot_id, c->src_slot_id);
+                add(o->dst_variable, c->dst_variable, o->dst_slot_id, c->dst_slot_id);
+                add(o->edge_variable, c->edge_variable, o->edge_slot_id, c->edge_slot_id);
             } else if constexpr (std::is_same_v<T, binder::BoundCorrelatedSourceOp>) {
                 auto& o = std::get<binder::BoundCorrelatedSourceOp>(other);
                 const size_t n = std::min(c.variables.size(), o.variables.size());
@@ -526,6 +577,9 @@ bool collectNamePairs(BoundLogicalOperator& canonical, BoundLogicalOperator& oth
                 auto& o = std::get<T>(other);
                 if (o.variable != c.variable)
                     map.names[o.variable] = c.variable;
+                if (o.slot_id != binder::INVALID_SLOT_ID && c.slot_id != binder::INVALID_SLOT_ID &&
+                    o.slot_id != c.slot_id)
+                    map.slots[o.slot_id] = c.slot_id;
             }
         },
         canonical);

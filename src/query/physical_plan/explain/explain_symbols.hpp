@@ -2,6 +2,7 @@
 
 #include "common/types/graph_types.hpp"
 #include "query/planner/slot_id.hpp"
+#include "query/planner/slot_semantics.hpp"
 
 #include <string>
 #include <unordered_map>
@@ -45,7 +46,8 @@ using ExplainSymbolMap = std::unordered_map<binder::SlotId, ExplainSymbol>;
 ExplainSymbolMap buildExplainSymbols(const std::unordered_map<std::string, binder::SlotId>& var_slots,
                                      const optimizer::SplitPEPlans& split_pe_plans,
                                      const std::unordered_map<LabelId, LabelDef>& label_defs,
-                                     const std::unordered_map<EdgeLabelId, EdgeLabelDef>& edge_label_defs);
+                                     const std::unordered_map<EdgeLabelId, EdgeLabelDef>& edge_label_defs,
+                                     const binder::SlotSemanticMap* slot_semantics = nullptr);
 
 } // namespace compute
 } // namespace eugraph

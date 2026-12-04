@@ -222,6 +222,11 @@ LogProp LogPropDeriver::deriveLabelScan(const binder::BoundLabelScanOp& op) cons
     if (op.label_ids.empty()) {
         total = kDefaultVertexCount;
     }
+    // A rule that knows the chosen access path is selective can publish the
+    // expected output directly (rule-owned descriptor, not a global change to
+    // every index scan).
+    if (op.cost_cardinality_hint >= 0.0)
+        total = op.cost_cardinality_hint;
     lp.cardinality = total;
 
     ColumnInfo ci;
@@ -302,28 +307,37 @@ LogProp LogPropDeriver::deriveExpand(const binder::BoundExpandOp& op, const LogP
 
 LogProp LogPropDeriver::deriveVarLenExpand(const binder::BoundVarLenExpandOp& op, const LogProp& input) const {
     LogProp lp;
-    double avgDeg = 0.0;
-    for (const auto& elid : op.edge_label_ids) {
-        double deg = catalog_ ? catalog_->getAvgOutDegree(elid) : 0.0;
-        if (deg > 0)
-            avgDeg = std::max(avgDeg, deg);
-    }
-    if (avgDeg == 0.0)
-        avgDeg = estimateAvgOutDegree(op.edge_label_ids, input, op.src_variable);
-    if (avgDeg == 0.0)
-        avgDeg = kDefaultAvgOutDegree;
+    // Cardinality only: the schema below must be identical for hinted and
+    // unhinted candidates, otherwise the same logical traversal would expose
+    // different LogProp columns depending on which rule produced it.
+    if (op.cost_cardinality_hint >= 0.0) {
+        // Rule-published bound for an anchored traversal.
+        lp.cardinality = op.cost_cardinality_hint;
+    } else {
+        double avgDeg = 0.0;
+        for (const auto& elid : op.edge_label_ids) {
+            double deg = catalog_ ? catalog_->getAvgOutDegree(elid) : 0.0;
+            if (deg > 0)
+                avgDeg = std::max(avgDeg, deg);
+        }
+        if (avgDeg == 0.0)
+            avgDeg = estimateAvgOutDegree(op.edge_label_ids, input, op.src_variable);
+        if (avgDeg == 0.0)
+            avgDeg = kDefaultAvgOutDegree;
 
-    // Cap max_hops to avoid combinatorial explosion in estimate. Unbounded
-    // patterns (`*0..`, `*`) carry max_hops < 0; clamping the cap to -1 used to
-    // produce factor 0 and a zero-cardinality (free) VLE, which made every
-    // parent comparison blind. Estimate them as the capped depth instead.
-    const int64_t hops = op.max_hops < 0 ? 4 : std::min<int64_t>(op.max_hops, 4);
-    const int64_t first_hop = std::max<int64_t>(0, op.min_hops);
-    double factor = 0.0;
-    for (int64_t h = first_hop; h <= hops; ++h) {
-        factor += std::pow(avgDeg, static_cast<double>(h));
+        // Cap max_hops to avoid combinatorial explosion in estimate. Unbounded
+        // patterns (`*0..`, `*`) carry max_hops < 0; clamping the cap to -1
+        // used to produce factor 0 and a zero-cardinality (free) VLE, which
+        // made every parent comparison blind. Estimate them as the capped
+        // depth instead.
+        const int64_t hops = op.max_hops < 0 ? 4 : std::min<int64_t>(op.max_hops, 4);
+        const int64_t first_hop = std::max<int64_t>(0, op.min_hops);
+        double factor = 0.0;
+        for (int64_t h = first_hop; h <= hops; ++h) {
+            factor += std::pow(avgDeg, static_cast<double>(h));
+        }
+        lp.cardinality = input.cardinality * factor;
     }
-    lp.cardinality = input.cardinality * factor;
 
     lp.columns = input.columns;
 
@@ -627,6 +641,8 @@ double LogPropDeriver::deriveCandidateCardinality(const binder::BoundLogicalOper
                 }
                 if (val.label_ids.empty())
                     total = kDefaultVertexCount;
+                if (val.cost_cardinality_hint >= 0.0)
+                    return val.cost_cardinality_hint;
                 if (val.index_scan && val.index_id != 0) {
                     if (!val.index_eq_values.empty())
                         total *= kIndexedSelectivity;
@@ -650,6 +666,8 @@ double LogPropDeriver::deriveCandidateCardinality(const binder::BoundLogicalOper
                 pseudo.cardinality = in0;
                 return in0 * expandDegree(val->edge_label_ids, pseudo, val->src_variable);
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundVarLenExpandOp>>) {
+                if (val && val->cost_cardinality_hint >= 0.0)
+                    return val->cost_cardinality_hint;
                 if (!val || in0 < 0.0)
                     return fallback;
                 LogProp pseudo = group_lp;

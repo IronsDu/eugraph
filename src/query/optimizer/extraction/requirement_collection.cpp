@@ -32,28 +32,48 @@ bool isDirectEntityRef(const binder::BoundExpression& expr, binder::BoundTypeKin
 
 /// Resolve a direct entity reference to its canonical slot.
 binder::SlotId canonicalSlotOfRef(const binder::BoundExpression& expr, const SlotResolver& resolver) {
-    binder::SlotId slot = binder::INVALID_SLOT_ID;
-    std::string name;
     if (const auto* cr = std::get_if<binder::BoundColumnRef>(&expr)) {
-        slot = cr->slot_id;
-        name = cr->name;
-    } else if (const auto* vr = std::get_if<binder::BoundVariableRef>(&expr)) {
-        name = vr->name;
-    } else {
+        // The bind-time slot is the variable's identity. Resolve through the
+        // alias map only; a name lookup is needed solely for legacy refs that
+        // carry no slot. Resolving by (scope, name) first is wrong for a
+        // Project whose alias shadows its input (`WITH m.id AS m`): the
+        // global/scoped map already points at the output binding, and the
+        // inner ref would be keyed to the alias instead of the source.
+        if (cr->slot_id != binder::INVALID_SLOT_ID)
+            return resolver.canonicalOf(cr->slot_id);
+        if (!cr->name.empty() && cr->scope_id != binder::INVALID_SCOPE_ID)
+            return resolver.canonicalForRef(*cr);
         return binder::INVALID_SLOT_ID;
     }
-    // Names are authoritative for demand, matching collectExprReqs: a ref may
-    // carry a stale bind-time slot after later alias allocation (e.g.
-    // `WITH n AS a ... RETURN a`), while the name resolves through the alias
-    // chain. Slot is the fallback for anonymous refs.
-    if (!name.empty()) {
-        const binder::SlotId by_name = resolver.canonicalForName(name);
-        if (by_name != binder::INVALID_SLOT_ID)
-            return by_name;
-    }
-    if (slot != binder::INVALID_SLOT_ID)
-        return resolver.canonicalOf(slot);
+    if (const auto* vr = std::get_if<binder::BoundVariableRef>(&expr))
+        return resolver.canonicalForName(vr->name);
     return binder::INVALID_SLOT_ID;
+}
+
+/// Canonical slot of the binding an arbitrary object expression reads through
+/// (ColumnRef / VariableRef, unwrapping LabelCast and startNode()/endNode()).
+/// A BoundColumnRef carries the identity (`slot_id` + scope), so the global
+/// name map is only a fallback. This is the demand keying counterpart of
+/// SlotResolver::canonicalForRef: using a name here is what merged two
+/// different bindings that happen to share a variable name.
+binder::SlotId canonicalSlotOfObject(const binder::BoundExpression& obj, const SlotResolver& resolver) {
+    if (const auto* cr = std::get_if<binder::BoundColumnRef>(&obj)) {
+        if (cr->slot_id != binder::INVALID_SLOT_ID)
+            return resolver.canonicalOf(cr->slot_id);
+        if (!cr->name.empty() && cr->scope_id != binder::INVALID_SCOPE_ID)
+            return resolver.canonicalForRef(*cr);
+        return binder::INVALID_SLOT_ID;
+    }
+    if (const auto* vr = std::get_if<binder::BoundVariableRef>(&obj))
+        return resolver.canonicalForName(vr->name);
+    if (const auto* lc = std::get_if<std::unique_ptr<binder::BoundLabelCast>>(&obj); lc != nullptr && *lc)
+        return canonicalSlotOfObject((*lc)->object, resolver);
+    if (const auto* fc = std::get_if<std::unique_ptr<binder::BoundFunctionCall>>(&obj);
+        fc != nullptr && *fc && (*fc)->func_def &&
+        ((*fc)->func_def->name == "startNode" || (*fc)->func_def->name == "endNode") && !(*fc)->args.empty())
+        return canonicalSlotOfObject((*fc)->args[0], resolver);
+    const std::string name = varNameFromObject(obj);
+    return name.empty() ? binder::INVALID_SLOT_ID : resolver.canonicalForName(name);
 }
 
 /// Collect the entity slots that are part of the statement's output. The plan
@@ -171,7 +191,21 @@ void collectExprReqs(const binder::BoundExpression& expr, PlanRequirements& reqs
                 std::string var = varNameFromObject(ptr->object);
                 if (var.empty() || var == current_skip)
                     return;
-                binder::SlotId canon = resolver.canonicalForName(var);
+                binder::SlotId canon = canonicalSlotOfObject(ptr->object, resolver);
+                // startNode(r).p / endNode(r).p read a property of the VERTEX at
+                // one end of `r`, never a property of `r` itself. The flat
+                // per-label property paths source from the object column, so
+                // flattening this access would load the edge's own `p`. The
+                // runtime evaluator computes the function + property access on
+                // the constructed edge; require that object instead.
+                if (const auto* endpoint_call = std::get_if<std::unique_ptr<binder::BoundFunctionCall>>(&ptr->object);
+                    endpoint_call != nullptr && *endpoint_call && (*endpoint_call)->func_def &&
+                    ((*endpoint_call)->func_def->name == "startNode" ||
+                     (*endpoint_call)->func_def->name == "endNode")) {
+                    if (canon != binder::INVALID_SLOT_ID)
+                        reqs[canon].need_whole_edge = true;
+                    return;
+                }
                 if (canon == binder::INVALID_SLOT_ID)
                     return;
                 bool is_edge = false;
@@ -257,7 +291,7 @@ void collectExprReqs(const binder::BoundExpression& expr, PlanRequirements& reqs
                     return;
                 std::string var = varNameFromObject(ptr->object);
                 if (!var.empty() && var != current_skip) {
-                    binder::SlotId canon = resolver.canonicalForName(var);
+                    binder::SlotId canon = canonicalSlotOfObject(ptr->object, resolver);
                     if (canon != binder::INVALID_SLOT_ID) {
                         // Discriminate by the OBJECT's static type, not the
                         // result type. BoundDynamicPropertyRef is also created
@@ -324,7 +358,7 @@ void collectExprReqs(const binder::BoundExpression& expr, PlanRequirements& reqs
                 } else if (fname == "labels" && ptr->args.size() == 1) {
                     std::string var = reqVarIfPlan(varNameFromObject(ptr->args[0]));
                     if (!var.empty()) {
-                        binder::SlotId canon = resolver.canonicalForName(var);
+                        binder::SlotId canon = canonicalSlotOfObject(ptr->args[0], resolver);
                         if (canon != binder::INVALID_SLOT_ID) {
                             reqs[canon].need_vertex_labels = true;
                             deferred_child = &ptr->args[0];
@@ -333,7 +367,7 @@ void collectExprReqs(const binder::BoundExpression& expr, PlanRequirements& reqs
                 } else if (fname == "type" && ptr->args.size() == 1) {
                     std::string var = reqVarIfPlan(varNameFromObject(ptr->args[0]));
                     if (!var.empty()) {
-                        binder::SlotId canon = resolver.canonicalForName(var);
+                        binder::SlotId canon = canonicalSlotOfObject(ptr->args[0], resolver);
                         if (canon != binder::INVALID_SLOT_ID) {
                             reqs[canon].need_edge_type = true;
                             reqs[canon].need_whole_edge = true;
@@ -342,7 +376,7 @@ void collectExprReqs(const binder::BoundExpression& expr, PlanRequirements& reqs
                 } else if ((fname == "properties" || fname == "keys") && ptr->args.size() == 1) {
                     std::string var = reqVarIfPlan(varNameFromObject(ptr->args[0]));
                     if (!var.empty()) {
-                        binder::SlotId canon = resolver.canonicalForName(var);
+                        binder::SlotId canon = canonicalSlotOfObject(ptr->args[0], resolver);
                         if (canon != binder::INVALID_SLOT_ID) {
                             auto kind = binder::BoundTypeKind::ANY;
                             if (auto* vref = std::get_if<binder::BoundVariableRef>(&ptr->args[0]))
@@ -361,7 +395,7 @@ void collectExprReqs(const binder::BoundExpression& expr, PlanRequirements& reqs
                 } else if ((fname == "startNode" || fname == "endNode") && ptr->args.size() == 1) {
                     std::string var = reqVarIfPlan(varNameFromObject(ptr->args[0]));
                     if (!var.empty()) {
-                        binder::SlotId canon = resolver.canonicalForName(var);
+                        binder::SlotId canon = canonicalSlotOfObject(ptr->args[0], resolver);
                         if (canon != binder::INVALID_SLOT_ID)
                             reqs[canon].need_whole_edge = true;
                     }
@@ -370,7 +404,7 @@ void collectExprReqs(const binder::BoundExpression& expr, PlanRequirements& reqs
                            ptr->args.size() == 1) {
                     std::string var = reqVarIfPlan(varNameFromObject(ptr->args[0]));
                     if (!var.empty()) {
-                        binder::SlotId canon = resolver.canonicalForName(var);
+                        binder::SlotId canon = canonicalSlotOfObject(ptr->args[0], resolver);
                         if (canon != binder::INVALID_SLOT_ID) {
                             auto setReqForType = [&](binder::BoundTypeKind kind) {
                                 if (kind == binder::BoundTypeKind::EDGE)
@@ -391,7 +425,7 @@ void collectExprReqs(const binder::BoundExpression& expr, PlanRequirements& reqs
                     return;
                 std::string var = varNameFromObject(ptr->object);
                 if (!var.empty()) {
-                    binder::SlotId canon = resolver.canonicalForName(var);
+                    binder::SlotId canon = canonicalSlotOfObject(ptr->object, resolver);
                     if (canon != binder::INVALID_SLOT_ID)
                         reqs[canon].need_whole_vertex = true;
                 }
@@ -420,7 +454,7 @@ void collectExprReqs(const binder::BoundExpression& expr, PlanRequirements& reqs
                 }
             } else if constexpr (std::is_same_v<T, binder::BoundColumnRef>) {
                 if (!ptr.name.empty() && ptr.name != current_skip) {
-                    binder::SlotId canon = resolver.canonicalForName(ptr.name);
+                    binder::SlotId canon = canonicalSlotOfRef(ptr, resolver);
                     if (canon != binder::INVALID_SLOT_ID) {
                         if (ptr.type.kind == binder::BoundTypeKind::EDGE)
                             reqs[canon].need_whole_edge = true;
@@ -559,8 +593,10 @@ void collectOpReqs(const binder::BoundLogicalOperator& op, PlanRequirements& req
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundSetOp>>) {
                 if (v) {
                     for (const auto& item : v->items) {
-                        if (!item.target_variable.empty()) {
-                            binder::SlotId canon = resolver.canonicalForName(item.target_variable);
+                        if (!item.target_variable.empty() || item.target_slot != binder::INVALID_SLOT_ID) {
+                            binder::SlotId canon = item.target_slot != binder::INVALID_SLOT_ID
+                                                       ? resolver.canonicalOf(item.target_slot)
+                                                       : resolver.canonicalForName(item.target_variable);
                             if (canon != binder::INVALID_SLOT_ID) {
                                 reqs[canon].need_whole_vertex = true;
                                 reqs[canon].need_whole_edge = true;
@@ -573,8 +609,10 @@ void collectOpReqs(const binder::BoundLogicalOperator& op, PlanRequirements& req
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundRemoveOp>>) {
                 if (v) {
                     for (const auto& item : v->items) {
-                        if (!item.target_variable.empty()) {
-                            binder::SlotId canon = resolver.canonicalForName(item.target_variable);
+                        if (!item.target_variable.empty() || item.target_slot != binder::INVALID_SLOT_ID) {
+                            binder::SlotId canon = item.target_slot != binder::INVALID_SLOT_ID
+                                                       ? resolver.canonicalOf(item.target_slot)
+                                                       : resolver.canonicalForName(item.target_variable);
                             if (canon != binder::INVALID_SLOT_ID) {
                                 reqs[canon].need_whole_vertex = true;
                                 reqs[canon].need_whole_edge = true;
@@ -587,8 +625,10 @@ void collectOpReqs(const binder::BoundLogicalOperator& op, PlanRequirements& req
                     for (const auto& t : v->targets) {
                         if (t.expr) {
                             collectExprReqs(*t.expr, reqs, resolver, "", label_defs);
-                        } else if (!t.variable_name.empty()) {
-                            binder::SlotId canon = resolver.canonicalForName(t.variable_name);
+                        } else if (!t.variable_name.empty() || t.variable_slot != binder::INVALID_SLOT_ID) {
+                            binder::SlotId canon = t.variable_slot != binder::INVALID_SLOT_ID
+                                                       ? resolver.canonicalOf(t.variable_slot)
+                                                       : resolver.canonicalForName(t.variable_name);
                             if (canon != binder::INVALID_SLOT_ID) {
                                 if (t.kind == binder::BoundDeleteOp::TargetKind::EDGE)
                                     reqs[canon].need_whole_edge = true;
@@ -600,10 +640,11 @@ void collectOpReqs(const binder::BoundLogicalOperator& op, PlanRequirements& req
                 }
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundMergeOp>>) {
                 if (v) {
-                    auto setWhole = [&](const std::string& var, bool is_edge) {
-                        if (var.empty())
+                    auto setWhole = [&](const std::string& var, binder::SlotId slot, bool is_edge) {
+                        if (var.empty() && slot == binder::INVALID_SLOT_ID)
                             return;
-                        binder::SlotId canon = resolver.canonicalForName(var);
+                        binder::SlotId canon = slot != binder::INVALID_SLOT_ID ? resolver.canonicalOf(slot)
+                                                                               : resolver.canonicalForName(var);
                         if (canon == binder::INVALID_SLOT_ID)
                             return;
                         if (is_edge)
@@ -618,10 +659,10 @@ void collectOpReqs(const binder::BoundLogicalOperator& op, PlanRequirements& req
                     // createNode/createEdge/buildVertexValue — and
                     // downstream RETURN/WHERE property refs must resolve
                     // through the covering (object-slot) path.
-                    setWhole(v->start_var, false);
+                    setWhole(v->start_var, v->start_slot, false);
                     if (v->has_relationship) {
-                        setWhole(v->end_var, false);
-                        setWhole(v->edge_var, true);
+                        setWhole(v->end_var, v->end_slot, false);
+                        setWhole(v->edge_var, v->edge_slot, true);
                     }
                     for (const auto& [prop_name, expr] : v->start_pending_props)
                         collectExprReqs(expr, reqs, resolver, "", label_defs);
@@ -681,25 +722,37 @@ void collectSourceTypesOp(const binder::BoundLogicalOperator& op, SourceTypes& t
             return;
         types[canon] = kind;
     };
+    /// Operators that introduce a binding carry its SlotId; prefer it over the
+    /// name so a shadowed name cannot mark the wrong binding as a source.
+    auto setKindSlot = [&](binder::SlotId slot, const std::string& var, binder::BoundTypeKind kind) {
+        if (slot == binder::INVALID_SLOT_ID) {
+            setKind(var, kind);
+            return;
+        }
+        binder::SlotId canon = resolver.canonicalOf(slot);
+        if (canon == binder::INVALID_SLOT_ID)
+            return;
+        types[canon] = kind;
+    };
     std::visit(
         [&](const auto& v) {
             using T = std::decay_t<decltype(v)>;
             if constexpr (std::is_same_v<T, binder::BoundLabelScanOp> || std::is_same_v<T, binder::BoundScanOp>) {
-                setKind(v.variable, binder::BoundTypeKind::VERTEX_REF);
+                setKindSlot(v.slot_id, v.variable, binder::BoundTypeKind::VERTEX_REF);
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundExpandOp>>) {
                 if (v) {
-                    setKind(v->edge_variable, binder::BoundTypeKind::EDGE_KEY);
-                    setKind(v->dst_variable, binder::BoundTypeKind::VERTEX_REF);
+                    setKindSlot(v->edge_slot_id, v->edge_variable, binder::BoundTypeKind::EDGE_KEY);
+                    setKindSlot(v->dst_slot_id, v->dst_variable, binder::BoundTypeKind::VERTEX_REF);
                 }
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundVarLenExpandOp>>) {
                 if (v)
-                    setKind(v->dst_variable, binder::BoundTypeKind::VERTEX_REF);
+                    setKindSlot(v->dst_slot_id, v->dst_variable, binder::BoundTypeKind::VERTEX_REF);
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundCreateNodeOp>>) {
                 if (v)
-                    setKind(v->variable, binder::BoundTypeKind::VERTEX);
+                    setKindSlot(v->variable_slot, v->variable, binder::BoundTypeKind::VERTEX);
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundCreateEdgeOp>>) {
                 if (v)
-                    setKind(v->variable, binder::BoundTypeKind::EDGE);
+                    setKindSlot(v->variable_slot, v->variable, binder::BoundTypeKind::EDGE);
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundMergeOp>>) {
                 if (v) {
                     // Only set source type for variables this MERGE actually
@@ -708,11 +761,11 @@ void collectSourceTypesOp(const binder::BoundLogicalOperator& op, SourceTypes& t
                     // pre-bound VERTEX_REF as VERTEX would suppress the
                     // ConstructVertex op in buildExtractionInfo.
                     if (!v->start_pre_bound)
-                        setKind(v->start_var, binder::BoundTypeKind::VERTEX);
+                        setKindSlot(v->start_slot, v->start_var, binder::BoundTypeKind::VERTEX);
                     if (v->has_relationship)
-                        setKind(v->edge_var, binder::BoundTypeKind::EDGE);
+                        setKindSlot(v->edge_slot, v->edge_var, binder::BoundTypeKind::EDGE);
                     if (!v->end_pre_bound)
-                        setKind(v->end_var, binder::BoundTypeKind::VERTEX);
+                        setKindSlot(v->end_slot, v->end_var, binder::BoundTypeKind::VERTEX);
                 }
             }
             // Other ops don't introduce new variables; their children are visited below.

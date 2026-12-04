@@ -910,6 +910,7 @@ binder::BoundSetOp::SetItem cloneSetItem(const binder::BoundSetOp::SetItem& item
     binder::BoundSetOp::SetItem ci;
     ci.kind = item.kind;
     ci.target_variable = item.target_variable;
+    ci.target_slot = item.target_slot;
     ci.prop_name = item.prop_name;
     ci.label = item.label;
     ci.prop_id = item.prop_id;
@@ -946,8 +947,10 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
                 auto c = std::make_unique<binder::BoundExpandOp>();
                 c->src_variable = val->src_variable;
                 c->src_column_index = val->src_column_index;
+                c->src_slot_id = val->src_slot_id;
                 c->edge_variable = val->edge_variable;
                 c->edge_column_index = val->edge_column_index;
+                c->edge_slot_id = val->edge_slot_id;
                 c->dst_variable = val->dst_variable;
                 c->dst_column_index = val->dst_column_index;
                 c->dst_slot_id = val->dst_slot_id;
@@ -982,6 +985,7 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
                     binder::BoundDeleteOp::DeleteTarget ct;
                     ct.kind = t.kind;
                     ct.variable_name = t.variable_name;
+                    ct.variable_slot = t.variable_slot;
                     if (t.expr)
                         ct.expr = cloneBoundExpression(*t.expr);
                     c->targets.push_back(std::move(ct));
@@ -1005,9 +1009,11 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
                 auto c = std::make_unique<binder::BoundVarLenExpandOp>();
                 c->src_variable = val->src_variable;
                 c->src_column_index = val->src_column_index;
+                c->src_slot_id = val->src_slot_id;
                 c->dst_variable = val->dst_variable;
                 c->dst_column_index = val->dst_column_index;
                 c->dst_slot_id = val->dst_slot_id;
+                c->cost_cardinality_hint = val->cost_cardinality_hint;
                 c->edge_label_ids = val->edge_label_ids;
                 c->all_edge_labels = val->all_edge_labels;
                 c->direction = val->direction;
@@ -1122,6 +1128,7 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundCreateNodeOp>>) {
                 auto c = std::make_unique<binder::BoundCreateNodeOp>();
                 c->variable = val->variable;
+                c->variable_slot = val->variable_slot;
                 c->label_ids = val->label_ids;
                 c->label_names = val->label_names;
                 for (const auto& [label_id, props] : val->label_properties) {
@@ -1136,6 +1143,7 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundCreateEdgeOp>>) {
                 auto c = std::make_unique<binder::BoundCreateEdgeOp>();
                 c->variable = val->variable;
+                c->variable_slot = val->variable_slot;
                 c->label_id = val->label_id;
                 c->label_name = val->label_name;
                 c->src_variable = val->src_variable;
@@ -1154,6 +1162,7 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
                 auto c = std::make_unique<binder::BoundMergeOp>();
                 c->path_variable = val->path_variable;
                 c->start_var = val->start_var;
+                c->start_slot = val->start_slot;
                 c->start_pre_bound = val->start_pre_bound;
                 c->start_labels = val->start_labels;
                 for (const auto& [prop_id, expr] : val->start_prop_filters)
@@ -1162,6 +1171,7 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
                     c->start_pending_props.emplace_back(name, cloneBoundExpression(expr));
                 c->has_relationship = val->has_relationship;
                 c->edge_var = val->edge_var;
+                c->edge_slot = val->edge_slot;
                 c->edge_label_id = val->edge_label_id;
                 c->edge_label_name = val->edge_label_name;
                 c->direction = val->direction;
@@ -1170,6 +1180,7 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
                 for (const auto& [name, expr] : val->edge_pending_props)
                     c->edge_pending_props.emplace_back(name, cloneBoundExpression(expr));
                 c->end_var = val->end_var;
+                c->end_slot = val->end_slot;
                 c->end_pre_bound = val->end_pre_bound;
                 c->end_labels = val->end_labels;
                 for (const auto& [prop_id, expr] : val->end_prop_filters)

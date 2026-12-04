@@ -19,10 +19,16 @@ void normalizeEdgeUniquenessRefs(binder::BoundLogicalOperator& op, const NameSlo
                     auto* ref = std::get_if<binder::BoundColumnRef>(&arg);
                     if (!ref || ref->type.kind != binder::BoundTypeKind::EDGE)
                         continue;
-                    auto it = var_slots.find(ref->name);
-                    if (it == var_slots.end())
-                        continue;
-                    ref->slot_id = it->second;
+                    // Keep the bind-time slot: the ref belongs to the scope it
+                    // was bound in, and the global name map may point at a
+                    // later binding of the same name. Name lookup is only for
+                    // refs that never carried an identity.
+                    if (ref->slot_id == binder::INVALID_SLOT_ID) {
+                        auto it = var_slots.find(ref->name);
+                        if (it == var_slots.end())
+                            continue;
+                        ref->slot_id = it->second;
+                    }
                     ref->type = binder::BoundType::EdgeKey();
                 }
             }
@@ -51,10 +57,14 @@ void normalizePredicateRefs(binder::BoundLogicalOperator& op, const NameSlotMap&
                     lowered = binder::BoundType::EdgeKey();
                 else
                     return;
-                auto it = var_slots.find(ref->name);
-                if (it == var_slots.end())
-                    return;
-                ref->slot_id = it->second;
+                // The ref already carries the identity of the binding it was
+                // written in; do not re-resolve it by name (shadowed names).
+                if (ref->slot_id == binder::INVALID_SLOT_ID) {
+                    auto it = var_slots.find(ref->name);
+                    if (it == var_slots.end())
+                        return;
+                    ref->slot_id = it->second;
+                }
                 ref->type = lowered;
             }
         },

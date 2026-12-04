@@ -33,11 +33,25 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                         std::vector<uint16_t>{}, v.dst_label_ids, false, false, -1, -1, full->second, true, false,
                         v.all_edge_labels, false, optimizer::kUnknownDstLabelFetchBudget);
                     result->setEvalContext(ctx.eval_ctx);
+                    // Schema is [src, edge, dst]; publish the binder slots that
+                    // correspond to those three bindings (the leaf has no child
+                    // layout to inherit).
+                    TupleSlotLayout full_layout;
+                    full_layout.append(v.src_slot_id != binder::INVALID_SLOT_ID
+                                           ? v.src_slot_id
+                                           : userSlotForColumn(ctx, v.src_variable));
+                    if (!v.edge_variable.empty())
+                        full_layout.append(v.edge_slot_id != binder::INVALID_SLOT_ID
+                                               ? v.edge_slot_id
+                                               : userSlotForColumn(ctx, v.edge_variable));
+                    full_layout.append(v.dst_slot_id != binder::INVALID_SLOT_ID
+                                           ? v.dst_slot_id
+                                           : userSlotForColumn(ctx, v.dst_variable));
                     auto plan_result = PlanOperatorResult{
                         std::move(result), std::move(output_schema),
                         std::vector<binder::BoundType>{binder::BoundType::VertexRef(), binder::BoundType::EdgeKey(),
                                                        binder::BoundType::VertexRef()},
-                        TupleSlotLayout{}};
+                        std::move(full_layout)};
                     return dispatchProjectionExtract(std::move(plan_result), store, ctx, false, deferred);
                 }
 
@@ -79,6 +93,23 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                     output_types.push_back(binder::BoundType::VertexRef());
                 }
 
+                // Append-only layout: child slots + the columns this Expand
+                // introduces, in schema order (edge then dst). The slots are
+                // binder-owned; resolving them by name would pick the *other*
+                // binding when the same variable name is shadowed.
+                TupleSlotLayout expand_layout = cr.slot_layout;
+                if (expand_layout.size() != child_schema.size())
+                    expand_layout = makeSlotLayout(child_schema, ctx);
+                if (!v.edge_variable.empty() && !edge_bound) {
+                    expand_layout.append(v.edge_slot_id != binder::INVALID_SLOT_ID
+                                             ? v.edge_slot_id
+                                             : userSlotForColumn(ctx, v.edge_variable));
+                }
+                if (!v.dst_variable.empty() && !dst_bound) {
+                    expand_layout.append(v.dst_slot_id != binder::INVALID_SLOT_ID
+                                             ? v.dst_slot_id
+                                             : userSlotForColumn(ctx, v.dst_variable));
+                }
                 const bool all_edge_labels = v.all_edge_labels;
                 // Neighbor-cache and destination-label strategies are
                 // decided by optimizer/analysis (`analyzeExpandStrategy`);
@@ -105,7 +136,7 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                 }
                 result->setEvalContext(ctx.eval_ctx);
                 auto plan_result = PlanOperatorResult{std::move(result), std::move(output_schema),
-                                                      std::move(output_types), TupleSlotLayout{}};
+                                                      std::move(output_types), std::move(expand_layout)};
                 plan_result = dispatchProjectionExtract(std::move(plan_result), store, ctx, false, deferred);
                 // Deferred destination-label check: when the PE directly above
                 // this Expand materialises the dst vertex through a coalesce
@@ -193,17 +224,56 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                     bool batch_shortest_path = false;
                     if (auto it = ctx.chosen_varlen_batch.find(&v); it != ctx.chosen_varlen_batch.end())
                         batch_shortest_path = it->second;
+                    // Publish the same append-only layout as the generic VLE:
+                    // child slots + dst (if introduced here) + path. Leaving it
+                    // empty made ExpressionCompiler fall back to the global
+                    // name map for every downstream reference.
+                    TupleSlotLayout sp_layout = cr.slot_layout;
+                    if (sp_layout.size() != child_schema.size())
+                        sp_layout = makeSlotLayout(child_schema, ctx);
+                    if (!dst_bound) {
+                        sp_layout.append(v.dst_slot_id != binder::INVALID_SLOT_ID
+                                             ? v.dst_slot_id
+                                             : userSlotForColumn(ctx, v.dst_variable));
+                    }
+                    if (!v.path_variable.empty()) {
+                        sp_layout.append(v.path_slot_id != binder::INVALID_SLOT_ID
+                                             ? v.path_slot_id
+                                             : userSlotForColumn(ctx, v.path_variable));
+                    }
                     auto result = std::make_unique<ShortestPathPhysicalOp>(
                         v.src_variable, v.dst_variable, std::move(label_filters), v.direction, v.min_hops, v.max_hops,
                         store, std::move(child_schema), std::move(child_op), v.path_variable, v.path_slot_id,
                         v.all_shortest_paths, v.dst_label_ids, v.dst_label_missing, v.src_filter_index_id,
                         v.src_filter_value, v.dst_filter_index_id, v.dst_filter_value, batch_shortest_path);
                     auto plan_result = PlanOperatorResult{std::move(result), std::move(output_schema),
-                                                          std::move(output_types), TupleSlotLayout{}};
+                                                          std::move(output_types), std::move(sp_layout)};
                     plan_result = dispatchProjectionExtract(std::move(plan_result), store, ctx, false, deferred);
                     return plan_result;
                 }
 
+                // Append-only layout in the same order as output_schema:
+                // child columns, then dst (if introduced here), then path,
+                // then the edge list. Each appended column's SlotId is
+                // binder-owned; a name lookup would re-key a shadowed name.
+                TupleSlotLayout vle_layout = cr.slot_layout;
+                if (vle_layout.size() != child_schema.size())
+                    vle_layout = makeSlotLayout(child_schema, ctx);
+                if (!dst_bound) {
+                    vle_layout.append(v.dst_slot_id != binder::INVALID_SLOT_ID
+                                          ? v.dst_slot_id
+                                          : userSlotForColumn(ctx, v.dst_variable));
+                }
+                if (!v.path_variable.empty()) {
+                    vle_layout.append(v.path_slot_id != binder::INVALID_SLOT_ID
+                                          ? v.path_slot_id
+                                          : userSlotForColumn(ctx, v.path_variable));
+                }
+                if (!v.edge_variable.empty() && !v.bound_edge_list) {
+                    vle_layout.append(v.edge_slot_id != binder::INVALID_SLOT_ID
+                                          ? v.edge_slot_id
+                                          : userSlotForColumn(ctx, v.edge_variable));
+                }
                 auto result = std::make_unique<VarLenExpandPhysicalOp>(
                     v.src_variable, v.dst_variable, std::move(label_filters), v.direction, v.min_hops, v.max_hops,
                     store, std::move(child_schema), std::vector<binder::BoundType>(output_types), std::move(child_op),
@@ -213,7 +283,7 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                     v.src_filter_index_id, v.src_filter_value, v.dst_filter_index_id, v.dst_filter_value);
                 result->setEvalContext(ctx.eval_ctx);
                 auto plan_result = PlanOperatorResult{std::move(result), std::move(output_schema),
-                                                      std::move(output_types), TupleSlotLayout{}};
+                                                      std::move(output_types), std::move(vle_layout)};
                 // Phase D: VarLenExpand outputs VertexRef for dst; ProjectionExtract
                 // upgrades it (or appends property columns) per downstream requirements.
                 plan_result = dispatchProjectionExtract(std::move(plan_result), store, ctx, false, deferred);

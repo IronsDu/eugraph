@@ -8,8 +8,10 @@
 #include "query/optimizer/analysis/property_demand.hpp"
 #include "query/optimizer/analysis/requirement_collector.hpp"
 #include "query/optimizer/analysis/slot_validation.hpp"
+#include "query/optimizer/analysis/varlen_or_conditions.hpp"
 #include "query/optimizer/extraction/materialization_boundary.hpp"
 #include "query/optimizer/extraction/requirement_collection.hpp"
+#include "query/optimizer/extraction/requirement_normalization.hpp"
 #include "query/optimizer/extraction/slot_resolution.hpp"
 #include "query/optimizer/framework/cost_model.hpp"
 #include "query/optimizer/framework/log_prop.hpp"
@@ -29,6 +31,7 @@
 #include "query/optimizer/rules/logical/prune_expand_edge_labels.hpp"
 #include "query/optimizer/rules/logical/prune_varlen_or_filters.hpp"
 #include "query/optimizer/rules/logical/resolve_index_probe.hpp"
+#include "query/optimizer/rules/logical/split_varlen_or_by_index.hpp"
 #include "query/optimizer/rules/physical/impl_rules.hpp"
 #include "query/physical_plan/explain/explain_symbols.hpp"
 #include "query/planner/bound_expression/bound_dynamic_property_ref.hpp"
@@ -4423,6 +4426,338 @@ TEST(PruneVarlenOrFiltersTest, RequiresBothEndpointsResolvable) {
         GroupId gid = memo.copyIn(root);
         GroupExpr& filter_expr = memo.getExpr(memo.getGroup(gid).logical_exprs.at(0));
         EXPECT_TRUE(rule.substitute(filter_expr, memo).empty());
+    }
+}
+
+TEST(SplitVarlenOrByIndexTest, BuildsIndexAnchoredUnion) {
+    auto schema = makeVleOrCatalog();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    auto root = makeVleOrFilterPlan(/*include_tag_index=*/true);
+    Memo memo;
+    memo.setCatalog(&catalog);
+    binder::SlotSemanticMap semantics;
+    binder::SlotSemantics tc;
+    tc.slot = 1;
+    tc.kind = binder::SlotSemanticKind::Vertex;
+    tc.name = "tc";
+    tc.vertex_labels = {LabelId{1}};
+    binder::SlotSemantics tag;
+    tag.slot = 2;
+    tag.kind = binder::SlotSemanticKind::Vertex;
+    tag.name = "tag";
+    tag.vertex_labels = {LabelId{2}};
+    semantics[1] = tc;
+    semantics[2] = tag;
+    memo.setSlotSemantics(&semantics);
+
+    GroupId gid = memo.copyIn(root);
+    GroupExpr& filter_expr = memo.getExpr(memo.getGroup(gid).logical_exprs.at(0));
+
+    SplitVarlenOrByIndexRule rule;
+    auto produced = rule.substitute(filter_expr, memo);
+    ASSERT_EQ(produced.size(), 1u) << "both endpoints are indexed; the split must be offered";
+    auto* union_op = std::get_if<std::unique_ptr<BoundUnionOp>>(&produced[0]->op);
+    ASSERT_TRUE(union_op != nullptr && *union_op != nullptr);
+    EXPECT_TRUE((*union_op)->all);
+    ASSERT_EQ(produced[0]->child_groups.size(), 2u);
+
+    // Branch A: Project -> Filter(residual) -> VLE -> LabelScan(index 11).
+    const auto& branch_a_group = memo.getGroup(produced[0]->child_groups[0]);
+    ASSERT_EQ(branch_a_group.logical_exprs.size(), 1u);
+    const GroupExpr& project_a = memo.getExpr(branch_a_group.logical_exprs[0]);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BoundProjectOp>>(project_a.op));
+    ASSERT_EQ(project_a.child_groups.size(), 1u);
+    const GroupExpr& residual_a = memo.getExpr(memo.getGroup(project_a.child_groups[0]).logical_exprs[0]);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BoundFilterOp>>(residual_a.op));
+    ASSERT_EQ(residual_a.child_groups.size(), 1u);
+    const GroupExpr& forward = memo.getExpr(memo.getGroup(residual_a.child_groups[0]).logical_exprs[0]);
+    const auto* forward_vle = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&forward.op);
+    ASSERT_TRUE(forward_vle != nullptr && *forward_vle != nullptr);
+    ASSERT_EQ(forward.child_groups.size(), 1u);
+    const GroupExpr& scan_a = memo.getExpr(memo.getGroup(forward.child_groups[0]).logical_exprs[0]);
+    const auto* scan_a_op = std::get_if<BoundLabelScanOp>(&scan_a.op);
+    ASSERT_TRUE(scan_a_op != nullptr);
+    EXPECT_TRUE(scan_a_op->index_scan);
+    EXPECT_EQ(scan_a_op->index_id, 11u);
+    EXPECT_EQ(scan_a_op->variable, "tc");
+
+    // Branch B: Project -> reverse VLE -> LabelScan(index 12).
+    const auto& branch_b_group = memo.getGroup(produced[0]->child_groups[1]);
+    ASSERT_EQ(branch_b_group.logical_exprs.size(), 1u);
+    const GroupExpr& project_b = memo.getExpr(branch_b_group.logical_exprs[0]);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<BoundProjectOp>>(project_b.op));
+    ASSERT_EQ(project_b.child_groups.size(), 1u);
+    const GroupExpr& reverse = memo.getExpr(memo.getGroup(project_b.child_groups[0]).logical_exprs[0]);
+    const auto* reverse_vle = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&reverse.op);
+    ASSERT_TRUE(reverse_vle != nullptr && *reverse_vle != nullptr);
+    EXPECT_EQ((*reverse_vle)->src_variable, "tag");
+    EXPECT_EQ((*reverse_vle)->dst_variable, "tc");
+    ASSERT_EQ((*reverse_vle)->dst_label_ids.size(), 1u);
+    EXPECT_EQ((*reverse_vle)->dst_label_ids.front(), LabelId{1});
+    ASSERT_EQ(reverse.child_groups.size(), 1u);
+    const GroupExpr& scan_b = memo.getExpr(memo.getGroup(reverse.child_groups[0]).logical_exprs[0]);
+    const auto* scan_b_op = std::get_if<BoundLabelScanOp>(&scan_b.op);
+    ASSERT_TRUE(scan_b_op != nullptr);
+    EXPECT_TRUE(scan_b_op->index_scan);
+    EXPECT_EQ(scan_b_op->index_id, 12u);
+    EXPECT_EQ(scan_b_op->variable, "tag");
+
+    // Slot identity: both branches publish the binder slots of their endpoints
+    // (src=1, dst=2 in this fixture), and the reverse branch's source is the
+    // destination binding. A name-based fallback would resolve both to the same
+    // global slot and misalign the Union with its PE columns.
+    // The forward branch reuses the original VLE descriptor (its endpoint
+    // slots come from the binder); the rule must publish the destination
+    // binding on the branch it builds by reversing the traversal.
+    EXPECT_EQ((*reverse_vle)->src_slot_id, SlotId{2});
+    EXPECT_EQ((*reverse_vle)->dst_slot_id, SlotId{1});
+    EXPECT_EQ(scan_b_op->slot_id, SlotId{2});
+
+    // Rule-owned cost descriptors: both anchored traversals publish a positive
+    // cardinality bound, and the index probes publish an indexed-selectivity
+    // cardinality instead of the full label scan.
+    EXPECT_GT((*forward_vle)->cost_cardinality_hint, 0.0);
+    EXPECT_GT((*reverse_vle)->cost_cardinality_hint, 0.0);
+    EXPECT_GT(scan_a_op->cost_cardinality_hint, 0.0);
+    EXPECT_GT(scan_b_op->cost_cardinality_hint, 0.0);
+
+    // Project outputs carry the endpoint slots so the Union schema and the
+    // consumer's PE columns agree.
+    const auto* project_a_op = std::get_if<std::unique_ptr<BoundProjectOp>>(&project_a.op);
+    ASSERT_TRUE(project_a_op != nullptr && *project_a_op);
+    ASSERT_EQ((*project_a_op)->items.size(), 2u);
+    EXPECT_EQ((*project_a_op)->items[0].slot, SlotId{1});
+    EXPECT_EQ((*project_a_op)->items[1].slot, SlotId{2});
+}
+
+TEST(SplitVarlenOrByIndexTest, RequiresBothIndexesAndSlots) {
+    auto schema = makeVleOrCatalog();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    SplitVarlenOrByIndexRule rule;
+
+    {
+        auto root = makeVleOrFilterPlan(/*include_tag_index=*/false);
+        Memo memo;
+        memo.setCatalog(&catalog);
+        binder::SlotSemanticMap semantics;
+        binder::SlotSemantics tc;
+        tc.slot = 1;
+        tc.kind = binder::SlotSemanticKind::Vertex;
+        tc.name = "tc";
+        binder::SlotSemantics tag;
+        tag.slot = 2;
+        tag.kind = binder::SlotSemanticKind::Vertex;
+        tag.name = "tag";
+        semantics[1] = tc;
+        semantics[2] = tag;
+        memo.setSlotSemantics(&semantics);
+        GroupId gid = memo.copyIn(root);
+        GroupExpr& filter_expr = memo.getExpr(memo.getGroup(gid).logical_exprs.at(0));
+        EXPECT_TRUE(rule.substitute(filter_expr, memo).empty());
+    }
+    {
+        // No slot semantics: the rule must not invent slots.
+        auto root = makeVleOrFilterPlan(/*include_tag_index=*/true);
+        Memo memo;
+        memo.setCatalog(&catalog);
+        GroupId gid = memo.copyIn(root);
+        GroupExpr& filter_expr = memo.getExpr(memo.getGroup(gid).logical_exprs.at(0));
+        EXPECT_TRUE(rule.substitute(filter_expr, memo).empty());
+    }
+}
+
+// ==================== VLE OR condition analysis (rule facts) ====================
+
+TEST(VarlenOrConditionsTest, ResolvesEndpointSlotsAndRejectsUnrepresentableShapes) {
+    auto schema = makeVleOrCatalog();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    binder::SlotSemanticMap semantics;
+    binder::SlotSemantics tc;
+    tc.slot = 1;
+    tc.kind = binder::SlotSemanticKind::Vertex;
+    tc.name = "tc";
+    semantics[1] = tc;
+    binder::SlotSemantics tag;
+    tag.slot = 2;
+    tag.kind = binder::SlotSemanticKind::Vertex;
+    tag.name = "tag";
+    semantics[2] = tag;
+
+    auto analyze = [&](const BoundLogicalOperator& root) {
+        Memo memo;
+        memo.setCatalog(&catalog);
+        memo.setSlotSemantics(&semantics);
+        GroupId gid = memo.copyIn(const_cast<BoundLogicalOperator&>(root));
+        const GroupExpr& filter_expr = memo.getExpr(memo.getGroup(gid).logical_exprs.at(0));
+        const auto* filter = std::get_if<std::unique_ptr<BoundFilterOp>>(&filter_expr.op);
+        if (filter == nullptr || !*filter || filter_expr.child_groups.empty())
+            return std::optional<VarlenOrConditionsFact>{};
+        const GroupExpr& vle_expr = memo.getExpr(memo.getGroup(filter_expr.child_groups[0]).logical_exprs.at(0));
+        if (vle_expr.child_groups.empty())
+            return std::optional<VarlenOrConditionsFact>{};
+        const GroupExpr& scan_expr = memo.getExpr(memo.getGroup(vle_expr.child_groups[0]).logical_exprs.at(0));
+        return analyzeVarlenOrConditions(**filter, vle_expr.op, scan_expr.op, catalog, &semantics);
+    };
+
+    // A VLE that also emits the edge list cannot be reversed without changing
+    // the list direction; the rule must decline.
+    {
+        auto root = makeVleOrFilterPlan(/*include_tag_index=*/true);
+        auto* filter = std::get_if<std::unique_ptr<BoundFilterOp>>(&root);
+        ASSERT_TRUE(filter && *filter);
+        auto* vle = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&(*filter)->child);
+        ASSERT_TRUE(vle && *vle);
+        (*vle)->edge_variable = "r";
+        EXPECT_FALSE(analyze(root).has_value());
+    }
+
+    // Swapped OR operands still resolve src/dst (and their binder slots)
+    // from the VLE endpoints, not from operand order.
+    {
+        auto root = makeVleOrFilterPlan(/*include_tag_index=*/true);
+        auto* filter = std::get_if<std::unique_ptr<BoundFilterOp>>(&root);
+        ASSERT_TRUE(filter && *filter);
+        auto* or_op = std::get_if<std::unique_ptr<BoundBinaryOp>>(&(*filter)->predicate);
+        ASSERT_TRUE(or_op && *or_op);
+        std::swap((*or_op)->left, (*or_op)->right);
+        auto fact = analyze(root);
+        ASSERT_TRUE(fact.has_value());
+        EXPECT_EQ(fact->src.variable, "tc");
+        EXPECT_EQ(fact->dst.variable, "tag");
+        EXPECT_EQ(fact->src.slot, SlotId{1});
+        EXPECT_EQ(fact->dst.slot, SlotId{2});
+        EXPECT_NE(fact->src.index_id, 0u);
+        EXPECT_NE(fact->dst.index_id, 0u);
+    }
+
+    // A non-equality OR side is not an index-anchor candidate.
+    {
+        auto root = makeVleOrFilterPlan(/*include_tag_index=*/true);
+        auto* filter = std::get_if<std::unique_ptr<BoundFilterOp>>(&root);
+        ASSERT_TRUE(filter && *filter);
+        auto* or_op = std::get_if<std::unique_ptr<BoundBinaryOp>>(&(*filter)->predicate);
+        ASSERT_TRUE(or_op && *or_op);
+        auto* right = std::get_if<std::unique_ptr<BoundBinaryOp>>(&(*or_op)->right);
+        ASSERT_TRUE(right && *right);
+        (*right)->op = cypher::BinaryOperator::NEQ;
+        EXPECT_FALSE(analyze(root).has_value());
+    }
+}
+
+TEST(RequirementNormalizationTest, PredicateRefKeepsBindTimeSlot) {
+    auto make_filter = [](SlotId slot) {
+        auto in = std::make_unique<BoundBinaryOp>();
+        in->op = cypher::BinaryOperator::IN;
+        in->left = BoundExpression(BoundColumnRef(0, BoundType::Vertex(), "n", slot));
+        in->right = BoundExpression(BoundLiteral(int64_t{1}));
+        in->result_type = BoundType::Bool();
+        auto filter = std::make_unique<BoundFilterOp>();
+        filter->predicate = BoundExpression(std::move(in));
+        filter->child = makeLabelScanWithLabel("n", 0, LabelId{1});
+        return BoundLogicalOperator(std::move(filter));
+    };
+
+    // The ref belongs to the scope it was bound in; the global name map points
+    // at another binding of the same name and must not overwrite the slot.
+    {
+        auto root = make_filter(SlotId{7});
+        NameSlotMap names{{"n", SlotId{99}}};
+        normalizePredicateRefs(root, names);
+        auto* filter = std::get_if<std::unique_ptr<BoundFilterOp>>(&root);
+        ASSERT_TRUE(filter && *filter);
+        auto* in = std::get_if<std::unique_ptr<BoundBinaryOp>>(&(*filter)->predicate);
+        ASSERT_TRUE(in && *in);
+        auto* ref = std::get_if<BoundColumnRef>(&(*in)->left);
+        ASSERT_TRUE(ref != nullptr);
+        EXPECT_EQ(ref->slot_id, SlotId{7});
+        EXPECT_EQ(ref->type.kind, binder::BoundTypeKind::VERTEX_REF);
+    }
+    // Legacy refs without an identity still resolve through the name map.
+    {
+        auto root = make_filter(binder::INVALID_SLOT_ID);
+        NameSlotMap names{{"n", SlotId{99}}};
+        normalizePredicateRefs(root, names);
+        auto* filter = std::get_if<std::unique_ptr<BoundFilterOp>>(&root);
+        ASSERT_TRUE(filter && *filter);
+        auto* in = std::get_if<std::unique_ptr<BoundBinaryOp>>(&(*filter)->predicate);
+        ASSERT_TRUE(in && *in);
+        auto* ref = std::get_if<BoundColumnRef>(&(*in)->left);
+        ASSERT_TRUE(ref != nullptr);
+        EXPECT_EQ(ref->slot_id, SlotId{99});
+    }
+}
+
+TEST(LogPropTest, VarLenCostHintOverridesCardinalityButNotSchema) {
+    auto make_vle = []() {
+        auto vle = std::make_unique<BoundVarLenExpandOp>();
+        vle->src_variable = "a";
+        vle->dst_variable = "b";
+        vle->edge_variable = "r";
+        vle->edge_label_ids = {EdgeLabelId{3}};
+        vle->min_hops = 0;
+        vle->max_hops = 2;
+        return vle;
+    };
+    LogProp input;
+    input.valid = true;
+    input.cardinality = 100.0;
+    optimizer::ColumnInfo src;
+    src.variable = "a";
+    src.type_kind = binder::BoundTypeKind::VERTEX_REF;
+    input.columns.push_back(std::move(src));
+
+    LogPropDeriver deriver(nullptr);
+    auto plain_vle = make_vle();
+    BoundLogicalOperator plain_op(std::move(plain_vle));
+    const LogProp plain = deriver.derive(plain_op, {input});
+
+    auto hinted_vle = make_vle();
+    hinted_vle->cost_cardinality_hint = 7.0;
+    BoundLogicalOperator hinted_op(std::move(hinted_vle));
+    const LogProp hinted = deriver.derive(hinted_op, {input});
+
+    EXPECT_DOUBLE_EQ(hinted.cardinality, 7.0);
+    // The schema must be identical: the hint only overrides cardinality. A
+    // divergent schema made the same logical VLE expose different columns
+    // depending on which rule produced the candidate.
+    ASSERT_EQ(hinted.columns.size(), plain.columns.size());
+    for (size_t i = 0; i < plain.columns.size(); ++i) {
+        EXPECT_EQ(hinted.columns[i].variable, plain.columns[i].variable);
+        EXPECT_EQ(hinted.columns[i].type_kind, plain.columns[i].type_kind);
+    }
+    EXPECT_DOUBLE_EQ(deriver.deriveCandidateCardinality(hinted_op, hinted, {}), 7.0);
+}
+
+TEST(MemoContentHashTest, ScanSlotAndVarLenCostHintArePartOfIdentity) {
+    {
+        Memo memo;
+        BoundLogicalOperator a = makeLabelScan("n", 0);
+        BoundLogicalOperator b = makeLabelScan("n", 0);
+        std::get<BoundLabelScanOp>(a).slot_id = SlotId{1};
+        std::get<BoundLabelScanOp>(b).slot_id = SlotId{2};
+        EXPECT_NE(memo.copyIn(a), memo.copyIn(b)) << "different bindings must not dedup by name";
+    }
+    {
+        Memo memo;
+        auto make_vle = [](double hint) {
+            auto vle = std::make_unique<BoundVarLenExpandOp>();
+            vle->src_variable = "a";
+            vle->dst_variable = "b";
+            vle->edge_label_ids = {EdgeLabelId{3}};
+            vle->min_hops = 0;
+            vle->max_hops = 2;
+            vle->cost_cardinality_hint = hint;
+            vle->child = makeLabelScan("a", 0);
+            return BoundLogicalOperator(std::move(vle));
+        };
+        BoundLogicalOperator unhinted = make_vle(-1.0);
+        BoundLogicalOperator hinted = make_vle(7.0);
+        EXPECT_NE(memo.copyIn(unhinted), memo.copyIn(hinted))
+            << "a hinted candidate must not merge with the unhinted group";
     }
 }
 

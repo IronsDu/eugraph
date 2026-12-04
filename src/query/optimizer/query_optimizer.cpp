@@ -17,6 +17,7 @@
 #include "query/optimizer/rules/logical/prune_expand_edge_labels.hpp"
 #include "query/optimizer/rules/logical/prune_varlen_or_filters.hpp"
 #include "query/optimizer/rules/logical/resolve_index_probe.hpp"
+#include "query/optimizer/rules/logical/split_varlen_or_by_index.hpp"
 #include "query/optimizer/rules/physical/impl_rules.hpp"
 
 #include "query/planner/bound_logical_plan.hpp"
@@ -130,6 +131,10 @@ void QueryOptimizer::initRules() {
         rules_.addRule(std::make_unique<PruneExpandEdgeLabelsRule>());
         // VLE OR pruning: src/dst index allow-sets on the VLE descriptor.
         rules_.addRule(std::make_unique<PruneVarlenOrFiltersRule>());
+        // Index-anchored alternative for the same shape: UNION ALL of a
+        // forward VLE anchored on the source index and a reverse VLE anchored
+        // on the destination index. Same group as Filter(VLE); CBO chooses.
+        rules_.addRule(std::make_unique<SplitVarlenOrByIndexRule>());
     }
     rules_.addRule(std::make_unique<FilterPushdownRule>());
     rules_.addRule(std::make_unique<JoinCommuteRule>());

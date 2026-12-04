@@ -16,6 +16,9 @@ namespace binder {
 struct BoundVarLenExpandOp {
     std::string src_variable;
     uint32_t src_column_index;
+    /// Binder-assigned slot of the source variable. Physical layout publishes
+    /// it verbatim (the source is already bound, never introduced here).
+    SlotId src_slot_id = INVALID_SLOT_ID;
     std::string dst_variable;
     uint32_t dst_column_index;
     /// Binder-assigned slot for the dst variable. INVALID_SLOT_ID signals
@@ -70,6 +73,13 @@ struct BoundVarLenExpandOp {
     /// input chunk, not once per edge label.
     std::unordered_map<EdgeLabelId, std::vector<std::pair<uint16_t, std::shared_ptr<BoundExpression>>>>
         edge_prop_filter_exprs;
+    /// Rule-owned cost descriptor: expected output rows of this traversal.
+    /// Set by a rule that knows the anchor bounds the enumeration (e.g. the
+    /// index-anchored OR split: one endpoint is a single index probe, so the
+    /// reachable set is bounded by the destination label's vertex count).
+    /// Negative = not provided; participates in memo equality so the hinted
+    /// candidate is not merged with an unhinted VLE of the same shape.
+    double cost_cardinality_hint = -1.0;
     BoundLogicalOperator child;
 };
 

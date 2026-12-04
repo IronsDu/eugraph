@@ -202,6 +202,8 @@ std::optional<BoundLogicalOperator> Binder::bindCreate(const cypher::CreateClaus
         } else {
             auto create_node = std::make_unique<BoundCreateNodeOp>();
             create_node->variable = start_var;
+            if (auto* slot_info = ctx_.lookup(start_var))
+                create_node->variable_slot = slot_info->slot_id;
             create_node->label_names = element.node.labels;
             spdlog::info("[Binder] BoundCreateNodeOp start node var='{}', label_names.size()={}", start_var,
                          create_node->label_names.size());
@@ -262,6 +264,8 @@ std::optional<BoundLogicalOperator> Binder::bindCreate(const cypher::CreateClaus
             // Create edge
             auto create_edge = std::make_unique<BoundCreateEdgeOp>();
             create_edge->variable = edge_var;
+            if (auto* slot_info = ctx_.lookup(edge_var))
+                create_edge->variable_slot = slot_info->slot_id;
             create_edge->label_id = edge_label_ids.empty() ? std::nullopt : std::make_optional(edge_label_ids[0]);
             create_edge->label_name = (!rel_pat.rel_types.empty() && edge_label_ids.empty())
                                           ? std::make_optional(rel_pat.rel_types[0])
@@ -305,6 +309,8 @@ std::optional<BoundLogicalOperator> Binder::bindCreate(const cypher::CreateClaus
                 create_scope_vars_.insert(dst_var);
                 auto create_dst = std::make_unique<BoundCreateNodeOp>();
                 create_dst->variable = dst_var;
+                if (auto* slot_info = ctx_.lookup(dst_var))
+                    create_dst->variable_slot = slot_info->slot_id;
                 create_dst->label_names = node_pat.labels;
                 if (dst_labels.empty()) {
                     auto anon_id = catalog_.getAnonLabelId();
@@ -461,6 +467,8 @@ std::optional<BoundLogicalOperator> Binder::bindSet(const cypher::SetClause& set
             error("SET dynamic property not yet supported in binder");
             continue;
         }
+        if (auto* info = ctx_.lookup(bound_item.target_variable))
+            bound_item.target_slot = info->slot_id;
         set_op->items.push_back(std::move(bound_item));
     }
 
@@ -533,6 +541,8 @@ std::optional<BoundLogicalOperator> Binder::bindRemove(const cypher::RemoveClaus
                 },
                 item.target);
         }
+        if (auto* info = ctx_.lookup(bound_item.target_variable))
+            bound_item.target_slot = info->slot_id;
         rem_op->items.push_back(std::move(bound_item));
     }
 
@@ -572,11 +582,13 @@ std::optional<BoundLogicalOperator> Binder::bindDelete(const cypher::DeleteClaus
             case BoundTypeKind::VERTEX:
                 target.kind = BoundDeleteOp::TargetKind::VERTEX;
                 target.variable_name = var_name;
+                target.variable_slot = col->slot_id;
                 del_op->targets.push_back(std::move(target));
                 continue;
             case BoundTypeKind::EDGE:
                 target.kind = BoundDeleteOp::TargetKind::EDGE;
                 target.variable_name = var_name;
+                target.variable_slot = col->slot_id;
                 del_op->targets.push_back(std::move(target));
                 continue;
             case BoundTypeKind::PATH:

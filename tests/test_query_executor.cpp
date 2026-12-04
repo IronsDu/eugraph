@@ -12483,6 +12483,106 @@ TEST_F(QueryExecutorTest, PatternComprehensionTwoWeightsOverOnePathPrefix) {
     EXPECT_DOUBLE_EQ(std::get<double>(result.rows[0][1]), 0.5);
 }
 
+// Shadowed names are distinct bindings: the same variable name is bound before
+// and after a WITH. Both bindings can carry different PE columns (n.name vs the
+// forwarded firstName); keying demand or PE plans by name would merge them and
+// read the wrong column.
+TEST_F(QueryExecutorTest, ShadowedNameKeepsDistinctBindingIdentity) {
+    blockingWait(async_meta_->addVertexLabelProperties("Person", {{"id", PropertyType::INT64}}));
+    ASSERT_TRUE(
+        execSync(*executor_, "CREATE (:Person {id: 1, name: 'a'}), (:Person {id: 2, name: 'b'})").error.empty());
+
+    auto result = execSync(*executor_, "MATCH (n:Person {id: 1}) "
+                                       "WITH n AS kept, n.name AS firstName "
+                                       "MATCH (n:Person {id: 2}) "
+                                       "RETURN firstName AS f, kept.name AS kn, n.name AS s");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_EQ(result.rows[0].size(), 3u);
+    ASSERT_TRUE(std::holds_alternative<std::string>(result.rows[0][0]));
+    ASSERT_TRUE(std::holds_alternative<std::string>(result.rows[0][1]));
+    ASSERT_TRUE(std::holds_alternative<std::string>(result.rows[0][2]));
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "a"); // pre-WITH binding property
+    EXPECT_EQ(std::get<std::string>(result.rows[0][1]), "a"); // pre-WITH binding, forward alias
+    EXPECT_EQ(std::get<std::string>(result.rows[0][2]), "b"); // post-WITH (shadowed) binding
+}
+
+// A WITH alias that shadows its own source (`WITH m.id AS m`) must read the
+// pre-WITH binding. Keying the property demand by the post-alias name/scope
+// produced a PE column that was never emitted and returned NULL (TCK With4).
+TEST_F(QueryExecutorTest, WithAliasShadowingReadsPreWithSourceBinding) {
+    auto scalar = execSync(*executor_, "CREATE (m {id: 0}) WITH m.id AS m RETURN m");
+    ASSERT_TRUE(scalar.error.empty()) << scalar.error;
+    ASSERT_EQ(scalar.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(scalar.rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(scalar.rows[0][0]), 0);
+
+    auto map_field = execSync(*executor_, "CREATE (m {id: 0}) WITH {first: m.id} AS m RETURN m.first");
+    ASSERT_TRUE(map_field.error.empty()) << map_field.error;
+    ASSERT_EQ(map_field.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(map_field.rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(map_field.rows[0][0]), 0);
+}
+
+// Mutation targets carry the binder SlotId: after a WITH alias shadows the
+// name, SET must update the aliased binding (and leave the earlier binding
+// untouched) without resolving the target through the global name map.
+TEST_F(QueryExecutorTest, MutationTargetUsesBindingSlotAfterWithAlias) {
+    blockingWait(async_meta_->addVertexLabelProperties("Person", {{"id", PropertyType::INT64}}));
+    ASSERT_TRUE(
+        execSync(*executor_, "CREATE (:Person {id: 1, name: 'a'}), (:Person {id: 2, name: 'b'})").error.empty());
+
+    auto result = execSync(*executor_, "MATCH (n:Person {id: 1}) MATCH (m:Person {id: 2}) "
+                                       "WITH n AS a, m AS n "
+                                       "SET n.name = 'x' "
+                                       "RETURN a.name AS aName, n.name AS nName");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_EQ(result.rows[0].size(), 2u);
+    ASSERT_TRUE(std::holds_alternative<std::string>(result.rows[0][0]));
+    ASSERT_TRUE(std::holds_alternative<std::string>(result.rows[0][1]));
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "a");
+    EXPECT_EQ(std::get<std::string>(result.rows[0][1]), "x");
+}
+
+// c9 shape: a VLE endpoint (`friend`) is collected into a list and re-bound by
+// UNWIND. The two bindings must keep their own slots through VLE -> WITH ->
+// UNWIND -> Expand; a name-based layout would read the wrong column.
+TEST_F(QueryExecutorTest, CollectUnwindKeepsVleEndpointBinding) {
+    blockingWait(async_meta_->addVertexLabelProperties("Person", {{"id", PropertyType::INT64}}));
+    auto comment = blockingWait(async_meta_->createLabel("Comment"));
+    auto has_creator = blockingWait(async_meta_->createEdgeLabel("HAS_CREATOR"));
+    ASSERT_NE(comment, INVALID_LABEL_ID);
+    ASSERT_NE(has_creator, INVALID_EDGE_LABEL_ID);
+    blockingWait(async_data_->createLabel(comment));
+    blockingWait(async_data_->createEdgeLabel(has_creator));
+
+    ASSERT_TRUE(execSync(*executor_, "CREATE (:Person {id: 1}), (:Person {id: 2}), (:Person {id: 3}), "
+                                     "(:Comment {id: 11}), (:Comment {id: 12})")
+                    .error.empty());
+    ASSERT_TRUE(
+        execSync(*executor_, "MATCH (a:Person {id: 1}), (b:Person {id: 2}) CREATE (a)-[:KNOWS]->(b)").error.empty());
+    ASSERT_TRUE(
+        execSync(*executor_, "MATCH (b:Person {id: 2}), (c:Person {id: 3}) CREATE (b)-[:KNOWS]->(c)").error.empty());
+    ASSERT_TRUE(execSync(*executor_, "MATCH (f1:Person {id: 2}), (f2:Person {id: 3}), (c1:Comment {id: 11}), "
+                                     "(c2:Comment {id: 12}) "
+                                     "CREATE (c1)-[:HAS_CREATOR]->(f1), (c2)-[:HAS_CREATOR]->(f2)")
+                    .error.empty());
+
+    auto result = execSync(*executor_, "MATCH (root:Person {id: 1})-[:KNOWS*1..2]-(friend:Person) "
+                                       "WHERE NOT friend = root "
+                                       "WITH collect(DISTINCT friend) AS friends "
+                                       "UNWIND friends AS friend "
+                                       "MATCH (friend)<-[:HAS_CREATOR]-(message:Comment) "
+                                       "RETURN friend.id AS id, count(message) AS c ORDER BY id");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 2u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 2);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][1]), 1);
+    EXPECT_EQ(std::get<int64_t>(result.rows[1][0]), 3);
+    EXPECT_EQ(std::get<int64_t>(result.rows[1][1]), 1);
+}
+
 // A shared-prefix fork must keep per-relationship list order: the outer
 // per-r list is order-sensitive here (`reduce(w*10+v)`), so a swapped fork
 // output would change the result even though both branches have the same

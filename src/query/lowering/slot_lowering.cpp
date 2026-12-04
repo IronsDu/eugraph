@@ -63,6 +63,11 @@ bool rewriteExpr(binder::BoundExpression& expr, const PEPlans& plans, const Slot
                     return &it->second;
             }
         }
+        // Name fallback is only safe when it denotes the same binding. For a
+        // shadowed name the global map points at the other binding; returning
+        // that plan would rewrite this reference to the sibling's PE column.
+        if (slot != binder::INVALID_SLOT_ID && !name.empty() && resolver.isAmbiguousName(name))
+            return nullptr;
         return planForName(name);
     };
     /// Scope-aware variant. The bind-time slot is authoritative when scope
@@ -95,9 +100,14 @@ bool rewriteExpr(binder::BoundExpression& expr, const PEPlans& plans, const Slot
         binder::SlotId name_slot = resolver.slotForName(ref.scope_id, ref.name);
         if (name_slot == binder::INVALID_SLOT_ID)
             return nullptr;
-        if (resolver.canonicalOf(name_slot) != canon)
+        const binder::SlotId name_canon = resolver.canonicalOf(name_slot);
+        if (name_canon != canon)
             return nullptr;
-        return planForName(ref.name);
+        // The binding is unambiguous *in this scope*; look its plan up directly.
+        // planForName(name) would re-resolve through the global (last-write)
+        // name map and return the OTHER shadowed binding's plan.
+        auto it = plans.find(name_canon);
+        return it != plans.end() ? &it->second : nullptr;
     };
     bool changed = std::visit(
         [&](auto& val) -> bool {
@@ -105,6 +115,16 @@ bool rewriteExpr(binder::BoundExpression& expr, const PEPlans& plans, const Slot
             if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPropertyRef>>) {
                 if (!val)
                     return false;
+                // startNode(r).p / endNode(r).p are vertex properties reached
+                // through an edge: there is no flat column on r's binding that
+                // holds them. Keep the access for the runtime evaluator; the
+                // requirement collector asks for the edge object instead.
+                if (const auto* endpoint_call = std::get_if<std::unique_ptr<binder::BoundFunctionCall>>(&val->object);
+                    endpoint_call != nullptr && *endpoint_call && (*endpoint_call)->func_def &&
+                    ((*endpoint_call)->func_def->name == "startNode" ||
+                     (*endpoint_call)->func_def->name == "endNode")) {
+                    return false;
+                }
                 std::string var = varNameFromObject(val->object);
                 if (var.empty())
                     return false;

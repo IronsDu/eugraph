@@ -78,6 +78,8 @@ bool eqSetItem(const binder::BoundSetOp::SetItem& a, const binder::BoundSetOp::S
         return false;
     if (a.target_variable != b.target_variable)
         return false;
+    if (a.target_slot != b.target_slot)
+        return false;
     if (a.prop_name != b.prop_name)
         return false;
     if (a.label != b.label)
@@ -305,20 +307,23 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                     return false;
                 if (av.column_index != bv.column_index)
                     return false;
-                return true;
+                return av.slot_id == bv.slot_id;
             } else if constexpr (std::is_same_v<T, binder::BoundLabelScanOp>) {
                 if (av.variable != bv.variable)
                     return false;
                 if (av.column_index != bv.column_index)
+                    return false;
+                if (av.slot_id != bv.slot_id)
                     return false;
                 if (av.label_ids != bv.label_ids)
                     return false;
                 if (av.label_names != bv.label_names)
                     return false;
                 return av.index_scan == bv.index_scan && av.index_prefix == bv.index_prefix &&
-                       av.index_id == bv.index_id && av.index_prop_ids == bv.index_prop_ids &&
-                       av.index_eq_values == bv.index_eq_values && av.index_lower == bv.index_lower &&
-                       av.index_upper == bv.index_upper && av.index_lower_inclusive == bv.index_lower_inclusive &&
+                       av.index_id == bv.index_id && av.cost_cardinality_hint == bv.cost_cardinality_hint &&
+                       av.index_prop_ids == bv.index_prop_ids && av.index_eq_values == bv.index_eq_values &&
+                       av.index_lower == bv.index_lower && av.index_upper == bv.index_upper &&
+                       av.index_lower_inclusive == bv.index_lower_inclusive &&
                        av.index_upper_inclusive == bv.index_upper_inclusive;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundIndexProbeJoinOp>>) {
                 if (!av || !bv)
@@ -455,6 +460,10 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                     return false;
                 if (av->src_column_index != bv->src_column_index)
                     return false;
+                if (av->src_slot_id != bv->src_slot_id)
+                    return false;
+                if (av->edge_slot_id != bv->edge_slot_id)
+                    return false;
                 if (av->dst_variable != bv->dst_variable)
                     return false;
                 if (av->dst_column_index != bv->dst_column_index)
@@ -571,6 +580,8 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                     return !av && !bv;
                 if (av->variable != bv->variable)
                     return false;
+                if (av->variable_slot != bv->variable_slot)
+                    return false;
                 if (av->label_ids != bv->label_ids)
                     return false;
                 if (av->label_names != bv->label_names)
@@ -604,6 +615,8 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                 if (!av || !bv)
                     return !av && !bv;
                 if (av->variable != bv->variable)
+                    return false;
+                if (av->variable_slot != bv->variable_slot)
                     return false;
                 if (av->label_id != bv->label_id)
                     return false;
@@ -642,6 +655,8 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                         return false;
                     if (x.target_variable != y.target_variable)
                         return false;
+                    if (x.target_slot != y.target_slot)
+                        return false;
                     if (x.prop_name != y.prop_name)
                         return false;
                     if (x.prop_id != y.prop_id)
@@ -668,6 +683,8 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                         return false;
                     if (x.target_variable != y.target_variable)
                         return false;
+                    if (x.target_slot != y.target_slot)
+                        return false;
                     if (x.prop_name != y.prop_name)
                         return false;
                     if (x.prop_id != y.prop_id)
@@ -689,6 +706,8 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                     if (av->targets[i].kind != bv->targets[i].kind)
                         return false;
                     if (av->targets[i].variable_name != bv->targets[i].variable_name)
+                        return false;
+                    if (av->targets[i].variable_slot != bv->targets[i].variable_slot)
                         return false;
                     if (av->targets[i].expr.has_value() != bv->targets[i].expr.has_value())
                         return false;
@@ -767,6 +786,8 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                     return false;
                 if (av->start_var != bv->start_var)
                     return false;
+                if (av->start_slot != bv->start_slot)
+                    return false;
                 if (av->start_pre_bound != bv->start_pre_bound)
                     return false;
                 if (av->start_labels != bv->start_labels)
@@ -791,6 +812,8 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                     return false;
                 if (av->edge_var != bv->edge_var)
                     return false;
+                if (av->edge_slot != bv->edge_slot)
+                    return false;
                 if (av->edge_label_id != bv->edge_label_id)
                     return false;
                 if (av->edge_label_name != bv->edge_label_name)
@@ -814,6 +837,8 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                         return false;
                 }
                 if (av->end_var != bv->end_var)
+                    return false;
+                if (av->end_slot != bv->end_slot)
                     return false;
                 if (av->end_pre_bound != bv->end_pre_bound)
                     return false;
