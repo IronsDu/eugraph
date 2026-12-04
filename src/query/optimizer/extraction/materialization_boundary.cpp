@@ -4,6 +4,7 @@
 #include "query/optimizer/analysis/plan_refs.hpp"
 #include "query/optimizer/analysis/property_demand.hpp"
 #include "query/optimizer/analysis/slot_refs.hpp"
+#include <cstdlib>
 #include <unordered_set>
 
 namespace eugraph {
@@ -30,6 +31,20 @@ bool isPEOutputSlot(const PEPlans& plans, binder::SlotId slot) {
             if (co.slot_id == slot)
                 return true;
         }
+    }
+    return false;
+}
+
+/// True when `slot` is an object/labels/type PE column. Aggregate deferral
+/// only moves flat property/coalesce columns; representation columns must stay
+/// with the group key that produces them.
+bool isObjectPEOutputSlot(const PEPlans& plans, binder::SlotId slot) {
+    if (slot == binder::INVALID_SLOT_ID)
+        return false;
+    for (const auto& [canon, plan] : plans) {
+        (void)canon;
+        if (plan.object_slot_id == slot || plan.labels_slot_id == slot || plan.type_slot_id == slot)
+            return true;
     }
     return false;
 }
@@ -67,6 +82,38 @@ std::unordered_set<binder::SlotId> allPEOutputSlots(const PEPlans& plans) {
         }
     }
     return out;
+}
+
+/// True when two slots denote the same binding after alias canonicalisation.
+bool sameBinding(const SlotResolver& resolver, binder::SlotId a, binder::SlotId b) {
+    if (a == b)
+        return true;
+    if (a == binder::INVALID_SLOT_ID || b == binder::INVALID_SLOT_ID)
+        return false;
+    const auto ca = resolver.canonicalOf(a);
+    const auto cb = resolver.canonicalOf(b);
+    return (ca != binder::INVALID_SLOT_ID && ca == b) || (cb != binder::INVALID_SLOT_ID && cb == a) ||
+           (ca != binder::INVALID_SLOT_ID && ca == cb);
+}
+
+/// Canonical source binding that feeds a PE output column.
+binder::SlotId peSourceBinding(const PEPlans& plans, binder::SlotId out) {
+    for (const auto& [canon, plan] : plans) {
+        if (plan.object_slot_id == out || plan.labels_slot_id == out || plan.type_slot_id == out)
+            return canon;
+        for (binder::SlotId s : plan.prop_slot_ids)
+            if (s == out)
+                return canon;
+        for (binder::SlotId s : plan.edge_prop_slot_ids)
+            if (s == out)
+                return canon;
+        for (const auto& [name, co] : plan.coalesce_vertices) {
+            (void)name;
+            if (co.slot_id == out)
+                return canon;
+        }
+    }
+    return binder::INVALID_SLOT_ID;
 }
 
 /// Bindings the subtree introduces (as opposed to bindings injected from an
@@ -114,16 +161,6 @@ std::unordered_set<binder::SlotId> computeFilterDeferral(const PEPlans& plans, c
     std::unordered_set<binder::SlotId> candidates = allPEOutputSlots(plans);
     if (candidates.empty())
         return {};
-    auto same_binding = [&](binder::SlotId a, binder::SlotId b) {
-        if (a == b)
-            return true;
-        if (a == binder::INVALID_SLOT_ID || b == binder::INVALID_SLOT_ID)
-            return false;
-        const auto ca = resolver.canonicalOf(a);
-        const auto cb = resolver.canonicalOf(b);
-        return (ca != binder::INVALID_SLOT_ID && ca == b) || (cb != binder::INVALID_SLOT_ID && cb == a) ||
-               (ca != binder::INVALID_SLOT_ID && ca == cb);
-    };
     std::unordered_set<binder::SlotId> predicate_slots;
     collectExprSlots(filter.predicate, predicate_slots);
     std::unordered_set<binder::SlotId> used_below;
@@ -137,29 +174,12 @@ std::unordered_set<binder::SlotId> computeFilterDeferral(const PEPlans& plans, c
     // "defer" a sibling sub-plan's column. That column is skipped at its real
     // materialisation point and the boundary here has no way to re-emit it
     // (the source binding is not in this subtree), leaving it absent.
-    auto sourceBindingOf = [&](binder::SlotId out) -> binder::SlotId {
-        for (const auto& [canon, plan] : plans) {
-            if (plan.object_slot_id == out || plan.labels_slot_id == out || plan.type_slot_id == out)
-                return canon;
-            for (binder::SlotId s : plan.prop_slot_ids)
-                if (s == out)
-                    return canon;
-            for (binder::SlotId s : plan.edge_prop_slot_ids)
-                if (s == out)
-                    return canon;
-            for (const auto& [name, co] : plan.coalesce_vertices) {
-                (void)name;
-                if (co.slot_id == out)
-                    return canon;
-            }
-        }
-        return binder::INVALID_SLOT_ID;
-    };
+    auto sourceBindingOf = [&](binder::SlotId out) -> binder::SlotId { return peSourceBinding(plans, out); };
     auto inSet = [&](const std::unordered_set<binder::SlotId>& set, binder::SlotId binding) {
         if (binding == binder::INVALID_SLOT_ID)
             return false;
         for (binder::SlotId s : set) {
-            if (same_binding(s, binding))
+            if (sameBinding(resolver, s, binding))
                 return true;
         }
         return false;
@@ -175,14 +195,14 @@ std::unordered_set<binder::SlotId> computeFilterDeferral(const PEPlans& plans, c
         }
         bool keep = true;
         for (binder::SlotId s : predicate_slots) {
-            if (same_binding(*it, s)) {
+            if (sameBinding(resolver, *it, s)) {
                 keep = false;
                 break;
             }
         }
         if (keep) {
             for (binder::SlotId s : used_below) {
-                if (same_binding(*it, s)) {
+                if (sameBinding(resolver, *it, s)) {
                     keep = false;
                     break;
                 }
@@ -190,12 +210,86 @@ std::unordered_set<binder::SlotId> computeFilterDeferral(const PEPlans& plans, c
         }
         if (keep) {
             for (binder::SlotId s : inherited) {
-                if (same_binding(*it, s)) {
+                if (sameBinding(resolver, *it, s)) {
                     keep = false;
                     break;
                 }
             }
         }
+        if (keep)
+            ++it;
+        else
+            it = candidates.erase(it);
+    }
+    return candidates;
+}
+
+/// Columns an Aggregate may push above itself: flat properties of a group-key
+/// binding that neither the group keys nor the aggregate arguments read.
+/// The Aggregate emits one row per group, so loading these below it would pay
+/// one property read per input row (c5: forum.id on 525k memberships vs 72k
+/// groups).
+std::unordered_set<binder::SlotId> computeAggregateDeferral(const PEPlans& plans, const SlotResolver& resolver,
+                                                            const binder::BoundAggregateOp& agg,
+                                                            const std::unordered_set<binder::SlotId>& inherited) {
+    std::unordered_set<binder::SlotId> candidates = allPEOutputSlots(plans);
+    if (candidates.empty())
+        return {};
+    for (auto it = candidates.begin(); it != candidates.end();) {
+        if (isObjectPEOutputSlot(plans, *it))
+            it = candidates.erase(it);
+        else
+            ++it;
+    }
+    if (candidates.empty())
+        return {};
+
+    // Bindings the Aggregate groups by. Only a group key survives the
+    // Aggregate, so only its properties can be re-materialised above it.
+    std::unordered_set<binder::SlotId> group_bindings;
+    std::unordered_set<binder::SlotId> used_by_aggregate;
+    auto groupSlotOf = [&](const binder::BoundExpression& key) -> binder::SlotId {
+        if (const auto* cr = std::get_if<binder::BoundColumnRef>(&key))
+            return cr->slot_id == binder::INVALID_SLOT_ID ? binder::INVALID_SLOT_ID : resolver.canonicalOf(cr->slot_id);
+        if (const auto* vr = std::get_if<binder::BoundVariableRef>(&key))
+            return resolver.canonicalForName(vr->name);
+        return binder::INVALID_SLOT_ID;
+    };
+    for (const auto& key : agg.group_keys) {
+        collectExprSlots(key, used_by_aggregate);
+        const binder::SlotId binding = groupSlotOf(key);
+        if (binding != binder::INVALID_SLOT_ID)
+            group_bindings.insert(binding);
+    }
+    for (const auto& item : agg.aggregates)
+        for (const auto& arg : item.arguments)
+            collectExprSlots(arg, used_by_aggregate);
+    std::unordered_set<binder::SlotId> used_below;
+    bool has_write = false;
+    collectOpSlots(agg.child, used_below, has_write);
+    if (has_write)
+        return {};
+
+    auto inSet = [&](const std::unordered_set<binder::SlotId>& set, binder::SlotId binding) {
+        if (binding == binder::INVALID_SLOT_ID)
+            return false;
+        for (binder::SlotId s : set) {
+            if (sameBinding(resolver, s, binding))
+                return true;
+        }
+        return false;
+    };
+    for (auto it = candidates.begin(); it != candidates.end();) {
+        const binder::SlotId source = peSourceBinding(plans, *it);
+        bool keep = source != binder::INVALID_SLOT_ID;
+        if (keep)
+            keep = inSet(group_bindings, source);
+        if (keep)
+            keep = inSet(used_by_aggregate, *it) == false;
+        if (keep)
+            keep = inSet(used_below, *it) == false;
+        if (keep)
+            keep = inSet(inherited, *it) == false;
         if (keep)
             ++it;
         else
@@ -257,7 +351,15 @@ void walkMaterializationBoundaries(const binder::BoundLogicalOperator& node, con
         for (const auto& key : (*agg)->group_keys)
             forwards = forwards || boundaryForwardsWholeEntity(key);
         const bool child_is_filter = std::holds_alternative<std::unique_ptr<binder::BoundFilterOp>>((*agg)->child);
-        walkMaterializationBoundaries((*agg)->child, plans, resolver, split, pc_statement, inherited,
+        std::unordered_set<binder::SlotId> combined = inherited;
+        if (!pc_statement && std::getenv("EUGRAPH_AGG_PROP_DEFERRAL_OFF") == nullptr) {
+            auto deferred = computeAggregateDeferral(plans, resolver, **agg, inherited);
+            if (!deferred.empty()) {
+                split.aggregate_deferrals[agg->get()] = deferred;
+                combined.insert(deferred.begin(), deferred.end());
+            }
+        }
+        walkMaterializationBoundaries((*agg)->child, plans, resolver, split, pc_statement, combined,
                                       forwards && child_is_filter);
         return;
     }

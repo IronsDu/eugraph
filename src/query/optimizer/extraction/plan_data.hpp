@@ -19,6 +19,7 @@ namespace binder {
 // Forward declarations only: these plans are referenced by pointer and the
 // data contracts below never dereference them. Keeping them incomplete avoids
 // pulling the logical-operator headers into every plan-data consumer.
+struct BoundAggregateOp;
 struct BoundFilterOp;
 struct BoundLimitOp;
 struct BoundProjectOp;
@@ -149,6 +150,10 @@ struct SplitPEPlans {
     /// below the Filter reads, so they may be materialised after the Filter.
     /// Same keying/lifetime contract as `limit_deferrals`.
     std::unordered_map<const binder::BoundFilterOp*, std::unordered_set<binder::SlotId>> filter_deferrals;
+    /// Flat property columns that a group key forwards but the Aggregate does
+    /// not read: materialise them only above the Aggregate (one row per group)
+    /// instead of at every input row.
+    std::unordered_map<const binder::BoundAggregateOp*, std::unordered_set<binder::SlotId>> aggregate_deferrals;
 };
 
 } // namespace optimizer

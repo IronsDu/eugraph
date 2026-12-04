@@ -1470,6 +1470,48 @@ TEST(MaterializationBoundaryTest, WholeEntityProjectSuppressesTheFilterBoundary)
     EXPECT_TRUE(split.filter_deferrals.empty());
 }
 
+TEST(MaterializationBoundaryTest, AggregateDefersGroupKeyPropertiesItDoesNotRead) {
+    // Aggregate(groupBy=[n], sum(x)) over a scan. The group key forwards the
+    // vertex, but the aggregate never reads n's property column 11, so it may
+    // be materialised once per group above the Aggregate. Column 12 is read by
+    // the aggregate argument and must stay below; the object column 13 must
+    // not move (the group key needs the object below).
+    auto aggregate = std::make_unique<BoundAggregateOp>();
+    aggregate->group_keys.push_back(BoundExpression(BoundColumnRef(0, BoundType::Vertex(), "n", SlotId{1})));
+    {
+        BoundAggregateOp::AggregateItem item;
+        item.function_name = "sum";
+        item.arguments.push_back(BoundExpression(BoundColumnRef(0, BoundType::Int64(), "x", SlotId{12})));
+        item.alias = "s";
+        item.result_type = BoundType::Int64();
+        aggregate->aggregates.push_back(std::move(item));
+    }
+    aggregate->child = makeLabelScan("n", 0);
+    BoundLogicalOperator root = BoundLogicalOperator(std::move(aggregate));
+
+    PEPlan pe;
+    pe.source_slot_id = SlotId{1};
+    pe.object_slot_id = SlotId{13};
+    pe.prop_order = {{LabelId{1}, 1}, {LabelId{1}, 2}};
+    pe.prop_slot_ids = {SlotId{11}, SlotId{12}};
+    PEPlans plans;
+    plans.emplace(SlotId{1}, pe);
+
+    NameSlotMap names;
+    AliasSlotMap aliases;
+    SlotResolver resolver(names, aliases);
+    SplitPEPlans split;
+    computeMaterializationBoundaries(root, plans, resolver, split);
+
+    auto* agg_node = std::get_if<std::unique_ptr<BoundAggregateOp>>(&root);
+    ASSERT_TRUE(agg_node && *agg_node);
+    auto it = split.aggregate_deferrals.find(agg_node->get());
+    ASSERT_NE(it, split.aggregate_deferrals.end()) << "unread group-key property must defer";
+    EXPECT_TRUE(it->second.contains(SlotId{11}));
+    EXPECT_FALSE(it->second.contains(SlotId{12})) << "the aggregate argument reads this column";
+    EXPECT_FALSE(it->second.contains(SlotId{13})) << "object columns must stay below the group key";
+}
+
 TEST(CostModelTest, CorrelatedVertexProbeIsLinear) {
     LogProp out;
     out.cardinality = 200.0;

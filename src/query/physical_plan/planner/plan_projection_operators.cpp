@@ -110,7 +110,23 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
 
-                auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types, deferred);
+                // Aggregate boundary: flat properties of a group key that the
+                // aggregate does not read are materialised above it, once per
+                // group, instead of on every input row.
+                const auto agg_defer_it = ctx.split_pe_plans.aggregate_deferrals.find(&v);
+                const std::unordered_set<binder::SlotId> agg_deferred =
+                    agg_defer_it == ctx.split_pe_plans.aggregate_deferrals.end() ? std::unordered_set<binder::SlotId>{}
+                                                                                 : agg_defer_it->second;
+                std::unordered_set<binder::SlotId> agg_combined;
+                const DeferredSlotSet* child_deferred = deferred;
+                if (!agg_deferred.empty()) {
+                    if (deferred != nullptr)
+                        agg_combined = *deferred;
+                    agg_combined.insert(agg_deferred.begin(), agg_deferred.end());
+                    child_deferred = &agg_combined;
+                }
+                auto child_result =
+                    planBoundOperator(v.child, store, meta, ctx, input_schema, input_types, child_deferred);
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
@@ -186,8 +202,14 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                                                       std::move(output_types), std::move(agg_layout)};
                 // PE after Aggregate: group-key variables that downstream
                 // inspects (e.g. RETURN x after WITH ... GROUP BY) need
-                // PE columns built against Aggregate's output schema.
-                plan_result = dispatchProjectionExtract(std::move(plan_result), store, ctx, false, deferred);
+                // PE columns built against Aggregate's output schema. When an
+                // aggregate boundary deferred flat properties, keep them out
+                // of this dispatch and materialise exactly that subset above.
+                plan_result = dispatchProjectionExtract(std::move(plan_result), store, ctx, false,
+                                                        agg_deferred.empty() ? deferred : &agg_combined);
+                if (!agg_deferred.empty())
+                    plan_result = materializeDeferred(std::move(plan_result), ctx, agg_deferred, store,
+                                                      /*as_late_materialize=*/false);
                 return plan_result;
 
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundSortOp>>) {
