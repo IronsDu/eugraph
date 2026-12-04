@@ -100,6 +100,9 @@ next operator stores the ref into a VertexValue column and silently loses it.
 ## API changes
 
 - `materialization_boundary` accepts the analysis-owned `const PropertyDemand&`.
+- `SplitPEPlans::aggregate_deferrals` keys flat group-key properties that move
+  above an Aggregate; lowering only looks the boundary up and materialises the
+  subset above it.
 - `pe_plan_builder` produces the PE columns; `materialization_boundary` splits them into
   pre-limit and deferred PEPlans.
 - `physical_planner` receives the two PEPlans and lowers them; no local analysis.
@@ -109,10 +112,15 @@ next operator stores the ref into a VertexValue column and silently loses it.
 - complex-9: output property columns loaded for <=20 rows, not 916k.
 - complex-2: output-only content/imageFile loaded after LIMIT.
 - complex-5: the 538k-row PE no longer constructs forum (sf1 interleaved A/B,
-  3 alternating baseline/new cycles: 3.72s → 2.82s, -24%). The forum title
-  coalesce still loads at the Filter boundary because the Project above
-  suppresses filter deferral; relaxing that suppression safely is a follow-up
-  (the TCK `WITH other WHERE r IS NULL` guard depends on it).
+  3 alternating baseline/new cycles: 3.72s → 2.82s, -24%).
+- 2026-12-04 Aggregate boundary: flat properties of a group key that neither the
+  group keys nor the aggregate arguments read are materialised above the
+  Aggregate, once per group. c5 `forum.id`: 525k membership rows → 72k groups;
+  SF1 same-binary A/B 3×5: c5 3.03–3.08s → 2.49–2.60s (min −17.7%), rows equal.
+  Object/labels/type columns never cross the boundary (whole-entity group key);
+  the Filter `suppress_filter` rule is unchanged because the TCK
+  `WITH other WHERE r IS NULL` guard depends on it. Switch:
+  `EUGRAPH_AGG_PROP_DEFERRAL_OFF=1`.
 - complex-9 has identical PROFILE dbHits (916,576 creationDate reads); an
   interleaved A/B is within ±1.5%. c2 is unchanged (~34ms).
 - Results equal neo4j; TCK passes; sf1 A/B before/after.

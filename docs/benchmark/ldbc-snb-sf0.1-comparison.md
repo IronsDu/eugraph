@@ -1,7 +1,7 @@
 # LDBC SNB Interactive SF0.1 对照（最新状态）
 
-> 最新测量：2026-12-03，eugraph `perf/c14-shared-prefix-fork`（shared-prefix fork +
-> endpoint-id hoisting），Release；eugraph 侧 warmup 3 + 15 轮取 min，neo4j 列为
+> 最新测量：2026-12-04，eugraph `perf/ldbc-prop-read-amplification`（P1 Aggregate
+> flat-property 边界），Release；eugraph 侧 warmup 3 + 15 轮取 min，neo4j 列为
 > 2026-11-13 同机数据（未重跑），跨轮比值仅作参考。
 > **本轮数据目录**：`bench-sf01-latest`（可被当前 build 的 metadata codec 打开的最新副本）。
 > 旧目录 `eugraph-data-summary2-sf01` / `eugraph-data-summary-sf01` /
@@ -85,15 +85,15 @@
 
 | 查询 | eugraph (ms) | neo4j (ms) | 状态 |
 |---|---:|---:|---|
-| short-1 | 0.60 | 1.23 | 🟢 快 2.05× |
-| short-2 | 1.70 | 2.61 | 🟢 快 1.54× |
-| short-3 | 0.80 | 1.62 | 🟢 快 2.03× |
-| short-4 | 0.50 | 1.51 | 🟢 快 3.02× |
-| short-5 | 0.60 | 1.29 | 🟢 快 2.15× |
-| short-6 | 0.70 | 1.28 | 🟢 快 1.83× |
-| short-7 | 0.80 | 1.14 | 🟢 快 1.43× |
+| short-1 | 0.72 | 1.23 | 🟢 快 1.71× |
+| short-2 | 1.90 | 2.61 | 🟢 快 1.37× |
+| short-3 | 0.80 | 1.62 | 🟢 快 2.04× |
+| short-4 | 0.58 | 1.51 | 🟢 快 2.61× |
+| short-5 | 0.61 | 1.29 | 🟢 快 2.10× |
+| short-6 | 0.82 | 1.28 | 🟢 快 1.57× |
+| short-7 | 0.89 | 1.14 | 🟢 快 1.28× |
 
-> 本轮 short 合计 **5.70 ms vs 10.69 ms（0.53×）**，eugraph 7 条全部更快。
+> 本轮 short 合计 **6.31 ms vs 10.68 ms（0.59×）**，eugraph 7 条全部更快。
 > 绝对差 0.1–1.0 ms/条，主要仍是每查约 0.3–0.5 ms 的固定开销（Bolt/执行器启动），
 > 受亚毫秒噪声主导。
 
@@ -101,30 +101,31 @@
 
 | 查询 | eugraph (ms) | neo4j (ms) | 状态 |
 |---|---:|---:|---|
-| complex-1 | 4.80 | 8.84 | 🟢 快 1.84× |
-| complex-2 | 2.90 | 4.66 | 🟢 快 1.61× |
-| complex-3 | 74.60 | 28.09 | 🟡 慢 2.66× |
-| complex-4 | 3.40 | 4.14 | 🟢 快 1.22× |
-| complex-5 | 190.30 | 90.16 | 🟡 慢 2.11× |
-| complex-6 | 1.30 | 28.62 | 🟢 快 22.02× |
-| complex-7 | 3.60 | 3.17 | 🟡 慢 1.14× |
-| complex-8 | 2.00 | 3.24 | 🟢 快 1.62× |
-| complex-9 | 69.10 | 29.33 | 🟡 慢 2.36× |
-| complex-10 | 11.70 | 11.18 | 🟡 慢 1.05× |
-| complex-11 | 3.10 | 4.47 | 🟢 快 1.44× |
-| complex-12 | 12.15 | 101.08 | 🟢 快 8.3×* |
-| complex-13 | 0.60 | 2.79 | 🟢 快 4.65× |
-| complex-14 | 29.90 | 18.02 | 🟡 慢 1.66× |
+| complex-1 | 4.79 | 8.84 | 🟢 快 1.85× |
+| complex-2 | 2.92 | 4.66 | 🟢 快 1.59× |
+| complex-3 | 70.01 | 28.09 | 🟡 慢 2.49× |
+| complex-4 | 3.76 | 4.14 | 🟢 快 1.10× |
+| complex-5 | 231.81 | 90.16 | 🟡 慢 2.57× |
+| complex-6 | 1.64 | 28.62 | 🟢 快 17.40× |
+| complex-7 | 3.69 | 3.17 | 🟡 慢 1.16× |
+| complex-8 | 2.13 | 3.24 | 🟢 快 1.52× |
+| complex-9 | 68.41 | 29.33 | 🟡 慢 2.33× |
+| complex-10 | 11.95 | 11.18 | 🟡 慢 1.07× |
+| complex-11 | 3.15 | 4.47 | 🟢 快 1.42× |
+| complex-12 | 11.87 | 101.08 | 🟢 快 8.51×* |
+| complex-13 | 0.62 | 2.79 | 🟢 快 4.53× |
+| complex-14 | 30.53 | 18.02 | 🟡 慢 1.69× |
 
-> 本轮（2026-12-03）eugraph 为 **warmup 3 + 15 轮取 min**（neo4j 列为 2026-11-13 同机数据，未重跑）；
-> eugraph 为带默认 tcmalloc + 默认同池存储调度的 Release 构建（`perf/c14-shared-prefix-fork`）。
-> complex 合计 **409.45 ms vs 337.77 ms（1.21×）**；加 short 后 **415.15 ms vs 348.46 ms（1.19×）**。
+> 本轮（2026-12-04）eugraph 为 **warmup 3 + 15 轮取 min**（neo4j 列为 2026-11-13 同机数据，未重跑）；
+> eugraph 为带默认 tcmalloc + 默认同池存储调度的 Release 构建（`perf/ldbc-prop-read-amplification`，
+> P1 Aggregate flat-property 边界）。
+> complex 合计 **447.28 ms vs 337.77 ms（1.32×）**；加 short 后 **453.60 ms vs 348.46 ms（1.30×）**。
 > c3/c4、short-7 两边都是 0 行，耗时只代表扫描/过滤成本。c14 的 `ORDER BY pathWeight desc`
 > 在并列权重时输出顺序可能不同（同多重集，见 §4）。
 >
-> **与 2026-11-13 的差异**：c14 43.40 → 29.90 ms（shared-prefix fork + endpoint-id hoisting）；
-> short 合计 8.50 → 5.70 ms。c3 66.55 → 74.60、c9 66.96 → 69.10、c5 191.64 → 190.30 基本持平，
-> c1/c2/c4/c6/c7/c8/c11/c13 多数更快。
+> **与 2026-11-13 的差异**：c14 43.40 → 30.53 ms（shared-prefix fork + endpoint-id hoisting）；
+> short 合计 8.50 → 6.31 ms。c3 66.55 → 70.01、c9 66.96 → 68.41 基本持平；c5 191.64 → 231.81
+> 受本轮机器频率偏低影响（同二进制 A/B 见 2026-12-04 注），其余 c1/c2/c4/c6/c7/c8/c11/c13 多数更快。
 >
 > **2026-12-03 c12 回退修复（#350 index-anchored OR split，`perf/c12-index-anchored-or`）**：
 > c12 **183.80 → 12.15 ms（min）/ 12.38（median）**，3 行值不变（tagNames 集合归一与
@@ -132,7 +133,12 @@
 > ON min 12.09 / median 12.76 ms，OFF min 193.07 / median 203.57 ms（`EUGRAPH_VLE_OR_SPLIT_OFF=1`），
 > 行值完全一致。计划变化：`LabelScan(Tag) → VLE` 变为 `UnionAll(IndexScan idx_Tag_name →
 > forward VLE) ∪ (IndexScan idx_TagClass_name → reverse VLE direction=IN)`。上表 c12 行已更新为
-> split 后值；`*` 表示 neo4j 列为 2026-11-13 旧值，8.3× 仅作跨轮参考。c5/c9/c3 仍是剩余主缺口。
+> split 后值；`*` 表示 neo4j 列为 2026-11-13 旧值，8.5× 仅作跨轮参考。c5/c9/c3 仍是剩余主缺口。
+
+> **2026-12-04 P1（Aggregate flat-property 边界）**：c5 左分支 `forum.id` 由 525k
+> membership 行改为每 72k forum 组一次；SF1 同二进制交错 A/B（3×5）3123 → 2587 ms
+> （min −17.2%），行值不变。c5 本轮 SF0.1 表值 231.81 ms 受机器频率影响（低于 12-03 轮），
+> 跨轮绝对值不可直接比。
 
 ### 2.3 Updates
 
