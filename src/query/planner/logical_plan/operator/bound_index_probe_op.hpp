@@ -2,6 +2,7 @@
 
 #include "common/types/graph_types.hpp"
 #include "query/parser/ast.hpp"
+#include "query/planner/slot_id.hpp"
 
 #include <optional>
 #include <string>
@@ -20,6 +21,13 @@ struct BoundIndexProbeOp {
     std::vector<EdgeLabelId> edge_label_ids;
     cypher::RelationshipDirection direction = cypher::RelationshipDirection::UNDIRECTED;
     std::vector<LabelId> target_label_ids;
+    /// Binder slot of the target variable (identity for SlotSemantics lookup).
+    SlotId target_slot = INVALID_SLOT_ID;
+    /// Labels inferred from the pattern's typed edge endpoints when the target
+    /// variable has no explicit label. R2 may resolve an index on a parent
+    /// label that covers this set (derived-label relations). Empty => the
+    /// explicit single-label path is used.
+    std::vector<LabelId> target_candidate_labels;
     uint32_t index_id = 0;
     uint16_t index_prop = 0;
     std::string index_property_name;

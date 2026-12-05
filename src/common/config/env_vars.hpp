@@ -29,6 +29,10 @@ inline constexpr const char* kEnvEndpointHoistOff = "EUGRAPH_ENDPOINT_HOIST_OFF"
 /// Per-batch row budget for the shared-prefix fork's anchor spool. Exceeding it
 /// fails the query fast instead of silently materialising an unbounded batch.
 inline constexpr const char* kEnvForkSpoolMaxRows = "EUGRAPH_FORK_SPOOL_MAX_ROWS";
+/// Opt-in: enable the derived-label index probe (unlabeled pattern endpoints
+/// narrowed through the graph's loader-schema relations sidecar). Default off;
+/// see docs/query/engine/index-probe-derived-label-design.md for the invariant.
+inline constexpr const char* kEnvDerivedLabelProbe = "EUGRAPH_DERIVED_LABEL_PROBE";
 /// Per-candidate CBO cost trace (local cost, input cards, winner registration).
 inline constexpr const char* kEnvCboTrace = "EUGRAPH_CBO_TRACE";
 inline constexpr const char* kEnvLeftJoinBatch = "EUGRAPH_LJ_BATCH";

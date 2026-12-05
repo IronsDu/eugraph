@@ -29,6 +29,10 @@ struct SlotSemantics {
     BoundType type;
 
     std::vector<LabelId> vertex_labels;
+    /// Labels inferred from the pattern's typed edge endpoints (import-time
+    /// schema relations). Planning-only: never used for user-visible
+    /// labels()/type() semantics.
+    std::vector<LabelId> inferred_labels;
     std::vector<EdgeLabelId> edge_labels;
 
     std::string property_name;

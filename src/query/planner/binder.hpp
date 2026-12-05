@@ -337,6 +337,13 @@ public:
     ColumnInfo makeColumnInfo(const std::string& name, BoundType type, std::vector<LabelId> source_labels = {},
                               std::optional<uint16_t> source_prop_id = std::nullopt, bool strong_typed = false);
 
+    /// Fill `ColumnInfo.inferred_labels` / `SlotSemantics.inferred_labels` for
+    /// unlabeled pattern variables using the endpoint label sets of their
+    /// typed edges (import-time schema relations). Planning-only fact; gated by
+    /// EUGRAPH_DERIVED_LABEL_PROBE and requires the graph sidecar metadata.
+    /// Runs after the whole MATCH pattern is bound and before WHERE binding.
+    void inferEndpointLabels(const std::vector<cypher::PatternPart>& patterns);
+
     // ── Projection pushdown ──
 };
 

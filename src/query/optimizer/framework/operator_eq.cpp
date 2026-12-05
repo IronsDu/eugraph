@@ -102,9 +102,11 @@ bool eqSetItem(const binder::BoundSetOp::SetItem& a, const binder::BoundSetOp::S
 bool equalIndexProbe(const binder::BoundIndexProbeOp& a, const binder::BoundIndexProbeOp& b) {
     return a.source_variable == b.source_variable && a.target_variable == b.target_variable &&
            a.edge_variable == b.edge_variable && a.edge_label_ids == b.edge_label_ids && a.direction == b.direction &&
-           a.target_label_ids == b.target_label_ids && a.index_id == b.index_id && a.index_prop == b.index_prop &&
-           a.index_property_name == b.index_property_name && a.equality == b.equality && a.lower == b.lower &&
-           a.upper == b.upper && a.lower_inclusive == b.lower_inclusive && a.upper_inclusive == b.upper_inclusive;
+           a.target_label_ids == b.target_label_ids && a.target_slot == b.target_slot &&
+           a.target_candidate_labels == b.target_candidate_labels && a.index_id == b.index_id &&
+           a.index_prop == b.index_prop && a.index_property_name == b.index_property_name && a.equality == b.equality &&
+           a.lower == b.lower && a.upper == b.upper && a.lower_inclusive == b.lower_inclusive &&
+           a.upper_inclusive == b.upper_inclusive;
 }
 
 } // namespace

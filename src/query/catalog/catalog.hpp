@@ -100,6 +100,29 @@ public:
     /// Returns true if label has an index on the given property id.
     bool hasIndex(LabelId lid, uint16_t prop_id) const;
 
+    // ── Import-time schema relations (optional) ──
+    // Populated from the graph's loader-schema sidecar; empty when absent.
+
+    bool hasDerivedLabels() const {
+        return schema_ && schema_->hasDerivedLabels();
+    }
+    /// True when `child` is `ancestor` or transitively derives from it.
+    bool isDerivedFrom(LabelId child, LabelId ancestor) const {
+        return schema_ && schema_->isDerivedFrom(child, ancestor);
+    }
+    const std::vector<LabelId>* edgeSrcLabels(EdgeLabelId elid) const {
+        if (!schema_)
+            return nullptr;
+        auto it = schema_->edge_src_labels.find(elid);
+        return it != schema_->edge_src_labels.end() ? &it->second : nullptr;
+    }
+    const std::vector<LabelId>* edgeDstLabels(EdgeLabelId elid) const {
+        if (!schema_)
+            return nullptr;
+        auto it = schema_->edge_dst_labels.find(elid);
+        return it != schema_->edge_dst_labels.end() ? &it->second : nullptr;
+    }
+
     // ── Name-id mappings ──
 
     LabelId labelNameToId(const std::string& name) const;

@@ -1242,6 +1242,8 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
                 c->edge_label_ids = val->edge_label_ids;
                 c->direction = val->direction;
                 c->target_label_ids = val->target_label_ids;
+                c->target_slot = val->target_slot;
+                c->target_candidate_labels = val->target_candidate_labels;
                 c->index_id = val->index_id;
                 c->index_prop = val->index_prop;
                 c->index_property_name = val->index_property_name;

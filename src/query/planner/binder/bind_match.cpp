@@ -1,5 +1,7 @@
 #include "query/planner/binder.hpp"
 
+#include "common/config/env_vars.hpp"
+
 #include "query/planner/binder/pattern/pattern_graph.hpp"
 
 #include "query/planner/binder/bind_binary_op.hpp"
@@ -14,6 +16,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
+#include <iterator>
 #include <set>
 #include <spdlog/spdlog.h>
 #include <unordered_map>
@@ -401,6 +405,104 @@ cypher::PatternPart clonePatternPart(const cypher::PatternPart& in) {
 }
 
 // ==================== MATCH Binding ====================
+
+void Binder::inferEndpointLabels(const std::vector<cypher::PatternPart>& patterns) {
+    static const bool enabled = std::getenv(config::kEnvDerivedLabelProbe) != nullptr;
+    if (!enabled || !catalog_.hasDerivedLabels())
+        return;
+    static const bool debug = std::getenv(config::kEnvPlanDebug) != nullptr;
+
+    std::unordered_map<std::string, std::vector<LabelId>> constraints;
+    auto normalize = [](std::vector<LabelId>& labels) {
+        std::sort(labels.begin(), labels.end());
+        labels.erase(std::unique(labels.begin(), labels.end()), labels.end());
+    };
+    auto constrain = [&](const cypher::NodePattern& node, const std::vector<LabelId>* labels) {
+        if (!labels || labels->empty() || !node.variable || node.variable->empty())
+            return;
+        // An explicit label in the pattern is authoritative; never override it.
+        if (!node.labels.empty())
+            return;
+        auto& current = constraints[*node.variable];
+        if (current.empty()) {
+            current = *labels;
+            normalize(current);
+            return;
+        }
+        std::vector<LabelId> intersection;
+        std::set_intersection(current.begin(), current.end(), labels->begin(), labels->end(),
+                              std::back_inserter(intersection));
+        current.swap(intersection);
+    };
+    auto constrainUnion = [&](const cypher::NodePattern& node, const std::vector<LabelId>* a,
+                              const std::vector<LabelId>* b) {
+        std::vector<LabelId> merged;
+        if (a)
+            merged.insert(merged.end(), a->begin(), a->end());
+        if (b)
+            merged.insert(merged.end(), b->begin(), b->end());
+        normalize(merged);
+        constrain(node, &merged);
+    };
+
+    for (const auto& part : patterns) {
+        const cypher::NodePattern* previous = &part.element.node;
+        for (const auto& [rel, node] : part.element.chain) {
+            const cypher::NodePattern* next = &node;
+            // Only single-hop, single-type relationships participate: a VLE or
+            // an alternation of edge labels does not pin a single endpoint set.
+            if (!rel.range.has_value() && rel.rel_types.size() == 1) {
+                const EdgeLabelId elid = catalog_.edgeLabelNameToId(rel.rel_types.front());
+                if (elid != INVALID_EDGE_LABEL_ID) {
+                    const std::vector<LabelId>* src = catalog_.edgeSrcLabels(elid);
+                    const std::vector<LabelId>* dst = catalog_.edgeDstLabels(elid);
+                    switch (rel.direction) {
+                    case cypher::RelationshipDirection::LEFT_TO_RIGHT:
+                        constrain(*previous, src);
+                        constrain(*next, dst);
+                        break;
+                    case cypher::RelationshipDirection::RIGHT_TO_LEFT:
+                        constrain(*previous, dst);
+                        constrain(*next, src);
+                        break;
+                    case cypher::RelationshipDirection::UNDIRECTED:
+                        constrainUnion(*previous, src, dst);
+                        constrainUnion(*next, src, dst);
+                        break;
+                    }
+                }
+            }
+            previous = next;
+        }
+    }
+
+    for (const auto& [name, labels] : constraints) {
+        if (labels.empty())
+            continue;
+        auto info_it = ctx_.symbols.find(name);
+        if (info_it == ctx_.symbols.end())
+            continue;
+        ColumnInfo& info = info_it->second;
+        if (!info.source_labels.empty())
+            continue;
+        if (info.type.kind != BoundTypeKind::VERTEX && info.type.kind != BoundTypeKind::VERTEX_REF)
+            continue;
+        info.inferred_labels = labels;
+        auto sem_it = ctx_.slot_semantics.find(info.slot_id);
+        if (sem_it != ctx_.slot_semantics.end())
+            sem_it->second.inferred_labels = labels;
+        if (debug) {
+            std::string joined;
+            for (LabelId lid : labels) {
+                const LabelDef* def = catalog_.lookupLabel(lid);
+                if (!joined.empty())
+                    joined += ",";
+                joined += def ? def->name : std::to_string(lid);
+            }
+            spdlog::info("[INFER] {} -> candidates=[{}]", name, joined);
+        }
+    }
+}
 
 std::optional<BoundLogicalOperator> Binder::bindMatch(const cypher::MatchClause& match,
                                                       std::optional<BoundLogicalOperator> parent, bool skip_where,
@@ -1104,6 +1206,10 @@ std::optional<BoundLogicalOperator> Binder::bindMatch(const cypher::MatchClause&
             }
         }
     }
+
+    // Infer possible labels for unlabeled endpoint variables from typed edge
+    // endpoint metadata before the WHERE clause resolves properties on them.
+    inferEndpointLabels(match.patterns);
 
     // Bind WHERE predicate
     // Enforce Cypher relationship uniqueness within this MATCH clause.

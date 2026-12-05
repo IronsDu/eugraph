@@ -1,5 +1,6 @@
 #include "query/optimizer/rules/logical/generate_index_probe.hpp"
 
+#include "common/config/env_vars.hpp"
 #include "query/optimizer/analysis/index_condition.hpp"
 #include "query/optimizer/framework/memo.hpp"
 #include "query/planner/logical_plan/operator/bound_expand_op.hpp"
@@ -7,7 +8,9 @@
 #include "query/planner/logical_plan/operator/bound_index_probe_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_index_probe_op.hpp"
 
+#include <cstdlib>
 #include <functional>
+#include <spdlog/spdlog.h>
 
 namespace eugraph {
 namespace optimizer {
@@ -24,6 +27,7 @@ struct ExploreStep {
     std::vector<EdgeLabelId> edge_label_ids;
     cypher::RelationshipDirection direction = cypher::RelationshipDirection::UNDIRECTED;
     std::vector<LabelId> target_label_ids;
+    binder::SlotId target_slot = binder::INVALID_SLOT_ID;
     GroupId anchor_group = INVALID_GROUP_ID;
     bool found = false;
 };
@@ -55,6 +59,7 @@ bool findExpandStep(Memo& memo, GroupId gid, ExploreStep& out) {
         out.edge_label_ids = (*expand)->edge_label_ids;
         out.direction = (*expand)->direction;
         out.target_label_ids = (*expand)->dst_label_ids;
+        out.target_slot = (*expand)->dst_slot_id;
         out.anchor_group = expand_expr.child_groups[0];
         found = true;
     }
@@ -91,9 +96,14 @@ std::vector<std::unique_ptr<GroupExpr>> GenerateIndexProbeRule::substitute(Group
     if (!memo.commuteSafe())
         return {};
 
+    static const bool probe_debug = std::getenv(config::kEnvPlanDebug) != nullptr;
+
     ExploreStep step;
     if (!findExpandStep(memo, expr.child_groups[0], step) || step.found == false)
         return {};
+    if (probe_debug)
+        spdlog::info("[PROBE] filter-over-expand src={} dst={} target_slot={} target_labels={}", step.source_variable,
+                     step.target_variable, step.target_slot, step.target_label_ids.size());
     if (step.source_variable.empty() || step.target_variable.empty() || step.edge_label_ids.empty())
         return {};
 
@@ -164,7 +174,20 @@ std::vector<std::unique_ptr<GroupExpr>> GenerateIndexProbeRule::substitute(Group
     probe.edge_label_ids = step.edge_label_ids;
     probe.direction = step.direction;
     probe.target_label_ids = step.target_label_ids;
+    probe.target_slot = step.target_slot;
+    if (const auto* semantics = memo.getSlotSemantics(); semantics != nullptr) {
+        auto it = semantics->find(step.target_slot);
+        if (it != semantics->end())
+            probe.target_candidate_labels = it->second.inferred_labels;
+    }
     probe.index_property_name = property_name;
+    if (probe_debug) {
+        std::string candidates;
+        for (auto lid : probe.target_candidate_labels)
+            candidates += " " + std::to_string(lid);
+        spdlog::info("[PROBE] candidate target={} slot={} inferred=[{} ] property={} bounded={}", step.target_variable,
+                     step.target_slot, candidates, property_name, (range.lower && range.upper) ? "yes" : "no");
+    }
     probe.equality = equality;
     if (range.lower) {
         probe.lower = range.lower->value;

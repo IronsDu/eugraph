@@ -153,6 +153,7 @@ ColumnInfo Binder::makeColumnInfo(const std::string& name, BoundType type, std::
     sem.type = info.type;
     sem.strong = strong_typed;
     sem.vertex_labels = info.source_labels;
+    sem.inferred_labels = info.inferred_labels;
     if (info.type.kind == BoundTypeKind::VERTEX) {
         sem.kind = SlotSemanticKind::Vertex;
     } else if (info.type.kind == BoundTypeKind::EDGE) {

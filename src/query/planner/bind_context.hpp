@@ -29,6 +29,9 @@ struct ColumnInfo {
     ScopeId scope_id = INVALID_SCOPE_ID;
     /// For columns sourced from specific labels (e.g., multi-label nodes).
     std::vector<LabelId> source_labels;
+    /// Labels inferred from typed edge endpoints (schema relations sidecar).
+    /// Planning-only; never changes user-visible labels()/type() semantics.
+    std::vector<LabelId> inferred_labels;
     std::optional<uint16_t> source_prop_id;
     /// Whether this column came from a strong-typed access (n::Label.prop).
     bool strong_typed = false;
@@ -155,8 +158,8 @@ struct BindContext {
 
     /// Register a new variable in the symbol table. Returns the assigned column index.
     uint32_t registerVariable(const std::string& name, BoundType type) {
-        auto [it, inserted] =
-            symbols.emplace(name, ColumnInfo{name, std::move(type), 0, 0, INVALID_SCOPE_ID, {}, std::nullopt, false});
+        auto [it, inserted] = symbols.emplace(
+            name, ColumnInfo{name, std::move(type), 0, 0, INVALID_SCOPE_ID, {}, {}, std::nullopt, false});
         if (inserted) {
             // Assign column index only on first registration
             // (we use a separate pass to assign indices in order)

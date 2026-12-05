@@ -373,13 +373,29 @@ std::optional<BoundExpression> Binder::bindExpression(const cypher::Expression& 
                             return BoundExpression(std::move(dyn_ref));
                         }
 
-                        // Non-CREATE: scan ALL labels in the catalog
-                        LabelIdSet all_labels;
-                        for (const auto& [lid, ldef] : catalog_.allLabels()) {
-                            all_labels.insert(lid);
+                        // Non-CREATE: prefer labels inferred from the pattern's
+                        // typed edge endpoints (import-time schema relations);
+                        // fall back to all labels when the inferred set declares
+                        // no such property (weak-space / untyped access).
+                        LabelIdSet candidate_labels;
+                        const bool narrowed = col_info != nullptr && !col_info->inferred_labels.empty() &&
+                                              (col_info->type.kind == BoundTypeKind::VERTEX ||
+                                               col_info->type.kind == BoundTypeKind::VERTEX_REF);
+                        if (narrowed) {
+                            for (LabelId lid : col_info->inferred_labels)
+                                candidate_labels.insert(lid);
+                        } else {
+                            for (const auto& [lid, ldef] : catalog_.allLabels())
+                                candidate_labels.insert(lid);
                         }
 
-                        auto candidates = catalog_.lookupPropertyAcrossLabels(all_labels, ptr->property);
+                        auto candidates = catalog_.lookupPropertyAcrossLabels(candidate_labels, ptr->property);
+                        if (candidates.empty() && narrowed) {
+                            candidate_labels.clear();
+                            for (const auto& [lid, ldef] : catalog_.allLabels())
+                                candidate_labels.insert(lid);
+                            candidates = catalog_.lookupPropertyAcrossLabels(candidate_labels, ptr->property);
+                        }
                         if (candidates.empty()) {
                             // Fallback: runtime property lookup by name
                             auto dyn_ref = std::make_unique<BoundDynamicPropertyRef>();

@@ -326,6 +326,9 @@ uint64_t hashIndexProbe(uint64_t seed, const binder::BoundIndexProbeOp& p) {
         seed = combine(seed, static_cast<uint64_t>(l));
     for (auto l : p.target_label_ids)
         seed = combine(seed, static_cast<uint64_t>(l));
+    seed = combine(seed, static_cast<uint64_t>(p.target_slot));
+    for (auto l : p.target_candidate_labels)
+        seed = combine(seed, static_cast<uint64_t>(l));
     seed = combine(seed, static_cast<uint64_t>(p.direction));
     seed = combine(seed, p.index_id);
     seed = combine(seed, p.index_prop);
