@@ -30,6 +30,7 @@
 | `EUGRAPH_VLE_OR_SPLIT_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 index-anchored VLE OR split 候选（`SplitVarlenOrByIndex`） | 同二进制交错 A/B 用；结果不变，只影响计划选择 |
 | `EUGRAPH_AGG_PROP_DEFERRAL_OFF` | 关闭 | optimizer/extraction | 值为 `1` 时禁用 Aggregate 边界的 flat-property 延迟物化 | 同二进制交错 A/B 用；结果不变，只影响物化位置 |
 | `EUGRAPH_FORK_SPOOL_MAX_ROWS` | 8000000 | PatternComprehensionFork 执行 | 单个 outer batch 的 anchor spool 行数上限；超过则 fail-fast 报错 | 防止无界 batch 物化；仅限制单批锚点行数 |
+| `EUGRAPH_DERIVED_LABEL_PROBE` | 关闭 | optimizer/binder | 非空时启用 derived-label index probe：无标签 pattern 端点经图级 loader schema relations 收窄，R2 解析到覆盖候选集的父 label 索引 | 默认关；需要 `<data-dir>/schema-relations/<graph>.json`；仅适用于 loader 导入且未修改派生标签的图（见 [设计](../query/engine/index-probe-derived-label-design.md)） |
 | `EUGRAPH_LJ_BATCH` | 512 | LeftJoin 执行 | 相关 LeftJoin 的批大小；0 关闭批处理 | 建议 <1024；会受 chunk capacity 影响 |
 | `EUGRAPH_SJ_BATCH` | 512 | SemiJoin 执行 | 相关 SemiJoin 的批大小；0 关闭批处理 | 仅相关列可批处理时生效 |
 | `EUGRAPH_CACHE_MAX_EDGES_PER_SOURCE` | 16384 | Expand 执行 | 单个 source 的邻接缓存上限；超过则绕过 | 0 或非法值回退默认 |

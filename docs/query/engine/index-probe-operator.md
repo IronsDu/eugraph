@@ -103,7 +103,12 @@ R2 目前只解析「目标变量有显式 label」的 probe（`(message:Message
   派生标签或边端点标签。
 
 因此无标签目标保持 unresolved，不会猜 label（旧实现按 `label_name_to_id("Message")`
-硬编码的路径已删除）。补齐所需的元数据：
+硬编码的路径已删除）。
+
+**2026-12-05 更新**：上述元数据路径已实现为 **opt-in**（`EUGRAPH_DERIVED_LABEL_PROBE=1`
++ 图级 `schema-relations/<graph>.json` sidecar；默认关）。c3 SF1 同二进制 A/B
+min 1475.0 → 144.5 ms（−90.2%），1 行一致；设计/回归/限制见
+[index-probe-derived-label-design.md](index-probe-derived-label-design.md)。补齐所需的元数据：
 
 1. loader 持久化派生标签（Post/Comment ⊂ Message）；
 2. loader 持久化边端点标签（HAS_CREATOR src = Comment/Post）；

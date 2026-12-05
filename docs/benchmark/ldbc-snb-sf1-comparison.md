@@ -1,8 +1,8 @@
 # LDBC SNB Interactive SF1 对照（最终版）
 
 > 最新测量：2026-12-04（`perf/ldbc-prop-read-amplification` release 构建，P1 Aggregate
-> flat-property 边界；warmup 3 + 5 轮计时取 min；neo4j 列为 2026-11-25 同机数据，
-> 跨轮比值仅供参考）；
+> flat-property 边界）+ 2026-12-05 c3 行（P4 derived-label index probe，**opt-in**）；
+> warmup 3 + 5 轮计时取 min；neo4j 列为 2026-11-25 同机数据，跨轮比值仅供参考）；
 > 固定参数：`personId=933`、`person1Id=933, person2Id=1129`、`messageId=3`。
 > c13/c14 已返回有效行（1/12 行），c3 已修复并返回与 neo4j 相同的 1 行；
 > c4 两边 0 行，标为 N/A。
@@ -60,7 +60,7 @@
 |---|---:|---:|---|
 | complex-1 | 29.14 | 15.50 | 🟡 慢 1.88× |
 | complex-2 | 36.01 | 15.70 | 🟡 慢 2.29× |
-| complex-3 | 1489.00 | 460.80 | 🟠 慢 3.23× |
+| complex-3 | 144.50 | 460.80 | 🟢 快 3.19×* |
 | complex-4 | 46.34 | 16.50 | ⚪ N/A（两边 0 行） |
 | complex-5 | 2565.55 | 1168.20 | 🟡 慢 2.20× |
 | complex-6 | 11.55 | 427.80 | 🟢 快 37.03× |
@@ -109,19 +109,29 @@
 > 525k membership 行物化，而是移到 `Aggregate(groupBy=[forum], collect(friend))` 之上、
 > 每个 forum 组一次（72k 组）。同二进制交错 A/B（3×5）：c5 **3123 → 2587 ms
 > （min −17.2%）**，20 行值不变；c3/c9 中性（±1%）。表值来自本轮 3+5 clean run。
+>
+> **2026-12-05 P4（c3 derived-label index probe，opt-in）**：c3 的 `message` 无标签，
+> forward 计划要逐行物化 914,399 条消息的 creationDate。通过图级 loader schema
+> relations（Post/Comment ⊂ Message + 边端点标签）→ binder 收窄 → R2 覆盖判定，
+> 计划改为 `IndexScan(Message.creationDate range) → 反向 Expand → HashJoin(friends)`。
+> 同二进制交错 A/B（3×5，`EUGRAPH_DERIVED_LABEL_PROBE=1`）：**1475.0 → 144.5 ms
+> （min −90.2%，10.2×）**，1 行值一致；21 条行值一致，其余查询计划相同（c4/c11 的
+> EXPLAIN diff 为空，1–3 ms 差异属噪声）。**默认关闭**，需要 graph sidecar；
+> 设计见 [index-probe-derived-label-design](../query/engine/index-probe-derived-label-design.md)。
+> `*` 表示该行是 opt-in 开启后的值；未开启时保持原 forward 计划（~1489 ms）。
 
 **汇总（min 求和，2026-12-04 eugraph vs 2026-11-25 neo4j，跨轮比值仅供参考）：**
 
-- Complex 可比较 13 条（剔除 c4 两边 0 行）：**6,565.14 ms vs 3,297.50 ms = 1.99×**
+- Complex 可比较 13 条（剔除 c4 两边 0 行）：**5,220.64 ms vs 3,297.50 ms = 1.58×**
 - Short 7 条：**6.39 ms vs 12.60 ms = 0.51×**（eugraph 更快；亚毫秒逐条受噪声主导）
-- 全部 20 条有效样本（剔除 c4）：**6,571.53 ms vs 3,310.10 ms = 1.99×**
+- 全部 20 条有效样本（剔除 c4）：**5,227.03 ms vs 3,310.10 ms = 1.58×**
 
 ## 3. 结论（2026-12-04 最新）
 
-- **总览**：complex 13 条合计 **6,565.14 vs 3,297.50 ms = 1.99×**（neo4j 为 2026-11-25
+- **总览**：complex 13 条合计 **5,220.64 vs 3,297.50 ms = 1.58×**（neo4j 为 2026-11-25
   同机数据，跨轮仅作参考）；short 7 条 **6.39 vs 12.60 ms = 0.51×**。
 - **c6** 11.55 ms vs 427.80 ms（快 **37.04×**）：动态 destination-index key stream + reverse chain。
-- **c3** 1 行，1489.00 vs 460.80 ms（3.23×）；链式范围谓词合并修复后两边结果一致。
+- **c3** 1 行，**144.50** vs 460.80 ms（快 **3.19×**，P4 opt-in）；链式范围谓词合并修复后两边结果一致。
 - **c9** 1579.34 ms；20 行结果已与独立路径逐行核验（历史注记保留）。
 - **c12** 4 行，**160.17** vs 197.70 ms（1.23×，跨轮参考）；相对 2026-11-29 的
   335.10 ms 降低 **52%**（同数据 `sf1` 图；baseline `30fb8c91` 复查 403.81 ms），
@@ -130,8 +140,8 @@
   **53.8%**，来自 shared-prefix fork + endpoint-id hoisting（12 行一致；A/B 见文末两节）。
 - **c4** 0 行（两边一致，N/A）；46.34 ms 中约 21 ms 仍是逐顶点标签点读（见 §4）。
 - **short 系列**：7 条合计 6.39 vs 12.60 ms（0.51×），逐条绝对差 0.1–1.0 ms，受亚毫秒噪声主导。
-- **主要缺口**（按本轮比值）：c3 3.23×、c9 2.97×、c2 2.29×、c5 2.20×、c11 2.16×、
-  c1 1.88×、c14 1.29×。c12 为 1.23×（跨轮参考）。
+- **主要缺口**（按本轮比值）：c9 2.97×、c2 2.29×、c5 2.20×、c11 2.16×、
+  c1 1.88×、c14 1.29×。c12 为 1.23×（跨轮参考）；c3 已转为快 3.19×（opt-in）。
 
 ## 4. 下一层的瓶颈（未在本轮处理）
 

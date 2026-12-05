@@ -92,7 +92,7 @@ Physical planner
 |---|---|---|---|---|
 | **P2** | **PE / LateMaterialize enforcer 成本化**：边界由 ChosenPlan/PhysProp 描述、CBO 可成本化。planner 侧 `deferred_slots` 状态已删除（PR #341），剩余是 optimizer 的 enforcer/成本形态 | 待办（前置 P1.1 已就绪） | 依赖 P1.1 | 边界决策可成本化；SF1 不回退 |
 | **P3** | **degree/selectivity 统计**（边数、in/out degree、index selectivity、StatsDelta/snapshot/journal/Catalog） | 待办（先设计评审） | **先设计评审**；解锁 probe/batch 成本化、J8 收尾、部分 IndexJoin 候选 | 统计可用且有回退 |
-| **P4** | **c3 无标签父 label 索引**：loader 持久化派生标签（Post/Comment ⊂ Message）与边端点标签 → binder 收窄候选 → R2 覆盖判定 | 待办 | IndexProbe 最后一块 | c3 ≤ ~150ms 且结果不变 |
+| **P4** | **c3 无标签父 label 索引**：loader 持久化派生标签（Post/Comment ⊂ Message）与边端点标签 → binder 收窄候选 → R2 覆盖判定 | **已实现（opt-in，2026-12-05）**：graph sidecar + binder inferred labels + R2 coverage；SF1 c3 **1475.0 → 144.5 ms（min −90.2%）**，1 行一致；默认关，write-path 派生闭包/默认开待后续 | IndexProbe 最后一块 | c3 ≤ ~150ms 且结果不变 ✅ |
 | **P5** | **EXPLAIN 全面使用 SlotSemantics**（IndexScan 属性名、Filter/Projection、Bolt/Web） | 完成（PR #347 已合并） | — | 无 `<prop#N>` 泄漏 |
 | **P6** | **执行层性能**：c5 批量边属性/friends 下推、c14 共享邻居、c10 去相关、c12 VLE 早剪、c9/c3 统计后重评、PE/Expand 批量化 | 待办（独立性能项） | 独立性能项 | 见 benchmark 表 |
 | **P7** | **Q1 correlated EXISTS 后续性能**：当前 5.2s = VLE 1..3 跳 ~2.8s + per-left EXISTS probe ~2.6s。候选：probe 批量化/目标 label 成员缓存（带预算与回退）或 LIKES→Comment 源集合候选；VLE 1..3 跳 top-N/批量化。必须 rule/descriptor 或 execution-local policy + 可观测性 + 短提案 | 待办（前置 P3/R1/P6） | P3/R1/P6；先 profile + 提案 | Q1 结果逐行一致；有 rule/descriptor 与同机 A/B；不设硬目标直至设计确认 |

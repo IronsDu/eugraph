@@ -16,6 +16,10 @@
 
 ```bash
 eugraph-loader --schema ./loader-schema.json --data-dir ./csv-data --host 127.0.0.1 --port 9090
+
+# 只生成 schema-relations sidecar（不连 server、不导入数据；用于已有图的迁移）
+eugraph-loader --schema ./loader-schema.json --data-dir ./csv-data --graph my_graph \
+  --relations-only --relations-out-dir /path/to/server-data/schema-relations
 ```
 
 启动时会**先连服务器并做一次真实 RPC 握手**（`listGraphs`），再解析 schema、扫数据目录 ——
