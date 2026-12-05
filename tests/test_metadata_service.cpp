@@ -4,11 +4,13 @@
 #include "storage/io_scheduler.hpp"
 #include "storage/meta/async_graph_meta_store.hpp"
 #include "storage/meta/meta_codec.hpp"
+#include "storage/meta/schema_relations.hpp"
 #include "storage/meta/sync_graph_meta_store.hpp"
 #include "test_sync_store.hpp"
 
 #include <filesystem>
 #include <folly/coro/BlockingWait.h>
+#include <fstream>
 
 using namespace eugraph;
 using namespace folly::coro;
@@ -454,4 +456,78 @@ TEST(MetadataPersistenceTest, CreateLabelFailsWhenMetadataWriteFails) {
     EXPECT_FALSE(blockingWait(meta.getLabelId("Person")).has_value()) << "持久化失败后不得把 label 留在内存 schema 中";
 
     blockingWait(meta.close());
+}
+
+// ==================== Optional schema-relations sidecar ====================
+
+namespace {
+
+std::shared_ptr<GraphSchema> makeRelationsTestSchema() {
+    auto schema = std::make_shared<GraphSchema>();
+    for (auto [id, name] : std::vector<std::pair<LabelId, std::string>>{
+             {LabelId{2}, "Post"}, {LabelId{7}, "Comment"}, {LabelId{10}, "Message"}, {LabelId{5}, "Person"}}) {
+        LabelDef def;
+        def.id = id;
+        def.name = name;
+        schema->labels[id] = def;
+        schema->label_name_to_id[name] = id;
+    }
+    EdgeLabelDef edge;
+    edge.id = EdgeLabelId{2};
+    edge.name = "HAS_CREATOR";
+    schema->edge_labels[EdgeLabelId{2}] = edge;
+    schema->edge_label_name_to_id["HAS_CREATOR"] = EdgeLabelId{2};
+    return schema;
+}
+
+std::string writeRelationsFile(const std::string& body) {
+    const auto path = "/tmp/eugraph_schema_relations_" + std::to_string(getpid()) + ".json";
+    std::ofstream out(path);
+    out << body;
+    return path;
+}
+
+} // namespace
+
+TEST(SchemaRelationsTest, LoadsDerivedAndEdgeEndpointRelations) {
+    auto schema = makeRelationsTestSchema();
+    const auto path = writeRelationsFile(R"({
+      "version": 1,
+      "derived": [{"label": "Post", "parents": ["Message"]},
+                  {"label": "Comment", "parents": ["Message"]}],
+      "edges": [{"label": "HAS_CREATOR", "src": ["Post", "Comment"], "dst": ["Person"]}]
+    })");
+    auto result = loadSchemaRelationsFile(path, *schema);
+    std::filesystem::remove(path);
+    ASSERT_TRUE(result.loaded) << result.error;
+    EXPECT_EQ(result.derived_relations, 2u);
+    EXPECT_EQ(result.edge_relations, 2u);
+    EXPECT_TRUE(schema->isDerivedFrom(LabelId{2}, LabelId{10}));
+    EXPECT_TRUE(schema->isDerivedFrom(LabelId{7}, LabelId{10}));
+    EXPECT_FALSE(schema->isDerivedFrom(LabelId{10}, LabelId{2}));
+    ASSERT_EQ(schema->edge_src_labels[EdgeLabelId{2}].size(), 2u);
+    EXPECT_EQ(schema->edge_dst_labels[EdgeLabelId{2}], (std::vector<LabelId>{LabelId{5}}));
+}
+
+TEST(SchemaRelationsTest, UnknownLabelRejectsFileWithoutMutatingSchema) {
+    auto schema = makeRelationsTestSchema();
+    const auto path = writeRelationsFile(R"({
+      "version": 1,
+      "derived": [{"label": "Post", "parents": ["Message"]},
+                  {"label": "Missing", "parents": ["Message"]}]
+    })");
+    auto result = loadSchemaRelationsFile(path, *schema);
+    std::filesystem::remove(path);
+    EXPECT_FALSE(result.loaded);
+    EXPECT_FALSE(result.error.empty());
+    EXPECT_TRUE(schema->derived_parents.empty());
+    EXPECT_FALSE(schema->hasDerivedLabels());
+}
+
+TEST(SchemaRelationsTest, WrongVersionIsRejected) {
+    auto schema = makeRelationsTestSchema();
+    const auto path = writeRelationsFile(R"({"version": 2, "derived": []})");
+    auto result = loadSchemaRelationsFile(path, *schema);
+    std::filesystem::remove(path);
+    EXPECT_FALSE(result.loaded);
 }

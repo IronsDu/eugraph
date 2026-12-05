@@ -354,6 +354,16 @@ TEST(ProbeJoinMemoTest, HashAndEqualityCoverFullProbeDescriptor) {
     auto d = makeProbeJoinTree();
     std::get<std::unique_ptr<BoundIndexProbeJoinOp>>(d)->probe.lower_inclusive = false;
     EXPECT_FALSE(equalBoundLogicalOperator(a, d));
+
+    auto e = makeProbeJoinTree();
+    std::get<std::unique_ptr<BoundIndexProbeJoinOp>>(e)->probe.target_slot = SlotId{77};
+    EXPECT_FALSE(equalBoundLogicalOperator(a, e)) << "the target slot is descriptor content";
+    EXPECT_NE(hashBoundLogicalOperator(a), hashBoundLogicalOperator(e));
+
+    auto f = makeProbeJoinTree();
+    std::get<std::unique_ptr<BoundIndexProbeJoinOp>>(f)->probe.target_candidate_labels = {LabelId{2}, LabelId{7}};
+    EXPECT_FALSE(equalBoundLogicalOperator(a, f)) << "inferred candidate labels are descriptor content";
+    EXPECT_NE(hashBoundLogicalOperator(a), hashBoundLogicalOperator(f));
 }
 
 TEST(ProbeJoinMemoTest, LogPropAddsProbeColumnsToAnchor) {
@@ -3954,6 +3964,106 @@ TEST(ResolveIndexProbeRuleTest, ResolvesOnlyExplicitlyLabelledDestinations) {
         EXPECT_EQ((*resolved)->target_label_ids, (std::vector<LabelId>{LabelId{10}}));
         EXPECT_TRUE(produced[0]->child_groups.empty()) << "R2 refines the probe group, it does not add inputs";
     }
+}
+
+/// Schema for the derived-label path: Message is the indexed parent label and
+/// deliberately does NOT redeclare creationDate in its own property list (the
+/// LDBC loader declares it on Post/Comment; the index accessor carries the
+/// property). Comment/Post derive from Message.
+static std::shared_ptr<GraphSchema> makeDerivedProbeCatalogSchema() {
+    auto schema = std::make_shared<GraphSchema>();
+    LabelDef message;
+    message.id = LabelId{10};
+    message.name = "Message";
+    LabelDef::IndexDef index;
+    index.index_id = 23;
+    index.name = "idx_Message_creationDate";
+    IndexAccessorDef accessor;
+    accessor.is_strong = false;
+    accessor.property_name = "creationDate";
+    index.accessors.push_back(accessor);
+    index.state = IndexState::PUBLIC;
+    index.encoding_version = 2;
+    message.indexes.push_back(index);
+    schema->labels[LabelId{10}] = message;
+    schema->label_name_to_id["Message"] = LabelId{10};
+
+    LabelDef comment;
+    comment.id = LabelId{7};
+    comment.name = "Comment";
+    schema->labels[LabelId{7}] = comment;
+    schema->label_name_to_id["Comment"] = LabelId{7};
+
+    LabelDef post;
+    post.id = LabelId{2};
+    post.name = "Post";
+    schema->labels[LabelId{2}] = post;
+    schema->label_name_to_id["Post"] = LabelId{2};
+
+    LabelDef forum;
+    forum.id = LabelId{3};
+    forum.name = "Forum";
+    schema->labels[LabelId{3}] = forum;
+    schema->label_name_to_id["Forum"] = LabelId{3};
+
+    schema->derived_parents[LabelId{7}] = {LabelId{10}};
+    schema->derived_parents[LabelId{2}] = {LabelId{10}};
+    return schema;
+}
+
+static BoundLogicalOperator makeInferredProbeTree(std::vector<LabelId> candidates) {
+    auto probe = std::make_unique<BoundIndexProbeOp>();
+    probe->source_variable = "friend";
+    probe->target_variable = "message";
+    probe->edge_variable = "e2";
+    probe->edge_label_ids = {EdgeLabelId{2}};
+    probe->direction = cypher::RelationshipDirection::RIGHT_TO_LEFT;
+    probe->target_candidate_labels = std::move(candidates);
+    probe->target_slot = SlotId{12};
+    probe->index_property_name = "creationDate";
+    probe->lower = PropertyValue{int64_t{100}};
+    probe->upper = PropertyValue{int64_t{200}};
+    return BoundLogicalOperator(std::move(probe));
+}
+
+TEST(ResolveIndexProbeRuleTest, ResolvesInferredCandidatesThroughDerivedParentLabel) {
+    auto schema = makeDerivedProbeCatalogSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    auto tree = makeInferredProbeTree({LabelId{7}, LabelId{2}});
+    Memo memo;
+    memo.setCatalog(&catalog);
+    GroupId gid = memo.copyIn(tree);
+    GroupExpr& probe_expr = memo.getExpr(memo.getGroup(gid).logical_exprs.at(0));
+
+    ResolveIndexProbeRule rule;
+    auto produced = rule.substitute(probe_expr, memo);
+    ASSERT_EQ(produced.size(), 1u) << "candidates covered by a derived parent must resolve";
+    auto* resolved = std::get_if<std::unique_ptr<BoundIndexProbeOp>>(&produced[0]->op);
+    ASSERT_TRUE(resolved && *resolved);
+    EXPECT_EQ((*resolved)->index_id, 23u);
+    EXPECT_EQ((*resolved)->target_label_ids, (std::vector<LabelId>{LabelId{10}}));
+    // Message does not redeclare creationDate; the index accessor owns it.
+    EXPECT_EQ((*resolved)->index_prop, 0u);
+    EXPECT_TRUE(produced[0]->child_groups.empty());
+}
+
+TEST(ResolveIndexProbeRuleTest, RejectsPartiallyCoveredCandidateSet) {
+    auto schema = makeDerivedProbeCatalogSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    // Forum does not derive from Message: probing the Message index would drop
+    // valid rows, so the rule must keep the probe unresolved.
+    auto tree = makeInferredProbeTree({LabelId{7}, LabelId{3}});
+    Memo memo;
+    memo.setCatalog(&catalog);
+    GroupId gid = memo.copyIn(tree);
+    GroupExpr& probe_expr = memo.getExpr(memo.getGroup(gid).logical_exprs.at(0));
+
+    ResolveIndexProbeRule rule;
+    EXPECT_TRUE(rule.substitute(probe_expr, memo).empty());
 }
 
 TEST(ImplIndexProbeRulesTest, EmitPhysicalTagsWithoutChoosingWinners) {
