@@ -89,32 +89,33 @@ HashJoin | build=left, keys=[friend = index_probe_source]
 
 `index_probe_source` 列即 probe join 的标记。
 
-## 6. 已知边界：无标签目标变量的覆盖判定
+## 6. 无标签目标变量的覆盖判定
 
-R2 目前只解析「目标变量有显式 label」的 probe（`(message:Message)`）。原因：
+显式 label 路径只解析「目标变量恰好 1 个 label」的 probe（`(message:Message)`）。
+c3 原文 `(friend)<-[:HAS_CREATOR]-(message)` 的目标变量无标签，且：
 
-- c3 原文 `(friend)<-[:HAS_CREATOR]-(message)` 的目标变量无标签，
-  `SlotSemantics.vertex_labels=[]`，`Expand.dst_label_ids=[]`；
+- `SlotSemantics.vertex_labels=[]`、`Expand.dst_label_ids=[]`；
 - 属性 `creationDate` 的 property candidates 是 `Comment/Forum/Person/Post`，
-  不含 `Message`；catalog 里 `Message#23` 与 `Post#24` 两个 creationDate 索引都是
-  weak accessor；
-- 选 `Message` 索引依赖「Post/Comment 顶点同时带 Message 标签」这个导入期
-  `derived: ["Message"]` 约定，而 `GraphSchema`/`EdgeLabelDef` 没有持久化
-  派生标签或边端点标签。
+  不含 `Message`；`Message#23` 与 `Post#24` 两个 creationDate 索引都是 weak accessor；
+- 选 `Message` 索引依赖「Post/Comment 顶点同时带 Message 标签」的导入期
+  `derived: ["Message"]` 约定。
 
-因此无标签目标保持 unresolved，不会猜 label（旧实现按 `label_name_to_id("Message")`
-硬编码的路径已删除）。
+因此（P4 之前）无标签目标保持 unresolved，不会猜 label（旧实现按
+`label_name_to_id("Message")` 硬编码的路径已删除），c3 走 forward
+`Filter(Expand)`（结果正确，1 行）。
 
-**2026-12-05 更新**：上述元数据路径已实现为 **opt-in**（`EUGRAPH_DERIVED_LABEL_PROBE=1`
-+ 图级 `schema-relations/<graph>.json` sidecar；默认关）。c3 SF1 同二进制 A/B
-min 1475.0 → 144.5 ms（−90.2%），1 行一致；设计/回归/限制见
-[index-probe-derived-label-design.md](index-probe-derived-label-design.md)。补齐所需的元数据：
+**2026-12-05 P4（opt-in）**：上述元数据路径已实现：
 
-1. loader 持久化派生标签（Post/Comment ⊂ Message）；
-2. loader 持久化边端点标签（HAS_CREATOR src = Comment/Post）；
-3. Binder 用边端点收窄无标签端点变量的候选 label，R2 用派生标签判断覆盖。
+1. loader 写出图级 `schema-relations/<graph>.json`（派生标签 + 边端点标签；
+   `--relations-out-dir` / `--relations-only`），server 打开图时装入 `GraphSchema`；
+2. binder 用关联单跳 typed edge 的端点集合收窄无标签变量的 **inferred labels**，
+   并用它收窄弱属性候选（不改变 `labels()` 语义）；
+3. R2 在候选集被某个父 label 的派生闭包完全覆盖时解析到该 label 的索引。
 
-在此之前，c3 保持 forward `Filter(Expand)` 计划（结果正确，1 行）。
+SF1 同二进制 A/B（`EUGRAPH_DERIVED_LABEL_PROBE=1`）：c3 **1475.0 → 144.5 ms
+（−90.2%，10.2×）**，1 行一致。**默认关闭**；派生标签写路径强制与默认开见
+Issue #355。设计与限制见
+[index-probe-derived-label-design.md](index-probe-derived-label-design.md)。
 
 ## 7. 回退开关
 
