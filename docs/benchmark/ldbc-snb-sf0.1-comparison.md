@@ -139,6 +139,12 @@
 > membership 行改为每 72k forum 组一次；SF1 同二进制交错 A/B（3×5）3123 → 2587 ms
 > （min −17.2%），行值不变。c5 本轮 SF0.1 表值 231.81 ms 受机器频率影响（低于 12-03 轮），
 > 跨轮绝对值不可直接比。
+>
+> **2026-12-04 correlated right sub-plan demand scope（SF0.1 附测）**：c5 右分支不再为
+> 外层输出列逐行物化。`bench-sf01-latest`（`default` 图）同二进制 ON/OFF 交错 2 轮 × 5：
+> OFF 197.8/198.5 ms → ON **138.5/141.0 ms（min −30%）**，20 行值一致。本轮未重跑
+> 其余查询，故不替换上表（跨轮绝对值不可比）；SF1 的同轮 A/B 与表值见
+> [ldbc-snb-sf1-comparison.md](ldbc-snb-sf1-comparison.md)。
 
 ### 2.3 Updates
 

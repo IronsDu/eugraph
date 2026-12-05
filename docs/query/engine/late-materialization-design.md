@@ -13,6 +13,11 @@ rows after LIMIT, without duplicating policy decisions in the physical planner.
   (`SplitPEPlans::limit_deferrals` / `filter_deferrals`, keyed by the boundary
   node) from demand; `optimizer/analysis/slot_refs` provides the slot-reference
   walk this needs.
+- `optimizer/extraction`: computes the per-correlated-sub-plan demand scope
+  (`SplitPEPlans::correlated_scopes`, keyed by the LeftJoin / SemiJoin / Apply
+  node). A correlated right sub-plan is planned with its own demand model: PE
+  columns of an injected outer binding that the sub-plan never reads stay above
+  the join.
   Fork exception: a shared-prefix fork's `anchor`/`branches` are plain correlated
   sub-plans, not an Apply right side, so they are walked with
   `pc_statement=false`. This lets the branch labels PE be materialised above the
@@ -48,6 +53,12 @@ BoundLogicalPlan
 - Physical planner must not re-derive deferral sets (its former
   `computeDeferredSlots` / `computeFilterDeferredSlots` helpers are gone).
 - Alias/canonical slot resolution happens in extraction, not operators.
+- **A correlated right sub-plan never materialises an injected outer binding's
+  PE columns unless the sub-plan itself references them** (2026-12-04).
+  `correlated_scopes` only removes columns; it never adds one, and columns of
+  bindings introduced inside the sub-plan are never removed (the sub-plan is
+  their only materialisation point). Forwarded columns appear as explicit
+  `__fwd_*` item references after alias lowering, so they count as read.
 - **A Filter may only defer PE columns whose source binding is introduced or
   referenced inside the subtree it guards** (2026-12-03). PE plans are global;
   without this guard a Filter in one correlated sub-plan deferred a sibling
@@ -97,12 +108,45 @@ Representation metadata must follow the real column: a forwarded entity that is
 still a `VERTEX_REF` must not be declared `VERTEX` by Project/Aggregate, or the
 next operator stores the ref into a VertexValue column and silently loses it.
 
+## Correlated right sub-plan demand scope (2026-12-04)
+
+`PEPlans` is global per source slot, and `dispatchProjectionExtract` materialises
+every column of that slot at the first operator where the binding is available.
+For a correlated right sub-plan the outer binding arrives through
+`CorrelatedSource`, so the sub-plan's first `Expand` also materialised the
+*outer* query's output properties. On SF1 c5 the right side of the LeftJoin
+(`forum → post → friend`, 832,748 rows) loaded `forum.title` / `forum.id` for
+every row even though only the join's outer stream reads them (~0.5 s, one
+`ProjectionExtract` with 832,748 property reads).
+
+Extraction now records, per correlated join node,
+`SplitPEPlans::correlated_scopes`: the PE plans of the bindings injected through
+that join's correlation interface, filtered to the appended columns the right
+sub-plan actually references (`optimizer/analysis/slot_refs::collectOpSlots` on
+the lowered sub-plan). The walk runs after `lowerColumnIndices`, so property
+references are already PE column references — the scope is derived from what the
+sub-plan reads, not from the logical shape. The join's correlation list is the
+authoritative outer interface (`BoundLeftJoinOp::correlation`, SemiJoin/Apply
+pairs); `CorrelatedSource::slot_ids` is merged in when present.
+
+Lowering swaps the scoped view in while planning the correlated side
+(`CorrelatedExtractionScope` in `physical_plan/planner/plan_internal.hpp`) and
+restores the outer view afterwards. It never decides which columns are in the
+scope. A column needed by the outer stream is materialised above the join by the
+existing boundary/PE dispatch. Switch: `EUGRAPH_CORRELATED_SCOPE_OFF=1`
+(same-binary interleaved A/B). `EUGRAPH_DPL_DEBUG=1` logs the scope size
+(`[SCOPE] ...`); PROFILE/EXPLAIN show the right branch without the
+`ProjectionExtract` when the mechanism applies.
+
 ## API changes
 
 - `materialization_boundary` accepts the analysis-owned `const PropertyDemand&`.
 - `SplitPEPlans::aggregate_deferrals` keys flat group-key properties that move
   above an Aggregate; lowering only looks the boundary up and materialises the
   subset above it.
+- `SplitPEPlans::correlated_scopes` keys the scoped PE plans of a correlated
+  right sub-plan by its join node; lowering swaps the view in, it must not
+  re-derive it.
 - `pe_plan_builder` produces the PE columns; `materialization_boundary` splits them into
   pre-limit and deferred PEPlans.
 - `physical_planner` receives the two PEPlans and lowers them; no local analysis.
@@ -123,6 +167,14 @@ next operator stores the ref into a VertexValue column and silently loses it.
   `EUGRAPH_AGG_PROP_DEFERRAL_OFF=1`.
 - complex-9 has identical PROFILE dbHits (916,576 creationDate reads); an
   interleaved A/B is within ±1.5%. c2 is unchanged (~34ms).
+- 2026-12-04 correlated right sub-plan scope: c5 right branch loses the
+  `forum.title`/`forum.id` `ProjectionExtract` over 832,748 rows; PROFILE
+  `executionMs` 2481 → 2007 and the right branch's 505.8 ms PE disappears.
+  SF1 same-binary A/B (3×5, `EUGRAPH_CORRELATED_SCOPE_OFF=1`): c5
+  **2609.8 → 1961.0 ms (min −24.9%)**, c3/c9 neutral (−0.3% / −1.9%, c9 has no
+  correlated join), 21/21 query result rows identical (c5 20 rows).
+  The guard test `MaterializationBoundaryTest.CorrelatedRightSubPlanScopesOuterOnlyColumns`
+  fails when the scope is disabled.
 - Results equal neo4j; TCK passes; sf1 A/B before/after.
 
 ## Implementation status (2026-11-07)

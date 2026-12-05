@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/types/graph_types.hpp"
+#include "query/planner/bound_logical_plan_fwd.hpp"
 #include "query/planner/bound_type.hpp"
 #include "query/planner/scope_id.hpp"
 #include "query/planner/slot_id.hpp"
@@ -154,6 +155,15 @@ struct SplitPEPlans {
     /// not read: materialise them only above the Aggregate (one row per group)
     /// instead of at every input row.
     std::unordered_map<const binder::BoundAggregateOp*, std::unordered_set<binder::SlotId>> aggregate_deferrals;
+    /// Per correlated-join right sub-plan (LeftJoin / SemiJoin / Apply): the
+    /// extraction plans scoped to the PE columns that sub-plan's own operators
+    /// and expressions read. A correlated right sub-plan is planned with its
+    /// own demand model — a column that only an outer consumer needs is
+    /// materialised above the join, not once per correlated input row. Keyed
+    /// by the join node (same lifetime contract as the boundary maps); lowering
+    /// swaps the scoped view in while planning that sub-plan and never
+    /// re-derives which columns are in it.
+    std::unordered_map<const binder::BoundLogicalOperator*, PEPlans> correlated_scopes;
 };
 
 } // namespace optimizer

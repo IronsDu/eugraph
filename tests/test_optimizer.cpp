@@ -1512,6 +1512,72 @@ TEST(MaterializationBoundaryTest, AggregateDefersGroupKeyPropertiesItDoesNotRead
     EXPECT_FALSE(it->second.contains(SlotId{13})) << "object columns must stay below the group key";
 }
 
+TEST(MaterializationBoundaryTest, CorrelatedRightSubPlanScopesOuterOnlyColumns) {
+    // LeftJoin with a correlated right sub-plan: `n` (slot 1) is injected from
+    // the outer side. The sub-plan reads n's property column 12 but not 11,
+    // the object column 13 or the labels column 14. Those columns are the outer
+    // stream's demand: they must be materialised above the join instead of
+    // once per correlated input row. The CorrelatedSource carries no slot_ids
+    // (the OPTIONAL MATCH shape); the join's correlation list is the
+    // authoritative outer interface.
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = BoundExpression(BoundColumnRef(0, BoundType::Int64(), "n", SlotId{12}));
+    BoundCorrelatedSourceOp source;
+    source.variables = {"n"};
+    source.types = {BoundType::VertexRef()};
+    source.column_indices = {0};
+    filter->child = BoundLogicalOperator(source);
+
+    auto left_join = std::make_unique<BoundLeftJoinOp>();
+    left_join->left = makeLabelScan("n", 0);
+    left_join->right = BoundLogicalOperator(std::move(filter));
+    BoundLeftJoinOp::Correlation corr;
+    corr.left_slot = SlotId{1};
+    corr.left_var = "n";
+    left_join->correlation.push_back(corr);
+    BoundLogicalOperator root(std::move(left_join));
+
+    PEPlan pe;
+    pe.source_slot_id = SlotId{1};
+    pe.object_slot_id = SlotId{13};
+    pe.labels_slot_id = SlotId{14};
+    pe.prop_order = {{LabelId{1}, 1}, {LabelId{1}, 2}};
+    pe.prop_slot_ids = {SlotId{11}, SlotId{12}};
+    PEPlans plans;
+    plans.emplace(SlotId{1}, pe);
+
+    // A binding introduced inside the sub-plan keeps its whole plan even when
+    // the sub-plan does not read it: the sub-plan is its only materialisation
+    // point and the value may escape through the join output.
+    PEPlan inner;
+    inner.source_slot_id = SlotId{2};
+    inner.prop_order = {{LabelId{2}, 3}};
+    inner.prop_slot_ids = {SlotId{21}};
+    plans.emplace(SlotId{2}, inner);
+
+    NameSlotMap names;
+    AliasSlotMap aliases;
+    SlotResolver resolver(names, aliases);
+    SplitPEPlans split;
+    computeCorrelatedDemandScopes(root, plans, resolver, split);
+
+    auto it = split.correlated_scopes.find(&root);
+    ASSERT_NE(it, split.correlated_scopes.end()) << "the correlated scope must be recorded";
+    const PEPlans& scoped = it->second;
+    auto scoped_it = scoped.find(SlotId{1});
+    ASSERT_NE(scoped_it, scoped.end());
+    const PEPlan& scoped_pe = scoped_it->second;
+    EXPECT_EQ(scoped_pe.object_slot_id, INVALID_SLOT_ID) << "object is only an outer demand";
+    EXPECT_EQ(scoped_pe.labels_slot_id, INVALID_SLOT_ID) << "labels are only an outer demand";
+    ASSERT_EQ(scoped_pe.prop_slot_ids.size(), 1u);
+    EXPECT_EQ(scoped_pe.prop_slot_ids[0], SlotId{12});
+    EXPECT_EQ(scoped_pe.prop_order[0].first, LabelId{1});
+    EXPECT_EQ(scoped_pe.prop_order[0].second, 2);
+    auto inner_it = scoped.find(SlotId{2});
+    ASSERT_NE(inner_it, scoped.end()) << "a binding introduced inside the sub-plan must keep its columns";
+    EXPECT_EQ(inner_it->second.prop_slot_ids.size(), 1u);
+}
+
 TEST(CostModelTest, CorrelatedVertexProbeIsLinear) {
     LogProp out;
     out.cardinality = 200.0;

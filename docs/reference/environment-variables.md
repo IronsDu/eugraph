@@ -15,7 +15,7 @@
 | `EUGRAPH_IO_TRACE` | 非空 | `AsyncGraphDataStore` 实例/语句 | 语句结束输出 IO dispatch、WT search/search_near 计数 | 计数器为原子操作；只在计数非零时输出 |
 | `EUGRAPH_PLAN_DEBUG` | 任意值 | 物理规划 | 输出 `[PLAN]` 物理算子树和 slot layout | 只在 `planBound` 路径输出；Cascades 路径可能看不到 |
 | `EUGRAPH_PRED_DEBUG` | 任意值 | 物理规划完成后 | 输出 `[PRED]` 每个 Filter 的谓词描述 | 只覆盖 Filter；每个谓词一行 |
-| `EUGRAPH_DPL_DEBUG` | 任意值 | requirements 收集 | 输出 `[DPL]` 每个 slot 的物化需求 | 用于解释为什么整顶点被物化；只应在排查时开启 |
+| `EUGRAPH_DPL_DEBUG` | 任意值 | requirements 收集 / correlated scope | 输出 `[DPL]` 每个 slot 的物化需求，以及 `[SCOPE]` correlated 子计划的作用域统计 | 用于解释为什么整顶点被物化；只应在排查时开启 |
 
 这些开关默认关闭。不要在生产常开，也不要用开启 trace 时的 wall time 做性能基准。
 
@@ -29,6 +29,7 @@
 | `EUGRAPH_ENDPOINT_HOIST_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 `startNode(r).id`/`endNode(r).id` 的 post-CBO 提升 | A/B 诊断；结果不变 |
 | `EUGRAPH_VLE_OR_SPLIT_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 index-anchored VLE OR split 候选（`SplitVarlenOrByIndex`） | 同二进制交错 A/B 用；结果不变，只影响计划选择 |
 | `EUGRAPH_AGG_PROP_DEFERRAL_OFF` | 关闭 | optimizer/extraction | 值为 `1` 时禁用 Aggregate 边界的 flat-property 延迟物化 | 同二进制交错 A/B 用；结果不变，只影响物化位置 |
+| `EUGRAPH_CORRELATED_SCOPE_OFF` | 关闭 | optimizer/extraction | 值为 `1` 时禁用 correlated right sub-plan 的 PE 需求作用域（外层 binding 只在子计划内消费的列才在子计划内物化） | 同二进制交错 A/B 用；结果不变，只影响物化位置 |
 | `EUGRAPH_FORK_SPOOL_MAX_ROWS` | 8000000 | PatternComprehensionFork 执行 | 单个 outer batch 的 anchor spool 行数上限；超过则 fail-fast 报错 | 防止无界 batch 物化；仅限制单批锚点行数 |
 | `EUGRAPH_LJ_BATCH` | 512 | LeftJoin 执行 | 相关 LeftJoin 的批大小；0 关闭批处理 | 建议 <1024；会受 chunk capacity 影响 |
 | `EUGRAPH_SJ_BATCH` | 512 | SemiJoin 执行 | 相关 SemiJoin 的批大小；0 关闭批处理 | 仅相关列可批处理时生效 |

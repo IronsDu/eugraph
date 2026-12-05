@@ -1,10 +1,13 @@
 #include "query/optimizer/extraction/materialization_boundary.hpp"
+#include "common/config/env_vars.hpp"
 #include "query/optimizer/analysis/expression_slots.hpp"
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
 #include "query/optimizer/analysis/plan_refs.hpp"
 #include "query/optimizer/analysis/property_demand.hpp"
 #include "query/optimizer/analysis/slot_refs.hpp"
 #include <cstdlib>
+#include <optional>
+#include <spdlog/spdlog.h>
 #include <unordered_set>
 
 namespace eugraph {
@@ -298,6 +301,209 @@ std::unordered_set<binder::SlotId> computeAggregateDeferral(const PEPlans& plans
     return candidates;
 }
 
+/// True when the extraction plan would append at least one column. An
+/// object_slot_id that aliases the source needs no column (created/merged
+/// entities already arrive as an object).
+bool hasAppendedColumns(const PEPlan& plan) {
+    return (plan.object_slot_id != binder::INVALID_SLOT_ID && plan.object_slot_id != plan.source_slot_id) ||
+           plan.labels_slot_id != binder::INVALID_SLOT_ID || plan.type_slot_id != binder::INVALID_SLOT_ID ||
+           !plan.prop_slot_ids.empty() || !plan.edge_prop_slot_ids.empty() || !plan.coalesce_vertices.empty();
+}
+
+size_t countAppendedColumns(const PEPlans& plans) {
+    size_t count = 0;
+    for (const auto& [canon, plan] : plans) {
+        (void)canon;
+        if (plan.object_slot_id != binder::INVALID_SLOT_ID && plan.object_slot_id != plan.source_slot_id)
+            ++count;
+        if (plan.labels_slot_id != binder::INVALID_SLOT_ID)
+            ++count;
+        if (plan.type_slot_id != binder::INVALID_SLOT_ID)
+            ++count;
+        count += plan.prop_slot_ids.size() + plan.edge_prop_slot_ids.size() + plan.coalesce_vertices.size();
+    }
+    return count;
+}
+
+/// Keep only the appended columns that `referenced` names. The parallel
+/// metadata arrays are rebuilt together so prop_slot_ids[i] keeps denoting
+/// prop_order[i].
+PEPlan scopePEPlanToReferences(const PEPlan& plan, const std::unordered_set<binder::SlotId>& referenced) {
+    PEPlan scoped = plan;
+    if (scoped.object_slot_id != binder::INVALID_SLOT_ID && scoped.object_slot_id != scoped.source_slot_id &&
+        !referenced.contains(scoped.object_slot_id))
+        scoped.object_slot_id = binder::INVALID_SLOT_ID;
+    if (scoped.labels_slot_id != binder::INVALID_SLOT_ID && !referenced.contains(scoped.labels_slot_id))
+        scoped.labels_slot_id = binder::INVALID_SLOT_ID;
+    if (scoped.type_slot_id != binder::INVALID_SLOT_ID && !referenced.contains(scoped.type_slot_id))
+        scoped.type_slot_id = binder::INVALID_SLOT_ID;
+
+    std::vector<std::pair<LabelId, uint16_t>> prop_order;
+    std::vector<binder::SlotId> prop_slot_ids;
+    std::vector<bool> prop_strong;
+    std::vector<int> prop_declared_count;
+    for (size_t i = 0; i < scoped.prop_slot_ids.size(); ++i) {
+        if (!referenced.contains(scoped.prop_slot_ids[i]))
+            continue;
+        prop_order.push_back(scoped.prop_order[i]);
+        prop_slot_ids.push_back(scoped.prop_slot_ids[i]);
+        prop_strong.push_back(i < scoped.prop_strong.size() ? scoped.prop_strong[i] : false);
+        prop_declared_count.push_back(i < scoped.prop_declared_count.size() ? scoped.prop_declared_count[i] : 0);
+    }
+    scoped.prop_order = std::move(prop_order);
+    scoped.prop_slot_ids = std::move(prop_slot_ids);
+    scoped.prop_strong = std::move(prop_strong);
+    scoped.prop_declared_count = std::move(prop_declared_count);
+
+    std::vector<std::pair<EdgeLabelId, uint16_t>> edge_prop_order;
+    std::vector<binder::SlotId> edge_prop_slot_ids;
+    for (size_t i = 0; i < scoped.edge_prop_slot_ids.size(); ++i) {
+        if (!referenced.contains(scoped.edge_prop_slot_ids[i]))
+            continue;
+        edge_prop_order.push_back(scoped.edge_prop_order[i]);
+        edge_prop_slot_ids.push_back(scoped.edge_prop_slot_ids[i]);
+    }
+    scoped.edge_prop_order = std::move(edge_prop_order);
+    scoped.edge_prop_slot_ids = std::move(edge_prop_slot_ids);
+
+    for (auto it = scoped.coalesce_vertices.begin(); it != scoped.coalesce_vertices.end();) {
+        if (!referenced.contains(it->second.slot_id))
+            it = scoped.coalesce_vertices.erase(it);
+        else
+            ++it;
+    }
+    return scoped;
+}
+
+/// Add the bindings a correlated right sub-plan receives from its outer scope.
+/// The join's correlation list is the authoritative interface; a
+/// CorrelatedSource leaf may additionally name slots (EXISTS paths fill
+/// `slot_ids`, the OPTIONAL MATCH path leaves it empty and carries the
+/// interface on BoundLeftJoinOp::correlation).
+void addOuterBinding(std::unordered_set<binder::SlotId>& outer, binder::SlotId slot, const SlotResolver& resolver) {
+    if (slot == binder::INVALID_SLOT_ID)
+        return;
+    const binder::SlotId canon = resolver.canonicalOf(slot);
+    outer.insert(canon != binder::INVALID_SLOT_ID ? canon : slot);
+}
+
+std::unordered_set<binder::SlotId> collectCorrelatedSourceSlots(const binder::BoundLogicalOperator& right,
+                                                                const SlotResolver& resolver) {
+    std::unordered_set<binder::SlotId> outer;
+    forEachPlanNode(right, [&](const binder::BoundLogicalOperator& node) {
+        const auto* source = std::get_if<binder::BoundCorrelatedSourceOp>(&node);
+        if (source == nullptr)
+            return;
+        for (binder::SlotId slot : source->slot_ids)
+            addOuterBinding(outer, slot, resolver);
+    });
+    return outer;
+}
+
+/// Build the scoped extraction plans for a correlated right sub-plan. Returns
+/// nullopt when the sub-plan has no injected outer bindings or already reads
+/// every column of them (nothing to scope). PE columns of bindings introduced
+/// *inside* the sub-plan always stay: the sub-plan is their only
+/// materialisation point, and an outer consumer may read them through the
+/// join's output (forwarded columns appear as references in the sub-plan).
+std::optional<PEPlans> scopeCorrelatedRightSubPlan(const binder::BoundLogicalOperator& right,
+                                                   const std::unordered_set<binder::SlotId>& join_outer,
+                                                   const PEPlans& plans, const SlotResolver& resolver) {
+    std::unordered_set<binder::SlotId> outer = collectCorrelatedSourceSlots(right, resolver);
+    for (binder::SlotId slot : join_outer)
+        addOuterBinding(outer, slot, resolver);
+    if (outer.empty())
+        return std::nullopt;
+    std::unordered_set<binder::SlotId> referenced;
+    bool has_write = false;
+    collectOpSlots(right, referenced, has_write);
+    static const bool scope_debug = std::getenv(config::kEnvDplDebug) != nullptr;
+    if (scope_debug)
+        spdlog::info("[SCOPE] right sub-plan outer_bindings={} referenced_slots={} plans={}", outer.size(),
+                     referenced.size(), plans.size());
+    PEPlans scoped = plans;
+    bool changed = false;
+    for (auto it = scoped.begin(); it != scoped.end();) {
+        bool outer_binding = false;
+        for (binder::SlotId slot : outer) {
+            if (sameBinding(resolver, it->first, slot)) {
+                outer_binding = true;
+                break;
+            }
+        }
+        if (!outer_binding) {
+            ++it;
+            continue;
+        }
+        PEPlan filtered = scopePEPlanToReferences(it->second, referenced);
+        changed = true;
+        if (!hasAppendedColumns(filtered)) {
+            it = scoped.erase(it);
+            continue;
+        }
+        it->second = std::move(filtered);
+        ++it;
+    }
+    if (scope_debug)
+        spdlog::info("[SCOPE] changed={} scoped_source_plans={}", changed, scoped.size());
+    if (!changed)
+        return std::nullopt;
+    return scoped;
+}
+
+void walkCorrelatedDemandScopes(const binder::BoundLogicalOperator& node, const PEPlans& current,
+                                const SlotResolver& resolver, SplitPEPlans& split) {
+    // Scoped view for a correlated right sub-plan, or `current` when nothing
+    // can be scoped. References to unordered_map elements stay valid across
+    // rehash (node-based container), so the recursion can keep using it.
+    auto scopeFor = [&](const binder::BoundLogicalOperator& right,
+                        const std::unordered_set<binder::SlotId>& join_outer) -> const PEPlans& {
+        auto scoped = scopeCorrelatedRightSubPlan(right, join_outer, current, resolver);
+        if (!scoped)
+            return current;
+        auto [it, inserted] = split.correlated_scopes.emplace(&node, std::move(*scoped));
+        (void)inserted;
+        return it->second;
+    };
+
+    if (const auto* holder = std::get_if<std::unique_ptr<binder::BoundLeftJoinOp>>(&node); holder && *holder) {
+        const auto& join = **holder;
+        std::unordered_set<binder::SlotId> outer;
+        for (const auto& corr : join.correlation)
+            outer.insert(corr.left_slot);
+        const PEPlans& right_scope = scopeFor(join.right, outer);
+        walkCorrelatedDemandScopes(join.left, current, resolver, split);
+        walkCorrelatedDemandScopes(join.right, right_scope, resolver, split);
+        return;
+    }
+    if (const auto* holder = std::get_if<std::unique_ptr<binder::BoundSemiJoinOp>>(&node); holder && *holder) {
+        const auto& join = **holder;
+        std::unordered_set<binder::SlotId> outer;
+        for (const auto& [left_slot, right_slot] : join.correlation) {
+            (void)right_slot;
+            outer.insert(left_slot);
+        }
+        const PEPlans& right_scope = scopeFor(join.right, outer);
+        walkCorrelatedDemandScopes(join.left, current, resolver, split);
+        walkCorrelatedDemandScopes(join.right, right_scope, resolver, split);
+        return;
+    }
+    if (const auto* holder = std::get_if<std::unique_ptr<binder::BoundPatternComprehensionApplyOp>>(&node);
+        holder && *holder) {
+        const auto& apply = **holder;
+        std::unordered_set<binder::SlotId> outer;
+        for (const auto& corr : apply.correlation)
+            outer.insert(corr.left_slot);
+        const PEPlans& right_scope = scopeFor(apply.right, outer);
+        walkCorrelatedDemandScopes(apply.left, current, resolver, split);
+        walkCorrelatedDemandScopes(apply.right, right_scope, resolver, split);
+        return;
+    }
+    forEachLogicalChild(node, [&](const binder::BoundLogicalOperator& child) {
+        walkCorrelatedDemandScopes(child, current, resolver, split);
+    });
+}
+
 void walkMaterializationBoundaries(const binder::BoundLogicalOperator& node, const PEPlans& plans,
                                    const SlotResolver& resolver, SplitPEPlans& split, bool pc_statement,
                                    const std::unordered_set<binder::SlotId>& inherited, bool suppress_filter) {
@@ -408,6 +614,24 @@ void computeMaterializationBoundaries(const binder::BoundLogicalOperator& root, 
                                       const SlotResolver& resolver, SplitPEPlans& split) {
     const bool pc_statement = planContainsPatternComprehension(root);
     walkMaterializationBoundaries(root, plans, resolver, split, pc_statement, {}, false);
+}
+
+void computeCorrelatedDemandScopes(const binder::BoundLogicalOperator& root, const PEPlans& plans,
+                                   const SlotResolver& resolver, SplitPEPlans& split) {
+    static const bool disabled = std::getenv(config::kEnvCorrelatedScopeOff) != nullptr;
+    if (disabled)
+        return;
+    walkCorrelatedDemandScopes(root, plans, resolver, split);
+    static const bool dpl_debug = std::getenv(config::kEnvDplDebug) != nullptr;
+    if (dpl_debug && !split.correlated_scopes.empty()) {
+        size_t scoped_columns = 0;
+        for (const auto& [join, scoped] : split.correlated_scopes) {
+            (void)join;
+            scoped_columns += countAppendedColumns(scoped);
+        }
+        spdlog::info("[SCOPE] correlated right sub-plans={} global_appended_columns={} scoped_appended_columns={}",
+                     split.correlated_scopes.size(), countAppendedColumns(plans), scoped_columns);
+    }
 }
 
 SplitPEPlans splitPEPlans(const PEPlans& plans, const PropertyDemand& demand, const AliasSlotMap& alias_map) {

@@ -195,6 +195,9 @@ PhysicalPlanner::planBound(binder::BoundLogicalPlan& bound_plan, IAsyncGraphData
     // Same optimizer-owned boundary decisions as the CBO path.
     optimizer::computeMaterializationBoundaries(bound_plan.root, ctx.extraction_info, ctx.resolver(),
                                                 ctx.split_pe_plans);
+    // Correlated right sub-plans consume only their own PE demand; extraction
+    // records the scoped view, lowering swaps it in for that sub-plan.
+    optimizer::computeCorrelatedDemandScopes(bound_plan.root, ctx.extraction_info, ctx.resolver(), ctx.split_pe_plans);
 
     Schema empty_schema;
     std::vector<binder::BoundType> empty_types;
@@ -261,6 +264,7 @@ PhysicalPlanner::planChosen(const optimizer::ChosenPlan& chosen, IAsyncGraphData
     // Late-materialisation boundaries (Limit + Filter) are an optimizer
     // decision; the demand walk needs the alias-resolved refs, so it runs here.
     optimizer::computeMaterializationBoundaries(materialized, ctx.extraction_info, ctx.resolver(), ctx.split_pe_plans);
+    optimizer::computeCorrelatedDemandScopes(materialized, ctx.extraction_info, ctx.resolver(), ctx.split_pe_plans);
     Schema empty_schema;
     std::vector<binder::BoundType> empty_types;
     auto result = planBoundOperator(materialized, store, meta, ctx, empty_schema, empty_types, nullptr);

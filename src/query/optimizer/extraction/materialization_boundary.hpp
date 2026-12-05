@@ -30,5 +30,21 @@ SplitPEPlans splitPEPlans(const PEPlans& plans, const PropertyDemand& demand, co
 void computeMaterializationBoundaries(const binder::BoundLogicalOperator& root, const PEPlans& plans,
                                       const SlotResolver& resolver, SplitPEPlans& split);
 
+/// Compute the demand scope of every correlated-join right sub-plan
+/// (LeftJoin / SemiJoin / Apply) and store the filtered PE plans in
+/// `split.correlated_scopes`, keyed by the join node. A correlated right
+/// sub-plan is planned with its own demand model: a PE column of an
+/// outer/correlation binding that the sub-plan never reads belongs to the
+/// outer stream and must be materialised above the join instead of once per
+/// correlated input row. Lowering swaps the scoped view in while planning that
+/// sub-plan; it must not decide which columns are in the scope.
+///
+/// The walk runs on the *lowered* tree (property refs are already PE column
+/// refs), so the scope is derived from the columns the sub-plan actually
+/// references. Call after `lowerColumnIndices` / `computeMaterializationBoundaries`
+/// and before instantiating the plan.
+void computeCorrelatedDemandScopes(const binder::BoundLogicalOperator& root, const PEPlans& plans,
+                                   const SlotResolver& resolver, SplitPEPlans& split);
+
 } // namespace optimizer
 } // namespace eugraph
