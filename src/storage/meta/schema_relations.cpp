@@ -13,8 +13,8 @@ namespace {
 
 using Json = nlohmann::json;
 
-bool parseLabelList(const Json& value, const std::unordered_map<std::string, LabelId>& name_to_id,
-                    const char* where, std::vector<LabelId>& out, std::string& error) {
+bool parseLabelList(const Json& value, const std::unordered_map<std::string, LabelId>& name_to_id, const char* where,
+                    std::vector<LabelId>& out, std::string& error) {
     if (value.is_null())
         return true;
     if (!value.is_array()) {
