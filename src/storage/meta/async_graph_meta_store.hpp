@@ -115,6 +115,15 @@ public:
         return *schemaPtr();
     }
 
+    /// Apply optional import-time schema relations (derived labels + edge
+    /// endpoint labels) loaded from the graph's loader-schema sidecar. This is
+    /// in-memory only (never written to the metadata codec); it publishes a new
+    /// schema version so already-open readers see the relations. Called once at
+    /// graph open before any query runs.
+    void applySchemaRelations(std::unordered_map<LabelId, std::vector<LabelId>> derived_parents,
+                              std::unordered_map<EdgeLabelId, std::vector<LabelId>> edge_src_labels,
+                              std::unordered_map<EdgeLabelId, std::vector<LabelId>> edge_dst_labels);
+
     SchemaVersion schemaVersion() const override {
         std::lock_guard<std::mutex> lock(published_mu_);
         SchemaVersion version;

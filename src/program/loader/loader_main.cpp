@@ -64,6 +64,13 @@ int main(int argc, char* argv[]) {
     args::Flag no_strict_flag(parser, "no-schema-strict",
                               "Infer types for columns not declared in the schema (default: error)",
                               {"no-schema-strict"});
+    args::ValueFlag<std::string> relations_out_flag(
+        parser, "dir",
+        "Write the schema-relations sidecar to <dir>/<graph>.json (server reads <data-dir>/schema-relations/).",
+        {"relations-out-dir"});
+    args::Flag relations_only_flag(
+        parser, "relations-only",
+        "Write only the schema-relations sidecar and exit (no data load, no server connection).", {"relations-only"});
 
     try {
         parser.ParseCLI(argc, argv);
@@ -102,6 +109,13 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    const std::string relations_out_dir = args::get(relations_out_flag);
+    const bool relations_only = args::get(relations_only_flag);
+    if (relations_only && relations_out_dir.empty()) {
+        std::cerr << "Error: --relations-only requires --relations-out-dir\n";
+        return 1;
+    }
+
     eugraph::loader::ProgressMode progress_mode;
     try {
         progress_mode = parseProgressMode(args::get(progress_flag));
@@ -109,6 +123,27 @@ int main(int argc, char* argv[]) {
         std::cerr << "Error: " << e.what() << '\n';
         return 1;
     }
+
+    // Parse the schema before connecting: --relations-only must work without a
+    // server, and a schema error should fail before any graph is touched.
+    eugraph::loader::SchemaConfig config;
+    try {
+        config = eugraph::loader::loadSchemaConfig(schema_path, data_dir, strict_types);
+    } catch (const std::exception& e) {
+        spdlog::error("[loader] schema error: {}", e.what());
+        return 1;
+    }
+    config.graph = graph_name;
+    if (!relations_out_dir.empty()) {
+        try {
+            eugraph::loader::writeSchemaRelationsFile(config, relations_out_dir);
+        } catch (const std::exception& e) {
+            spdlog::error("[loader] failed to write schema relations: {}", e.what());
+            return 1;
+        }
+    }
+    if (relations_only)
+        return 0;
 
     // folly::Init only needs program name; our custom flags confuse gflags
     int folly_argc = 1;
@@ -147,16 +182,6 @@ int main(int argc, char* argv[]) {
         clients.push_back(extra_clients.back().get());
     }
     spdlog::info("[loader] Connected to {}:{} with {} RPC connection(s)", host, port, clients.size());
-
-    eugraph::loader::SchemaConfig config;
-    try {
-        config = eugraph::loader::loadSchemaConfig(schema_path, data_dir, strict_types);
-    } catch (const std::exception& e) {
-        spdlog::error("[loader] schema error: {}", e.what());
-        return 1;
-    }
-    // 目标图是运行期去向（不来自 schema），由 --graph 决定
-    config.graph = graph_name;
 
     if (config.undeclared_files == "error") {
         auto undeclared = eugraph::loader::findUndeclaredCsvFiles(config);

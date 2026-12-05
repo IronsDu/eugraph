@@ -260,6 +260,7 @@ target_link_libraries(eugraph_compute PUBLIC
 
 add_library(eugraph_metadata STATIC
     src/storage/meta/async_graph_meta_store.cpp
+    src/storage/meta/schema_relations.cpp
 )
 
 target_include_directories(eugraph_metadata PUBLIC
@@ -269,6 +270,7 @@ target_include_directories(eugraph_metadata PUBLIC
 target_link_libraries(eugraph_metadata PUBLIC
     eugraph_lib
     Folly::folly
+    nlohmann_json::nlohmann_json
     spdlog::spdlog
 )
 

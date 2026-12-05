@@ -6,6 +6,8 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace eugraph {
 
@@ -26,6 +28,44 @@ struct GraphSchema {
     /// planning heuristic (e.g. whether a destination-label filter is worth
     /// deferring to materialization), never for semantics.
     std::unordered_map<LabelId, uint64_t> label_vertex_counts;
+
+    // ==================== Import-time schema relations (optional) ====================
+    // Loaded from the graph-level `schema-relations/<graph>.json` sidecar at
+    // open. These are import facts (loader schema), not persisted in the meta
+    // codec; an absent sidecar leaves them empty and disables the derived-label
+    // index probe. They are never used for user-visible `labels()` semantics.
+    /// child label -> direct parent labels (e.g. Post -> Message).
+    std::unordered_map<LabelId, std::vector<LabelId>> derived_parents;
+    /// Edge label -> possible source / destination labels declared by the loader.
+    std::unordered_map<EdgeLabelId, std::vector<LabelId>> edge_src_labels;
+    std::unordered_map<EdgeLabelId, std::vector<LabelId>> edge_dst_labels;
+
+    bool hasDerivedLabels() const {
+        return !derived_parents.empty();
+    }
+
+    /// True when `child` is `ancestor` or transitively derives from it.
+    bool isDerivedFrom(LabelId child, LabelId ancestor) const {
+        if (child == ancestor)
+            return true;
+        std::unordered_set<LabelId> seen;
+        std::vector<LabelId> stack{child};
+        while (!stack.empty()) {
+            const LabelId current = stack.back();
+            stack.pop_back();
+            if (!seen.insert(current).second)
+                continue;
+            auto it = derived_parents.find(current);
+            if (it == derived_parents.end())
+                continue;
+            for (LabelId parent : it->second) {
+                if (parent == ancestor)
+                    return true;
+                stack.push_back(parent);
+            }
+        }
+        return false;
+    }
 
     // Tombstone — deleted labels/edge labels
     std::set<LabelId> deleted_labels;

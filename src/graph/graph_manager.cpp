@@ -1,6 +1,7 @@
 #include "graph/graph_manager.hpp"
 
 #include "storage/index/index_runtime_factory.hpp"
+#include "storage/meta/schema_relations.hpp"
 
 #include <folly/coro/BlockingWait.h>
 #include <folly/executors/thread_factory/NamedThreadFactory.h>
@@ -248,6 +249,12 @@ bool GraphManager::dropGraph(const std::string& name) {
     if (ec)
         spdlog::warn("Failed to clean graph directory {}: {}", graph_dir, ec.message());
 
+    // The optional loader-schema relations sidecar lives outside graph_<id>/;
+    // dropping the graph must drop it too, or a later graph with the same name
+    // would inherit stale derived-label metadata.
+    std::error_code relations_ec;
+    std::filesystem::remove(data_dir_ + "/schema-relations/" + name + ".json", relations_ec);
+
     return true;
 }
 
@@ -328,6 +335,28 @@ std::unique_ptr<GraphInstance> GraphManager::openGraphInstanceUnchecked(uint32_t
     if (!opened) {
         spdlog::error("Failed to initialize async meta store for graph '{}'", name);
         return nullptr;
+    }
+
+    // Optional import-time schema relations (derived labels + edge endpoint
+    // labels) from <data-dir>/schema-relations/<graph>.json. In-memory only;
+    // absent/invalid leaves the schema unchanged (derived-label probe disabled).
+    {
+        const std::string relations_path = data_dir_ + "/schema-relations/" + name + ".json";
+        std::error_code relations_ec;
+        if (std::filesystem::exists(relations_path, relations_ec)) {
+            GraphSchema relations_schema = instance->async_meta->schemaSnapshot();
+            auto relations = loadSchemaRelationsFile(relations_path, relations_schema);
+            if (relations.loaded) {
+                instance->async_meta->applySchemaRelations(std::move(relations_schema.derived_parents),
+                                                           std::move(relations_schema.edge_src_labels),
+                                                           std::move(relations_schema.edge_dst_labels));
+                spdlog::info("Loaded schema relations for graph '{}' from {} ({} derived, {} edge relations)", name,
+                             relations_path, relations.derived_relations, relations.edge_relations);
+            } else {
+                spdlog::warn("Ignoring schema relations for graph '{}' ({}): {}", name, relations_path,
+                             relations.error);
+            }
+        }
     }
 
     // Planning heuristic: count vertices per label once per graph open. The

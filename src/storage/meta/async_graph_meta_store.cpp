@@ -11,6 +11,19 @@ namespace eugraph {
 
 // ==================== Lifecycle ====================
 
+void AsyncGraphMetaStore::applySchemaRelations(std::unordered_map<LabelId, std::vector<LabelId>> derived_parents,
+                                               std::unordered_map<EdgeLabelId, std::vector<LabelId>> edge_src_labels,
+                                               std::unordered_map<EdgeLabelId, std::vector<LabelId>> edge_dst_labels) {
+    {
+        std::unique_lock<std::shared_mutex> lock(schema_mu_);
+        schema_.derived_parents = std::move(derived_parents);
+        schema_.edge_src_labels = std::move(edge_src_labels);
+        schema_.edge_dst_labels = std::move(edge_dst_labels);
+    }
+    bumpSchemaGeneration();
+    publishSchemaVersion();
+}
+
 void AsyncGraphMetaStore::publishSchemaVersion() {
     auto next = std::make_shared<GraphSchema>(schema_);
     std::lock_guard<std::mutex> lock(published_mu_);

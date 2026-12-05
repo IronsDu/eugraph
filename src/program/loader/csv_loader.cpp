@@ -16,6 +16,7 @@
 #include <set>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace eugraph {
@@ -577,6 +578,50 @@ std::vector<std::string> labelsForRow(const FileSpec& fs, const std::vector<int>
 } // namespace
 
 // ==================== schema 装载 ====================
+
+void writeSchemaRelationsFile(const SchemaConfig& config, const std::filesystem::path& out_dir) {
+    std::unordered_map<std::string, std::set<std::string>> derived;
+    std::unordered_map<std::string, std::pair<std::set<std::string>, std::set<std::string>>> edges;
+
+    for (const auto& file : config.vertex_files) {
+        for (const auto& source : file.row_labels) {
+            for (const auto& parent : source.derived)
+                derived[file.element].insert(parent);
+        }
+    }
+    for (const auto& file : config.edge_files) {
+        auto& entry = edges[file.element];
+        if (!file.src_label.empty())
+            entry.first.insert(file.src_label);
+        if (!file.dst_label.empty())
+            entry.second.insert(file.dst_label);
+    }
+
+    nlohmann::json out;
+    out["version"] = 1;
+    out["derived"] = nlohmann::json::array();
+    for (const auto& [label, parents] : derived) {
+        out["derived"].push_back({{"label", label}, {"parents", parents}});
+    }
+    out["edges"] = nlohmann::json::array();
+    for (const auto& [label, endpoints] : edges) {
+        out["edges"].push_back({{"label", label}, {"src", endpoints.first}, {"dst", endpoints.second}});
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    if (ec) {
+        throw std::runtime_error("cannot create relations directory '" + out_dir.string() + "': " + ec.message());
+    }
+    const auto path = out_dir / (config.graph + ".json");
+    std::ofstream out_file(path);
+    if (!out_file) {
+        throw std::runtime_error("cannot write schema relations file '" + path.string() + "'");
+    }
+    out_file << out.dump(1) << '\n';
+    spdlog::info("[loader] wrote schema relations for graph '{}' to {} ({} derived, {} edges)", config.graph,
+                 path.string(), out["derived"].size(), out["edges"].size());
+}
 
 SchemaConfig loadSchemaConfig(const std::filesystem::path& schema_path, const std::filesystem::path& data_dir,
                               bool strict_types) {

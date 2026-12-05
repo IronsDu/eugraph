@@ -134,6 +134,13 @@ SchemaConfig loadSchemaConfig(const std::filesystem::path& schema_path, const st
 /// 某个文件的有效 CSV 方言 = schema 全局默认 + 文件级覆盖。
 CsvDialect resolveDialect(const SchemaConfig& config, const FileSpec& fs);
 
+/// Write the optional schema-relations sidecar consumed by the server at graph
+/// open (`<out_dir>/<graph>.json`): static derived-label parents and edge
+/// endpoint label sets declared by the loader schema. Header/index-derived type
+/// labels are data-dependent and are not represented here; the graph's group
+/// label is still available as an edge endpoint label.
+void writeSchemaRelationsFile(const SchemaConfig& config, const std::filesystem::path& out_dir);
+
 /// 某个文件的有效时间解析格式 = schema 全局默认 + 文件级覆盖。
 const std::string& resolveDateFormat(const SchemaConfig& config, const FileSpec& fs);
 
