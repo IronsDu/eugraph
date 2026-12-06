@@ -1,8 +1,8 @@
 # Expand 邻居属性谓词下推（正式方案）
 
-> 状态：定稿方案（T2，2026-12-06；模块归属已定，待实现）。  
+> 状态：已实现（Phase 1，2026-12-06；默认开启，A/B/行值/TCK 验证见 §14）。
 > 目标：把 **Filter 中针对 Expand 目标顶点标量属性的谓词**下推到 Expand，在扫描边后、
-> 构建中间结果前丢弃不匹配的行；不碰存储、不引入缓存、不依赖标签派生关系。  
+> 构建中间结果前丢弃不匹配的行；不碰存储、不引入缓存、不依赖标签派生关系。
 > PoC 证据见文末 §11（本地未提交 PoC：c3 −30%、c9 −21%）。
 
 ## 1. 目标与非目标
@@ -324,3 +324,63 @@ storage/KV/grammar/Bolt/Thrift。
    eligibility 搬进 physical，也不为此重构 optimizer pipeline。
 
 上述决策不改变 §2 的预期收益（c3 −30%、c9 −21%）；实现按 §10 的顺序进行。
+
+## 14. 实现与验证（Phase 1，2026-12-06）
+
+### 14.1 落地位置
+
+| 层 | 文件 | 内容 |
+|---|---|---|
+| optimizer/analysis | `expand_pushed_predicate.hpp` | 纯 descriptor：`PredicateCompare` / `PushedComparison` / `ExpandPushedPredicate` / map alias；physical 只 include 这个 POD 头 |
+| optimizer/analysis | `expand_predicate_pushdown.{hpp,cpp}` | Filter→安全链→单跳 Expand 识别、AND 合取/候选/字面量/类型校验、小规模成本门控、可选性未知标记 |
+| optimizer/analysis | `expand_strategy.{hpp,cpp}` | `ExpandStrategy::pushed_predicates`；`analyzeExpandStrategy` 统一计算，full-edge-scan 路径与谓词下推互斥 |
+| physical_plan/planner | `plan_expand_operators.cpp` | 只查 map 并 `setPushedPredicate`；`dst_bound` 时不转发；不解析 Filter |
+| physical_plan/operator | `expand_physical_op.{hpp,cpp}` | 批量读 `batchGetVertexCoalesceData`、按 descriptor 比较/丢弃、运行期 guard、计数器、EXPLAIN |
+
+Phase 1 保留 Filter 与 PE demand 不变；下推只是冗余预过滤。缺失属性（null）丢弃；
+多值 coalesce 或运行时类型不符的行保留给上方 Filter。`estimated_selectivity` 当前恒为 0
+（引擎还没有属性分布统计），因此所有下推都走运行期 guard。
+
+### 14.2 实现中确定的三点
+
+1. **full-edge-scan 与谓词下推互斥。** full-edge-scan 直接从边扫描产出 topology 列，
+   不经过 `EdgeEntryScratch`；analysis 在产出策略时把该 Expand 的 descriptor 删除，
+   lowering/operator 不需要再判断形状。
+2. **每个 edge 行读一次目标属性，不做 destination 去重。** 同机交错 A/B 中，带
+   `unordered_map` 去重的版本 c3/c9 为 1141.4/1317.0 ms；按行读为 1022.0/1225.1 ms
+   （c3/c9 的 destination 本身唯一，去重只增加哈希开销）。基线 PE 也是按行读属性，
+   所以按行读不会放大读次数；多边共享 destination 的形状仍与 baseline 同阶。
+3. **无统计时 guard 是执行期预算。** 默认采样 1024 行；累计通过率 >80% 后对剩余 chunk
+   关闭预过滤。`EUGRAPH_EXPAND_PUSHDOWN_GUARD_MIN` 可覆盖采样行数（诊断/测试）。
+   `EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF=1|true` 在 analysis 关闭整条路径。
+
+### 14.3 验证证据
+
+- 单测：`optimizer_tests` 208 个通过（新增 eligibility/optional/limit/aggregate/VLE/
+  source-edge-property/bound-dst/parameter/mixed-type/OR/cost-gate/kill-switch/
+  full-edge-scan 互斥用例）；`query_executor_tests` 716 个通过（新增区间/开闭/等值/
+  null/多值/guard/kill-switch/EXPLAIN 用例）。
+- LDBC 21 条相关行值：c3/c9/c4/c11 在 pushdown on/off 下 `dump_ldbc_rows.py` 结果逐行
+  完全一致（c3 1 行、c9 20 行、c4 0 行、c11 10 行）。
+- 性能（SF1，本机 16 逻辑核，`personId=933`，同二进制交错 3 轮 ×（3 warmup + 5）；
+  min = 各轮单轮 min 的最小值，median = 3 轮 median 的中位数）：
+
+| 查询 | baseline off min/median (ms) | pushdown on min/median (ms) | Δ min / Δ median |
+|---|---:|---:|---:|
+| c3 | 1476.4 / 1487.6 | 1022.0 / 1050.6 | −30.8% / −29.4% |
+| c9 | 1559.2 / 1574.7 | 1225.1 / 1250.6 | −21.4% / −20.6% |
+| c4 | 46.5 / 48.5 | 47.2 / 49.7 | +0.7 / +1.2 ms |
+| c11 | 42.1 / 44.0 | 41.1 / 44.2 | −1.0 / +0.2 ms |
+
+  c4/c11 的差异在 1–4 ms 噪声规则内，计划与结果不变；c3/c9 达到 ≥20% 目标。
+- EXPLAIN/PROFILE：`Expand(..., pushedPredicate=creationDate < ... AND >= ...,
+  pushedFilterDropped=N, pushedFilterDisabled=0/1)`；`pushedFilterDropped`/
+  `pushedFilterDisabled` 同时提供进程级静态计数供测试断言。
+- 受影响 TCK 子集：`clauses/match`、`clauses/match-where`、`clauses/with-where`
+  本地 release 跑 434 scenarios / 1692 steps，全部通过；全量 TCK/ASan 由 PR 的
+  required checks 覆盖。
+
+### 14.4 Phase 2（未包含）
+
+删除已下推的 Filter 合取项与对应 PE demand，省掉 survivor 的重复属性读；需要动
+requirements/Filter 拆分，按 §13 决策单独 PR。
