@@ -1,6 +1,7 @@
 #include "query/optimizer/analysis/expand_strategy.hpp"
 
 #include "query/catalog/catalog.hpp"
+#include "query/optimizer/analysis/expand_predicate_pushdown.hpp"
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
 #include "query/planner/logical_plan/operator/bound_pattern_comprehension_apply_op.hpp"
 #include "query/planner/logical_plan/operator/bound_pattern_comprehension_fork_op.hpp"
@@ -119,6 +120,15 @@ ExpandStrategy analyzeExpandStrategy(const binder::BoundLogicalOperator& root, b
                                      const catalog::Catalog* catalog) {
     ExpandStrategy strategy;
     walk(root, read_only, catalog, /*inside_correlated_subplan=*/false, strategy);
+    strategy.pushed_predicates = analyzeExpandPredicatePushdown(root, read_only, catalog);
+    // The full-edge-scan path emits topology columns straight from an edge
+    // scan and never builds the per-edge scratch the predicate pre-filter
+    // consumes. Keep the two strategies disjoint; a dst without labels is not
+    // part of Phase 1's scalar-property shape anyway.
+    for (const auto& [expand, labels] : strategy.full_edge_scan_labels) {
+        (void)labels;
+        strategy.pushed_predicates.erase(expand);
+    }
     return strategy;
 }
 

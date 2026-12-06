@@ -393,6 +393,7 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/analysis/plan_refs.cpp
     src/query/optimizer/analysis/slot_validation.cpp
     src/query/optimizer/analysis/expand_strategy.cpp
+    src/query/optimizer/analysis/expand_predicate_pushdown.cpp
     src/query/optimizer/analysis/varlen_or_conditions.cpp
     src/query/optimizer/analysis/endpoint_hoist.cpp
     src/query/optimizer/analysis/exists_probe.cpp

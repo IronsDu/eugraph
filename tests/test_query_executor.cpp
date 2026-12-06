@@ -172,6 +172,28 @@ protected:
         ASSERT_TRUE(sync_data_->commitTransaction(txn));
     }
 
+    // Helper: add Person.age and insert 1->2..5 KNOWS edges with ages
+    // 5/10/15/20/null. Used by the Expand destination-predicate pushdown tests.
+    void insertAgedPeople(std::optional<int64_t> fifth_age = std::nullopt) {
+        blockingWait(async_meta_->addVertexLabelProperties("Person", {{"age", PropertyType::INT64}}));
+        const std::vector<std::optional<int64_t>> ages = {5, 10, 15, 20, fifth_age};
+
+        auto txn = sync_data_->beginTransaction();
+        for (VertexId vid = 1; vid <= 5; ++vid) {
+            Properties props;
+            props.emplace_back(PropertyValue(std::string("p") + std::to_string(vid)));
+            if (ages[vid - 1])
+                props.emplace_back(PropertyValue(*ages[vid - 1]));
+            else
+                props.emplace_back(std::nullopt);
+            std::vector<std::pair<LabelId, Properties>> label_props = {{PERSON_LABEL, std::move(props)}};
+            ASSERT_TRUE(sync_data_->insertVertex(txn, vid, label_props));
+        }
+        for (VertexId dst = 2; dst <= 5; ++dst)
+            ASSERT_TRUE(sync_data_->insertEdge(txn, dst, 1, dst, KNOWS_LABEL, {}));
+        ASSERT_TRUE(sync_data_->commitTransaction(txn));
+    }
+
     // Helper: set up a multi-hop chain for 2/3-hop tests
     // Vertices 1-6 (all Person), KNOWS chain: 1->2->3->4, LIVES_IN: 1->5, 2->6
     void insertMultiHopEdges() {
@@ -616,6 +638,144 @@ TEST_F(QueryExecutorTest, ExpandWithWhereFalseFiltersAll) {
 
     auto rows = execSync(*executor_, "MATCH (a:Person)-[:KNOWS]->(b) WHERE false RETURN a, b").rows;
     EXPECT_EQ(rows.size(), 0);
+}
+
+TEST_F(QueryExecutorTest, ExpandPushedPredicateRangeAndNullSemantics) {
+    insertAgedPeople();
+
+    const std::string query = "MATCH (a:Person)-[:KNOWS]->(b:Person) "
+                              "WHERE b.age >= 10 AND b.age <= 20 "
+                              "RETURN b.name AS name ORDER BY name";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("pushedPredicate=age"), std::string::npos) << plan;
+
+    ExpandPhysicalOp::resetPushedPredicateCounts();
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 3u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "p2");
+    EXPECT_EQ(std::get<std::string>(result.rows[1][0]), "p3");
+    EXPECT_EQ(std::get<std::string>(result.rows[2][0]), "p4");
+    EXPECT_GT(ExpandPhysicalOp::pushedFilterDroppedCount(), 0u)
+        << "the descriptor must actually drop the non-matching destinations";
+    EXPECT_EQ(ExpandPhysicalOp::pushedFilterDisabledCount(), 0u);
+
+    // Open bounds and equality use the same descriptor path.
+    auto open = execSync(*executor_,
+                         "MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE b.age > 10 AND b.age < 20 RETURN b.name AS name");
+    ASSERT_TRUE(open.error.empty()) << open.error;
+    ASSERT_EQ(open.rows.size(), 1u);
+    EXPECT_EQ(std::get<std::string>(open.rows[0][0]), "p3");
+
+    auto eq = execSync(*executor_, "MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE b.age = 20 RETURN b.name AS name");
+    ASSERT_TRUE(eq.error.empty()) << eq.error;
+    ASSERT_EQ(eq.rows.size(), 1u);
+    EXPECT_EQ(std::get<std::string>(eq.rows[0][0]), "p4");
+}
+
+TEST_F(QueryExecutorTest, ExpandPushedPredicateKeepsMultiValuedCoalesce) {
+    // b has both Person and Worker labels, both declaring age: the coalesce
+    // read returns two values, so the operator must keep the row for the
+    // upper Filter instead of comparing a list against the literal.
+    const LabelId worker = blockingWait(async_meta_->createLabel("Worker"));
+    blockingWait(async_meta_->addVertexLabelProperties("Person", {{"age", PropertyType::INT64}}));
+    blockingWait(async_meta_->addVertexLabelProperties("Worker", {{"age", PropertyType::INT64}}));
+    blockingWait(async_data_->createLabel(worker));
+
+    auto txn = sync_data_->beginTransaction();
+    {
+        Properties person;
+        person.emplace_back(PropertyValue(std::string("p1")));
+        person.emplace_back(PropertyValue(int64_t{5}));
+        std::vector<std::pair<LabelId, Properties>> label_props = {{PERSON_LABEL, std::move(person)}};
+        ASSERT_TRUE(sync_data_->insertVertex(txn, 1, label_props));
+    }
+    {
+        Properties person;
+        person.emplace_back(PropertyValue(std::string("p2")));
+        person.emplace_back(PropertyValue(int64_t{10}));
+        Properties worker_props;
+        worker_props.emplace_back(PropertyValue(int64_t{100}));
+        std::vector<std::pair<LabelId, Properties>> label_props = {{PERSON_LABEL, std::move(person)},
+                                                                   {worker, worker_props}};
+        ASSERT_TRUE(sync_data_->insertVertex(txn, 2, label_props));
+    }
+    {
+        Properties person;
+        person.emplace_back(PropertyValue(std::string("p3")));
+        person.emplace_back(PropertyValue(int64_t{200}));
+        std::vector<std::pair<LabelId, Properties>> label_props = {{PERSON_LABEL, std::move(person)}};
+        ASSERT_TRUE(sync_data_->insertVertex(txn, 3, label_props));
+    }
+    {
+        Properties person;
+        person.emplace_back(PropertyValue(std::string("p4")));
+        person.emplace_back(PropertyValue(int64_t{5}));
+        std::vector<std::pair<LabelId, Properties>> label_props = {{PERSON_LABEL, std::move(person)}};
+        ASSERT_TRUE(sync_data_->insertVertex(txn, 4, label_props));
+    }
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 1, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 2, 1, 3, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 3, 1, 4, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->commitTransaction(txn));
+
+    const std::string query = "MATCH (a:Person)-[:KNOWS]->(b) WHERE b.age >= 50 "
+                              "RETURN b.name AS name ORDER BY name";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("pushedPredicate=age"), std::string::npos) << plan;
+
+    ExpandPhysicalOp::resetPushedPredicateCounts();
+    auto on = execSync(*executor_, query);
+    // The multi-valued destination must reach the upper Filter, which reports
+    // the ambiguity. Dropping it in the pre-filter would silently change the
+    // query from an error into a result.
+    ASSERT_FALSE(on.error.empty());
+    EXPECT_NE(on.error.find("AmbiguousProperty"), std::string::npos) << on.error;
+    EXPECT_GT(ExpandPhysicalOp::pushedFilterDroppedCount(), 0u) << "p1 (age 5) should be pre-filtered";
+
+    ScopedEnvVar off("EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF", "1");
+    auto baseline = execSync(*executor_, query);
+    EXPECT_EQ(on.error.empty(), baseline.error.empty());
+    EXPECT_EQ(on.error, baseline.error);
+}
+
+TEST_F(QueryExecutorTest, ExpandPushedPredicateKillSwitchKeepsResults) {
+    insertAgedPeople();
+    const std::string query = "MATCH (a:Person)-[:KNOWS]->(b:Person) "
+                              "WHERE b.age >= 10 AND b.age <= 20 "
+                              "RETURN b.name AS name ORDER BY name";
+
+    ScopedEnvVar off("EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF", "1");
+    const std::string plan = getExplainPlanText(*executor_, query);
+    EXPECT_EQ(plan.find("pushedPredicate="), std::string::npos) << plan;
+
+    ExpandPhysicalOp::resetPushedPredicateCounts();
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 3u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "p2");
+    EXPECT_EQ(std::get<std::string>(result.rows[1][0]), "p3");
+    EXPECT_EQ(std::get<std::string>(result.rows[2][0]), "p4");
+    EXPECT_EQ(ExpandPhysicalOp::pushedFilterDroppedCount(), 0u);
+}
+
+TEST_F(QueryExecutorTest, ExpandPushedPredicateRuntimeGuardDisablesUnselectiveFilter) {
+    // All four destinations pass, so the sampled ratio is 1.0 and the guard
+    // must stop paying property reads for later chunks (results unchanged).
+    insertAgedPeople(int64_t{25});
+    ScopedEnvVar guard_min("EUGRAPH_EXPAND_PUSHDOWN_GUARD_MIN", "1");
+
+    ExpandPhysicalOp::resetPushedPredicateCounts();
+    auto result = execSync(*executor_, "MATCH (a:Person)-[:KNOWS]->(b:Person) "
+                                       "WHERE b.age >= 0 RETURN b.name AS name ORDER BY name");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 4u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "p2");
+    EXPECT_EQ(std::get<std::string>(result.rows[1][0]), "p3");
+    EXPECT_EQ(std::get<std::string>(result.rows[2][0]), "p4");
+    EXPECT_EQ(std::get<std::string>(result.rows[3][0]), "p5");
+    EXPECT_EQ(ExpandPhysicalOp::pushedFilterDisabledCount(), 1u)
+        << "the runtime guard must be reachable and shut the pre-filter off";
 }
 
 TEST_F(QueryExecutorTest, ExpandWithLimit) {
