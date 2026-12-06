@@ -1,6 +1,6 @@
 # Expand 邻居属性谓词下推（正式方案）
 
-> 状态：方案（T2，待评审，2026-12-06）。  
+> 状态：定稿方案（T2，2026-12-06；模块归属已定，待实现）。  
 > 目标：把 **Filter 中针对 Expand 目标顶点标量属性的谓词**下推到 Expand，在扫描边后、
 > 构建中间结果前丢弃不匹配的行；不碰存储、不引入缓存、不依赖标签派生关系。  
 > PoC 证据见文末 §11（本地未提交 PoC：c3 −30%、c9 −21%）。
@@ -196,9 +196,10 @@ using ExpandPushedPredicateMap =
   `neighbor_cache`、`defer_dst_label_filter`、`dst_label_fetch_budget` 作为
   optimizer/analysis 产出的 per-Expand descriptor，physical 只转发。沿用同一模式可以
   避免在 Binder/requirements 中引入一个“半 Filter”字段。
-- 如果评审坚持走 `ChosenPlan`/Impl rule：可增加 `ChosenPlan::expand_predicate` 字段，
-  由 `ImplExpandRule` 设置；本方案的 descriptor 形态与模块归属不变，只换存放位置。
-  仍禁止在 physical 里做 eligibility。
+- **不采用 `ChosenPlan`/Impl rule**：`ChosenPlan` 只覆盖 CBO 路径，且会为一个 per-Expand
+  执行策略引入新的 logical/ChosenPlan 字段；`ExpandStrategy` 在 planBound/planChosen 两条
+  路径上都会被分析，且已有 `neighbor_cache`/`defer_dst_label_filter` 的同构契约。
+  决策仍在 optimizer/analysis，physical 只转发。
 
 ## 7. Physical 执行
 
@@ -242,9 +243,9 @@ using ExpandPushedPredicateMap =
 4. 观测：`pushedFilterDropped`/`pushedFilterDisabled`/EXPLAIN，测试必须证明路径生效；
 5. 不对 optional/left join、写语句、VLE、Limit/Aggregate 间的 Filter 下推。
 
-默认策略建议：**Phase 1 先 opt-in（默认关）**，跑完 21 条 + TCK + 3×5 A/B 后再决定
-是否默认开启；c9 的 21% 余量小，默认开启前需确认 guard 不会误关（c9 通过率 13%，
-阈值 80% 不会触发）。
+默认策略：**Phase 1 默认开启**（只对 eligible 形状生效），保留
+`EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF=1` 作为 kill switch；实现 PR 必须先跑 21 条 +
+TCK + 3×5 A/B，若出现回归则改为默认关。c9 通过率 13%，80% 的 guard 阈值不会误关。
 
 ## 9. 测试计划
 
@@ -300,16 +301,26 @@ storage/KV/grammar/Bolt/Thrift。
   变化，无 TCK 基线变化。
 - 风险：optional/limit 语义、非选择性回归、c9 余量小、物理重复属性读；通过 §3.2 限制、
   §8 守卫、§9 测试覆盖。
-- 回退：`EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF=1`；默认先关；descriptor 不存在时
-  physical 行为与 baseline 完全一致。
+- 回退：`EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF=1`；默认开启（eligible 形状）；
+  descriptor 不存在时 physical 行为与 baseline 完全一致。实现 PR 的 A/B/TCK 若有回归，
+  合并前改为默认关。
 - 兼容性：无历史数据/重导入要求；不碰存储。
 
-## 13. 待评审决策
+## 13. 已定决策（模块归属与落地方式）
 
-1. descriptor 存放：沿用 `ExpandStrategy`（推荐，改动小）还是新增 `ChosenPlan` 字段
-   + Impl rule？
-2. 无 stats 时：运行期 guard（推荐，先于统计建设）还是默认不下推？
-3. Phase 1 默认关/开：建议先默认关，A/B + TCK 后再开。
-4. Phase 2 是否在本 PR 内删除已下推的 Filter 合取项/PE demand（省 survivor 重复读）？
-   建议单独 PR。
-5. 是否把调用点从 physical_planner 移到 optimizer pipeline（保持决策代码不变）？
+1. **descriptor 放在 `ExpandStrategy`（optimizer/analysis），不新增 `ChosenPlan` 字段。**
+   原因：它是 per-Expand 执行策略，和 `neighbor_cache`/`defer_dst_label_filter` 同类；
+   `analyzeExpandStrategy` 在 planBound/planChosen 两条路径都运行；`ChosenPlan` 只覆盖
+   CBO 且会引入新的 logical/ChosenPlan 字段。physical 仅转发。
+2. **无 stats 时采用运行期 guard。** analysis 有统计时先估算选择性；无统计时产 descriptor
+   但标记未知，Expand 采样后根据通过率关闭剩余预过滤。guard 是执行期预算/回退（同类于
+   `dst_label_fetch_budget`），不是计划选择。
+3. **Phase 1 默认开启（仅 eligible 形状），实现 PR 的 A/B/TCK 无回归后保持默认开；**
+   保留 `EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF` kill switch；若发现回归则合并前改为默认关。
+4. **Phase 2 单独 PR**：删除已下推的 Filter 合取项/PE demand（省 survivor 重复读）涉及
+   requirements/Filter 拆分，风险与收益不对等，不混入 Phase 1。
+5. **调用点保持现有 `analyzeExpandStrategy` 位置**（planBound/planChosen 入口）：
+   决策代码在 optimizer/analysis，physical planner 只是计划入口的调用者/转发者；不把
+   eligibility 搬进 physical，也不为此重构 optimizer pipeline。
+
+上述决策不改变 §2 的预期收益（c3 −30%、c9 −21%）；实现按 §10 的顺序进行。
