@@ -2,6 +2,7 @@
 
 #include "common/types/graph_types.hpp"
 #include "query/dataset/data_chunk.hpp"
+#include "query/optimizer/analysis/expand_pushed_predicate.hpp"
 #include "query/parser/ast.hpp"
 #include "query/physical_plan/physical_operator_base.hpp"
 #include "query/planner/bound_type.hpp"
@@ -65,6 +66,22 @@ public:
 
     folly::coro::AsyncGenerator<DataChunk> executeChunk() override;
     std::string toString() const override;
+
+    /// optimizer/analysis decided that this Expand may pre-filter its
+    /// destination rows by a scalar-property comparison. The operator only
+    /// executes the descriptor: batch-read the coalesce candidates and drop
+    /// rows that provably fail. The upper Filter is kept, so keeping a row on
+    /// any uncertainty is always safe.
+    void setPushedPredicate(optimizer::ExpandPushedPredicate predicate) {
+        pushed_predicate_ = std::move(predicate);
+    }
+
+    /// Diagnostics: rows dropped by pushed destination-property predicates and
+    /// operators whose runtime guard disabled the pre-filter. Tests use these
+    /// to prove the path is live and that the fallback is reachable.
+    static uint64_t pushedFilterDroppedCount() noexcept;
+    static uint64_t pushedFilterDisabledCount() noexcept;
+    static void resetPushedPredicateCounts() noexcept;
 
     /// Split child chunks into bounded input batches before expanding. A single
     /// input chunk can otherwise turn into millions of output rows, which both
@@ -137,6 +154,14 @@ private:
     /// the neighbour-cache path (which fills the cache with filtered entries).
     folly::coro::Task<void> filterDstLabels(std::vector<EdgeEntryScratch>& list);
 
+    /// Evaluate the optimizer-provided destination-property descriptor on the
+    /// current edge list. Reads the coalesce candidates in one batch, drops
+    /// only provably-false rows (null/absent), and keeps multi-valued or
+    /// type-mismatched rows for the upper Filter. The runtime guard disables
+    /// the pre-filter for later chunks when the predicate is not selective.
+    folly::coro::Task<void> applyPushedPredicate(std::vector<EdgeEntryScratch>& edges);
+    static size_t pushedGuardMinRows();
+
     /// Bounded-destination probe: materialise the bound destination's adjacency
     /// once per batch (cached by destination id) and look up each row's source.
     /// `row_src_ids` is the chunk's source id per row. Appends one edge per
@@ -194,6 +219,16 @@ private:
 
     std::vector<ISyncGraphDataStore::EdgeIndexEntry> edge_scratch_;
     std::optional<size_t> limit_hint_;
+
+    /// Destination scalar-property pre-filter decided by optimizer/analysis.
+    /// Null means the baseline path; the operator never derives eligibility.
+    std::optional<optimizer::ExpandPushedPredicate> pushed_predicate_;
+    bool pushed_filter_disabled_ = false;
+    uint64_t pushed_sample_seen_ = 0;
+    uint64_t pushed_sample_passed_ = 0;
+    uint64_t pushed_dropped_ = 0;
+    static std::atomic<uint64_t> pushed_dropped_count_;
+    static std::atomic<uint64_t> pushed_disabled_count_;
 
     /// Bounded per-operator neighbour cache for correlated (PC) re-execution.
     /// Enabled only for read-only statements and only by the planner when this

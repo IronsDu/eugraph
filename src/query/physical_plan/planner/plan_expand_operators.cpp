@@ -126,6 +126,14 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                     dst_bound, edge_bound, dst_existing, edge_existing, std::vector<EdgeLabelId>{}, false,
                     cache_neighbors, all_edge_labels, v.probe_bound_dst, dst_label_fetch_budget);
                 ExpandPhysicalOp* expand_op = result.get();
+                if (!dst_bound) {
+                    // Destination-property pre-filter descriptor. The Filter
+                    // and its property demand are untouched (Phase 1); the
+                    // operator executes the already-decided comparison.
+                    if (auto pushed = ctx.expand_strategy.pushed_predicates.find(&v);
+                        pushed != ctx.expand_strategy.pushed_predicates.end())
+                        result->setPushedPredicate(pushed->second);
+                }
                 // Input index for a PE directly above this Expand.
                 int expand_dst_col = -1;
                 for (size_t ci = 0; ci < output_schema.size(); ++ci) {

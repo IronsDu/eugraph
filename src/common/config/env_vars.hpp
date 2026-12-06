@@ -37,6 +37,13 @@ inline constexpr const char* kEnvCacheMaxEdgesPerSource = "EUGRAPH_CACHE_MAX_EDG
 inline constexpr const char* kEnvProbeMaxEdgesPerSource = "EUGRAPH_PROBE_MAX_EDGES_PER_SOURCE";
 inline constexpr const char* kEnvProbeMaxCachedEdges = "EUGRAPH_PROBE_MAX_CACHED_EDGES";
 inline constexpr const char* kEnvExpandInputRows = "EUGRAPH_EXPAND_INPUT_ROWS";
+/// A/B diagnostic kill switch for destination-property predicate pushdown into
+/// Expand. `1`/`true` disables it; the default (unset) is enabled.
+inline constexpr const char* kEnvExpandPredicatePushdownOff = "EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF";
+/// Runtime guard for pushed Expand predicates without selectivity statistics:
+/// after this many rows have been sampled, a pass ratio above the threshold
+/// disables the pre-filter for the remaining chunks.
+inline constexpr const char* kEnvExpandPushdownGuardMin = "EUGRAPH_EXPAND_PUSHDOWN_GUARD_MIN";
 /// Storage dispatch mode override for A/B runs: pool | inline | same.
 inline constexpr const char* kEnvIoMode = "EUGRAPH_IO_MODE";
 inline constexpr const char* kEnvLabelMemoMaxVids = "EUGRAPH_LABEL_MEMO_MAX_VIDS";

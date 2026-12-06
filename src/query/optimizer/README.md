@@ -23,6 +23,12 @@ analysis/      Read-only passes that inspect the logical tree
   plan_analysis.*          unified PlanAnalysis (property + label facts)
   plan_refs.*              PlanRefIndex / reference counting helpers
   slot_refs.*              slot-reference walk (shared by rules + extraction)
+  expand_strategy.*        per-Expand execution strategies (neighbor cache,
+                           dst-label deferral/budget, full edge scan) plus the
+                           dst-property pushdown descriptor map
+  expand_predicate_pushdown.* Filter -> single-hop Expand destination scalar
+                           property comparisons: eligibility, candidates,
+                           runtime-guard handoff; never mutates the plan
 
 normalization/ Pre-memo invariants/annotations; no Cascades alternatives
   normalization_pass.hpp   NormalizationPass/Pipeline/Context
