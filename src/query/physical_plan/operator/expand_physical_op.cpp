@@ -1095,7 +1095,11 @@ folly::coro::Task<void> ExpandPhysicalOp::applyPushedPredicate(std::vector<EdgeE
     for (const auto& edge : edges)
         destinations.push_back(edge.dst_id);
 
-    const auto data = co_await store_.batchGetVertexCoalesceData(destinations, descriptor.candidates);
+    // The predicate only needs the coalesced property values; the labels
+    // companion of batchGetVertexCoalesceData would build a LabelIdSet per
+    // destination (c3/c9: 900k+ sets per query and much more allocator pressure
+    // under concurrency). Use the values-only batch instead.
+    const auto data = co_await store_.batchGetVertexCoalesceProperties(destinations, descriptor.candidates);
 
     // Missing statistics keep estimated_selectivity at 0: sample the actual
     // pass ratio and stop paying property reads for the remaining chunks if
@@ -1107,7 +1111,7 @@ folly::coro::Task<void> ExpandPhysicalOp::applyPushedPredicate(std::vector<EdgeE
     uint64_t sampled = 0;
     uint64_t passed = 0;
     for (size_t i = 0; i < edges.size(); ++i) {
-        const bool keep = i >= data.size() ? true : pushedPredicateKeeps(data[i].values, descriptor.comparisons);
+        const bool keep = i >= data.size() ? true : pushedPredicateKeeps(data[i], descriptor.comparisons);
         if (guard_active) {
             ++sampled;
             if (keep)

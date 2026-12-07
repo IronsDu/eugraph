@@ -107,7 +107,7 @@ physical_plan/planner
 physical_plan/operator/expand
   → 执行：批量读目标属性 + 比较 + 丢弃；EXPLAIN/计数器
 storage
-  → 复用 batchGetVertexCoalesceData；不改
+  → 复用 values-only 的 batchGetVertexCoalesceProperties；不改
 ```
 
 | 层 | 文件（建议） | 职责 | 禁止 |
@@ -117,7 +117,7 @@ storage
 | optimizer | `src/query/optimizer/framework/...`（如需要） | descriptor 类型/序列化（无外部兼容面） | 不写执行细节 |
 | physical_plan/planner | `plan_expand_operators.cpp` | 查 descriptor 并传给算子 | 不重新判断能否下推、不解析 predicate |
 | physical_plan/operator | `expand_physical_op.{hpp,cpp}` | 批量属性读、比较、丢弃、explain、计数 | 不做计划选择 |
-| storage | 无改动 | 复用 `batchGetVertexCoalesceData` | — |
+| storage | 无改动 | 复用 values-only 的 `batchGetVertexCoalesceProperties` | — |
 | binder/parser | 无改动 | Filter 语义不变 | — |
 
 **归属判定的关键句**：把“哪些 Filter 可以下推、下推后成本是否合适”放在 optimization/analysis；
@@ -207,7 +207,8 @@ using ExpandPushedPredicateMap =
 从 `ExpandStrategy` 传入），在正常 Expand 的 edge scratch 构建后、输出 chunk 前：
 
 1. 收集本批 `edges` 的 `dst_id`；
-2. 一次 `store_.batchGetVertexCoalesceData(vids, descriptor.candidates)`；
+2. 一次 `store_.batchGetVertexCoalesceProperties(vids, descriptor.candidates)`；
+   只取 coalesce 属性值，不构造每个 destination 的 `LabelIdSet`；
 3. 对每行：
    - `values.empty()` → 丢弃（null，比较不为 true）；
    - `values.size() != 1` → 保留（§3.3，交上方 Filter）；
@@ -335,7 +336,7 @@ storage/KV/grammar/Bolt/Thrift。
 | optimizer/analysis | `expand_predicate_pushdown.{hpp,cpp}` | Filter→安全链→单跳 Expand 识别、AND 合取/候选/字面量/类型校验、小规模成本门控、可选性未知标记 |
 | optimizer/analysis | `expand_strategy.{hpp,cpp}` | `ExpandStrategy::pushed_predicates`；`analyzeExpandStrategy` 统一计算，full-edge-scan 路径与谓词下推互斥 |
 | physical_plan/planner | `plan_expand_operators.cpp` | 只查 map 并 `setPushedPredicate`；`dst_bound` 时不转发；不解析 Filter |
-| physical_plan/operator | `expand_physical_op.{hpp,cpp}` | 批量读 `batchGetVertexCoalesceData`、按 descriptor 比较/丢弃、运行期 guard、计数器、EXPLAIN |
+| physical_plan/operator | `expand_physical_op.{hpp,cpp}` | 批量读 values-only coalesce、按 descriptor 比较/丢弃、运行期 guard、计数器、EXPLAIN |
 
 Phase 1 保留 Filter 与 PE demand 不变；下推只是冗余预过滤。缺失属性（null）丢弃；
 多值 coalesce 或运行时类型不符的行保留给上方 Filter。`estimated_selectivity` 当前恒为 0
@@ -353,6 +354,11 @@ Phase 1 保留 Filter 与 PE demand 不变；下推只是冗余预过滤。缺�
 3. **无统计时 guard 是执行期预算。** 默认采样 1024 行；累计通过率 >80% 后对剩余 chunk
    关闭预过滤。`EUGRAPH_EXPAND_PUSHDOWN_GUARD_MIN` 可覆盖采样行数（诊断/测试）。
    `EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF=1|true` 在 analysis 关闭整条路径。
+4. **谓词预过滤只读 values-only coalesce。** 目标是比较属性值，不需要 labels；使用
+   `batchGetVertexCoalesceProperties` 避免为 c3/c9 的 90 万+ destination 各建一个
+   `LabelIdSet`。同二进制交错 A/B（3×5）：c3 min 1015.6 → 917.2 ms（−9.7%），
+   c9 1211.1 → 1119.3 ms（−7.6%）；8 并发下 c3 QPS 4.00 → 6.40（+60%）、p50
+   1927 → 1191 ms，c9 QPS 3.24 → 4.69（+45%）、p50 2407 → 1682 ms。值/行数不变。
 
 ### 14.3 验证证据
 
