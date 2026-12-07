@@ -563,6 +563,43 @@ TEST_F(WTGraphStoreTest, EdgePropertyCRUD) {
     EXPECT_FALSE(deleted.has_value());
 }
 
+TEST_F(WTGraphStoreTest, EdgePropertyBatchPreservesOrderForSortedProbes) {
+    constexpr EdgeLabelId label_id = 1;
+    constexpr uint16_t prop_id = 0;
+    auto txn = writeTxn();
+    for (EdgeId i = 0; i < 80; ++i) {
+        const EdgeId eid = 10000 + i;
+        ASSERT_TRUE(store_->insertEdge(txn.get(), eid, 1, 2, label_id, Properties{}));
+        ASSERT_TRUE(store_->putEdgeProperty(txn.get(), label_id, eid, prop_id, static_cast<int64_t>(i) * 3));
+    }
+    commit(txn);
+
+    // Descending ids plus a missing id and a duplicate: the batch impl probes
+    // in sorted order but must return values in the caller's order.
+    std::vector<EdgeId> ids;
+    for (EdgeId i = 80; i > 0; --i)
+        ids.push_back(10000 + i - 1);
+    ids.push_back(424242);    // missing
+    ids.push_back(10000 + 7); // duplicate
+
+    auto batch = store_->getEdgePropertyBatch(store_->autoSession(), label_id, ids, prop_id);
+    ASSERT_EQ(batch.size(), ids.size());
+    for (size_t i = 0; i < ids.size(); ++i) {
+        auto expected = store_->getEdgeProperty(store_->autoSession(), label_id, ids[i], prop_id);
+        ASSERT_EQ(batch[i].has_value(), expected.has_value()) << "index " << i;
+        if (expected)
+            EXPECT_EQ(*batch[i], *expected) << "index " << i;
+    }
+
+    // Small batches keep the original (unsorted) fast path.
+    std::vector<EdgeId> small = {10000 + 79, 424242, 10000 + 1};
+    auto small_batch = store_->getEdgePropertyBatch(store_->autoSession(), label_id, small, prop_id);
+    ASSERT_EQ(small_batch.size(), small.size());
+    EXPECT_EQ(std::get<int64_t>(*small_batch[0]), 79 * 3);
+    EXPECT_FALSE(small_batch[1].has_value());
+    EXPECT_EQ(std::get<int64_t>(*small_batch[2]), 1 * 3);
+}
+
 // ==================== Edge Traversal ====================
 
 TEST_F(WTGraphStoreTest, ScanInEdges) {
