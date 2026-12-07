@@ -122,8 +122,13 @@ FamilyResult PhysicalPlanner::planJoinOperator(binder::BoundLogicalOperator& op,
                 // sub-plan, which may need the materialized representation
                 // for its pattern. Keep the outer set for the left/outer
                 // stream, but plan the correlated side without it.
+                const DeferredSlotSet* right_deferred = nullptr;
+                if (auto it = ctx.split_pe_plans.left_join_suppressed_pe.find(&v);
+                    it != ctx.split_pe_plans.left_join_suppressed_pe.end() && !it->second.empty()) {
+                    right_deferred = &it->second;
+                }
                 auto right_result =
-                    planBoundOperator(v.right, store, meta, ctx, right_input_schema, right_input_types, nullptr);
+                    planBoundOperator(v.right, store, meta, ctx, right_input_schema, right_input_types, right_deferred);
                 if (std::holds_alternative<std::string>(right_result))
                     return std::get<std::string>(right_result);
                 auto rr = extractChildResult(std::move(right_result));

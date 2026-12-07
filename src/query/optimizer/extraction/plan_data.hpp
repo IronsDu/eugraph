@@ -21,6 +21,7 @@ namespace binder {
 // pulling the logical-operator headers into every plan-data consumer.
 struct BoundAggregateOp;
 struct BoundFilterOp;
+struct BoundLeftJoinOp;
 struct BoundLimitOp;
 struct BoundProjectOp;
 
@@ -154,6 +155,13 @@ struct SplitPEPlans {
     /// not read: materialise them only above the Aggregate (one row per group)
     /// instead of at every input row.
     std::unordered_map<const binder::BoundAggregateOp*, std::unordered_set<binder::SlotId>> aggregate_deferrals;
+    /// PE output slots that a LeftJoin's correlated right side must not
+    /// materialise: the right side only consumes the binding's identity, and
+    /// the left/outer side already produces its properties. Lowering forwards
+    /// this set as the right sub-plan's deferred set. Without it the right side
+    /// repeats the outer PE once per right row (c5: forum.title/id on 832k post
+    /// rows).
+    std::unordered_map<const binder::BoundLeftJoinOp*, std::unordered_set<binder::SlotId>> left_join_suppressed_pe;
 };
 
 } // namespace optimizer

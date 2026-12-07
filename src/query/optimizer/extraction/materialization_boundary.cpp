@@ -298,6 +298,70 @@ std::unordered_set<binder::SlotId> computeAggregateDeferral(const PEPlans& plans
     return candidates;
 }
 
+/// Flat PE output slots that a LeftJoin's correlated right side should not
+/// materialise. The right side may consume an outer binding's identity
+/// (pattern endpoint) without reading any of its properties; the left/outer
+/// side already produces those properties. Only plans with no object/labels/
+/// type whose source is not introduced in the right subtree and none of whose
+/// output columns the right subtree references are eligible.
+std::unordered_set<binder::SlotId> suppressedPeForCorrelatedRight(const PEPlans& plans, const SlotResolver& resolver,
+                                                                  const binder::BoundLogicalOperator& right) {
+    std::unordered_set<binder::SlotId> used;
+    bool has_write = false;
+    collectOpSlots(right, used, has_write);
+    if (has_write)
+        return {};
+
+    std::unordered_set<binder::SlotId> introduced;
+    collectIntroducedSlots(right, introduced);
+
+    auto inSet = [&](const std::unordered_set<binder::SlotId>& set, binder::SlotId slot) {
+        if (slot == binder::INVALID_SLOT_ID)
+            return false;
+        for (binder::SlotId s : set) {
+            if (sameBinding(resolver, s, slot))
+                return true;
+        }
+        return false;
+    };
+
+    std::unordered_set<binder::SlotId> out;
+    for (const auto& [source, plan] : plans) {
+        if (source == binder::INVALID_SLOT_ID)
+            continue;
+        // Representation columns are part of the sub-plan's pattern/semantics.
+        if (plan.object_slot_id != binder::INVALID_SLOT_ID || plan.labels_slot_id != binder::INVALID_SLOT_ID ||
+            plan.type_slot_id != binder::INVALID_SLOT_ID)
+            continue;
+        if (inSet(introduced, source) || inSet(used, source))
+            continue;
+        bool used_flat = false;
+        for (binder::SlotId slot : plan.prop_slot_ids) {
+            used_flat = used_flat || inSet(used, slot);
+        }
+        for (binder::SlotId slot : plan.edge_prop_slot_ids) {
+            used_flat = used_flat || inSet(used, slot);
+        }
+        for (const auto& [name, coalesce] : plan.coalesce_vertices) {
+            (void)name;
+            used_flat = used_flat || inSet(used, coalesce.slot_id);
+        }
+        if (used_flat)
+            continue;
+        // Suppression is expressed as the plan's flat output slots, so lowering
+        // can forward it through the existing deferred-set contract.
+        for (binder::SlotId slot : plan.prop_slot_ids)
+            out.insert(slot);
+        for (binder::SlotId slot : plan.edge_prop_slot_ids)
+            out.insert(slot);
+        for (const auto& [name, coalesce] : plan.coalesce_vertices) {
+            (void)name;
+            out.insert(coalesce.slot_id);
+        }
+    }
+    return out;
+}
+
 void walkMaterializationBoundaries(const binder::BoundLogicalOperator& node, const PEPlans& plans,
                                    const SlotResolver& resolver, SplitPEPlans& split, bool pc_statement,
                                    const std::unordered_set<binder::SlotId>& inherited, bool suppress_filter) {
@@ -372,6 +436,11 @@ void walkMaterializationBoundaries(const binder::BoundLogicalOperator& node, con
         return;
     }
     if (const auto* left = std::get_if<std::unique_ptr<binder::BoundLeftJoinOp>>(&node); left && *left) {
+        if (!(*left)->correlation.empty()) {
+            auto suppressed = suppressedPeForCorrelatedRight(plans, resolver, (*left)->right);
+            if (!suppressed.empty())
+                split.left_join_suppressed_pe[left->get()] = std::move(suppressed);
+        }
         walkMaterializationBoundaries((*left)->left, plans, resolver, split, pc_statement, inherited, suppress_filter);
         walkMaterializationBoundaries((*left)->right, plans, resolver, split, pc_statement, {}, suppress_filter);
         return;

@@ -179,3 +179,29 @@ Correctness coverage: `QueryExecutorTest.ListComprehensionPatternPredicateAcross
 one element, `head`, and a second UNWIND over the collected list). See
 [correlated-endpoint-set-probe.md](correlated-endpoint-set-probe.md) for the
 companion endpoint work.
+
+## Correlated right-side PE suppression (2026-12-07)
+
+An OPTIONAL MATCH / LeftJoin right side is planned with its own demand model.
+When it consumes an outer binding only as an identity (pattern endpoint) and
+never reads that binding's properties, the outer PE plan must not be
+re-materialised once per right row. c5 was doing exactly that for `forum.title/id`
+on 832k post rows: the right-side `CorrelatedSource` carries no slot_ids, so
+`ProjectionExtract` fell back to the global name map and matched the outer
+`forum` PE plan.
+
+Ownership stays in extraction:
+
+- `materialization_boundary.cpp` computes, per correlated LeftJoin, the flat PE
+  plans whose source is **not introduced in the right subtree** and whose output
+  columns the right subtree does not reference. Object/labels/type plans are
+  never suppressed (the sub-plan's pattern may need the representation).
+- The result is stored in `SplitPEPlans::left_join_suppressed_pe` keyed by the
+  LeftJoin, expressed as the plans' flat output slots. Lowering passes that set
+  as the right branch's deferred set; the existing `dispatchProjectionExtract`
+  skip path applies it and lowering does not re-derive the set.
+
+SF1 same-binary interleaved 3x(3 warmup+5): c5 **2613.5/2682.0 → 2005.2/2030.2 ms
+(min/median, −23.3%/−24.3%)**, 20 rows unchanged; c11/c14 within noise.
+Unit coverage: `MaterializationBoundaryTest.LeftJoinRightSideSkipsUnusedOuterPe`
+(positive + negative where the right side reads the property slot).
