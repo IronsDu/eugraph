@@ -4,6 +4,10 @@
 
 #include <spdlog/spdlog.h>
 
+#include <string>
+#include <string_view>
+#include <unordered_set>
+
 namespace eugraph {
 namespace compute {
 using namespace eugraph::compute::detail;
@@ -152,6 +156,90 @@ bool typedStringEquality(const Column& lhs, const Column& rhs, const detail::Row
     return true;
 }
 
+struct TransparentStringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
+};
+
+struct TransparentStringEqual {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept {
+        return a == b;
+    }
+};
+
+/// Hash lookup for a constant IN list. Keeps int/int exact while preserving
+/// Cypher's int/double cross-type equality (compare as double only across
+/// types), and defers unsupported element kinds to the generic linear path.
+struct InListLookup {
+    std::unordered_set<int64_t> ints;
+    std::unordered_set<double> doubles;
+    std::unordered_set<double> ints_as_double;
+    std::unordered_set<bool> bools;
+    std::unordered_set<std::string, TransparentStringHash, TransparentStringEqual> strings;
+    bool has_null = false;
+
+    bool build(const Value& value) {
+        if (!std::holds_alternative<ListValuePtr>(value))
+            return false;
+        for (const auto& elem : (*std::get<ListValuePtr>(value)).elements) {
+            const Value& v = elem.value;
+            if (isNull(v)) {
+                has_null = true;
+                continue;
+            }
+            if (const auto* i = std::get_if<int64_t>(&v)) {
+                ints.insert(*i);
+                ints_as_double.insert(static_cast<double>(*i));
+                continue;
+            }
+            if (const auto* d = std::get_if<double>(&v)) {
+                doubles.insert(*d);
+                continue;
+            }
+            if (const auto* b = std::get_if<bool>(&v)) {
+                bools.insert(*b);
+                continue;
+            }
+            if (const auto* s = std::get_if<std::string>(&v)) {
+                strings.insert(*s);
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    bool contains(const Value& v) const {
+        if (const auto* i = std::get_if<int64_t>(&v))
+            return ints.contains(*i) || doubles.contains(static_cast<double>(*i));
+        if (const auto* d = std::get_if<double>(&v))
+            return doubles.contains(*d) || ints_as_double.contains(*d);
+        if (const auto* b = std::get_if<bool>(&v))
+            return bools.contains(*b);
+        if (const auto* s = std::get_if<std::string>(&v))
+            return strings.contains(*s);
+        return false;
+    }
+
+    bool contains(const Column& left, size_t row) const {
+        switch (left.type) {
+        case binder::BoundTypeKind::INT64:
+            return ints.contains(left.getInt64(row)) || doubles.contains(static_cast<double>(left.getInt64(row)));
+        case binder::BoundTypeKind::DOUBLE:
+            return doubles.contains(left.getDouble(row)) || ints_as_double.contains(left.getDouble(row));
+        case binder::BoundTypeKind::BOOL:
+            return bools.contains(left.getBool(row));
+        case binder::BoundTypeKind::STRING:
+            return strings.contains(columnStringView(left, row));
+        default:
+            return false;
+        }
+    }
+};
+
 } // namespace
 
 void ExpressionEvaluator::evalBinaryOp(const binder::BoundBinaryOp& op, const DataChunk& input, Column& result,
@@ -179,6 +267,110 @@ void ExpressionEvaluator::evalBinaryOp(const binder::BoundBinaryOp& op, const Da
     }
 
     if (op.op == BO::IN) {
+        const bool scalar_left =
+            left.column->type == binder::BoundTypeKind::BOOL || left.column->type == binder::BoundTypeKind::INT64 ||
+            left.column->type == binder::BoundTypeKind::DOUBLE || left.column->type == binder::BoundTypeKind::STRING;
+
+        // A column may be flat yet carry the same list value on every row
+        // (e.g. a one-row WITH range(...) cross-joined with a scan). Detect
+        // that shared payload so membership is still hashed once per batch.
+        Value shared_rv;
+        const ListValue* shared_list = nullptr;
+        bool shared = false;
+        if (right.column->isConstant()) {
+            if (right.column->isNull(0)) {
+                for (size_t i = 0; i < count; ++i)
+                    result.setNull(i);
+                return;
+            }
+            shared_rv = right.column->getValue(0);
+            if (!std::holds_alternative<ListValuePtr>(shared_rv)) {
+                for (size_t i = 0; i < count; ++i)
+                    result.setNull(i);
+                return;
+            }
+            shared_list = std::get<ListValuePtr>(shared_rv).get();
+            shared = true;
+        } else if (count > 0) {
+            Value first = right.column->getValue(0);
+            if (!isNull(first) && std::holds_alternative<ListValuePtr>(first)) {
+                const ListValue* first_list = std::get<ListValuePtr>(first).get();
+                bool same = true;
+                for (size_t i = 1; i < count; ++i) {
+                    Value v = right.column->getValue(i);
+                    if (!std::holds_alternative<ListValuePtr>(v) || std::get<ListValuePtr>(v).get() != first_list) {
+                        same = false;
+                        break;
+                    }
+                }
+                if (same) {
+                    shared_rv = std::move(first);
+                    shared_list = first_list;
+                    shared = true;
+                }
+            }
+        }
+
+        if (shared) {
+            const auto& list = *shared_list;
+            InListLookup lookup;
+            const bool use_lookup = lookup.build(shared_rv);
+            for (size_t i = 0; i < count; ++i) {
+                if (left.column->isNull(i)) {
+                    if (list.elements.empty())
+                        result.setValue(i, Value(false));
+                    else
+                        result.setNull(i);
+                    continue;
+                }
+                if (use_lookup) {
+                    const bool found =
+                        scalar_left ? lookup.contains(*left.column, i) : lookup.contains(left.column->getValue(i));
+                    if (found)
+                        result.setValue(i, Value(true));
+                    else if (lookup.has_null)
+                        result.setNull(i);
+                    else
+                        result.setValue(i, Value(false));
+                    continue;
+                }
+                Value lv;
+                if (!scalar_left)
+                    lv = left.column->getValue(i);
+                bool found = false;
+                bool saw_null = false;
+                for (const auto& elem : list.elements) {
+                    if (isNull(elem.value)) {
+                        saw_null = true;
+                        continue;
+                    }
+                    if (scalar_left) {
+                        if (columnCellEqualsValue(*left.column, i, elem.value)) {
+                            found = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    auto cmp = valueEquals(elem.value, lv);
+                    if (!cmp) {
+                        saw_null = true;
+                        continue;
+                    }
+                    if (*cmp) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (found)
+                    result.setValue(i, Value(true));
+                else if (saw_null)
+                    result.setNull(i);
+                else
+                    result.setValue(i, Value(false));
+            }
+            return;
+        }
+
         for (size_t i = 0; i < count; ++i) {
             if (right.column->isNull(i)) {
                 result.setNull(i);
@@ -199,13 +391,6 @@ void ExpressionEvaluator::evalBinaryOp(const binder::BoundBinaryOp& op, const Da
                 }
                 continue;
             }
-            // For scalar/string left operands the membership test can use the
-            // typed cell helper; only materialise the left Value when the column
-            // is a generic/heavy form.
-            const bool scalar_left = left.column->type == binder::BoundTypeKind::BOOL ||
-                                     left.column->type == binder::BoundTypeKind::INT64 ||
-                                     left.column->type == binder::BoundTypeKind::DOUBLE ||
-                                     left.column->type == binder::BoundTypeKind::STRING;
             Value lv;
             if (!scalar_left)
                 lv = left.column->getValue(i);
@@ -216,8 +401,6 @@ void ExpressionEvaluator::evalBinaryOp(const binder::BoundBinaryOp& op, const Da
                     saw_null = true;
                     continue;
                 }
-                // Three-valued equality: nested nulls (e.g. `[null] IN [[null]]`)
-                // must propagate to unknown, not collapse to a definitive answer.
                 if (scalar_left) {
                     if (columnCellEqualsValue(*left.column, i, elem.value)) {
                         found = true;

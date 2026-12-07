@@ -214,7 +214,8 @@ void FunctionRegistry::registerScalarBuiltins() {
         {"sqrt", {BoundType::Double()}, BoundType::Double(), false, false, scalar::sqrtBatchFn, {}, {}, {}});
 
     // rand() -> Double
-    functions_["rand"].push_back({"rand", {}, BoundType::Double(), false, false, scalar::randBatchFn, {}, {}, {}});
+    functions_["rand"].push_back(
+        {"rand", {}, BoundType::Double(), false, false, scalar::randBatchFn, {}, {}, {}, false, true});
 
     // range(Any, Any) -> List<Int64>
     // Cypher defers argument type validation to runtime (ArgumentError /

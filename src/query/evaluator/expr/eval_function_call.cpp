@@ -35,8 +35,29 @@ void ExpressionEvaluator::evalFunctionCall(const binder::BoundFunctionCall& fc, 
     for (const auto& ar : s.arg_results)
         s.arg_cols.push_back(ar.column);
 
-    if (fc.func_def->fn)
-        fc.func_def->fn(s.arg_cols, result, count, eval_ctx_);
+    if (!fc.func_def->fn)
+        return;
+
+    // A variable-free call has the same value for every input row. Evaluate it
+    // once and broadcast, instead of rebuilding e.g. range(1, 10000) once per
+    // row. is_volatile guards stateful functions such as rand().
+    bool all_constant = true;
+    for (const auto* col : s.arg_cols) {
+        if (!col || !col->isConstant()) {
+            all_constant = false;
+            break;
+        }
+    }
+    if (all_constant && !fc.func_def->is_volatile) {
+        if (count == 0)
+            return;
+        fc.func_def->fn(s.arg_cols, result, 1, eval_ctx_);
+        if (!result.isConstant())
+            result.resetConstant(result.type, result.getValue(0));
+        return;
+    }
+
+    fc.func_def->fn(s.arg_cols, result, count, eval_ctx_);
 }
 
 } // namespace compute
