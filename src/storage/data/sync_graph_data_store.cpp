@@ -1572,21 +1572,28 @@ std::vector<std::optional<PropertyValue>> SyncGraphDataStore::getEdgePropertyBat
     }
 
     auto* c = cursor.get();
+    // Expand produces edge ids in traversal order, not key order. Probe the
+    // B-tree in sorted order so consecutive searches stay near each other;
+    // the result is written back in the caller's order.
+    std::vector<size_t> order(edge_ids.size());
+    std::iota(order.begin(), order.end(), size_t{0});
+    if (edge_ids.size() > 64) {
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return edge_ids[a] < edge_ids[b]; });
+    }
+    out.resize(edge_ids.size());
     std::string key;
-    for (EdgeId eid : edge_ids) {
-        key = KeyCodec::encodeEPropKey(eid, prop_id);
+    for (size_t out_index : order) {
+        key = KeyCodec::encodeEPropKey(edge_ids[out_index], prop_id);
         setItem(c, key);
         int ret = (recordWtSearch(), c->search(c));
-        if (ret == WT_NOTFOUND) {
-            out.emplace_back(std::nullopt);
+        if (ret == WT_NOTFOUND)
             continue;
-        }
         if (ret != 0) {
             gs.fail_from_wt(ret, "getEdgePropertyBatch: search failed");
-            out.resize(edge_ids.size());
+            out.assign(edge_ids.size(), std::nullopt);
             return out;
         }
-        out.emplace_back(ValueCodec::decode(getValueViewFromCursor(c)));
+        out[out_index] = ValueCodec::decode(getValueViewFromCursor(c));
     }
     return out;
 }

@@ -105,6 +105,13 @@
 > - EXPLAIN 中对应 Expand 带 `pushedPredicate=...`；实现与守卫见
 >   [expand-neighbor-predicate-pushdown-design](../query/engine/expand-neighbor-predicate-pushdown-design.md) §14。
 
+> **2026-12-07 c5 边属性批量探测排序**：`ProjectionExtract` 的
+> `getEdgePropertyBatch` 原来按展开顺序逐条 `search`，c5 的 538k 条
+> `membership.joinDate` 探针在 B-tree 上跳动。改为批量内按 edge id 排序探测、再按调用方
+> 顺序回填后，同二进制交错 3×（3 warmup + 5）：c5 **2605.9/2686.6 → 2524.6/2546.2 ms
+> （min/median，−3.1%/−5.2%）**，20 行不变；c11 在 ±1 ms 内。表值仍是 2026-12-06 的
+> clean run，不因这个微优化重刷。
+
 > **2026-12-03 复测说明：**
 > - **c14** 从 2026-11-29 的 863.10 ms 降到 **376.30 ms**（−56.4%），12 行逐行一致；
 >   来源是 shared-prefix fork（规则化共享前缀）与 endpoint-id hoisting（端点 id 每 r
