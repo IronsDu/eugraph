@@ -4,6 +4,7 @@
 #include "common/types/graph_types.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 
 #include "query/dataset/cell_access.hpp"
@@ -18,6 +19,8 @@ std::atomic<uint64_t> ExpandPhysicalOp::label_fetch_count_{0};
 std::atomic<uint64_t> ExpandPhysicalOp::label_scan_count_{0};
 std::atomic<uint64_t> ExpandPhysicalOp::label_scan_memo_hit_count_{0};
 std::atomic<uint64_t> ExpandPhysicalOp::probe_fallback_count_{0};
+std::atomic<uint64_t> ExpandPhysicalOp::pushed_dropped_count_{0};
+std::atomic<uint64_t> ExpandPhysicalOp::pushed_disabled_count_{0};
 
 uint64_t ExpandPhysicalOp::cacheHitCount() noexcept {
     return cache_hit_count_.load(std::memory_order_relaxed);
@@ -63,6 +66,23 @@ size_t ExpandPhysicalOp::maxMemoisedLabelVids() {
     return envBudget(config::kEnvLabelMemoMaxVids, kMaxMemoisedLabelVids);
 }
 
+size_t ExpandPhysicalOp::pushedGuardMinRows() {
+    return envBudget(config::kEnvExpandPushdownGuardMin, 1024);
+}
+
+uint64_t ExpandPhysicalOp::pushedFilterDroppedCount() noexcept {
+    return pushed_dropped_count_.load(std::memory_order_relaxed);
+}
+
+uint64_t ExpandPhysicalOp::pushedFilterDisabledCount() noexcept {
+    return pushed_disabled_count_.load(std::memory_order_relaxed);
+}
+
+void ExpandPhysicalOp::resetPushedPredicateCounts() noexcept {
+    pushed_dropped_count_.store(0, std::memory_order_relaxed);
+    pushed_disabled_count_.store(0, std::memory_order_relaxed);
+}
+
 uint64_t ExpandPhysicalOp::labelFetchCount() noexcept {
     return label_fetch_count_.load(std::memory_order_relaxed);
 }
@@ -97,6 +117,106 @@ EdgeId edgeIdFromValue(const Value& val) {
     if (std::holds_alternative<EdgeKey>(val))
         return std::get<EdgeKey>(val).id;
     return INVALID_EDGE_ID;
+}
+
+template <typename T> int threeWayCompare(T left, T right) {
+    return left < right ? -1 : (left > right ? 1 : 0);
+}
+
+/// Three-way compare with a literal, or nullopt when the runtime type is not
+/// comparable to it. A type mismatch keeps the row for the upper Filter.
+std::optional<int> compareToLiteral(const PropertyValue& value, const PropertyValue& literal) {
+    if (const auto* vi = std::get_if<int64_t>(&value)) {
+        if (const auto* li = std::get_if<int64_t>(&literal))
+            return threeWayCompare(*vi, *li);
+        if (const auto* ld = std::get_if<double>(&literal)) {
+            if (std::isnan(*ld))
+                return std::nullopt;
+            return threeWayCompare(static_cast<double>(*vi), *ld);
+        }
+        return std::nullopt;
+    }
+    if (const auto* vd = std::get_if<double>(&value)) {
+        if (std::isnan(*vd))
+            return std::nullopt;
+        if (const auto* li = std::get_if<int64_t>(&literal))
+            return threeWayCompare(*vd, static_cast<double>(*li));
+        if (const auto* ld = std::get_if<double>(&literal)) {
+            if (std::isnan(*ld))
+                return std::nullopt;
+            return threeWayCompare(*vd, *ld);
+        }
+        return std::nullopt;
+    }
+    if (const auto* vb = std::get_if<bool>(&value)) {
+        if (const auto* lb = std::get_if<bool>(&literal))
+            return threeWayCompare(static_cast<int>(*vb), static_cast<int>(*lb));
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+bool comparisonHolds(int comparison, optimizer::PredicateCompare op) {
+    switch (op) {
+    case optimizer::PredicateCompare::EQ:
+        return comparison == 0;
+    case optimizer::PredicateCompare::LT:
+        return comparison < 0;
+    case optimizer::PredicateCompare::LTE:
+        return comparison <= 0;
+    case optimizer::PredicateCompare::GT:
+        return comparison > 0;
+    case optimizer::PredicateCompare::GTE:
+        return comparison >= 0;
+    }
+    return false;
+}
+
+/// True means the row may satisfy the Filter and must be kept. Missing
+/// properties compare as null (drop); multiple coalesced values or a runtime
+/// type mismatch are kept because only the upper Filter owns the full Cypher
+/// semantics for those cases.
+bool pushedPredicateKeeps(const std::vector<PropertyValue>& values,
+                          const std::vector<optimizer::PushedComparison>& comparisons) {
+    if (values.empty())
+        return false;
+    if (values.size() != 1) {
+        return true;
+    }
+    for (const auto& comparison : comparisons) {
+        auto ordering = compareToLiteral(values.front(), comparison.literal);
+        if (!ordering)
+            return true;
+        if (!comparisonHolds(*ordering, comparison.op))
+            return false;
+    }
+    return true;
+}
+
+const char* predicateSymbol(optimizer::PredicateCompare op) {
+    switch (op) {
+    case optimizer::PredicateCompare::EQ:
+        return "=";
+    case optimizer::PredicateCompare::LT:
+        return "<";
+    case optimizer::PredicateCompare::LTE:
+        return "<=";
+    case optimizer::PredicateCompare::GT:
+        return ">";
+    case optimizer::PredicateCompare::GTE:
+        return ">=";
+    }
+    return "?";
+}
+
+std::string literalText(const PropertyValue& literal) {
+    if (const auto* value = std::get_if<int64_t>(&literal))
+        return std::to_string(*value);
+    if (const auto* value = std::get_if<double>(&literal))
+        return std::to_string(*value);
+    if (const auto* value = std::get_if<bool>(&literal))
+        return *value ? "true" : "false";
+    return "<value>";
 }
 
 } // anonymous namespace
@@ -880,6 +1000,13 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
         if (!labels_pre_filtered && !edges.empty() && !dst_label_ids_.empty())
             co_await filterDstLabels(edges);
 
+        // optimizer/analysis may have decided that the destination scalar
+        // property predicates are cheaper to evaluate here than after the
+        // intermediate rows are built. The upper Filter stays, so this is a
+        // redundant pre-filter; the operator only executes the descriptor.
+        if (!edges.empty() && pushed_predicate_ && !pushed_filter_disabled_)
+            co_await applyPushedPredicate(edges);
+
         if (edges.empty())
             continue;
 
@@ -950,6 +1077,63 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
         output.count = edges.size();
         co_yield std::move(output);
     }
+}
+
+folly::coro::Task<void> ExpandPhysicalOp::applyPushedPredicate(std::vector<EdgeEntryScratch>& edges) {
+    if (!pushed_predicate_ || pushed_filter_disabled_ || edges.empty())
+        co_return;
+    const optimizer::ExpandPushedPredicate& descriptor = *pushed_predicate_;
+    if (descriptor.comparisons.empty() || descriptor.candidates.empty())
+        co_return;
+
+    // One destination id per edge row. Phase 1 deliberately does not dedup:
+    // the upper PE would read the property once per row anyway, and building a
+    // hash set costs more than the batch saves on the common unique-creator /
+    // unique-neighbour shapes (LDBC c3/c9).
+    std::vector<VertexId> destinations;
+    destinations.reserve(edges.size());
+    for (const auto& edge : edges)
+        destinations.push_back(edge.dst_id);
+
+    const auto data = co_await store_.batchGetVertexCoalesceData(destinations, descriptor.candidates);
+
+    // Missing statistics keep estimated_selectivity at 0: sample the actual
+    // pass ratio and stop paying property reads for the remaining chunks if
+    // the predicate is not selective enough to pay for itself.
+    const bool guard_active = descriptor.estimated_selectivity <= 0.0;
+    constexpr double kGuardMaxPassRatio = 0.8;
+    const size_t before = edges.size();
+    size_t kept = 0;
+    uint64_t sampled = 0;
+    uint64_t passed = 0;
+    for (size_t i = 0; i < edges.size(); ++i) {
+        const bool keep = i >= data.size() ? true : pushedPredicateKeeps(data[i].values, descriptor.comparisons);
+        if (guard_active) {
+            ++sampled;
+            if (keep)
+                ++passed;
+        }
+        if (keep)
+            edges[kept++] = edges[i];
+    }
+    edges.resize(kept);
+
+    const uint64_t dropped = static_cast<uint64_t>(before - kept);
+    pushed_dropped_ += dropped;
+    if (dropped != 0)
+        pushed_dropped_count_.fetch_add(dropped, std::memory_order_relaxed);
+
+    if (guard_active && !pushed_filter_disabled_) {
+        pushed_sample_seen_ += sampled;
+        pushed_sample_passed_ += passed;
+        if (pushed_sample_seen_ >= pushedGuardMinRows() &&
+            static_cast<double>(pushed_sample_passed_) / static_cast<double>(pushed_sample_seen_) >
+                kGuardMaxPassRatio) {
+            pushed_filter_disabled_ = true;
+            pushed_disabled_count_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    co_return;
 }
 
 folly::coro::Task<void> ExpandPhysicalOp::filterDstLabels(std::vector<EdgeEntryScratch>& list) {
@@ -1069,6 +1253,22 @@ void ExpandPhysicalOp::explain(ExplainNode& node, const ExplainContext& ctx) con
         node.details.push_back("dst=bound");
     if (probe_bound_dst_)
         node.details.push_back("probe=set");
+    if (pushed_predicate_) {
+        std::string predicate =
+            pushed_predicate_->property_name.empty() ? "<property>" : pushed_predicate_->property_name;
+        for (size_t i = 0; i < pushed_predicate_->comparisons.size(); ++i) {
+            const auto& comparison = pushed_predicate_->comparisons[i];
+            if (i != 0)
+                predicate += " AND ";
+            predicate += " ";
+            predicate += predicateSymbol(comparison.op);
+            predicate += " ";
+            predicate += literalText(comparison.literal);
+        }
+        node.details.push_back("pushedPredicate=" + predicate);
+        node.details.push_back("pushedFilterDropped=" + std::to_string(pushed_dropped_));
+        node.details.push_back(std::string("pushedFilterDisabled=") + (pushed_filter_disabled_ ? "1" : "0"));
+    }
 }
 
 } // namespace compute

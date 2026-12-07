@@ -5279,6 +5279,380 @@ TEST(ExpandStrategyTest, DstLabelFetchBudgetIsPricedFromCardinality) {
               kUnknownDstLabelFetchBudget);
 }
 
+// ==================== Expand destination-predicate pushdown ====================
+
+namespace {
+
+BoundType pushdownType(BoundTypeKind kind) {
+    switch (kind) {
+    case BoundTypeKind::INT64:
+        return BoundType::Int64();
+    case BoundTypeKind::DOUBLE:
+        return BoundType::Double();
+    case BoundTypeKind::BOOL:
+        return BoundType::Bool();
+    case BoundTypeKind::STRING:
+        return BoundType::String();
+    default:
+        return BoundType::Any();
+    }
+}
+
+std::unique_ptr<BoundPropertyRef> makePropertyRef(const std::string& variable, const std::string& property,
+                                                  LabelId label, uint16_t prop, BoundTypeKind kind,
+                                                  bool column_ref = false, binder::SlotId slot = 0) {
+    auto ref = std::make_unique<BoundPropertyRef>();
+    ref->property_name = property;
+    if (column_ref)
+        ref->object = BoundColumnRef(0, BoundType::Vertex(), variable, slot);
+    else
+        ref->object = BoundVariableRef(variable, BoundType::Vertex());
+    BoundPropertyRef::ResolvedProperty candidate;
+    candidate.label_id = label;
+    candidate.prop_id = prop;
+    candidate.type = pushdownType(kind);
+    ref->candidates.push_back(candidate);
+    ref->result_type = pushdownType(kind);
+    return ref;
+}
+
+BoundExpression makeAgeRef(const std::string& variable, LabelId label = LabelId{7}, uint16_t prop = 10,
+                           BoundTypeKind kind = BoundTypeKind::INT64) {
+    return BoundExpression(makePropertyRef(variable, "age", label, prop, kind));
+}
+
+BoundExpression makeIntLiteral(int64_t value) {
+    return BoundExpression(BoundLiteral(value));
+}
+
+BoundExpression makeBinary(cypher::BinaryOperator op, BoundExpression left, BoundExpression right) {
+    auto bin = std::make_unique<BoundBinaryOp>();
+    bin->op = op;
+    bin->left = std::move(left);
+    bin->right = std::move(right);
+    return BoundExpression(std::move(bin));
+}
+
+BoundExpression makeAnd(BoundExpression left, BoundExpression right) {
+    return makeBinary(cypher::BinaryOperator::AND, std::move(left), std::move(right));
+}
+
+BoundLogicalOperator makePushdownExpand(const std::string& src, const std::string& dst, BoundLogicalOperator child,
+                                        std::vector<EdgeLabelId> edge_labels = {EdgeLabelId{3}},
+                                        binder::SlotId dst_slot = 0) {
+    auto expand = std::make_unique<BoundExpandOp>();
+    expand->src_variable = src;
+    expand->dst_variable = dst;
+    expand->dst_slot_id = dst_slot;
+    expand->edge_variable = "e";
+    expand->edge_label_ids = std::move(edge_labels);
+    expand->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    expand->child = std::move(child);
+    return BoundLogicalOperator(std::move(expand));
+}
+
+BoundLogicalOperator makePushdownFilter(const BoundExpression& predicate, BoundLogicalOperator child) {
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = cloneBoundExpression(predicate);
+    filter->child = std::move(child);
+    return BoundLogicalOperator(std::move(filter));
+}
+
+BoundLogicalOperator makePushdownPlan(const BoundExpression& predicate) {
+    return makePushdownFilter(predicate, makePushdownExpand("a", "b", makeLabelScanWithLabel("a", 0, LabelId{2})));
+}
+
+const BoundExpandOp* pushdownExpandOf(const BoundLogicalOperator& plan) {
+    const auto* filter = std::get_if<std::unique_ptr<BoundFilterOp>>(&plan);
+    if (filter == nullptr || !*filter)
+        return nullptr;
+    const auto* expand = std::get_if<std::unique_ptr<BoundExpandOp>>(&(*filter)->child);
+    return expand != nullptr && *expand ? expand->get() : nullptr;
+}
+
+} // namespace
+
+TEST(ExpandPredicatePushdownTest, RangeConjunctsMergeIntoOneDescriptor) {
+    BoundLogicalOperator plan =
+        makePushdownPlan(makeAnd(makeBinary(cypher::BinaryOperator::GTE, makeAgeRef("b"), makeIntLiteral(10)),
+                                 makeBinary(cypher::BinaryOperator::LT, makeAgeRef("b"), makeIntLiteral(20))));
+    const BoundExpandOp* expand = pushdownExpandOf(plan);
+    ASSERT_NE(expand, nullptr);
+
+    const ExpandStrategy strategy = analyzeExpandStrategy(plan, /*read_only=*/true);
+    ASSERT_EQ(strategy.pushed_predicates.size(), 1u);
+    const auto& descriptor = strategy.pushed_predicates.at(expand);
+    EXPECT_EQ(descriptor.dst_slot, expand->dst_slot_id);
+    EXPECT_EQ(descriptor.property_name, "age");
+    EXPECT_EQ(descriptor.candidates, (std::vector<std::pair<LabelId, uint16_t>>{{LabelId{7}, 10}}));
+    ASSERT_EQ(descriptor.comparisons.size(), 2u);
+    EXPECT_EQ(descriptor.comparisons[0].op, PredicateCompare::GTE);
+    EXPECT_EQ(descriptor.comparisons[1].op, PredicateCompare::LT);
+    EXPECT_EQ(descriptor.estimated_selectivity, 0.0);
+}
+
+TEST(ExpandPredicatePushdownTest, SlotIdentityBeatsShadowedPresentationName) {
+    BoundExpression predicate = makeBinary(
+        cypher::BinaryOperator::EQ,
+        BoundExpression(makePropertyRef("b", "age", LabelId{7}, 10, BoundTypeKind::INT64, /*column_ref=*/true,
+                                        /*slot=*/42)),
+        makeIntLiteral(10));
+    BoundLogicalOperator shadowed =
+        makePushdownFilter(predicate, makePushdownExpand("a", "b", makeLabelScanWithLabel("a", 0, LabelId{2}),
+                                                         {EdgeLabelId{3}}, /*dst_slot=*/43));
+    EXPECT_TRUE(analyzeExpandStrategy(shadowed, /*read_only=*/true).pushed_predicates.empty());
+
+    BoundExpression matching = makeBinary(
+        cypher::BinaryOperator::EQ,
+        BoundExpression(makePropertyRef("b", "age", LabelId{7}, 10, BoundTypeKind::INT64, /*column_ref=*/true,
+                                        /*slot=*/43)),
+        makeIntLiteral(10));
+    BoundLogicalOperator same_slot =
+        makePushdownFilter(matching, makePushdownExpand("a", "b", makeLabelScanWithLabel("a", 0, LabelId{2}),
+                                                        {EdgeLabelId{3}}, /*dst_slot=*/43));
+    EXPECT_EQ(analyzeExpandStrategy(same_slot, /*read_only=*/true).pushed_predicates.size(), 1u);
+}
+
+TEST(ExpandPredicatePushdownTest, ReversedOperandsNormalize) {
+    BoundLogicalOperator plan =
+        makePushdownPlan(makeBinary(cypher::BinaryOperator::LTE, makeIntLiteral(20), makeAgeRef("b")));
+    const BoundExpandOp* expand = pushdownExpandOf(plan);
+    ASSERT_NE(expand, nullptr);
+
+    const ExpandStrategy strategy = analyzeExpandStrategy(plan, /*read_only=*/true);
+    ASSERT_EQ(strategy.pushed_predicates.size(), 1u);
+    ASSERT_EQ(strategy.pushed_predicates.at(expand).comparisons.size(), 1u);
+    EXPECT_EQ(strategy.pushed_predicates.at(expand).comparisons[0].op, PredicateCompare::GTE);
+}
+
+TEST(ExpandPredicatePushdownTest, UnsafePathShapesAreRejected) {
+    BoundExpression predicate = makeBinary(cypher::BinaryOperator::EQ, makeAgeRef("b"), makeIntLiteral(10));
+
+    // Limit/Skip/Aggregate between the Filter and the Expand.
+    auto limit = std::make_unique<BoundLimitOp>();
+    limit->constant = 10;
+    limit->child = makePushdownExpand("a", "b", makeLabelScanWithLabel("a", 0, LabelId{2}));
+    EXPECT_TRUE(analyzeExpandStrategy(makePushdownFilter(predicate, BoundLogicalOperator(std::move(limit))),
+                                      /*read_only=*/true)
+                    .pushed_predicates.empty());
+
+    auto skip = std::make_unique<BoundSkipOp>();
+    skip->constant = 10;
+    skip->child = makePushdownExpand("a", "b", makeLabelScanWithLabel("a", 0, LabelId{2}));
+    EXPECT_TRUE(analyzeExpandStrategy(makePushdownFilter(predicate, BoundLogicalOperator(std::move(skip))),
+                                      /*read_only=*/true)
+                    .pushed_predicates.empty());
+
+    auto aggregate = std::make_unique<BoundAggregateOp>();
+    aggregate->group_keys.push_back(makeAgeRef("b"));
+    aggregate->child = makePushdownExpand("a", "b", makeLabelScanWithLabel("a", 0, LabelId{2}));
+    EXPECT_TRUE(analyzeExpandStrategy(makePushdownFilter(predicate, BoundLogicalOperator(std::move(aggregate))),
+                                      /*read_only=*/true)
+                    .pushed_predicates.empty());
+
+    // VLE is a different execution path.
+    auto vle = std::make_unique<BoundVarLenExpandOp>();
+    vle->src_variable = "a";
+    vle->dst_variable = "b";
+    vle->edge_label_ids = {EdgeLabelId{3}};
+    vle->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    vle->min_hops = 1;
+    vle->max_hops = 2;
+    vle->child = makeLabelScanWithLabel("a", 0, LabelId{2});
+    EXPECT_TRUE(analyzeExpandStrategy(makePushdownFilter(predicate, BoundLogicalOperator(std::move(vle))),
+                                      /*read_only=*/true)
+                    .pushed_predicates.empty());
+
+    // Write statements are excluded wholesale.
+    EXPECT_TRUE(analyzeExpandStrategy(makePushdownPlan(predicate), /*read_only=*/false).pushed_predicates.empty());
+}
+
+TEST(ExpandPredicatePushdownTest, OptionalLeftJoinDisablesWholeStatement) {
+    auto left = std::make_unique<BoundLeftJoinOp>();
+    left->left = makePushdownPlan(makeBinary(cypher::BinaryOperator::EQ, makeAgeRef("b"), makeIntLiteral(10)));
+    left->right = makeLabelScanWithLabel("c", 1, LabelId{8});
+    BoundLogicalOperator plan(std::move(left));
+
+    EXPECT_TRUE(analyzeExpandStrategy(plan, /*read_only=*/true).pushed_predicates.empty());
+}
+
+TEST(ExpandPredicatePushdownTest, SourceEdgeAndBoundDestinationAreRejected) {
+    // Source property.
+    BoundLogicalOperator source_plan =
+        makePushdownPlan(makeBinary(cypher::BinaryOperator::EQ, makeAgeRef("a"), makeIntLiteral(10)));
+    EXPECT_TRUE(analyzeExpandStrategy(source_plan, /*read_only=*/true).pushed_predicates.empty());
+
+    // Edge property: the access variable is the edge binding, not the new dst.
+    BoundExpression edge_age = BoundExpression(makePropertyRef("e", "age", LabelId{3}, 5, BoundTypeKind::INT64));
+    BoundLogicalOperator edge_plan =
+        makePushdownPlan(makeBinary(cypher::BinaryOperator::EQ, std::move(edge_age), makeIntLiteral(10)));
+    EXPECT_TRUE(analyzeExpandStrategy(edge_plan, /*read_only=*/true).pushed_predicates.empty());
+
+    // Destination already bound by the child scan.
+    BoundLogicalOperator bound_dst =
+        makePushdownFilter(makeBinary(cypher::BinaryOperator::EQ, makeAgeRef("b"), makeIntLiteral(10)),
+                           makePushdownExpand("a", "b", makeLabelScanWithLabel("b", 1, LabelId{7})));
+    EXPECT_TRUE(analyzeExpandStrategy(bound_dst, /*read_only=*/true).pushed_predicates.empty());
+}
+
+TEST(ExpandPredicatePushdownTest, NonLiteralOrUnsupportedPredicatesAreRejected) {
+    // Parameter not replaced by a literal.
+    BoundLogicalOperator parameter_plan = makePushdownPlan(makeBinary(
+        cypher::BinaryOperator::EQ, makeAgeRef("b"), BoundExpression(BoundParameter("p", BoundType::Int64()))));
+    EXPECT_TRUE(analyzeExpandStrategy(parameter_plan, /*read_only=*/true).pushed_predicates.empty());
+
+    // OR is not split into conjunctions.
+    BoundExpression or_predicate = makeBinary(
+        cypher::BinaryOperator::OR, makeBinary(cypher::BinaryOperator::EQ, makeAgeRef("b"), makeIntLiteral(10)),
+        makeBinary(cypher::BinaryOperator::EQ, makeAgeRef("b"), makeIntLiteral(20)));
+    EXPECT_TRUE(
+        analyzeExpandStrategy(makePushdownPlan(std::move(or_predicate)), /*read_only=*/true).pushed_predicates.empty());
+
+    // String literal: outside Phase 1.
+    auto string_ref = makePropertyRef("b", "name", LabelId{7}, 11, BoundTypeKind::STRING);
+    EXPECT_TRUE(analyzeExpandStrategy(
+                    makePushdownFilter(makeBinary(cypher::BinaryOperator::EQ, BoundExpression(std::move(string_ref)),
+                                                  BoundExpression(BoundLiteral(std::string("x")))),
+                                       makePushdownExpand("a", "b", makeLabelScanWithLabel("a", 0, LabelId{2}))),
+                    /*read_only=*/true)
+                    .pushed_predicates.empty());
+
+    // Mixed candidate types and ANY result type.
+    auto mixed = makePropertyRef("b", "age", LabelId{7}, 10, BoundTypeKind::INT64);
+    BoundPropertyRef::ResolvedProperty other;
+    other.label_id = LabelId{8};
+    other.prop_id = 12;
+    other.type = BoundType::String();
+    mixed->candidates.push_back(other);
+    EXPECT_TRUE(analyzeExpandStrategy(
+                    makePushdownFilter(
+                        makeBinary(cypher::BinaryOperator::EQ, BoundExpression(std::move(mixed)), makeIntLiteral(10)),
+                        makePushdownExpand("a", "b", makeLabelScanWithLabel("a", 0, LabelId{2}))),
+                    /*read_only=*/true)
+                    .pushed_predicates.empty());
+
+    auto any_ref = makePropertyRef("b", "age", LabelId{7}, 10, BoundTypeKind::INT64);
+    any_ref->result_type = BoundType::Any();
+    EXPECT_TRUE(analyzeExpandStrategy(
+                    makePushdownFilter(
+                        makeBinary(cypher::BinaryOperator::EQ, BoundExpression(std::move(any_ref)), makeIntLiteral(10)),
+                        makePushdownExpand("a", "b", makeLabelScanWithLabel("a", 0, LabelId{2}))),
+                    /*read_only=*/true)
+                    .pushed_predicates.empty());
+}
+
+TEST(ExpandPredicatePushdownTest, NestedFiltersAndProjectForwardingKeepBindingIdentity) {
+    // Filter(age >= 10) over Filter(age < 20) over Project(b -> c) over Expand.
+    auto project = std::make_unique<BoundProjectOp>();
+    BoundProjectOp::ProjectItem item;
+    item.alias = "c";
+    item.expr = BoundExpression(BoundVariableRef("b", BoundType::Vertex()));
+    project->items.push_back(std::move(item));
+    project->child = makePushdownExpand("a", "b", makeLabelScanWithLabel("a", 0, LabelId{2}));
+
+    BoundLogicalOperator plan = makePushdownFilter(
+        makeBinary(cypher::BinaryOperator::GTE, makeAgeRef("c"), makeIntLiteral(10)),
+        makePushdownFilter(makeBinary(cypher::BinaryOperator::LT, makeAgeRef("c"), makeIntLiteral(20)),
+                           BoundLogicalOperator(std::move(project))));
+    const auto* outer_filter = std::get_if<std::unique_ptr<BoundFilterOp>>(&plan);
+    ASSERT_NE(outer_filter, nullptr);
+    const auto* inner_filter = std::get_if<std::unique_ptr<BoundFilterOp>>(&(*outer_filter)->child);
+    ASSERT_NE(inner_filter, nullptr);
+    const auto* project_op = std::get_if<std::unique_ptr<BoundProjectOp>>(&(*inner_filter)->child);
+    ASSERT_NE(project_op, nullptr);
+    const auto* expand = std::get_if<std::unique_ptr<BoundExpandOp>>(&(*project_op)->child);
+    ASSERT_NE(expand, nullptr);
+
+    const ExpandStrategy strategy = analyzeExpandStrategy(plan, /*read_only=*/true);
+    ASSERT_EQ(strategy.pushed_predicates.size(), 1u);
+    EXPECT_EQ(strategy.pushed_predicates.at(expand->get()).comparisons.size(), 2u);
+
+    // A computed Project column that shares the Expand destination's name is
+    // not the vertex and must not be pushed.
+    auto computed_project = std::make_unique<BoundProjectOp>();
+    BoundProjectOp::ProjectItem computed;
+    computed.alias = "b";
+    computed.expr = makeAgeRef("b");
+    computed_project->items.push_back(std::move(computed));
+    computed_project->child = makePushdownExpand("a", "b", makeLabelScanWithLabel("a", 0, LabelId{2}));
+    EXPECT_TRUE(analyzeExpandStrategy(
+                    makePushdownFilter(makeBinary(cypher::BinaryOperator::EQ, makeAgeRef("b"), makeIntLiteral(10)),
+                                       BoundLogicalOperator(std::move(computed_project))),
+                    /*read_only=*/true)
+                    .pushed_predicates.empty());
+}
+
+TEST(ExpandPredicatePushdownTest, OneDescriptorPerExpandPrefersMoreConstrainedProperty) {
+    BoundExpression predicate =
+        makeAnd(makeBinary(cypher::BinaryOperator::GTE, makeAgeRef("b"), makeIntLiteral(10)),
+                makeBinary(cypher::BinaryOperator::LT,
+                           BoundExpression(makePropertyRef("b", "score", LabelId{7}, 13, BoundTypeKind::INT64)),
+                           makeIntLiteral(5)));
+    // Add a second comparison for "age" so it wins the deterministic tie-break.
+    predicate =
+        makeAnd(std::move(predicate), makeBinary(cypher::BinaryOperator::LTE, makeAgeRef("b"), makeIntLiteral(30)));
+
+    BoundLogicalOperator plan = makePushdownPlan(std::move(predicate));
+    const BoundExpandOp* expand = pushdownExpandOf(plan);
+    ASSERT_NE(expand, nullptr);
+
+    const ExpandStrategy strategy = analyzeExpandStrategy(plan, /*read_only=*/true);
+    ASSERT_EQ(strategy.pushed_predicates.size(), 1u);
+    const auto& descriptor = strategy.pushed_predicates.at(expand);
+    EXPECT_EQ(descriptor.property_name, "age");
+    EXPECT_EQ(descriptor.comparisons.size(), 2u);
+}
+
+TEST(ExpandPredicatePushdownTest, SmallExpansionCostGateSkipsDescriptor) {
+    BoundLogicalOperator plan =
+        makePushdownPlan(makeBinary(cypher::BinaryOperator::EQ, makeAgeRef("b"), makeIntLiteral(10)));
+
+    catalog::Catalog catalog;
+    catalog.setLabelStats(LabelId{2}, 10);
+    catalog.setEdgeLabelStats(EdgeLabelId{3}, 20, 2.0);
+    EXPECT_TRUE(analyzeExpandStrategy(plan, /*read_only=*/true, &catalog).pushed_predicates.empty());
+
+    catalog.setLabelStats(LabelId{2}, 1000);
+    EXPECT_EQ(analyzeExpandStrategy(plan, /*read_only=*/true, &catalog).pushed_predicates.size(), 1u);
+
+    // Unknown source/degree statistics keep the descriptor: the runtime guard
+    // owns the fallback decision.
+    EXPECT_EQ(analyzeExpandStrategy(plan, /*read_only=*/true, nullptr).pushed_predicates.size(), 1u);
+}
+
+TEST(ExpandPredicatePushdownTest, FullEdgeScanPathStaysDisjoint) {
+    auto expand = std::make_unique<BoundExpandOp>();
+    expand->src_variable = "__anon_0";
+    expand->dst_variable = "b";
+    expand->edge_variable = "r";
+    expand->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    expand->edge_label_ids = {EdgeLabelId{3}};
+    expand->child = BoundScanOp{};
+
+    BoundLogicalOperator plan =
+        makePushdownFilter(makeBinary(cypher::BinaryOperator::EQ, makeAgeRef("b"), makeIntLiteral(10)),
+                           BoundLogicalOperator(std::move(expand)));
+    const auto* expand_op = pushdownExpandOf(plan);
+    ASSERT_NE(expand_op, nullptr);
+
+    const ExpandStrategy strategy = analyzeExpandStrategy(plan, /*read_only=*/true);
+    EXPECT_EQ(strategy.full_edge_scan_labels.count(expand_op), 1u);
+    EXPECT_TRUE(strategy.pushed_predicates.empty());
+}
+
+TEST(ExpandPredicatePushdownTest, KillSwitchDisablesAnalysis) {
+    struct EnvGuard {
+        ~EnvGuard() {
+            unsetenv("EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF");
+        }
+    } env_guard;
+    ASSERT_EQ(setenv("EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF", "1", 1), 0);
+
+    BoundLogicalOperator plan =
+        makePushdownPlan(makeBinary(cypher::BinaryOperator::EQ, makeAgeRef("b"), makeIntLiteral(10)));
+    EXPECT_TRUE(analyzeExpandStrategy(plan, /*read_only=*/true).pushed_predicates.empty());
+}
+
 // ==================== GenerateIndexJoin: cross-label index guard (R2) ====================
 
 static std::shared_ptr<GraphSchema> makeIndexJoinCatalogSchema(bool message_name_index) {

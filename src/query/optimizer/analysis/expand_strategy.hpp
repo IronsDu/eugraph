@@ -1,5 +1,6 @@
 #pragma once
 
+#include "query/optimizer/analysis/expand_pushed_predicate.hpp"
 #include "query/planner/bound_logical_plan.hpp"
 
 #include <cstdint>
@@ -43,6 +44,12 @@ struct ExpandStrategy {
     /// pattern named none). Lowering applies it only if its structural
     /// preconditions hold (single output column, unbound endpoints).
     std::unordered_map<const binder::BoundExpandOp*, std::vector<EdgeLabelId>> full_edge_scan_labels;
+    /// Destination scalar-property comparisons that the Expand may evaluate
+    /// redundantly before handing rows upward. The Filter and its property
+    /// demand are kept (Phase 1), so dropping a row here is only an early
+    /// version of the same decision the Filter makes. Lowering forwards the
+    /// descriptor; it must not parse the Filter or re-run eligibility.
+    ExpandPushedPredicateMap pushed_predicates;
 };
 
 /// Budget used when the destination label cardinality is unknown: the
