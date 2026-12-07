@@ -105,6 +105,10 @@ struct FunctionDef {
     /// nulls regardless of this flag (Aggregation8 [3][4]).
     bool keeps_nulls = false;
 
+    /// True when evaluation depends on process state (e.g. rand()) and must not
+    /// be folded even if all argument columns are constant.
+    bool is_volatile = false;
+
     /// Unique key for overload resolution: name + arg_types
     std::string signatureKey() const {
         std::string key = name + "(";

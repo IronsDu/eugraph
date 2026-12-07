@@ -5690,6 +5690,42 @@ TEST_F(QueryExecutorTest, WhereInMixedTypes) {
     EXPECT_EQ(rows.size(), 1u);
 }
 
+TEST_F(QueryExecutorTest, WhereInConstantRangePreservesThreeValuedSemantics) {
+    auto result = execSync(*executor_, "RETURN 1 IN range(1, 10000) AS a, "
+                                       "10001 IN range(1, 10000) AS b, "
+                                       "NULL IN [] AS c, "
+                                       "2 IN [1, NULL] AS d, "
+                                       "1 IN [1.0] AS e, "
+                                       "1.0 IN [1] AS f, "
+                                       "9007199254740993 IN [9007199254740992] AS g, "
+                                       "[1] IN [[1]] AS h, "
+                                       "true IN [true] AS i");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    auto bool_at = [&](size_t i) {
+        EXPECT_TRUE(std::holds_alternative<bool>(result.rows[0][i]));
+        return std::get<bool>(result.rows[0][i]);
+    };
+    EXPECT_TRUE(bool_at(0));
+    EXPECT_FALSE(bool_at(1));
+    EXPECT_FALSE(bool_at(2));
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(result.rows[0][3]));
+    EXPECT_TRUE(bool_at(4));
+    EXPECT_TRUE(bool_at(5));
+    EXPECT_FALSE(bool_at(6));
+    EXPECT_TRUE(bool_at(7));
+    EXPECT_TRUE(bool_at(8));
+}
+
+TEST_F(QueryExecutorTest, WhereInSharedFlatList) {
+    insertTestVertices();
+    auto result = execSync(*executor_, "WITH [1, 2, 3] AS r MATCH (n:Person) WHERE 1 IN r RETURN count(n) AS c");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 5);
+}
+
 TEST_F(QueryExecutorTest, WhereInStringNotInIntList) {
     insertTestVertices();
     auto rows = execSync(*executor_, "MATCH (n:Person) WHERE 'a' IN [1, 2, 3] RETURN n").rows;
