@@ -1512,6 +1512,53 @@ TEST(MaterializationBoundaryTest, AggregateDefersGroupKeyPropertiesItDoesNotRead
     EXPECT_FALSE(it->second.contains(SlotId{13})) << "object columns must stay below the group key";
 }
 
+TEST(MaterializationBoundaryTest, LeftJoinRightSideSkipsUnusedOuterPe) {
+    // The left side produces `l`; the correlated right side only consumes its
+    // identity (no expression reads l's property column 11), so the right side
+    // must not materialise l's properties again.
+    auto left_join = std::make_unique<BoundLeftJoinOp>();
+    left_join->left = makeLabelScan("l", 0);
+    left_join->right = makeLabelScan("r", 1);
+    left_join->correlation.push_back(BoundLeftJoinOp::Correlation{SlotId{1}, 0, "l", 0});
+    BoundLogicalOperator root = BoundLogicalOperator(std::move(left_join));
+
+    PEPlan pe;
+    pe.source_slot_id = SlotId{1};
+    pe.prop_order = {{LabelId{1}, 1}};
+    pe.prop_slot_ids = {SlotId{11}};
+    PEPlans plans;
+    plans.emplace(SlotId{1}, pe);
+
+    NameSlotMap names;
+    AliasSlotMap aliases;
+    SlotResolver resolver(names, aliases);
+    SplitPEPlans split;
+    computeMaterializationBoundaries(root, plans, resolver, split);
+
+    auto* join_node = std::get_if<std::unique_ptr<BoundLeftJoinOp>>(&root);
+    ASSERT_TRUE(join_node && *join_node);
+    auto it = split.left_join_suppressed_pe.find(join_node->get());
+    ASSERT_NE(it, split.left_join_suppressed_pe.end());
+    EXPECT_TRUE(it->second.contains(SlotId{11})) << "the flat PE output slot must be suppressed";
+
+    // If the right side actually reads the property column, it must stay.
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = BoundExpression(BoundColumnRef(0, BoundType::Int64(), "x", SlotId{11}));
+    filter->child = makeLabelScan("r", 1);
+    auto filtered_join = std::make_unique<BoundLeftJoinOp>();
+    filtered_join->left = makeLabelScan("l", 0);
+    filtered_join->right = BoundLogicalOperator(std::move(filter));
+    filtered_join->correlation.push_back(BoundLeftJoinOp::Correlation{SlotId{1}, 0, "l", 0});
+    BoundLogicalOperator filtered_root = BoundLogicalOperator(std::move(filtered_join));
+
+    SplitPEPlans filtered_split;
+    computeMaterializationBoundaries(filtered_root, plans, resolver, filtered_split);
+    auto* filtered_join_node = std::get_if<std::unique_ptr<BoundLeftJoinOp>>(&filtered_root);
+    ASSERT_TRUE(filtered_join_node && *filtered_join_node);
+    EXPECT_TRUE(filtered_split.left_join_suppressed_pe.empty())
+        << "the right side reads the property slot; PE must stay in the sub-plan";
+}
+
 TEST(CostModelTest, CorrelatedVertexProbeIsLinear) {
     LogProp out;
     out.cardinality = 200.0;
