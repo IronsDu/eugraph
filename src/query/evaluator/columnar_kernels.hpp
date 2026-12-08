@@ -5,6 +5,7 @@
 #include "query/dataset/data_chunk.hpp"
 #include "query/dataset/row.hpp"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -279,6 +280,26 @@ struct MulOp {
         if constexpr (std::is_same_v<T, int64_t>)
             return checkedMul(lhs, rhs);
         return lhs * rhs;
+    }
+};
+
+/// Integer division/modulo keep the same checked semantics as the Value-based
+/// fallbacks (int64DivBatch / int64ModBatch): division or modulo by zero throws
+/// ArithmeticError and INT64_MIN % -1 is 0. Double operands use plain `/` and
+/// std::fmod, matching doubleDivBatch / doubleModBatch.
+struct DivOp {
+    template <typename T> static T apply(T lhs, T rhs) {
+        if constexpr (std::is_same_v<T, int64_t>)
+            return checkedDivide(lhs, rhs);
+        return lhs / rhs;
+    }
+};
+
+struct ModOp {
+    template <typename T> static T apply(T lhs, T rhs) {
+        if constexpr (std::is_same_v<T, int64_t>)
+            return checkedModulo(lhs, rhs);
+        return std::fmod(lhs, rhs);
     }
 };
 

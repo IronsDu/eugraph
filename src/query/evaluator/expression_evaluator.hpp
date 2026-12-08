@@ -138,6 +138,13 @@ private:
         std::vector<const Column*> entry_cols;
         std::vector<bool> predicate;
         DataChunk single_row_chunk;
+        // Batch execution state for list comprehensions, reused across batches
+        // and outer rows. filtered_chunk holds DICTIONARY views over loop_chunk's
+        // buffer, so its columns are cleared before the loop column is reset.
+        DataChunk loop_chunk;
+        DataChunk filtered_chunk;
+        SelectionVector filter_sel;
+        std::vector<bool> where_mask;
     };
     std::deque<EvalScratch> scratch_stack_;
     size_t eval_depth_ = 0;

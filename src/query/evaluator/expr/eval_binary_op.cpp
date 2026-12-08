@@ -451,6 +451,10 @@ bool ExpressionEvaluator::tryEvaluateTypedBinaryColumns(const binder::BoundBinar
             return typedBinaryEval<int64_t, int64_t, SubOp>(lhs, rhs, rows, result);
         if (op.op == cypher::BinaryOperator::MUL)
             return typedBinaryEval<int64_t, int64_t, MulOp>(lhs, rhs, rows, result);
+        if (op.op == cypher::BinaryOperator::DIV)
+            return typedBinaryEval<int64_t, int64_t, DivOp>(lhs, rhs, rows, result);
+        if (op.op == cypher::BinaryOperator::MOD)
+            return typedBinaryEval<int64_t, int64_t, ModOp>(lhs, rhs, rows, result);
         if (op.op == cypher::BinaryOperator::LT)
             return typedBinaryEval<int64_t, uint8_t, LtOp>(lhs, rhs, rows, result);
         if (op.op == cypher::BinaryOperator::GT)
@@ -472,6 +476,10 @@ bool ExpressionEvaluator::tryEvaluateTypedBinaryColumns(const binder::BoundBinar
             return typedBinaryEval<double, double, SubOp>(lhs, rhs, rows, result);
         if (op.op == cypher::BinaryOperator::MUL)
             return typedBinaryEval<double, double, MulOp>(lhs, rhs, rows, result);
+        if (op.op == cypher::BinaryOperator::DIV)
+            return typedBinaryEval<double, double, DivOp>(lhs, rhs, rows, result);
+        if (op.op == cypher::BinaryOperator::MOD)
+            return typedBinaryEval<double, double, ModOp>(lhs, rhs, rows, result);
         if (op.op == cypher::BinaryOperator::LT)
             return typedBinaryEval<double, uint8_t, LtOp>(lhs, rhs, rows, result);
         if (op.op == cypher::BinaryOperator::GT)

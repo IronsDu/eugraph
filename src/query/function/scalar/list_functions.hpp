@@ -6,6 +6,7 @@
 #include "query/function/scalar/support/typed_batch.hpp"
 
 #include <algorithm>
+#include <limits>
 
 namespace eugraph {
 namespace function {
@@ -187,16 +188,75 @@ inline void sizeStringBatchFn(const std::vector<const Column*>& args, Column& re
 
 // --- range ---
 
+/// Number of elements the range loop will produce, when that number fits in
+/// size_t. `fits` is false for the theoretical full-int64 ranges; those fall back
+/// to the loop without a reserve rather than guessing an allocation size.
+struct RangeLength {
+    size_t count = 0;
+    bool fits = false;
+};
+
+inline RangeLength rangeLength(int64_t start, int64_t end, int64_t step) {
+    const __int128 a = start;
+    const __int128 b = end;
+    const __int128 s = step;
+    __int128 n = 0;
+    if (s > 0) {
+        if (a > b)
+            return {0, true};
+        n = (b - a) / s + 1;
+    } else {
+        if (a < b)
+            return {0, true};
+        n = (a - b) / (-s) + 1;
+    }
+    if (n <= 0)
+        return {0, true};
+    if (n > static_cast<__int128>(std::numeric_limits<size_t>::max()))
+        return {0, false};
+    return {static_cast<size_t>(n), true};
+}
+
 inline Value rangeImpl(int64_t start, int64_t end, int64_t step) {
     ListValue lv;
-    if (step > 0) {
-        for (int64_t i = start; i <= end; i += step) {
-            lv.elements.push_back(ValueStorage{Value(i)});
+    const RangeLength len = rangeLength(start, end, step);
+    if (!len.fits) {
+        // Same iteration as before for ranges whose element count does not fit a
+        // size_t; such a call cannot complete (it exhausts memory) either way.
+        if (step > 0) {
+            for (int64_t i = start; i <= end; i += step)
+                lv.elements.push_back(ValueStorage{Value(i)});
+        } else {
+            for (int64_t i = start; i >= end; i += step)
+                lv.elements.push_back(ValueStorage{Value(i)});
         }
-    } else {
-        for (int64_t i = start; i >= end; i += step) {
-            lv.elements.push_back(ValueStorage{Value(i)});
+        return Value(mk<ListValue>(std::move(lv)));
+    }
+    if (len.count == 0)
+        return Value(mk<ListValue>(std::move(lv)));
+    if (len.count > lv.elements.max_size()) {
+        // Too large for any vector; keep the historical behaviour (it fails only
+        // after the allocator gives up) instead of throwing on reserve() early.
+        if (step > 0) {
+            for (int64_t i = start; i <= end; i += step)
+                lv.elements.push_back(ValueStorage{Value(i)});
+        } else {
+            for (int64_t i = start; i >= end; i += step)
+                lv.elements.push_back(ValueStorage{Value(i)});
         }
+        return Value(mk<ListValue>(std::move(lv)));
+    }
+
+    lv.elements.reserve(len.count);
+    // Count-based iteration. The old `i <= end; i += step` loop had signed
+    // overflow at the top of the int64 range; incrementing only while another
+    // element remains keeps the addition inside the range.
+    int64_t value = start;
+    for (size_t i = 0; i < len.count; ++i) {
+        lv.elements.emplace_back();
+        lv.elements.back().value = value;
+        if (i + 1 < len.count)
+            value += step;
     }
     return Value(mk<ListValue>(std::move(lv)));
 }
