@@ -847,6 +847,7 @@ std::optional<BoundExpression> Binder::bindExpression(const cypher::Expression& 
                 auto lc = std::make_unique<BoundListComprehension>();
                 lc->variable = ptr->variable;
                 lc->loop_column_index = loop_col;
+                lc->loop_type = BoundType::clone(elem_type);
                 lc->list_expr = std::move(*list_expr);
                 lc->where_pred = std::move(where_pred);
                 lc->projection = std::move(*projection);

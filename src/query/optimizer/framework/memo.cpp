@@ -1461,6 +1461,7 @@ binder::BoundExpression cloneBoundExpression(const binder::BoundExpression& expr
                 auto c = std::make_unique<binder::BoundListComprehension>();
                 c->variable = val->variable;
                 c->loop_column_index = val->loop_column_index;
+                c->loop_type = val->loop_type;
                 c->list_expr = cloneBoundExpression(val->list_expr);
                 c->where_pred = cloneOptExpr(val->where_pred);
                 c->projection = cloneBoundExpression(val->projection);

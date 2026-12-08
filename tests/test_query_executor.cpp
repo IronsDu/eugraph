@@ -6274,6 +6274,24 @@ TEST_F(QueryExecutorTest, PatternComprehensionBatchMultipleRows) {
 // bound variable, or failing to expose `posts` to the sub-plan -- makes the
 // comprehension drop its constraint and count `drop` as well, so the assertion is
 // exactly the difference between "constraint applied" (1) and "constraint lost" (2).
+TEST_F(QueryExecutorTest, ListComprehensionBatchedLargeLists) {
+    auto result = execSync(*executor_, "RETURN size([x IN range(1, 1000) WHERE x % 2 = 0 | x]) AS identity_count, "
+                                       "size([x IN range(1, 1000) WHERE x % 2 = 0 | x * 2]) AS projected_count, "
+                                       "[y IN [1, 2, 3] | y] AS small");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][0]));
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][1]));
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 500);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][1]), 500);
+    ASSERT_TRUE(std::holds_alternative<ListValuePtr>(result.rows[0][2]));
+    const auto& small = *std::get<ListValuePtr>(result.rows[0][2]);
+    ASSERT_EQ(small.elements.size(), 3u);
+    EXPECT_EQ(std::get<int64_t>(small.elements[0].value), 1);
+    EXPECT_EQ(std::get<int64_t>(small.elements[1].value), 2);
+    EXPECT_EQ(std::get<int64_t>(small.elements[2].value), 3);
+}
+
 TEST_F(QueryExecutorTest, ListComprehensionPatternPredicateCountsOnlyMatchingElements) {
     auto setup1 = execSync(*executor_, "CREATE (t1:T {id: 3}), (t9:T {id: 4})");
     ASSERT_TRUE(setup1.error.empty()) << setup1.error;
