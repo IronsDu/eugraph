@@ -455,38 +455,89 @@ folly::coro::AsyncGenerator<PathValue> ShortestPathPhysicalOp::allShortestPaths(
         co_return;
     }
 
-    std::unordered_map<VertexId, AllPathNode> visits;
-    std::vector<VertexId> frontier{start};
-    visits.emplace(start, AllPathNode{0, {}});
+    // Bidirectional distance maps: forward BFS to floor(D/2), backward BFS to
+    // ceil(D/2). Every vertex on a shortest path is reached by at least one
+    // side; the missing distance is D - other. This avoids the previous
+    // forward BFS all the way to D (c3-style: ~12k vertices / ~770k edges for
+    // a length-3 path).
+    std::unordered_map<VertexId, int> f_dist;
+    std::unordered_map<VertexId, int> b_dist;
+    f_dist.emplace(start, 0);
+    b_dist.emplace(end, 0);
 
-    for (size_t depth = 1; depth <= best && !frontier.empty(); ++depth) {
-        std::vector<VertexId> next;
-        auto frontier_lists = co_await scanBatch(frontier, forward_dir_);
-        for (size_t fi = 0; fi < frontier.size(); ++fi) {
-            if (cancelled())
-                co_return;
-            const VertexId v = frontier[fi];
-            const auto& edges = *frontier_lists[fi];
-            for (const auto& e : edges) {
-                if (e.id == v || e.id == start)
-                    continue;
-                // The endpoint may be reachable below the lower hop bound.
-                // It must not become a visited terminal in that case; keep
-                // searching until the first valid depth (best) and only then
-                // record parents. Otherwise a direct edge would incorrectly
-                // satisfy a `*2..3` allShortestPaths query.
-                if (e.id == end && depth < best)
-                    continue;
-                auto [it, inserted] = visits.try_emplace(e.id, AllPathNode{static_cast<int>(depth), {}});
-                if (inserted) {
-                    it->second.parents.push_back(e.link);
-                    next.push_back(e.id);
-                } else if (it->second.dist == static_cast<int>(depth)) {
-                    it->second.parents.push_back(e.link);
+    auto bfs = [&](Direction scan_dir, VertexId root, int limit,
+                   std::unordered_map<VertexId, int>& dist) -> folly::coro::Task<void> {
+        std::vector<VertexId> frontier{root};
+        for (int depth = 1; depth <= limit && !frontier.empty(); ++depth) {
+            std::vector<VertexId> next;
+            auto frontier_lists = co_await scanBatch(frontier, scan_dir);
+            for (size_t fi = 0; fi < frontier.size(); ++fi) {
+                if (cancelled())
+                    co_return;
+                const VertexId v = frontier[fi];
+                for (const auto& e : *frontier_lists[fi]) {
+                    if (e.id == root || e.id == v)
+                        continue;
+                    if (dist.try_emplace(e.id, depth).second)
+                        next.push_back(e.id);
                 }
             }
+            frontier = std::move(next);
         }
-        frontier = std::move(next);
+        co_return;
+    };
+
+    const int forward_limit = static_cast<int>(best / 2);
+    // Both sides only need floor(D/2). Any vertex on a shortest path has
+    // f + b = D, so at least one of f/b is <= floor(D/2); the other distance
+    // is derived below. Using ceil here makes the backward side explore the
+    // whole far half (c3: ~12k vertices for a length-3 path) and loses the
+    // bidirectional win.
+    const int backward_limit = forward_limit;
+    co_await bfs(forward_dir_, start, forward_limit, f_dist);
+    co_await bfs(backward_dir_, end, backward_limit, b_dist);
+
+    for (const auto& [v, b] : b_dist) {
+        const int f = static_cast<int>(best) - b;
+        if (f >= 0 && f <= static_cast<int>(best))
+            f_dist.try_emplace(v, f);
+    }
+    if (!f_dist.contains(end))
+        co_return;
+
+    // Build predecessor lists only for the vertices that can lie on a shortest
+    // path. A vertex at forward distance k may have multiple parents at k-1;
+    // scanning a level once records every edge (including parallel edges).
+    std::unordered_map<VertexId, std::vector<EdgeLink>> parents;
+    for (int depth = 0; depth < static_cast<int>(best); ++depth) {
+        std::vector<VertexId> level;
+        for (const auto& [v, d] : f_dist) {
+            if (d == depth)
+                level.push_back(v);
+        }
+        if (level.empty())
+            continue;
+        auto level_lists = co_await scanBatch(level, forward_dir_);
+        for (size_t li = 0; li < level.size(); ++li) {
+            if (cancelled())
+                co_return;
+            const VertexId v = level[li];
+            for (const auto& e : *level_lists[li]) {
+                if (e.id == v)
+                    continue;
+                auto it = f_dist.find(e.id);
+                if (it == f_dist.end() || it->second != depth + 1)
+                    continue;
+                EdgeLink link;
+                link.from = v;
+                link.to = e.id;
+                link.src = e.link.src;
+                link.dst = e.link.dst;
+                link.edge_id = e.link.edge_id;
+                link.edge_label_id = e.link.edge_label_id;
+                parents[e.id].push_back(link);
+            }
+        }
     }
 
     struct Frame {
@@ -508,14 +559,14 @@ folly::coro::AsyncGenerator<PathValue> ShortestPathPhysicalOp::allShortestPaths(
                 reversed.pop_back();
             continue;
         }
-        auto it = visits.find(frame.v);
-        if (it == visits.end() || frame.next_parent >= it->second.parents.size()) {
+        auto it = parents.find(frame.v);
+        if (it == parents.end() || frame.next_parent >= it->second.size()) {
             stack.pop_back();
             if (!stack.empty() && !reversed.empty())
                 reversed.pop_back();
             continue;
         }
-        const EdgeLink link = it->second.parents[frame.next_parent++];
+        const EdgeLink link = it->second[frame.next_parent++];
         reversed.push_back(link);
         stack.push_back(Frame{link.from, 0});
     }

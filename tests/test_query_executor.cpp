@@ -1209,6 +1209,24 @@ TEST_F(QueryExecutorTest, AllShortestPathsBoundEndpoints) {
     EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 2);
 }
 
+TEST_F(QueryExecutorTest, AllShortestPathsEnumeratesAllEqualLengthPaths) {
+    ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name: 'dp1'})-[:KNOWS]->(b:Person {name: 'dp2'}), "
+                                     "(a)-[:KNOWS]->(c:Person {name: 'dp3'}), "
+                                     "(b)-[:KNOWS]->(d:Person {name: 'dp4'}), "
+                                     "(c)-[:KNOWS]->(d) RETURN 1")
+                    .error.empty());
+
+    auto result = execSync(*executor_, "MATCH (a:Person {name: 'dp1'}), (d:Person {name: 'dp4'}) "
+                                       "MATCH p = allShortestPaths((a)-[:KNOWS*1..3]->(d)) "
+                                       "RETURN length(p) AS l, count(p) AS c");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][0]));
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][1]));
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 2);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][1]), 2);
+}
+
 TEST_F(QueryExecutorTest, ShortestPathBoundedSearchMarksBatchStrategy) {
     ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name: 'bp1'})-[:KNOWS]->(b:Person {name: 'bp2'}) "
                                      "-[:KNOWS]->(c:Person {name: 'bp3'}) RETURN 1")
