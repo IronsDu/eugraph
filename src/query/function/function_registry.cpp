@@ -1004,7 +1004,10 @@ std::unique_ptr<AggStateBase> initCollectState() {
     return std::make_unique<aggregate::CollectState>();
 }
 void updateCollectState(AggStateBase& s, const AggregateInput& in) {
-    static_cast<aggregate::CollectState&>(s).add(in.args[0]->getValue(in.row));
+    static_cast<aggregate::CollectState&>(s).add(*in.args[0], in.row);
+}
+void updateCollectBatchState(AggStateBase& s, std::span<const Column* const> args, const AggregateBatchRows& rows) {
+    static_cast<aggregate::CollectState&>(s).addBatch(*args[0], rows);
 }
 Value finalizeCollectState(const AggStateBase& s) {
     return static_cast<const aggregate::CollectState&>(s).finalize();
@@ -1040,7 +1043,8 @@ void FunctionRegistry::registerAggregateBuiltins() {
     using binder::BoundType;
 
     auto add = [this](std::string name, std::vector<binder::BoundType> args, BoundType ret, bool variadic,
-                      bool keeps_nulls, AggInitFn init, AggUpdateFn update, AggFinalizeFn finalize) {
+                      bool keeps_nulls, AggInitFn init, AggUpdateFn update, AggFinalizeFn finalize,
+                      AggUpdateBatchFn update_batch = nullptr) {
         FunctionDef def;
         def.name = std::move(name);
         def.arg_types = std::move(args);
@@ -1051,6 +1055,7 @@ void FunctionRegistry::registerAggregateBuiltins() {
         def.agg_init = init;
         def.agg_update = update;
         def.agg_finalize = finalize;
+        def.agg_update_batch = update_batch;
         functions_[def.name].push_back(std::move(def));
     };
 
@@ -1070,7 +1075,7 @@ void FunctionRegistry::registerAggregateBuiltins() {
     add("min", {}, BoundType::Any(), true, false, &initMinState, &updateMinState, &finalizeMinState);
     add("max", {}, BoundType::Any(), true, false, &initMaxState, &updateMaxState, &finalizeMaxState);
     add("collect", {}, BoundType::List(BoundType::Any()), true, false, &initCollectState, &updateCollectState,
-        &finalizeCollectState);
+        &finalizeCollectState, &updateCollectBatchState);
 
     add("percentileDisc", {BoundType::Double(), BoundType::Double()}, BoundType::Double(), false, false,
         &initPercentileDiscState, &updatePercentileDiscState, &finalizePercentileDiscState);

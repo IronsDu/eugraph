@@ -77,6 +77,22 @@ using AggInitFn = std::unique_ptr<AggStateBase> (*)();
 /// Null / count(*) / DISTINCT filtering is centralized in AggregatePhysicalOp.
 using AggUpdateFn = void (*)(AggStateBase&, const AggregateInput&);
 
+/// Logical rows handed to an AggUpdateBatchFn. `indices == nullptr` is the
+/// identity selection 0..count-1.
+///
+/// The operator has already applied its null policy, so a batch hook must not
+/// filter rows again. Grouping and DISTINCT dedup never use the batch path.
+struct AggregateBatchRows {
+    const uint32_t* indices = nullptr;
+    size_t count = 0;
+};
+
+/// Optional whole-chunk update. Aggregates that can consume a full evaluated
+/// batch without per-row dispatch (currently collect) provide this; the
+/// operator uses it only for global, non-DISTINCT aggregation. A hook must not
+/// retain the span, the columns or the row indices.
+using AggUpdateBatchFn = void (*)(AggStateBase&, std::span<const Column* const>, const AggregateBatchRows&);
+
 /// Produce final aggregate result from state.
 using AggFinalizeFn = Value (*)(const AggStateBase&);
 
@@ -108,6 +124,9 @@ struct FunctionDef {
     /// True when evaluation depends on process state (e.g. rand()) and must not
     /// be folded even if all argument columns are constant.
     bool is_volatile = false;
+
+    /// Optional whole-chunk aggregate update (see AggUpdateBatchFn).
+    AggUpdateBatchFn agg_update_batch = nullptr;
 
     /// Unique key for overload resolution: name + arg_types
     std::string signatureKey() const {

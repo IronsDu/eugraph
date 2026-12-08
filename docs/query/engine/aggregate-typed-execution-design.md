@@ -124,8 +124,9 @@ double  getDouble(size_t i) const;
 
 - `CountState`：只 `++value`；
 - `Int64SumState::add(int64_t)`、`DoubleSumState::add(double)`、`AvgState::add(double)`；
-- `MinMaxState`/`CollectState`/`PercentileState`：继续接收 `Value`，因为语义本身
-  需要通用比较/存储；
+- `MinMaxState`/`PercentileState`：继续接收 `Value`，因为语义本身需要通用比较/存储；
+- `CollectState`：typed 标量参数直接按列类型写 `ListValue`（见 §9.1），非标量回退
+  `getValue`；不再先攒 `std::vector<Value>` 再整体复制；
 - `PercentileState::capturePercentile` 从 `args[1].getValue(row)` 取，值/百分位
   参数都走列视图。
 
@@ -187,6 +188,63 @@ double  getDouble(size_t i) const;
 - 2026-11-04 LDBC 读基准（Release，全量预热稳态）：complex 合计 637.0 ms vs neo4j
   269.8 ms；本分支改动的绝对值/剩余候选见
   [comparison §5.8](../../benchmark/ldbc-snb-sf0.1-comparison.md) 与 §3.10。
+
+### 9.1 第二批：typed DISTINCT / global fast path / batch collect（2026-12-08）
+
+**背景**：`count(DISTINCT x % 1000)` / `collect(DISTINCT x % 1000)` 在 1M 行上
+约 82 ms，`collect(x)` 约 57 ms，neo4j 约 28–30 ms。
+
+**第一批之后仍存在的成本**（perf + 分配计数器）：
+
+- DISTINCT 每行把 `args[0].getValue(row)` 包成 48B `Value` 再进
+  `unordered_set<Value>`；全局聚合（无 GROUP BY）仍每行构造空 `Row` 并做一次 hash 查找。
+- `collect` 先 `vector<Value>` 增长（约 100MB 搬移），finalize 再复制 48MB 进
+  `ListValue`，每行走一次函数指针 + 一个 `Value`。
+- 聚合参数列只对 sum/avg typed；`count/collect/min/max` 参数保持 ANY，表达式求值
+  和 `Column::setValueImpl` 走 variant。
+- `UNWIND` 的输出元素列是 ANY，导致下游 `x % 1000` 退回 `int64ModBatch`。
+
+**改动**：
+
+1. **参数列 typed 规则**：INT64/BOOL/STRING 的聚合参数一律 typed；DOUBLE 只允许
+   sum/avg/count（算术或只看 null/相等），collect/min/max/percentile 的 DOUBLE 参数
+   保持 ANY——`merge(INT64, DOUBLE)` 会把混合 CASE/字面量绑成 DOUBLE，但运行时仍可能
+   是 int，typed 列会把它变成 5.0。
+2. **全局聚合快路径**：无 GROUP BY 时只维护一个 `GroupState`，不再为每行构造 `Row`
+   和查 hash map。
+3. **`AggregateDistinctSet`**：按参数列类型选择 `unordered_set<int64_t/double/bool/string>`，
+   只有实体/容器/ANY 才回退 `Value` 集合；generic 集合使用 numeric-aware hash（int64 按
+   `double` 哈希），修复 1 与 1.0 在 DISTINCT 中因 hash 不同而不去重的 old bug，
+   与 `ValueContentEqual`/neo4j 对齐。
+4. **`CollectState` 原地构建**：状态直接持有 `ListValuePtr`，typed 标量直接写
+   `ValueStorage`；finalize 返回共享指针，不再复制元素。新增 `AggUpdateBatchFn`
+   （DuckDB `aggregate_update_t` 的 batch 形态）：全局、非 DISTINCT 聚合按 chunk 批量
+   更新；null 跳过的行集合用可复用的 selection 表示，全 valid 时用 identity。
+5. **UNWIND 元素列 typed**：元素类型是 INT64/BOOL/STRING 时，输出列使用对应 typed
+   layout，元素写入走 `setInt64/setDouble/setBool/setString`；DOUBLE 仍为 ANY（理由同上）。
+6. **chunk 级复用**：聚合参数列、group key 列跨 chunk 复用 buffer；UNWIND 标量输出
+   的 chunk 行数从 1024 提到 8192，摊薄 per-chunk 的 schema/列/参数求值成本。
+
+**结果**（同二进制 legacy/fast 交错，3 warmup + 15 轮，min/p50）：
+
+| 查询 | legacy | fast | 加速 |
+|---|---:|---:|---:|
+| `count(DISTINCT x % 1000)` | 80.2 / 81.4 ms | **25.5 / 25.9 ms** | 3.15× |
+| `size(collect(DISTINCT x % 1000))` | 81.0 / 82.2 ms | **25.7 / 26.3 ms** | 3.15× |
+| `size(collect(x))`（1M） | 56.6 / 58.6 ms | **25.9 / 27.2 ms** | 2.19× |
+
+对 neo4j（同机交错，15 轮）：count(DISTINCT) 25.3 vs 27.6 ms（0.92×）、
+collect(DISTINCT) 25.7 vs 27.8 ms（0.92×）、collect(1M) 26.4 vs 26.2 ms（1.01×，打平）。
+
+**验证**：`query_executor_tests` 736/736；`optimizer_tests` 210/210；受影响 TCK 子集
+（aggregation/list/comparison/boolean/mathematical/quantifier/typeConversion/literals/
+unwind/match-where）**1278 scenarios / 5024 steps 全部通过**。全量 TCK/ASan 交 CI。
+
+**未做**：GROUP BY 的批量 update（需要 per-group selection）；typed group-key hash；
+collect 的元素 vector 仍按几何增长（没有可靠基数 hint）；`WITH DISTINCT` 仍走
+`RowHash`，1 vs 1.0 的去重不一致属于独立待办。
+
+---
 
 ## 10. 风险
 

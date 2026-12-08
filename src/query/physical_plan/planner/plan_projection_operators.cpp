@@ -365,11 +365,28 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
 
                 Schema output_schema = child_schema;
                 output_schema.push_back(v.variable);
-                output_types.push_back(binder::BoundType::Any());
 
-                auto result = std::make_unique<UnwindPhysicalOp>(
-                    std::move(v.list_expr), unwind_col_index, binder::BoundType::Any(), std::move(child_schema),
-                    std::vector<binder::BoundType>(output_types), std::move(child_op));
+                // Type the element column when the list's element type is a
+                // representation-stable scalar. This lets downstream operators
+                // (aggregates, filters, projections) stay on typed kernels for
+                // e.g. UNWIND range(...) instead of falling back to Value reads.
+                // DOUBLE stays ANY: merge(INT64, DOUBLE) binds a mixed literal
+                // as DOUBLE while its elements keep their int/double variants,
+                // and coercion here would change those values.
+                binder::BoundType unwind_elem_type = binder::BoundType::Any();
+                const auto& unwind_list_type = getBoundExprType(v.list_expr);
+                if (unwind_list_type.kind == binder::BoundTypeKind::LIST && unwind_list_type.element_type) {
+                    const auto elem_kind = unwind_list_type.element_type->kind;
+                    if (elem_kind == binder::BoundTypeKind::INT64 || elem_kind == binder::BoundTypeKind::BOOL ||
+                        elem_kind == binder::BoundTypeKind::STRING)
+                        unwind_elem_type = binder::BoundType::clone(*unwind_list_type.element_type);
+                }
+                output_types.push_back(unwind_elem_type);
+
+                std::vector<binder::BoundType> unwind_types = output_types;
+                auto result = std::make_unique<UnwindPhysicalOp>(std::move(v.list_expr), unwind_col_index,
+                                                                 std::move(unwind_elem_type), std::move(child_schema),
+                                                                 std::move(unwind_types), std::move(child_op));
                 result->setEvalContext(ctx.eval_ctx);
                 TupleSlotLayout unwind_layout = cr.slot_layout;
                 if (v.variable_slot_id != binder::INVALID_SLOT_ID)

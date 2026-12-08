@@ -3131,6 +3131,141 @@ TEST_F(QueryExecutorAggTest, TypedComplexAggregateAcrossChunks) {
     EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 2000);
 }
 
+// UNWIND types its element column only for representation-stable scalar lists.
+// A mixed int/double literal binds as DOUBLE (merge), but its elements keep
+// their runtime variants; the column must stay ANY so collect() does not coerce
+// the int element to double.
+TEST_F(QueryExecutorAggTest, UnwindMixedNumericKeepsRuntimeTypes) {
+    auto result = execSync(*executor_, "UNWIND [1, 2.5, 3] AS x RETURN collect(x) AS l");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    const auto& list = *std::get<ListValuePtr>(result.rows[0][0]);
+    ASSERT_EQ(list.elements.size(), 3);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(list.elements[0].value));
+    EXPECT_EQ(std::get<int64_t>(list.elements[0].value), 1);
+    ASSERT_TRUE(std::holds_alternative<double>(list.elements[1].value));
+    EXPECT_DOUBLE_EQ(std::get<double>(list.elements[1].value), 2.5);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(list.elements[2].value));
+    EXPECT_EQ(std::get<int64_t>(list.elements[2].value), 3);
+}
+
+// Typed DISTINCT keys: INT64/DOUBLE/BOOL/STRING arguments are deduplicated
+// through a typed set (no 48-byte Value per row); mixed/ANY arguments keep the
+// generic Value path. The global-aggregate path (no GROUP BY) also skips the
+// per-row Row hash lookup.
+TEST_F(QueryExecutorAggTest, DistinctTypedKeysAcrossChunks) {
+    auto result = execSync(*executor_, "UNWIND range(1, 3000) AS x "
+                                       "RETURN count(DISTINCT x % 1000) AS c, "
+                                       "size(collect(DISTINCT x % 1000)) AS n");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 1000);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][1]), 1000);
+}
+
+TEST_F(QueryExecutorAggTest, DistinctGroupedKeepsSetsIndependent) {
+    auto result = execSync(*executor_, "UNWIND range(1, 3000) AS x "
+                                       "RETURN x % 3 AS g, count(DISTINCT x % 5) AS c, "
+                                       "size(collect(DISTINCT x % 5)) AS n ORDER BY g");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 3);
+    for (size_t i = 0; i < result.rows.size(); ++i) {
+        EXPECT_EQ(std::get<int64_t>(result.rows[i][0]), static_cast<int64_t>(i));
+        EXPECT_EQ(std::get<int64_t>(result.rows[i][1]), 5) << "group " << i;
+        EXPECT_EQ(std::get<int64_t>(result.rows[i][2]), 5) << "group " << i;
+    }
+}
+
+TEST_F(QueryExecutorAggTest, DistinctStringKeysKeepFirstOccurrenceOrder) {
+    auto result = execSync(*executor_, "UNWIND ['b', 'a', 'b', 'c'] AS x "
+                                       "RETURN count(DISTINCT x) AS c, collect(DISTINCT x) AS l");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 3);
+    const auto& list = *std::get<ListValuePtr>(result.rows[0][1]);
+    ASSERT_EQ(list.elements.size(), 3);
+    const char* expected[3] = {"b", "a", "c"};
+    for (size_t i = 0; i < 3; ++i) {
+        ASSERT_TRUE(std::holds_alternative<std::string>(list.elements[i].value));
+        EXPECT_EQ(std::get<std::string>(list.elements[i].value), expected[i]);
+    }
+}
+
+TEST_F(QueryExecutorAggTest, DistinctMixedNumericKeepsValueSemantics) {
+    // A mixed int/double list keeps the ANY storage: 1 and 1.0 are equal under
+    // Cypher equality, so DISTINCT keeps the first occurrence (the int) only.
+    auto result = execSync(*executor_, "UNWIND [1, 1.0, 2, 2.0, 2] AS x "
+                                       "RETURN count(DISTINCT x) AS c, collect(DISTINCT x) AS l");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 2);
+    const auto& list = *std::get<ListValuePtr>(result.rows[0][1]);
+    ASSERT_EQ(list.elements.size(), 2);
+    auto as_double = [](const Value& v) {
+        if (const auto* i = std::get_if<int64_t>(&v))
+            return static_cast<double>(*i);
+        return std::get<double>(v);
+    };
+    EXPECT_DOUBLE_EQ(as_double(list.elements[0].value), 1.0);
+    EXPECT_DOUBLE_EQ(as_double(list.elements[1].value), 2.0);
+}
+
+TEST_F(QueryExecutorAggTest, DistinctNullsAndEmptyInput) {
+    auto nulls = execSync(*executor_, "UNWIND [1, null, 1, null, 2] AS x "
+                                      "RETURN count(DISTINCT x) AS c, collect(DISTINCT x) AS l");
+    ASSERT_TRUE(nulls.error.empty()) << nulls.error;
+    ASSERT_EQ(nulls.rows.size(), 1);
+    EXPECT_EQ(std::get<int64_t>(nulls.rows[0][0]), 2);
+    const auto& list = *std::get<ListValuePtr>(nulls.rows[0][1]);
+    ASSERT_EQ(list.elements.size(), 2);
+    EXPECT_EQ(std::get<int64_t>(list.elements[0].value), 1);
+    EXPECT_EQ(std::get<int64_t>(list.elements[1].value), 2);
+
+    auto empty = execSync(*executor_, "UNWIND [] AS x "
+                                      "RETURN count(DISTINCT x) AS c, collect(DISTINCT x) AS l");
+    ASSERT_TRUE(empty.error.empty()) << empty.error;
+    ASSERT_EQ(empty.rows.size(), 1);
+    EXPECT_EQ(std::get<int64_t>(empty.rows[0][0]), 0);
+    EXPECT_TRUE(std::get<ListValuePtr>(empty.rows[0][1])->elements.empty());
+}
+
+TEST_F(QueryExecutorAggTest, CollectBatchWithOtherAggregates) {
+    // collect takes the whole-chunk batch path; sum and count(DISTINCT x) still
+    // update per row. Both must see the same rows and keep their own state.
+    auto result = execSync(*executor_, "UNWIND range(1, 5) AS x "
+                                       "RETURN sum(x) AS s, collect(x) AS l, count(DISTINCT x % 2) AS c");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 15);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][2]), 2);
+    const auto& list = *std::get<ListValuePtr>(result.rows[0][1]);
+    ASSERT_EQ(list.elements.size(), 5);
+    for (size_t i = 0; i < list.elements.size(); ++i)
+        EXPECT_EQ(std::get<int64_t>(list.elements[i].value), static_cast<int64_t>(i + 1));
+}
+
+TEST_F(QueryExecutorAggTest, CollectBatchKeepsNullPolicy) {
+    // User collect() drops NULLs: the batch path receives a filtered row set.
+    auto dropped = execSync(*executor_, "UNWIND [1, null, 3, null, 2] AS x RETURN collect(x) AS l");
+    ASSERT_TRUE(dropped.error.empty()) << dropped.error;
+    const auto& kept = *std::get<ListValuePtr>(dropped.rows[0][0]);
+    ASSERT_EQ(kept.elements.size(), 3);
+    EXPECT_EQ(std::get<int64_t>(kept.elements[0].value), 1);
+    EXPECT_EQ(std::get<int64_t>(kept.elements[1].value), 3);
+    EXPECT_EQ(std::get<int64_t>(kept.elements[2].value), 2);
+}
+
+TEST_F(QueryExecutorAggTest, CollectBuildsListInPlace) {
+    auto result = execSync(*executor_, "UNWIND range(1, 10000) AS x RETURN collect(x) AS xs");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1);
+    const auto& list = *std::get<ListValuePtr>(result.rows[0][0]);
+    ASSERT_EQ(list.elements.size(), 10000);
+    for (size_t i = 0; i < list.elements.size(); ++i) {
+        ASSERT_TRUE(std::holds_alternative<int64_t>(list.elements[i].value)) << "index " << i;
+        EXPECT_EQ(std::get<int64_t>(list.elements[i].value), static_cast<int64_t>(i + 1)) << "index " << i;
+    }
+}
+
 // ==================== M6: Multi-Label Tests ====================
 
 class QueryExecutorMultiLabelTest : public ::testing::Test {
