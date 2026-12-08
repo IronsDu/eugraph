@@ -56,6 +56,13 @@ std::unique_ptr<ChosenPlan> QueryOptimizer::optimize(binder::BoundLogicalPlan& p
     // CrossProduct(CorrelatedSource, LabelScan) that restricts the scanned
     // vertex to the edge endpoints. Selection stays in CBO (Impl + cost).
     normalization.add(std::make_unique<AnnotateEndpointProbeNormalization>());
+    // Top-N: annotate a constant LIMIT/SKIP window onto Sort.top_n (the same
+    // window fusion as DuckDB's TopN::Optimize). This is normalization, not a
+    // Cascades candidate: there is no cost-based alternative, and the decision
+    // must also be visible on the RBO tree (plan.root = memo.copyOut(...)). The
+    // LIMIT/SKIP nodes stay for the LateMaterialize boundary and FilterPushdown
+    // barrier; physical lowering absorbs them via absorbed_by_top_n.
+    normalization.add(std::make_unique<AnnotateTopNNormalization>());
     NormalizationContext normalization_ctx;
     normalization.run(plan.root, normalization_ctx);
     memo_.setCommuteSafe(normalization_ctx.commute_safe);

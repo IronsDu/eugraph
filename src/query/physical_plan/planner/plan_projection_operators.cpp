@@ -3,6 +3,9 @@
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
 #include "query/physical_plan/planner/plan_internal.hpp"
 
+#include <algorithm>
+#include <limits>
+
 namespace eugraph {
 namespace compute {
 
@@ -230,6 +233,27 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                     sort_items.push_back(std::move(item));
                 }
 
+                // Top-N annotation (optimizer/normalization): the constant
+                // LIMIT/SKIP window was fused into the Sort before CBO and the
+                // window nodes were removed from the logical tree. Lowering only
+                // instantiates the bounded operator; it never infers the window
+                // from the surrounding plan shape.
+                if (v.top_n.has_value()) {
+                    std::vector<TopNPhysicalOp::SortItem> topn_items;
+                    topn_items.reserve(sort_items.size());
+                    for (auto& item : sort_items)
+                        topn_items.push_back(TopNPhysicalOp::SortItem{std::move(item.expr), item.ascending});
+                    const auto limit_rows = static_cast<size_t>(
+                        std::min<uint64_t>(v.top_n->capacity - v.top_n->offset, std::numeric_limits<size_t>::max()));
+                    const auto skip_rows =
+                        static_cast<size_t>(std::min<uint64_t>(v.top_n->offset, std::numeric_limits<size_t>::max()));
+                    auto result = std::make_unique<TopNPhysicalOp>(std::move(topn_items), limit_rows, skip_rows,
+                                                                   std::move(cr.op));
+                    result->setEvalContext(ctx.eval_ctx);
+                    return PlanOperatorResult{std::move(result), std::move(cr.output_schema),
+                                              std::move(cr.output_types), std::move(cr.slot_layout)};
+                }
+
                 auto result = std::make_unique<SortPhysicalOp>(std::move(sort_items), std::move(cr.op));
                 result->setEvalContext(ctx.eval_ctx);
                 return PlanOperatorResult{std::move(result), std::move(cr.output_schema), std::move(cr.output_types),
@@ -239,6 +263,12 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                 if (!val)
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
+
+                // Absorbed by the Top-N annotation (normalization): the bounded
+                // operator applies the offset while emitting, so lowering must
+                // not skip again.
+                if (v.absorbed_by_top_n)
+                    return asFamily(planBoundOperator(v.child, store, meta, ctx, input_schema, input_types, deferred));
 
                 auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types, deferred);
                 if (std::holds_alternative<std::string>(child_result))
@@ -252,6 +282,10 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                 if (!val)
                     return std::string("internal error: null operator in plan");
                 auto& v = *val;
+
+                // The Top-N annotation already enforces LIMIT (+SKIP) at the
+                // Sort boundary; the LIMIT node is not instantiated.
+                const bool topn_absorbed = v.absorbed_by_top_n;
 
                 // LIMIT-boundary split:
                 //   LIMIT(Project(Sort/Filter(...)))
@@ -276,16 +310,19 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                         if (std::holds_alternative<std::string>(child_result))
                             return std::get<std::string>(child_result);
                         auto cr = extractChildResult(std::move(child_result));
-                        auto limit_op =
-                            std::make_unique<LimitPhysicalOp>(v.constant, std::move(v.expr), std::move(cr.op));
-                        auto limit_result = extractChildResult(
-                            PlanOperatorResult{std::move(limit_op), std::move(cr.output_schema),
-                                               std::move(cr.output_types), std::move(cr.slot_layout)});
-                        auto lm_result =
-                            materializeDeferredAfterLimit(std::move(limit_result), ctx, limit_deferred, store);
+                        if (!topn_absorbed) {
+                            auto limit_op =
+                                std::make_unique<LimitPhysicalOp>(v.constant, std::move(v.expr), std::move(cr.op));
+                            cr = extractChildResult(PlanOperatorResult{std::move(limit_op), std::move(cr.output_schema),
+                                                                       std::move(cr.output_types),
+                                                                       std::move(cr.slot_layout)});
+                        }
+                        auto lm_result = materializeDeferredAfterLimit(std::move(cr), ctx, limit_deferred, store);
                         return planProjectOperator(project, extractChildResult(std::move(lm_result)), ctx);
                     }
                 }
+                if (topn_absorbed)
+                    return asFamily(planBoundOperator(v.child, store, meta, ctx, input_schema, input_types, deferred));
                 auto child_result = planBoundOperator(v.child, store, meta, ctx, input_schema, input_types, deferred);
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);

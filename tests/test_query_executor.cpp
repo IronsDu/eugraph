@@ -2804,6 +2804,223 @@ TEST_F(QueryExecutorTest, SkipWithOrderBy) {
     EXPECT_EQ(std::get<int64_t>(result.rows[1][0]), 3);
 }
 
+// ==================== Top-N (ORDER BY + LIMIT) ====================
+
+/// A constant LIMIT over a Sort must lower to the bounded Top-N operator and
+/// absorb the LIMIT/SKIP nodes. EXPLAIN is the observable proof that the new
+/// path is active (the fallback is asserted in the comparison test below).
+TEST_F(QueryExecutorTest, OrderByLimitUsesTopN) {
+    insertAgedPeople();
+
+    const std::string query = "MATCH (n:Person) WHERE n.age IS NOT NULL "
+                              "RETURN n.name AS name, n.age AS age ORDER BY age DESC, name ASC LIMIT 2";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("TopN(keys=["), std::string::npos) << plan;
+    EXPECT_NE(plan.find("DESC"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Sort("), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Limit("), std::string::npos) << plan;
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "p4");
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][1]), 20);
+    EXPECT_EQ(std::get<std::string>(result.rows[1][0]), "p3");
+    EXPECT_EQ(std::get<int64_t>(result.rows[1][1]), 15);
+}
+
+/// Aggregating RETURN builds Project -> Sort (Sort sits above the projection),
+/// a different shape from the non-aggregating path Limit -> Project -> Sort.
+/// The descriptor must recognise it too.
+TEST_F(QueryExecutorTest, AggregateOrderByLimitUsesTopN) {
+    insertAgedPeople();
+
+    const std::string query = "MATCH (n:Person) RETURN n.age AS age, count(*) AS c ORDER BY c DESC, age ASC LIMIT 2";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("Aggregate"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("TopN("), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Sort("), std::string::npos) << plan;
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 2u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 5);
+    EXPECT_EQ(std::get<int64_t>(result.rows[1][0]), 10);
+}
+
+/// SKIP folds into the Top-N capacity (LIMIT+SKIP) and the operator applies the
+/// offset while emitting. The result must match the Sort+Limit fallback row for
+/// row (same binary, EUGRAPH_TOPN_OFF switches the path).
+TEST_F(QueryExecutorTest, OrderByLimitSkipMatchesSortFallback) {
+    insertAgedPeople();
+
+    const std::string query = "MATCH (n:Person) RETURN n.name AS name, n.age AS age "
+                              "ORDER BY age DESC, name ASC SKIP 1 LIMIT 2";
+    auto topn = execSync(*executor_, query);
+    ASSERT_TRUE(topn.error.empty()) << topn.error;
+    ASSERT_EQ(topn.rows.size(), 2u);
+    const std::string topn_plan = getExplainPlanText(*executor_, query);
+    EXPECT_NE(topn_plan.find("TopN("), std::string::npos) << topn_plan;
+    EXPECT_NE(topn_plan.find("skip=1"), std::string::npos) << topn_plan;
+    EXPECT_EQ(topn_plan.find("Skip("), std::string::npos) << topn_plan;
+
+    ExecutionResult fallback;
+    {
+        ScopedEnvVar off("EUGRAPH_TOPN_OFF", "1");
+        const std::string fallback_plan = getExplainPlanText(*executor_, query);
+        EXPECT_NE(fallback_plan.find("Sort("), std::string::npos) << fallback_plan;
+        EXPECT_EQ(fallback_plan.find("TopN("), std::string::npos) << fallback_plan;
+        fallback = execSync(*executor_, query);
+    }
+    ASSERT_TRUE(fallback.error.empty()) << fallback.error;
+    ASSERT_EQ(fallback.rows.size(), topn.rows.size());
+    for (size_t r = 0; r < topn.rows.size(); ++r) {
+        ASSERT_EQ(topn.rows[r].size(), fallback.rows[r].size());
+        for (size_t c = 0; c < topn.rows[r].size(); ++c)
+            EXPECT_EQ(topn.rows[r][c], fallback.rows[r][c]) << "row " << r << " col " << c;
+    }
+}
+
+/// NULL sort keys and a limit larger than the input must keep the exact
+/// cypherCompareValues (NULLS LAST) semantics of Sort.
+TEST_F(QueryExecutorTest, TopNNullKeysAndLargeLimitMatchFallback) {
+    insertAgedPeople();
+
+    const std::string query = "MATCH (n:Person) RETURN n.name AS name, n.age AS age ORDER BY age ASC LIMIT 10";
+    auto topn = execSync(*executor_, query);
+    ASSERT_TRUE(topn.error.empty()) << topn.error;
+    ASSERT_EQ(topn.rows.size(), 5u);
+    EXPECT_EQ(std::get<std::string>(topn.rows[0][0]), "p1");
+    EXPECT_EQ(std::get<std::string>(topn.rows[3][0]), "p4");
+    // NULL age sorts last under ASC (NULLS LAST).
+    EXPECT_EQ(std::get<std::string>(topn.rows[4][0]), "p5");
+
+    ExecutionResult fallback;
+    {
+        ScopedEnvVar off("EUGRAPH_TOPN_OFF", "1");
+        fallback = execSync(*executor_, query);
+    }
+    ASSERT_TRUE(fallback.error.empty()) << fallback.error;
+    ASSERT_EQ(fallback.rows.size(), topn.rows.size());
+    for (size_t r = 0; r < topn.rows.size(); ++r) {
+        ASSERT_EQ(topn.rows[r].size(), fallback.rows[r].size());
+        for (size_t c = 0; c < topn.rows[r].size(); ++c)
+            EXPECT_EQ(topn.rows[r][c], fallback.rows[r][c]) << "row " << r << " col " << c;
+    }
+}
+
+/// LIMIT-boundary late materialisation and Top-N must compose: `age` is only
+/// consumed by the RETURN projection, so it is materialised after the Top-N
+/// (only k rows), while `name` is still available for the heap.
+TEST_F(QueryExecutorTest, TopNLimitBoundaryDeferredOutputMatchesFallback) {
+    insertAgedPeople();
+
+    const std::string query = "MATCH (n:Person) RETURN n.name AS name, n.age AS age "
+                              "ORDER BY name DESC LIMIT 2";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("TopN("), std::string::npos) << plan;
+    EXPECT_NE(plan.find("LateMaterialize"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Limit("), std::string::npos) << plan;
+
+    auto topn = execSync(*executor_, query);
+    ASSERT_TRUE(topn.error.empty()) << topn.error;
+    ASSERT_EQ(topn.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(topn.rows[0][0]), "p5");
+    EXPECT_EQ(std::get<std::string>(topn.rows[1][0]), "p4");
+
+    ExecutionResult fallback;
+    {
+        ScopedEnvVar off("EUGRAPH_TOPN_OFF", "1");
+        fallback = execSync(*executor_, query);
+    }
+    ASSERT_TRUE(fallback.error.empty()) << fallback.error;
+    ASSERT_EQ(fallback.rows.size(), topn.rows.size());
+    for (size_t r = 0; r < topn.rows.size(); ++r) {
+        ASSERT_EQ(topn.rows[r].size(), fallback.rows[r].size());
+        for (size_t c = 0; c < topn.rows[r].size(); ++c)
+            EXPECT_EQ(topn.rows[r][c], fallback.rows[r][c]) << "row " << r << " col " << c;
+    }
+}
+
+/// A runtime LIMIT (parameter) has no constant budget at planning time, so the
+/// descriptor must not fire; the Sort's existing limit-hint path remains.
+TEST_F(QueryExecutorTest, ParameterizedLimitKeepsSortPath) {
+    insertAgedPeople();
+    const std::unordered_map<std::string, Value> params{{"n", Value(static_cast<int64_t>(2))}};
+
+    const std::string query = "MATCH (n:Person) WHERE n.age IS NOT NULL "
+                              "RETURN n.name AS name, n.age AS age ORDER BY age DESC, name ASC LIMIT $n";
+    auto explained = execSyncParams(*executor_, "EXPLAIN " + query, params);
+    ASSERT_TRUE(explained.error.empty()) << explained.error;
+    std::string plan;
+    for (const auto& row : explained.rows) {
+        if (!row.empty() && std::holds_alternative<std::string>(row[0]))
+            plan += std::get<std::string>(row[0]) + "\n";
+    }
+    EXPECT_NE(plan.find("Sort("), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("TopN("), std::string::npos) << plan;
+
+    auto result = execSyncParams(*executor_, query, params);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "p4");
+    EXPECT_EQ(std::get<std::string>(result.rows[1][0]), "p3");
+}
+
+/// DISTINCT sits between LIMIT and Sort: top(k) rows are not the same as the
+/// first k distinct rows, so this shape must stay on Sort + Limit.
+TEST_F(QueryExecutorTest, DistinctOrderByLimitKeepsSortPath) {
+    insertAgedPeople();
+
+    const std::string query = "MATCH (n:Person) RETURN DISTINCT n.age AS age ORDER BY age LIMIT 2";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("Sort("), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("TopN("), std::string::npos) << plan;
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 2u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 5);
+    EXPECT_EQ(std::get<int64_t>(result.rows[1][0]), 10);
+}
+
+/// LIMIT 0 is not fused: LIMIT keeps its side-effect drain contract, so no
+/// descriptor is emitted and the plan keeps the Limit node.
+TEST_F(QueryExecutorTest, OrderByLimitZeroKeepsLimitPath) {
+    insertAgedPeople();
+
+    const std::string query = "MATCH (n:Person) RETURN n.name AS name ORDER BY name LIMIT 0";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("Limit("), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("TopN("), std::string::npos) << plan;
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    EXPECT_EQ(result.rows.size(), 0u);
+}
+
+/// The Top-N must drain its child: writes below ORDER BY are executed for every
+/// input row even though only the top row is returned.
+TEST_F(QueryExecutorTest, TopNDrainsWriteSideEffects) {
+    insertAgedPeople();
+
+    auto write = execSync(*executor_, "MATCH (n:Person) SET n.age = n.age + 100 "
+                                      "RETURN n.name AS name ORDER BY name LIMIT 1");
+    ASSERT_TRUE(write.error.empty()) << write.error;
+    ASSERT_EQ(write.rows.size(), 1u);
+
+    auto count = execSync(*executor_, "MATCH (n:Person) WHERE n.age >= 100 RETURN count(*) AS n");
+    ASSERT_TRUE(count.error.empty()) << count.error;
+    ASSERT_EQ(count.rows.size(), 1u);
+    // 4 non-NULL ages existed; the NULL row stays NULL, but all rows were visited.
+    EXPECT_EQ(std::get<int64_t>(count.rows[0][0]), 4);
+}
+
 // ==================== M4: ORDER BY Tests ====================
 
 TEST_F(QueryExecutorTest, OrderByPropertyAsc) {

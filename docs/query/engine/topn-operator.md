@@ -1,0 +1,216 @@
+# Top-N 算子（ORDER BY + LIMIT）
+
+> 状态：2026-12-08 实装。分支 `perf/topn-operator`。
+> 相关代码：`src/query/optimizer/normalization/plan_normalizations.cpp`（决策）、
+> `src/query/planner/logical_plan/operator/bound_sort_op.hpp`（`top_n` 标注）、
+> `src/query/physical_plan/operator/topn_physical_op.*`（算子）、
+> `src/query/physical_plan/planner/plan_projection_operators.cpp`（lowering）。
+
+## 1. 目标与非目标
+
+**目标**：`ORDER BY ... LIMIT n`（可带常量 `SKIP`）不再走「全量 Sort 物化 + LIMIT 截断」，
+而是 lowering 成有界 `TopN` 算子：流式维护容量 `LIMIT+SKIP` 的 max-heap，只保留可能进入结果
+窗口的候选行，最后排序并输出 `[SKIP, SKIP+LIMIT)`。同时把 `LIMIT`/`SKIP` 节点吸收进
+Top-N，EXPLAIN 里不再出现无意义的 `Limit(Sort(...))` 组合。
+
+**非目标**：
+
+- 不做索引序扫描（`ORDER BY age LIMIT n` 借索引避免排序，属 access path，另立规则）；
+- 不做统计信息驱动的「limit 很大时回退全排序」启发式（DuckDB `TopNHeap::CanOptimize` 依赖
+  基数估计；本仓库统计信息是 P3 待办）；
+- 不做运行时动态 filter 下推（DuckDB 把 Top-N 边界值推进 scan，需要跨层 descriptor）；
+- 不融合 `DISTINCT`/聚合/非常量 LIMIT；
+- 不新增逻辑算子 `BoundTopNOp`（见 §2 归属说明）。
+
+## 2. 归属判定
+
+- **目标**：为 ORDER BY + LIMIT 提供有界物化与有界排序的执行路径。
+- **改变了什么**：物理计划形状（`Limit/Skip` 被吸收，`Sort` → `TopN`）、执行路径
+  （Sort 全量 partial_sort → 有界 heap）、物化边界（只保留 top-N 候选所引用的 chunk）；
+  逻辑树形状不变，只在 LIMIT/SKIP 与 Sort 上增加标注。
+- **归属层**：`optimizer/normalization` 的 `AnnotateTopNNormalization` 在 CBO 之前把常量
+  窗口写到 `BoundSortOp::top_n`，并在对应 `Limit`/`Skip` 上置 `absorbed_by_top_n`；
+  `optimizer/framework` 负责这些标注的克隆/等价性/哈希/基数；`physical_plan` 只读标注
+  实例化 `TopNPhysicalOp`，并跳过被吸收的 `Limit`/`Skip`。逻辑节点本身保留：LIMIT 边界
+  LateMaterialize 和 FilterPushdown 屏障仍依赖它们。
+- **上游决策/标注**：`QueryOptimizer::optimize()` 的 normalization pipeline 在
+  `memo_.copyIn()` 之前运行，因此 CBO 搜索空间、`ChosenPlan` 克隆以及 RBO 的
+  `plan.root = memo_.copyOut(...)` 看到的都是带标注的逻辑树；`planBound`/`planChosen`
+  两条物理规划路径不需要各自再判断。
+- **为什么不放其他层**：
+  - physical 不允许根据逻辑形状自行选择执行路径（AGENTS §5.1.2）；
+  - Cascades 变换规则在 `Limit` 分组上无法跨过中间的 `Project` 分组去改写孙子的
+    `Sort`（候选只能引用已有 child group），要支持就得引入新的 logical Top-N 变体并
+    波及所有 visitor/克隆/Memo/等价性分析；
+  - 本融合没有需要 CBO 代价比较的替代方案，DuckDB 的 `TopN::Optimize` 同样是无条件
+    树重写而不是探索候选。本仓库对应的“CBO 前固定 pipeline”就是 normalization，
+    与 `JoinConditionNormalization` 等同类。
+- **新增的跨层字段**：`BoundSortOp::top_n` 是 normalization 产出的计划形状标注，
+  与 `BoundLabelScanOp::index_*`、`BoundExpandOp::probe_bound_dst` 同属 descriptor
+  模式。已同步 clone/`operator_eq`/`operator_hash`/`log_prop`，并有 clone 回归测试。
+- **Filter 下推屏障**：`Limit` 节点保留，仍是 `FilterPushdownRule` 的屏障；另外
+  `canPushThroughPredicate()` 对带 `top_n` 的 `Sort` 也显式返回 false——否则一旦将来
+  移除 `Limit` 节点，`Filter(TopN)` → `TopN(Filter)` 会改变结果。非融合 Sort 保持
+  原有可穿透行为。
+
+## 3. 计划形状与生效条件
+
+normalization 识别（bound logical tree）：
+
+```text
+Limit[constant L > 0]
+  Skip?[constant O >= 0]
+    Project*            // 仅行保持的 Project 链
+      Sort(X)
+```
+
+normalization 后的逻辑树（节点保留，带标注）：
+
+```text
+Limit(absorbed_by_top_n=true)
+  Skip?(absorbed_by_top_n=true)
+    Project*
+      Sort(top_n={capacity=L+O, offset=O}, X)
+```
+
+物理 lowering：
+
+```text
+Project*
+  TopN(keys, limit=L, skip=O)
+    X
+```
+
+条件（全部满足才融合）：
+
+- `LIMIT` 是编译期常量且 `> 0`；
+- 可选 `SKIP` 是常量且 `>= 0`（`capacity = L + O`，饱和加法）；
+- Limit 与 Sort 之间只有 `BoundProjectOp`（binder 的排序/投影顺序：非聚合路径是
+  `Sort→Project`，聚合路径是 `Project→Sort`，两者都可识别）；
+- Sort 至少有一个 key。
+
+回退（保持原行为）：
+
+| 情况 | 原因 |
+|---|---|
+| `LIMIT $n` / `LIMIT` 表达式 | 规划期无预算，保留 Sort + runtime limit hint |
+| `LIMIT 0` | 保留 Limit 的副作用 drain 语义（现有 `LimitZero*` 契约） |
+| `DISTINCT` 位于 LIMIT 与 Sort 之间 | top(k) 行不等于前 k 个 distinct 行 |
+| `SKIP` 非常量 | 无法确定 capacity |
+| `EUGRAPH_TOPN_OFF=1` | 观测/回滚开关；测试用它驱动 Sort 回退路径 |
+
+## 4. 执行算法
+
+`TopNPhysicalOp::executeChunk()`：
+
+1. 容量 `capacity = limit + offset`，`std::vector<Candidate>` 作为 max-heap；
+   `Candidate = {shared_ptr<DataChunk>, row, keys}`。
+2. 逐 chunk 求 sort key（与 Sort 相同的 `ExpressionEvaluator` + `prefetch`），逐行与堆顶
+   （最差候选）比较：堆未满直接入堆；已满时仅当严格更优才替换。键比较统一用
+   `cypherCompareValues`，ASC/DESC、多 key、NULLS LAST 与 Sort 完全一致。
+3. chunk 以 `shared_ptr` 被候选共享；某个 chunk 的最后一个候选被淘汰时 chunk 随引用释放。
+   峰值内存由「当前 top-N 候选涉及的 chunk」决定，而不是整个输入。
+4. 输入耗尽后 `std::sort` 候选，丢弃前 `offset` 行，按输出 chunk 容量 1024 逐批 emit。
+5. 与 Sort 一样消费完全部输入：写算子（MATCH ... SET ... ORDER BY ... LIMIT）的副作用对
+   每一行都执行；取消（cancellation）沿用 `cancellable(child)` 包装。
+
+**并发/语义**：Top-N 是单语句内阻塞算子（和 Sort 一样先消费后产出），不引入共享状态。
+`ORDER BY` 键相等的行之间顺序 Cypher 不保证；实现采用「严格更优才替换」，同键保留更早
+输入的行（现有 Sort 的 `partial_sort` 本身也不稳定，行为等价）。
+
+## 5. DuckDB 参考与差异
+
+参考 DuckDB：
+
+- `src/optimizer/topn_optimizer.cpp`：`LogicalLimit → LOGICAL_PROJECTION* → LOGICAL_ORDER_BY`
+  融合为 `LogicalTopN(orders, limit, offset)`，Projection 链移到 TopN 之上；
+  `CanOptimize` 在有基数估计时对「limit 很大」回退全排序。
+- `src/common/sort/topn_heap.cpp`：`heap_size = limit + offset` 的有界堆；`TopNEntry` 存
+  sort key 索引；`Sink` 逐 chunk 评估 key、只 append 入选行；`Reduce()` 在
+  `heap_data` 超过阈值时把候选压缩回 `heap.size()` 行；`Finalize()` 排序后顺序 scan，
+  offset 在 `InitializeScan` 阶段跳过。
+
+采纳：有界 heap、`limit+offset` 容量、offset 吸收、消费全部输入、EXPLAIN 可见的独立算子。
+
+差异与理由：
+
+| 点 | DuckDB | 本实现 | 理由 |
+|---|---|---|---|
+| 计划决策 | optimizer rule + `LogicalTopN` | CBO 前 normalization 树重写 + `Sort.top_n` 标注 | 本决策无 CBO 替代项；Cascades 规则跨不过中间 Project 分组，新增 logical variant 会波及全部 visitor |
+| 候选载荷 | 入选行拷贝进 `heap_data`，`Reduce` 压缩 | 候选持有源 chunk 的 `shared_ptr`，淘汰即释放 | 本仓库 payload 可能很宽（LDBC c9 的 friends list）；既有 Sort 注释记录过「替换即拷贝宽行」是主要成本。代价是内存按候选涉及的 chunk 计，而不是精确 k 行 |
+| 排序键 | 编码为 order-preserving binary sort key | `Value` + `cypherCompareValues` | 编码需复刻 NULL/temporal/list 的 Cypher 序，风险高于收益 |
+| 大 limit | 有基数估计时回退全排序 | 恒融合 | 无统计（P3）；既有路径本来就是 partial_sort，不是回归 |
+| LIMIT 1 | `TopOne` 标量 min/max 快路径 | 容量 1 的 heap | 后续可加 |
+| 动态 filter | Top-N 边界值下推 scan | 无 | 需要跨层 runtime filter descriptor |
+
+## 6. 可观测性与回退
+
+- 逻辑树：`BoundSortOp::top_n` + `Limit/Skip::absorbed_by_top_n`，有 clone/等价性/哈希
+  回归；CBO 基数由 `LogPropDeriver::deriveSort` 按窗口截断，Limit/Skip 本身仍会继续截断。
+- EXPLAIN：`TopN(keys=[age DESC, name ASC], limit=2)`；带 SKIP 时追加 `skip=N`。
+  单测以此证明新路径生效，并断言 `Sort(`/`Limit(` 不再出现。
+- `EUGRAPH_TOPN_OFF=1`：关闭 normalization 融合（规划期读环境变量），用于同二进制
+  A/B 与回退。
+- 测试覆盖：TopN 与回退路径逐行一致（含 NULL key、limit 大于输入、SKIP）；
+  `FilterPushdown` 单测覆盖“Filter 不穿过 TopN”。
+
+## 6.1 同二进制 A/B（时间）
+
+一次性 scratch harness（未提交，方法记录于此）：在 `QueryExecutorTest` fixture 里直接插入
+100,000 个 `Person`（`name` 字符串、`id`/`age` int64），同一二进制、同一进程内交替执行：
+
+```cypher
+MATCH (n:Person) RETURN n.id AS id ORDER BY n.name DESC, id ASC LIMIT 100
+```
+
+- 2 次 warmup/路径，随后 9 轮交错（TopN、Sort+Limit 各一次/轮），取 min/p50；
+- `EUGRAPH_TOPN_OFF=1` 切换到 Sort+Limit 路径；其余代码/数据/编译选项相同；
+- 机器：16 逻辑核，release 构建，测试进程内数据（不涉及网络/磁盘冷缓存）。
+
+| 路径 | min (ms) | p50 (ms) |
+|---|---:|---:|
+| TopN | 95.99 | 97.51 |
+| Sort + Limit（partial_sort） | 137.67 | 139.19 |
+
+EXPLAIN 形状：
+
+```text
+TopN 路径:   Project -> TopN(keys=[n.name DESC, n.id ASC], limit=100) -> ProjectionExtract -> NodeByLabelScan
+回退路径:    Limit(100) -> Project -> Sort(keys=[n.name DESC, n.id ASC]) -> ProjectionExtract -> NodeByLabelScan
+```
+
+约 30% 时间下降（同一轮次内稳定约 42 ms）；内存收益未单独测量（设计上由候选 chunk 决定，
+而不是输入行数）。这不是 LDBC 口径的 benchmark，绝对值不作为对外性能承诺。
+
+## 7. 测试
+
+`tests/test_query_executor.cpp`：
+
+- `OrderByLimitUsesTopN`：计划含 `TopN`、无 `Sort(`/`Limit(`，结果正确；
+- `OrderByLimitSkipMatchesSortFallback`：SKIP 折叠 + 与 `EUGRAPH_TOPN_OFF` 路径逐行对比；
+- `TopNNullKeysAndLargeLimitMatchFallback`：NULLS LAST、limit > 输入；
+- `ParameterizedLimitKeepsSortPath`：非常量 LIMIT 回退 Sort；
+- `DistinctOrderByLimitKeepsSortPath`：DISTINCT 不融合；
+- `OrderByLimitZeroKeepsLimitPath`：LIMIT 0 保留 Limit；
+- `TopNDrainsWriteSideEffects`：Top-N 下方写算子对全部输入生效；
+- `AggregateOrderByLimitUsesTopN`：聚合 RETURN（Sort 在 Project 之上）的形状也能融合；
+- `TopNLimitBoundaryDeferredOutputMatchesFallback`：LIMIT 边界 LateMaterialize 与 TopN 组合。
+
+`tests/test_optimizer.cpp`：
+
+- `TopNFusionTest.AnnotatesConstantLimitAndSkipOnSort`：标注后的形状 + Memo 克隆保留标注；
+- `TopNFusionTest.KeepsParameterizedLimitAndDistinctShapes`：回退形状不被改写；
+- `TopNFusionTest.SortTopNWindowCapsLogicalCardinality`：CBO 基数被窗口截断；
+- `FilterPushdownTest.FilterAboveTopNNotPushed`：Filter 不穿过带窗口的 Sort。
+
+另有既有回归 `SkipWithOrderBy`、`FilterBoundaryDeferredSortKeyKeepsCorrectTopN` 自动覆盖
+Top-N 与 LIMIT 边界延迟物化的交互。
+
+## 8. 后续
+
+1. P3 统计落地后加入 DuckDB 式 `CanOptimize`（limit 占子基数比例过大时回退全排序）；
+2. Top-N 边界动态 filter 下推 scan（需要 optimizer/analysis 事实 + descriptor）；
+3. order-preserving sort-key 编码 + `TopOne` 快路径；
+4. 若后续引入独立 logical Top-N 变体（例如为了多算子融合），可把 `BoundSortOp::top_n`
+   与 `absorbed_by_top_n` 迁移到该节点；当前 normalization + 标注已把决策留在 optimizer，
+   physical 不再判断形状；LIMIT 节点保留也保证 LateMaterialize/Filter 屏障不需要重写。

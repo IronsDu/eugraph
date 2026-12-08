@@ -784,6 +784,24 @@ using Schema = vector<string>;   // 列名列表
   （旧 161.7 ms 作废，修复后 187.2 ms）。详见
   [ldbc-c5-c9-plan-analysis.md](../ldbc-c5-c9-plan-analysis.md)。
 
+### Top-N（2026-12-08）
+
+常量 `LIMIT`（可带常量 `SKIP`）与 Sort 的组合由 CBO 之前的
+`optimizer/normalization::AnnotateTopNNormalization` 标注：
+
+```text
+Limit[L](Skip[O]?(Project*(Sort(X))))
+  => Limit[L](absorbed)(Skip[O]?(absorbed)(Project*(Sort(top_n={L+O, O})(X))))
+```
+
+窗口写到 `BoundSortOp::top_n`，LIMIT/SKIP 节点保留但标记 `absorbed_by_top_n`（LIMIT
+边界的 LateMaterialize 和 Filter 屏障仍依赖节点）；CBO/Memo 克隆保留标注，lowering
+在 Sort 处实例化有界 `TopNPhysicalOp` 并跳过被吸收的节点，不再生成 `Limit(Sort(...))`。
+带 `top_n` 的 Sort 同时是 `FilterPushdownRule` 的屏障（避免 `Filter(TopN)` 变成
+`TopN(Filter)`）。上面的 LIMIT/Filter LateMaterialize 拆分保持不变（Top-N 只替换
+排序侧的物化）。非常量 LIMIT/SKIP、`DISTINCT`、`LIMIT 0` 回退到原 Sort+Limit 路径。
+详见 [topn-operator.md](topn-operator.md)。
+
 ### Filter 边界（2026-11-29：决策在 optimizer/extraction）
 
 Filter 不增加行数，也不改写 PE 所依赖的 passthrough（VertexRef / EdgeKey）列。因此
