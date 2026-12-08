@@ -6292,6 +6292,188 @@ TEST_F(QueryExecutorTest, PatternComprehensionBatchMultipleRows) {
 // bound variable, or failing to expose `posts` to the sub-plan -- makes the
 // comprehension drop its constraint and count `drop` as well, so the assertion is
 // exactly the difference between "constraint applied" (1) and "constraint lost" (2).
+TEST_F(QueryExecutorTest, ListComprehensionBatchedLargeLists) {
+    auto result = execSync(*executor_, "RETURN size([x IN range(1, 1000) WHERE x % 2 = 0 | x]) AS identity_count, "
+                                       "size([x IN range(1, 1000) WHERE x % 2 = 0 | x * 2]) AS projected_count, "
+                                       "[y IN [1, 2, 3] | y] AS small");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][0]));
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][1]));
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 500);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][1]), 500);
+    ASSERT_TRUE(std::holds_alternative<ListValuePtr>(result.rows[0][2]));
+    const auto& small = *std::get<ListValuePtr>(result.rows[0][2]);
+    ASSERT_EQ(small.elements.size(), 3u);
+    EXPECT_EQ(std::get<int64_t>(small.elements[0].value), 1);
+    EXPECT_EQ(std::get<int64_t>(small.elements[1].value), 2);
+    EXPECT_EQ(std::get<int64_t>(small.elements[2].value), 3);
+}
+
+// ── range() reserve/fill fast path ──
+//
+// rangeImpl now reserves the exact element count and fills the list with a
+// count-based loop. The produced values (direction, step, empty ranges) must not
+// change.
+TEST_F(QueryExecutorTest, ListComprehensionRangeReservePreservesValues) {
+    auto result = execSync(*executor_, "RETURN range(1, 10, 3) AS a, range(5, 1) AS b, range(5, 1, -2) AS c, "
+                                       "size(range(1, 100000)) AS n");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<ListValuePtr>(result.rows[0][0]));
+    const auto& a = *std::get<ListValuePtr>(result.rows[0][0]);
+    ASSERT_EQ(a.elements.size(), 4u);
+    const int64_t expected_a[4] = {1, 4, 7, 10};
+    for (size_t i = 0; i < 4; ++i) {
+        ASSERT_TRUE(std::holds_alternative<int64_t>(a.elements[i].value));
+        EXPECT_EQ(std::get<int64_t>(a.elements[i].value), expected_a[i]);
+    }
+    ASSERT_TRUE(std::holds_alternative<ListValuePtr>(result.rows[0][1]));
+    EXPECT_TRUE(std::get<ListValuePtr>(result.rows[0][1])->elements.empty());
+    ASSERT_TRUE(std::holds_alternative<ListValuePtr>(result.rows[0][2]));
+    const auto& c = *std::get<ListValuePtr>(result.rows[0][2]);
+    ASSERT_EQ(c.elements.size(), 3u);
+    EXPECT_EQ(std::get<int64_t>(c.elements[0].value), 5);
+    EXPECT_EQ(std::get<int64_t>(c.elements[1].value), 3);
+    EXPECT_EQ(std::get<int64_t>(c.elements[2].value), 1);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][3]));
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][3]), 100000);
+}
+
+// ── identity comprehension shares the source payload ──
+//
+// `[x IN src | x]` no longer copies the element vector; the result and the source
+// are the same immutable list value. Equality, indexing and size must be unchanged.
+TEST_F(QueryExecutorTest, ListComprehensionLargeIdentitySharesSource) {
+    auto result = execSync(*executor_, "WITH range(1, 1000) AS src "
+                                       "WITH [x IN src | x] AS a, src AS b "
+                                       "RETURN a AS av, a = b AS same, size(a) AS n, a[0] AS first, "
+                                       "a[999] AS last");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<ListValuePtr>(result.rows[0][0]));
+    ASSERT_TRUE(std::holds_alternative<bool>(result.rows[0][1]));
+    EXPECT_TRUE(std::get<bool>(result.rows[0][1]));
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][2]));
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][2]), 1000);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][3]), 1);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][4]), 1000);
+    const auto& a = *std::get<ListValuePtr>(result.rows[0][0]);
+    ASSERT_EQ(a.elements.size(), 1000u);
+    for (size_t i = 0; i < a.elements.size(); ++i)
+        EXPECT_EQ(std::get<int64_t>(a.elements[i].value), static_cast<int64_t>(i + 1));
+}
+
+// ── filtered identity comprehension keeps order and drops non-matching rows ──
+TEST_F(QueryExecutorTest, ListComprehensionLargeFilteredIdentityKeepsOrder) {
+    auto result = execSync(*executor_, "RETURN [x IN range(1, 1000) WHERE x % 2 = 0 | x] AS evens");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<ListValuePtr>(result.rows[0][0]));
+    const auto& evens = *std::get<ListValuePtr>(result.rows[0][0]);
+    ASSERT_EQ(evens.elements.size(), 500u);
+    for (size_t i = 0; i < evens.elements.size(); ++i)
+        EXPECT_EQ(std::get<int64_t>(evens.elements[i].value), static_cast<int64_t>((i + 1) * 2));
+}
+
+// ── large typed projection over a filtered comprehension ──
+//
+// The projection input is a DICTIONARY view over the typed loop column; the
+// result must be identical to evaluating the projection on a materialised
+// filtered chunk.
+TEST_F(QueryExecutorTest, ListComprehensionLargeTypedProjection) {
+    auto result = execSync(*executor_, "RETURN [x IN range(1, 1000) WHERE x % 3 = 1 | x % 7] AS vals, "
+                                       "[x IN range(1, 1000) WHERE x % 10 = 0 | x / 4] AS q");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    const auto& vals = *std::get<ListValuePtr>(result.rows[0][0]);
+    ASSERT_EQ(vals.elements.size(), 334u);
+    for (size_t i = 0; i < vals.elements.size(); ++i) {
+        const int64_t x = static_cast<int64_t>(i) * 3 + 1;
+        EXPECT_EQ(std::get<int64_t>(vals.elements[i].value), x % 7) << "index " << i;
+    }
+    const auto& q = *std::get<ListValuePtr>(result.rows[0][1]);
+    ASSERT_EQ(q.elements.size(), 100u);
+    for (size_t i = 0; i < q.elements.size(); ++i) {
+        const int64_t x = static_cast<int64_t>(i + 1) * 10;
+        EXPECT_EQ(std::get<int64_t>(q.elements[i].value), x / 4) << "index " << i;
+    }
+}
+
+// ── projection must not run for elements the WHERE clause removed ──
+//
+// x=500 is filtered out; `1 / (x - 500)` would throw for it. A batch path that
+// projected before filtering (or evaluated the projection on the unfiltered
+// batch) would surface an ArithmeticError instead of 999.
+TEST_F(QueryExecutorTest, ListComprehensionLargeProjectionRunsOnlyForSelected) {
+    auto result = execSync(*executor_, "RETURN size([x IN range(1, 1000) WHERE x <> 500 | 1 / (x - 500)]) AS n");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 999);
+}
+
+// ── batch scratch reuse across outer rows ──
+//
+// Three rows each run a 300-element filtered projection. The scratch DataChunks
+// are reused between rows; values and ordering per row must stay independent.
+TEST_F(QueryExecutorTest, ListComprehensionBatchReuseAcrossOuterRows) {
+    auto result = execSync(*executor_, "UNWIND [1, 2, 3] AS n "
+                                       "RETURN n, [x IN range(n, n + 299) WHERE x % 2 = 0 | x * 2] AS vals "
+                                       "ORDER BY n");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 3u);
+    for (size_t row = 0; row < 3; ++row) {
+        const int64_t n = std::get<int64_t>(result.rows[row][0]);
+        const auto& vals = *std::get<ListValuePtr>(result.rows[row][1]);
+        ASSERT_EQ(vals.elements.size(), 150u) << "row " << row;
+        int64_t first = (n % 2 == 0) ? n : n + 1;
+        for (size_t i = 0; i < vals.elements.size(); ++i)
+            EXPECT_EQ(std::get<int64_t>(vals.elements[i].value), (first + 2 * static_cast<int64_t>(i)) * 2)
+                << "row " << row << " index " << i;
+    }
+}
+
+// ── comprehension over a list carried through UNWIND ──
+//
+// UNWIND builds pass-through columns as Column::constant(...) and leaves their
+// declared type at NULL_TYPE, so a type-checked zero-copy list borrow declines
+// even though the row holds a ListValue. The comprehension must fall back to the
+// value form instead of treating the row as an empty list.
+TEST_F(QueryExecutorTest, ListComprehensionOverUnwindPassThroughList) {
+    auto result = execSync(*executor_, "WITH ['c','a','b'] AS v UNWIND v AS x "
+                                       "RETURN x, [y IN v WHERE y < x] AS less ORDER BY x");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 3u);
+    const char* xs[3] = {"a", "b", "c"};
+    const std::vector<std::vector<std::string>> expected = {{}, {"a"}, {"a", "b"}};
+    for (size_t r = 0; r < 3; ++r) {
+        ASSERT_TRUE(std::holds_alternative<std::string>(result.rows[r][0]));
+        EXPECT_EQ(std::get<std::string>(result.rows[r][0]), xs[r]);
+        ASSERT_TRUE(std::holds_alternative<ListValuePtr>(result.rows[r][1]));
+        const auto& lv = *std::get<ListValuePtr>(result.rows[r][1]);
+        ASSERT_EQ(lv.elements.size(), expected[r].size()) << "row " << r;
+        for (size_t i = 0; i < expected[r].size(); ++i)
+            EXPECT_EQ(std::get<std::string>(lv.elements[i].value), expected[r][i]) << "row " << r << " index " << i;
+    }
+
+    // The batch path (>= 256 elements) uses the same source read. The pass-through
+    // column's ANY type makes the arithmetic projection infer a double here (the
+    // pre-existing binder behaviour), so only the element count and the identity
+    // values are asserted.
+    auto batch = execSync(*executor_, "WITH range(1, 300) AS v UNWIND [1] AS z "
+                                      "RETURN size([x IN v WHERE x % 2 = 0 | x * 2]) AS projected, "
+                                      "[x IN v WHERE x % 2 = 0 | x] AS evens");
+    ASSERT_TRUE(batch.error.empty()) << batch.error;
+    ASSERT_EQ(batch.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(batch.rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(batch.rows[0][0]), 150);
+    const auto& evens = *std::get<ListValuePtr>(batch.rows[0][1]);
+    ASSERT_EQ(evens.elements.size(), 150u);
+    EXPECT_EQ(std::get<int64_t>(evens.elements.front().value), 2);
+    EXPECT_EQ(std::get<int64_t>(evens.elements.back().value), 300);
+}
+
 TEST_F(QueryExecutorTest, ListComprehensionPatternPredicateCountsOnlyMatchingElements) {
     auto setup1 = execSync(*executor_, "CREATE (t1:T {id: 3}), (t9:T {id: 4})");
     ASSERT_TRUE(setup1.error.empty()) << setup1.error;

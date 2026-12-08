@@ -58,7 +58,10 @@ EvalScratch（每个 eval_depth 一帧）
   ├─ case_branches                   # evalCase
   ├─ entry_cols                      # evalList / evalMap
   ├─ predicate                       # 单行谓词
-  └─ single_row_chunk                # list comprehension / quantifier / reduce
+  ├─ single_row_chunk                # list comprehension / quantifier / reduce
+  ├─ loop_chunk / filtered_chunk     # list comprehension 批量执行（filtered 是 DICTIONARY 视图）
+  ├─ filter_sel                      # 批量过滤选择向量（跨 batch 复用容量）
+  └─ where_mask                      # 批量 WHERE 结果（跨 batch 复用容量）
 ```
 
 - `eval_depth_` 在 `evaluateInternal` 入口 +1、出口 -1（RAII）。
@@ -138,6 +141,29 @@ list comprehension / quantifier / reduce 原来对**每个元素**构造 `DataCh
 - `resetForChunk` 清理 prefetch 缓存、pending ids、临时列使用计数、overrides；
   保留临时列池/列 buffer 容量。
 
+### 3.8 list comprehension 批量执行状态复用
+
+`[x IN list WHERE pred | proj]` 在列表 ≥256 元素时按 64k 一块求值；块级状态全部挂在
+`EvalScratch` 上，跨 batch / outer row 复用：
+
+- `loop_chunk`：每 batch 复用列与 buffer。`loop_type == INT64` 时用
+  `Column::resetFlatUninitialized` + 直接写 `int64_data`（`fillInt64LoopColumn`），跳过
+  `setValue` 的 variant dispatch 和 `resetFlat` 的全批清零；非 INT64 类型仍走
+  `resetFlat` + `setValue` 原路径。
+- `filtered_chunk`：不再为过滤物化 ANY 列。loop 列用 `Column::dict(loop_buffer, filter_sel)`
+  建零拷贝 DICTIONARY 视图，其余输入列保持 CONSTANT；这样 projection 仍看到 INT64 loop
+  列，可以走 typed kernel（此前 ANY 列会把 `x * 2` 打回 `int64MulBatch` 的逐行 Value 路径）。
+- `filter_sel` / `where_mask`：容量跨 batch 复用；selection 在统计 selected 的同一遍生成，
+  不再先计数再重建。batch 开始时清空 `filtered_chunk.columns`，释放 DICTIONARY 视图对
+  loop buffer 的 `shared_ptr`，保证下一次 `resetFlatUninitialized` 能独占复用 buffer。
+- `[x IN list | x]`（无 WHERE）：直接共享源 `ListValuePtr`，不复制元素 vector。Value 发布后
+  不可变；`Column::borrowList()` 的非 const 版本有 `use_count() == 1` 守卫，会拒绝共享
+  payload 的 mutable borrow。
+- `range()`：精确 `reserve` + 计数循环（用 `__int128` 判断长度、int64 计数写入），消除
+  几何扩容的 20 次分配和约 100MB 搬移。
+- 语义边界：filtered_chunk 只在单次 projection 期间存活，不跨 batch；DICTIONARY 只读；
+  scratch 按 `eval_depth` 隔离，嵌套推导使用更深一帧。
+
 ---
 
 ## 4. 不变量
@@ -178,6 +204,17 @@ DuckDB 的向量化执行里，以下模式和本设计同构（本次核对了
   - `PredicateBoolFastPathPreservesNulls`：BOOL 快路径保持 NULL→false；
   - `ListLiteralEvaluatesElementsOncePerChunk`：list literal 结果逐行正确；
   - `ResetForChunkKeepsCapacityStable`：跨 chunk reset 后容量不增长。
+- 列表推导批量执行（2026-12-08）新增：
+  - `ListComprehensionRangeReservePreservesValues`：range 的 step/空/负步长结果不变；
+  - `ListComprehensionLargeIdentitySharesSource` / `LargeFilteredIdentityKeepsOrder`：共享/过滤后顺序与值；
+  - `ListComprehensionLargeTypedProjection`：INT64 `%`/`/` 投影与 DICTIONARY 过滤视图；
+  - `ListComprehensionLargeProjectionRunsOnlyForSelected`：被 WHERE 过滤的元素不触发投影异常；
+  - `ListComprehensionBatchReuseAcrossOuterRows`：多 outer row 复用 batch scratch 后互不污染；
+  - `ListComprehensionOverUnwindPassThroughList`：UNWIND 的 NULL_TYPE 常量列必须回退 `getValue` 读 list；
+  - `EvaluatorTypedKernelTest.Int64/DoubleModAndDiv*`：typed DIV/MOD 的 NULL、选择向量、除零、
+    `INT64_MIN % -1` / `/ -1` 语义；
+  - `ListComprehensionTypedLoopColumnAndFilteredProjection`：typed loop 列的 int/double/NULL/
+    不支持类型强转与过滤投影。
 - 既有：`evaluator_typed_tests`、`query_executor_tests`（含 list comprehension / reduce /
   pattern comprehension 用例）、全量 ctest + TCK。
 - 本轮已跑：`evaluator_typed_tests` 30/30；`query_executor_tests` 的

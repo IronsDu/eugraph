@@ -63,6 +63,7 @@ struct BoundListComprehension {
     BoundExpression list_expr;
     std::optional<BoundExpression> where_pred;
     BoundExpression projection;
+    BoundType loop_type;   // element type of list_expr; used for the typed loop column
     BoundType result_type; // List<T> where T is the projection's result type
 };
 

@@ -586,3 +586,72 @@ Apply(left=Unwind, right=IndexScanValues(label, index))
 **验证**：新增 `QueryExecutorTest.UnwindMatchPlansCorrelatedIndexProbe`
 （EXPLAIN 必须含 `Apply` + `IndexScanValues`，重复 key 计数为 2）；
 `query_executor_tests` 597/597；全量 TCK 3905/3957 scenarios，0 failed。
+
+### 8.15 列表推导批量执行的 Value 往返消除（2026-12-08）
+
+**背景**：PR #364 把 1M 元素列表推导从 177.9 ms 降到 40.4 / 65.8 ms（neo4j 19.1 / 19.9 ms），
+仍慢 1.6–3.3×。本轮只改 evaluator/表达式执行，不改计划形状、访问路径、join 与物化边界。
+
+**证据**（perf symbol 占比 + 临时 `operator new` 计数器 + `/proc`）：
+
+- 恒等投影：variant 拷贝/析构/释放合计约 45% self time；每查询 148.8 MB C++ 分配
+  （range 几何扩容累计 100.6 MB + 结果 `reserve` 48 MB）。
+- `WHERE x % 2 = 0`：IPC 2.24、约 389M instructions/查询；`%` 没走 typed kernel，落到
+  `int64ModBatch` 的逐行 `getValue`/`setValue`，比 typed `<` 多约 17 ms。
+- `WHERE ... | x * 2`：filtered chunk 把 loop 列重置成 ANY，projection 退化为
+  `int64MulBatch`；50 万元素投影 21.6 ms，反而比 100 万元素未过滤投影（6.5 ms）慢 3 倍。
+  每查询 174.3 MB 分配，其中 15 × 1.57 MB 是 ANY filtered 列。
+
+**改动**：
+
+1. `range()` 精确 `reserve` + 计数循环（int64 溢出安全）：20 次扩容 → 1 次，分配 100.6 → 48 MB。
+2. `[x IN list | x]`（无 WHERE）共享源 `ListValuePtr`，不再复制元素 vector（省 48 MB）。
+3. INT64 loop 列 typed 直写（`resetFlatUninitialized` + 直接写 `int64_data`），跳过
+   `setValue` 的 variant dispatch 和整批清零；int64/double/NULL/其他类型的强转语义与
+   `ColumnBuffer::setValueImpl` 一致。
+4. 补 INT64/DOUBLE 的 `DIV`/`MOD` typed kernel：`checkedDivide`/`checkedModulo`/`std::fmod`，
+   除零、`INT64_MIN % -1`、`INT64_MIN / -1` 与 Value fallback 完全一致。
+5. filtered chunk 改为 `Column::dict(loop_buffer, selection)` 零拷贝视图，保持 INT64 类型，
+   projection 走 typed kernel；selection 在计数同一遍生成。
+6. projection 结果按列类型直写 `ValueStorage`（INT64/DOUBLE/BOOL），其余类型回退 `getValue`。
+7. 批量执行状态挂到 `EvalScratch`：`loop_chunk` / `filtered_chunk` / `filter_sel` /
+   `where_mask` 跨 batch、跨 outer row 复用；batch 开始前清空 filtered 列释放 buffer 引用。
+8. `borrowList()` 对“列类型不是 LIST 但值里有 ListValue”（UNWIND pass-through 的
+   CONSTANT/NULL_TYPE 列）回退 `getValue`；这是新增测试抓到的回归。
+
+**结果**（同一二进制：临时 A/B harness 用环境变量切到 HEAD 旧实现，测量后 harness 已移除；
+fast 路径与最终二进制一致。3 warmup + 10 轮交错，min/p50）：
+
+| 查询 | legacy min / p50 | fast min / p50 | 加速(min / p50) |
+|---|---:|---:|---:|
+| `size([x IN range(1,1M) \| x])` | 22.99 / 23.75 ms | **7.62 / 8.59 ms** | 3.02× / 2.77× |
+| `... WHERE x%2=0 \| x` | 42.20 / 43.27 ms | **18.06 / 19.16 ms** | 2.34× / 2.26× |
+| `... WHERE x%2=0 \| x*2` | 63.85 / 67.92 ms | **20.37 / 21.11 ms** | 3.13× / 3.22× |
+| `UNWIND 2000×100` 小列表 | 34.57 / 34.85 ms | 29.72 / 32.25 ms | 1.16× / 1.08× |
+
+对 neo4j（同机交错，3 warmup + 15 轮，最终二进制）：
+
+| 查询 | eugraph min / p50 | neo4j min / p50 | 比值(min / p50) |
+|---|---:|---:|---:|
+| identity | 7.59 / 8.53 ms | 10.79 / 11.66 ms | 0.70× / 0.73× |
+| where | 19.17 / 19.98 ms | 19.76 / 21.08 ms | 0.97× / 0.95× |
+| where_proj | 20.76 / 22.06 ms | 20.33 / 21.41 ms | 1.02× / 1.03× |
+
+where / where_proj 与 neo4j 是**打平**：多轮 min 在 0.96–1.03× 之间摆动，绝对差 <1 ms，
+属于 AGENTS 定义的 1–4 ms 噪声带；p50 上 where 快 5%，where_proj 慢 3%。要稳定 1.5×
+需要方案 B/C（见 PR 讨论），本轮 A 方案不宣称 where_proj 领先。
+
+分配（每查询，C++ `operator new`）：
+
+| 查询 | legacy | fast |
+|---|---:|---:|
+| identity | 1517 次 / 148.80 MB | 1495 次 / **48.14 MB** |
+| where | 1680 次 / 149.96 MB | 1660 次 / **97.30 MB** |
+| where_proj | 1787 次 / 174.30 MB | 1720 次 / **97.82 MB** |
+
+**验证**：`query_executor_tests` 726/726；`evaluator_typed_tests` 39/39；TCK 子集
+（list / comparison / boolean / mathematical / quantifier / match-where / unwind）
+1065 scenarios / 4168 steps 全部通过。全量 TCK、ASan/UBSan 交 PR CI。
+
+**边界与未做**：`range()` 的中间 `ListValue` 仍会物化（源融合方案需单独拍板）；where_proj 与
+neo4j 是打平（min 差 0.8 ms，p50 快 12%），不宣称 1.5×；未动 `collect(DISTINCT)` / `CONTAINS`。

@@ -1,8 +1,10 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 
+#include "common/types/query_error.hpp"
 #include "query/dataset/data_chunk.hpp"
 #include "query/evaluator/expression_evaluator.hpp"
 #include "query/function/function_registry.hpp"
@@ -16,6 +18,8 @@
 #include "query/planner/bound_expression/bound_expression.hpp"
 #include "query/planner/bound_expression/bound_function_call.hpp"
 #include "query/planner/bound_expression/bound_list.hpp"
+#include "query/planner/bound_expression/bound_literal.hpp"
+#include "query/planner/bound_expression/bound_quantifier_expr.hpp"
 #include "query/planner/bound_expression/bound_unary_op.hpp"
 #include "query/planner/bound_type.hpp"
 
@@ -1070,4 +1074,213 @@ TEST(EdgeUniqueBatchTest, DetectsDuplicateEdgesAndIgnoresNulls) {
     EXPECT_FALSE(out.buffer->bool_data[1] != 0); // 10, 10 -> duplicate
     EXPECT_TRUE(out.buffer->bool_data[2] != 0);  // 11, 21
     EXPECT_TRUE(out.buffer->bool_data[3] != 0);  // 12, NULL
+}
+
+// ==================== MOD / DIV typed kernels ====================
+//
+// The typed path must reproduce the Value-based fallbacks exactly: NULL
+// propagation, / by zero -> ArithmeticError, INT64_MIN % -1 -> 0 and
+// INT64_MIN / -1 -> INT64_MIN (neo4j wraps there instead of throwing).
+
+TEST(EvaluatorTypedKernelTest, Int64ModAndDivMatchCheckedSemantics) {
+    constexpr size_t n = 8;
+    DataChunk input;
+    input.count = n;
+    input.addColumn(BoundTypeKind::INT64);
+    input.addColumn(BoundTypeKind::INT64);
+    auto& l = input.columns[0];
+    auto& r = input.columns[1];
+    l.reserve(n);
+    r.reserve(n);
+    const int64_t lhs[n] = {7, -7, 0, 5, 6, std::numeric_limits<int64_t>::min(), 9, 0};
+    const int64_t rhs[n] = {3, 3, 1, 6, 6, -1, -1, 2};
+    for (size_t i = 0; i < n; ++i) {
+        l.buffer->int64_data[i] = lhs[i];
+        r.buffer->int64_data[i] = rhs[i];
+    }
+    r.setNull(3); // rhs NULL
+    l.setNull(7); // lhs NULL
+
+    ExpressionEvaluator evaluator;
+    Column mod = Column::flat(BoundTypeKind::INT64, n);
+    evaluator.evaluate(
+        makeBinary(cypher::BinaryOperator::MOD, BoundTypeKind::INT64, BoundTypeKind::INT64, BoundTypeKind::INT64),
+        input, mod);
+    Column div = Column::flat(BoundTypeKind::INT64, n);
+    evaluator.evaluate(
+        makeBinary(cypher::BinaryOperator::DIV, BoundTypeKind::INT64, BoundTypeKind::INT64, BoundTypeKind::INT64),
+        input, div);
+
+    const int64_t expected_mod[n] = {1, -1, 0, 0, 0, 0, 0, 0};
+    const int64_t expected_div[n] = {2, -2, 0, 0, 1, std::numeric_limits<int64_t>::min(), -9, 0};
+    for (size_t i = 0; i < n; ++i) {
+        if (i == 3 || i == 7) {
+            EXPECT_TRUE(mod.isNull(i)) << "mod row " << i;
+            EXPECT_TRUE(div.isNull(i)) << "div row " << i;
+        } else {
+            EXPECT_FALSE(mod.isNull(i)) << "mod row " << i;
+            EXPECT_FALSE(div.isNull(i)) << "div row " << i;
+            EXPECT_EQ(mod.buffer->int64_data[i], expected_mod[i]) << "mod row " << i;
+            EXPECT_EQ(div.buffer->int64_data[i], expected_div[i]) << "div row " << i;
+        }
+    }
+}
+
+TEST(EvaluatorTypedKernelTest, Int64ModAndDivByZeroThrowArithmetic) {
+    constexpr size_t n = 2;
+    DataChunk input;
+    input.count = n;
+    input.addColumn(BoundTypeKind::INT64);
+    input.addColumn(BoundTypeKind::INT64);
+    input.columns[0].reserve(n);
+    input.columns[1].reserve(n);
+    input.columns[0].buffer->int64_data[0] = 7;
+    input.columns[1].buffer->int64_data[0] = 0;
+    input.columns[0].buffer->int64_data[1] = 7;
+    input.columns[1].buffer->int64_data[1] = 2;
+
+    for (auto op : {cypher::BinaryOperator::MOD, cypher::BinaryOperator::DIV}) {
+        ExpressionEvaluator evaluator;
+        Column out = Column::flat(BoundTypeKind::INT64, n);
+        try {
+            evaluator.evaluate(makeBinary(op, BoundTypeKind::INT64, BoundTypeKind::INT64, BoundTypeKind::INT64), input,
+                               out);
+            FAIL() << "expected ArithmeticError";
+        } catch (const QueryException& e) {
+            EXPECT_EQ(e.kind(), QueryErrorKind::Arithmetic);
+            EXPECT_NE(std::string(e.what()).find("/ by zero"), std::string::npos);
+        }
+    }
+}
+
+TEST(EvaluatorTypedKernelTest, Int64ModAndDivRespectSelectionVector) {
+    constexpr size_t n = 4;
+    DataChunk input;
+    input.count = n;
+    input.sel.indices = {1, 3};
+    input.sel.count = 2;
+    input.sel.is_identity = false;
+    input.addColumn(BoundTypeKind::INT64);
+    auto& l = input.columns[0];
+    l.reserve(n);
+    const int64_t lhs[n] = {7, 8, 9, 10};
+    for (size_t i = 0; i < n; ++i)
+        l.buffer->int64_data[i] = lhs[i];
+    input.columns.push_back(Column::constant(Value(int64_t(3))));
+    input.columns.back().type = BoundTypeKind::INT64;
+
+    ExpressionEvaluator evaluator;
+    Column mod = Column::flat(BoundTypeKind::INT64, 2);
+    evaluator.evaluate(
+        makeBinary(cypher::BinaryOperator::MOD, BoundTypeKind::INT64, BoundTypeKind::INT64, BoundTypeKind::INT64),
+        input, mod);
+    Column div = Column::flat(BoundTypeKind::INT64, 2);
+    evaluator.evaluate(
+        makeBinary(cypher::BinaryOperator::DIV, BoundTypeKind::INT64, BoundTypeKind::INT64, BoundTypeKind::INT64),
+        input, div);
+
+    // Only physical rows 1 and 3 are selected: 8%3=2, 10%3=1; 8/3=2, 10/3=3.
+    EXPECT_EQ(mod.buffer->int64_data[0], 2);
+    EXPECT_EQ(mod.buffer->int64_data[1], 1);
+    EXPECT_EQ(div.buffer->int64_data[0], 2);
+    EXPECT_EQ(div.buffer->int64_data[1], 3);
+}
+
+TEST(EvaluatorTypedKernelTest, DoubleModAndDivMatchFallbackSemantics) {
+    constexpr size_t n = 5;
+    DataChunk input;
+    input.count = n;
+    input.addColumn(BoundTypeKind::DOUBLE);
+    input.addColumn(BoundTypeKind::DOUBLE);
+    auto& l = input.columns[0];
+    auto& r = input.columns[1];
+    l.reserve(n);
+    r.reserve(n);
+    const double lhs[n] = {5.5, -5.5, 1.0, 9.0, 0.0};
+    const double rhs[n] = {2.0, 2.0, 4.0, 3.0, 2.0};
+    for (size_t i = 0; i < n; ++i) {
+        l.buffer->double_data[i] = lhs[i];
+        r.buffer->double_data[i] = rhs[i];
+    }
+    r.setNull(4);
+
+    ExpressionEvaluator evaluator;
+    Column mod = Column::flat(BoundTypeKind::DOUBLE, n);
+    evaluator.evaluate(
+        makeBinary(cypher::BinaryOperator::MOD, BoundTypeKind::DOUBLE, BoundTypeKind::DOUBLE, BoundTypeKind::DOUBLE),
+        input, mod);
+    Column div = Column::flat(BoundTypeKind::DOUBLE, n);
+    evaluator.evaluate(
+        makeBinary(cypher::BinaryOperator::DIV, BoundTypeKind::DOUBLE, BoundTypeKind::DOUBLE, BoundTypeKind::DOUBLE),
+        input, div);
+
+    EXPECT_DOUBLE_EQ(mod.buffer->double_data[0], 1.5);
+    EXPECT_DOUBLE_EQ(mod.buffer->double_data[1], -1.5);
+    EXPECT_DOUBLE_EQ(mod.buffer->double_data[2], 1.0);
+    EXPECT_DOUBLE_EQ(mod.buffer->double_data[3], 0.0);
+    EXPECT_TRUE(mod.isNull(4));
+    EXPECT_DOUBLE_EQ(div.buffer->double_data[0], 2.75);
+    EXPECT_DOUBLE_EQ(div.buffer->double_data[1], -2.75);
+    EXPECT_DOUBLE_EQ(div.buffer->double_data[2], 0.25);
+    EXPECT_DOUBLE_EQ(div.buffer->double_data[3], 3.0);
+    EXPECT_TRUE(div.isNull(4));
+}
+
+// ==================== List comprehension typed batch path ====================
+//
+// A large comprehension whose loop type is INT64 fills the loop column through
+// the typed fast path (int64 passthrough, double truncation, NULL, unsupported
+// kind -> 0) and projects through a DICTIONARY view over the filtered batch.
+TEST(EvaluatorTypedKernelTest, ListComprehensionTypedLoopColumnAndFilteredProjection) {
+    constexpr size_t n = 300;
+    ListValue source;
+    source.elements.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        source.elements.push_back(ValueStorage{Value(int64_t(i + 1))});
+    }
+    source.elements[10].value = 4.9;                     // double -> truncated to 4
+    source.elements[20].value = Value{};                 // NULL
+    source.elements[30].value = Value(std::string("x")); // unsupported -> 0
+
+    DataChunk input;
+    input.count = 1;
+    input.addColumn(BoundTypeKind::LIST);
+    input.columns[0].setListValue(0, mk<ListValue>(std::move(source)));
+
+    auto lc = std::make_unique<BoundListComprehension>();
+    lc->variable = "x";
+    lc->loop_column_index = 1;
+    lc->loop_type = BoundType::Int64();
+    lc->list_expr = BoundExpression(BoundColumnRef(0, BoundType::List(BoundType::Int64()), "xs"));
+    auto pred = std::make_unique<BoundBinaryOp>();
+    pred->op = cypher::BinaryOperator::GT;
+    pred->left = BoundExpression(BoundColumnRef(1, BoundType::Int64(), "x"));
+    pred->right = BoundExpression(BoundLiteral(int64_t(0)));
+    pred->result_type = BoundType::Bool();
+    pred->fallback_fn = resolveBinaryFallbackFn(cypher::BinaryOperator::GT, BoundTypeKind::INT64, BoundTypeKind::INT64);
+    lc->where_pred = BoundExpression(std::move(pred));
+    auto proj = std::make_unique<BoundBinaryOp>();
+    proj->op = cypher::BinaryOperator::ADD;
+    proj->left = BoundExpression(BoundColumnRef(1, BoundType::Int64(), "x"));
+    proj->right = BoundExpression(BoundLiteral(int64_t(0)));
+    proj->result_type = BoundType::Int64();
+    proj->fallback_fn =
+        resolveBinaryFallbackFn(cypher::BinaryOperator::ADD, BoundTypeKind::INT64, BoundTypeKind::INT64);
+    lc->projection = BoundExpression(std::move(proj));
+    lc->result_type = BoundType::List(BoundType::Int64());
+
+    ExpressionEvaluator evaluator;
+    Column out = Column::flat(BoundTypeKind::LIST, 1);
+    evaluator.evaluate(BoundExpression(std::move(lc)), input, out);
+
+    const auto& result = *std::get<ListValuePtr>(out.getValue(0));
+    // 300 values; NULL and the unsupported-kind 0 are dropped by x > 0, the
+    // double 4.9 survives as 4 after the loop column's INT64 coercion.
+    ASSERT_EQ(result.elements.size(), 298u);
+    EXPECT_EQ(std::get<int64_t>(result.elements[0].value), 1);
+    EXPECT_EQ(std::get<int64_t>(result.elements[9].value), 10);
+    EXPECT_EQ(std::get<int64_t>(result.elements[10].value), 4);
+    EXPECT_EQ(std::get<int64_t>(result.elements.back().value), 300);
+    for (const auto& elem : result.elements)
+        EXPECT_FALSE(isNull(elem.value));
 }

@@ -223,6 +223,26 @@ struct ColumnBuffer {
         resizeActive(n);
     }
 
+    /// Reuse this buffer for a new type/capacity without zeroing the payload area.
+    ///
+    /// Only for callers that overwrite every row in [0, n) before reading it: the
+    /// old payload bytes are left in place. The validity bitmap is still reset to
+    /// all-valid, so a writer that produces a NULL must call setNull() explicitly.
+    /// This exists for hot batch loops that previously paid reset()'s clearActive()
+    /// (a full memset of the batch) only to overwrite every row immediately.
+    void resetUninitialized(binder::BoundTypeKind new_type, size_t n) {
+        type = new_type;
+        if (n > capacity) {
+            capacity = n;
+            validity.resize((n + 7) / 8, 0xFF);
+        }
+        resizeActive(n);
+        if (validity.size() < (n + 7) / 8)
+            validity.resize((n + 7) / 8, 0xFF);
+        if (!validity.empty())
+            std::fill(validity.begin(), validity.end(), 0xFF);
+    }
+
     /// Reuse this buffer for a new type/capacity, keeping the allocated vectors.
     /// The first `n` rows are zeroed and marked valid, matching Column::flat().
     void reset(binder::BoundTypeKind new_type, size_t n) {
@@ -636,6 +656,22 @@ struct Column {
             buffer->type = t;
         }
         buffer->reset(t, n);
+    }
+
+    /// Reuse this Column as a FLAT column, sizing the buffer but leaving the
+    /// payload area untouched. Only for callers that overwrite every row in
+    /// [0, n) before any read; validity starts all-valid. The buffer is replaced
+    /// when it is shared (DICTIONARY view), so the caller must not hold a view
+    /// into the old buffer across this call.
+    void resetFlatUninitialized(binder::BoundTypeKind t, size_t n) {
+        type = t;
+        form = VectorForm::FLAT;
+        constant_value = Value{};
+        if (!buffer || buffer.use_count() != 1) {
+            buffer = std::make_shared<ColumnBuffer>();
+            buffer->type = t;
+        }
+        buffer->resetUninitialized(t, n);
     }
 
     /// Reuse this Column as a CONSTANT column. The buffer (if any) is kept for
