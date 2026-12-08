@@ -655,3 +655,66 @@ where / where_proj 与 neo4j 是**打平**：多轮 min 在 0.96–1.03× 之间
 
 **边界与未做**：`range()` 的中间 `ListValue` 仍会物化（源融合方案需单独拍板）；where_proj 与
 neo4j 是打平（min 差 0.8 ms，p50 快 12%），不宣称 1.5×；未动 `collect(DISTINCT)` / `CONTAINS`。
+
+### 8.16 聚合 DISTINCT / collect：typed key、全局快路径与批量 collect（2026-12-08）
+
+**背景**：1M 行合成数据上 `count(DISTINCT x % 1000)` / `collect(DISTINCT x % 1000)`
+约 82 ms、`size(collect(x))` 约 57 ms，neo4j 约 28–30 ms。
+
+**证据**（perf symbol + 临时 `operator new` 计数器）：
+
+- DISTINCT：`unordered_set<Value>` 的 hash/节点 ~18%，`getValue`/`setValue`/variant
+  ~30%，全局聚合每行还要构造空 `Row` 并 hash 查一次 map。
+- collect：`vector<Value>` 增长约 100MB 搬移，finalize 再复制 48MB 进 `ListValue`；
+  逐行函数指针 + 每行一个 `Value`。
+- 聚合参数只对 sum/avg typed，其余走 ANY 列；`UNWIND` 的元素列也是 ANY，导致
+  `x % 1000` 退回 `int64ModBatch`。
+
+**改动**：
+
+1. 聚合参数按 bound type typed：INT64/BOOL/STRING 全部 typed；DOUBLE 只给
+   sum/avg/count（collect/min/max/percentile 保留 ANY，避免把混合 CASE 的 int 5
+   归一化成 5.0）。
+2. 无 GROUP BY 的全局聚合使用单个 `GroupState`，去掉每行 `Row` 构造 + hash 查找。
+3. `AggregateDistinctSet`：typed `unordered_set<int64_t/double/bool/string>` + generic
+   `Value` 回退；generic hash 对 int64 统一按 double 哈希，修复 `1` 与 `1.0` 在
+   DISTINCT 中因 hash 不同而不去重的既有问题（与 `ValueContentEqual`/neo4j 对齐）。
+4. `CollectState` 直接构建 `ListValuePtr`，typed 元素直写；新增 batch update
+   （DuckDB `aggregate_update_t` 形态）用于全局、非 DISTINCT 聚合；null 跳过用
+   selection 表示，全 valid 时 identity。finalize 共享 list，不再复制。
+5. `UNWIND` 元素列按 List<T> 的稳定标量元素类型 typed（INT64/BOOL/STRING），元素写入
+   走 typed setter；DOUBLE 保持 ANY（mixed literal 的 int 元素不能被归一化）。
+6. 聚合参数列 / group key 列跨 chunk 复用 buffer；UNWIND 标量输出 chunk 1024→8192，
+   摊薄 per-chunk 固定成本。
+
+**结果**（同二进制 legacy/fast 交错，3 warmup + 15 轮，min/p50）：
+
+| 查询 | legacy | fast | 加速 |
+|---|---:|---:|---:|
+| `count(DISTINCT x % 1000)` | 80.2 / 81.4 ms | **25.5 / 25.9 ms** | 3.15× |
+| `size(collect(DISTINCT x % 1000))` | 81.0 / 82.2 ms | **25.7 / 26.3 ms** | 3.15× |
+| `size(collect(x))`（1M） | 56.6 / 58.6 ms | **25.9 / 27.2 ms** | 2.19× |
+
+对 neo4j（同机交错，15 轮）：
+
+| 查询 | eugraph min / p50 | neo4j min / p50 | 比值 |
+|---|---:|---:|---:|
+| count(DISTINCT) | 25.30 / 25.95 ms | 27.62 / 28.80 ms | 0.92× / 0.90× |
+| collect(DISTINCT) | 25.72 / 26.28 ms | 27.83 / 28.91 ms | 0.92× / 0.91× |
+| collect(1M) | 26.44 / 27.58 ms | 26.20 / 27.49 ms | 1.01× / 1.00×（打平） |
+
+分配（每查询，C++ `operator new`）：
+
+| 查询 | legacy allocs / bytes | fast allocs / bytes |
+|---|---:|---:|
+| count(DISTINCT) | 13,596 / 147.2 MB | **3,462 / 56.8 MB** |
+| collect(DISTINCT) | 13,722 / 147.3 MB | **3,596 / 56.9 MB** |
+| collect(1M) | 12,769 / 295.8 MB | **2,642 / 157.4 MB** |
+
+**验证**：`query_executor_tests` 736/736；`optimizer_tests` 210/210；受影响 TCK 子集
+（aggregation/list/comparison/boolean/mathematical/quantifier/typeConversion/literals/
+unwind/match-where）**1278 scenarios / 5024 steps 全部通过**。全量 TCK、ASan/UBSan 交 CI。
+
+**边界**：GROUP BY 仍逐行 update + `Row` hash；collect 的 `ListValue` 元素 vector 仍按
+几何增长（没有可靠基数 hint）；`range()` 的中间 ListValue 仍物化；`WITH DISTINCT` 与
+聚合 DISTINCT 的混合数值 hash 一致性尚未统一（后者本轮已修）。

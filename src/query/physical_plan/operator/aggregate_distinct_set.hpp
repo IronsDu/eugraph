@@ -1,0 +1,135 @@
+#pragma once
+
+#include "query/dataset/cell_access.hpp"
+#include "query/dataset/data_chunk.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <variant>
+
+namespace eugraph {
+namespace compute {
+
+/// DISTINCT key set for one aggregate argument.
+///
+/// The aggregate operator evaluates each argument into a typed Column whenever
+/// the bound type is a concrete scalar (INT64 / DOUBLE / BOOL / STRING). This
+/// set mirrors that representation so a row's key does not have to be wrapped in
+/// a 48-byte Value and hashed through std::variant. Kinds whose runtime
+/// representation is not stable (entities, lists, maps, temporals, ANY) keep the
+/// generic Value set, preserving the previous semantics exactly.
+///
+/// The set is intentionally value-type: GroupState stores it inline and the
+/// selected alternative is fixed when the group is created.
+class AggregateDistinctSet {
+public:
+    enum class Kind : uint8_t {
+        Generic,
+        Int64,
+        Double,
+        Bool,
+        String,
+    };
+
+    /// Map an aggregate argument's storage kind to the matching set kind.
+    static Kind kindFor(binder::BoundTypeKind storage_kind) noexcept {
+        switch (storage_kind) {
+        case binder::BoundTypeKind::INT64:
+            return Kind::Int64;
+        case binder::BoundTypeKind::DOUBLE:
+            return Kind::Double;
+        case binder::BoundTypeKind::BOOL:
+            return Kind::Bool;
+        case binder::BoundTypeKind::STRING:
+            return Kind::String;
+        default:
+            return Kind::Generic;
+        }
+    }
+
+    explicit AggregateDistinctSet(Kind kind = Kind::Generic) {
+        switch (kind) {
+        case Kind::Int64:
+            set_.emplace<IntSet>();
+            break;
+        case Kind::Double:
+            set_.emplace<DoubleSet>();
+            break;
+        case Kind::Bool:
+            set_.emplace<BoolSet>();
+            break;
+        case Kind::String:
+            set_.emplace<StringSet>();
+            break;
+        case Kind::Generic:
+            set_.emplace<GenericSet>();
+            break;
+        }
+    }
+
+    /// Insert the non-NULL key at `col[row]`. Returns false when it was already
+    /// present. The caller filters NULLs before calling (DISTINCT always skips
+    /// them), matching the previous Value-based path.
+    bool insert(const Column& col, size_t row) {
+        if (col.isNull(row))
+            return false;
+        if (auto* set = std::get_if<IntSet>(&set_))
+            return set->insert(col.getInt64(row)).second;
+        if (auto* set = std::get_if<DoubleSet>(&set_))
+            return set->insert(col.getDouble(row)).second;
+        if (auto* set = std::get_if<BoolSet>(&set_))
+            return set->insert(col.getBool(row) ? uint8_t{1} : uint8_t{0}).second;
+        if (auto* set = std::get_if<StringSet>(&set_)) {
+            const std::string_view value = columnStringView(col, row);
+            if (set->find(value) != set->end())
+                return false;
+            set->emplace(std::string(value));
+            return true;
+        }
+        return std::get<GenericSet>(set_).insert(col.getValue(row)).second;
+    }
+
+    /// Insert the degenerate empty key. Only reachable for an aggregate with no
+    /// arguments; keeps the previous "one empty key" behaviour.
+    bool insertEmpty() {
+        return std::get<GenericSet>(set_).insert(Value{}).second;
+    }
+
+private:
+    struct StringHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view value) const noexcept {
+            return std::hash<std::string_view>{}(value);
+        }
+    };
+
+    /// Hash that keeps int64 and double keys in the same bucket when Cypher
+    /// considers them equal (ValueContentEqual promotes int to double). The old
+    /// ValueHash hashed the two alternatives differently, so a generic-DISTINCT
+    /// key set could hold both 1 and 1.0 even though valueEquals() says they are
+    /// equal. Hashing each numeric alternative through the same double hash
+    /// restores the unordered_set contract; equality stays ValueContentEqual.
+    struct NumericAwareValueHash {
+        size_t operator()(const Value& value) const noexcept {
+            if (const auto* i = std::get_if<int64_t>(&value))
+                return std::hash<double>{}(static_cast<double>(*i));
+            if (const auto* d = std::get_if<double>(&value))
+                return std::hash<double>{}(*d);
+            return ValueHash{}(value);
+        }
+    };
+
+    using IntSet = std::unordered_set<int64_t>;
+    using DoubleSet = std::unordered_set<double>;
+    using BoolSet = std::unordered_set<uint8_t>;
+    using StringSet = std::unordered_set<std::string, StringHash, std::equal_to<>>;
+    using GenericSet = std::unordered_set<Value, NumericAwareValueHash, ValueContentEqual>;
+
+    std::variant<IntSet, DoubleSet, BoolSet, StringSet, GenericSet> set_;
+};
+
+} // namespace compute
+} // namespace eugraph

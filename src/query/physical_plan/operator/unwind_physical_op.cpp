@@ -20,6 +20,11 @@ namespace {
 /// bare references (VERTEX_REF/EDGE_KEY/PATH_TOPOLOGY) and strings are deliberately
 /// excluded: their copy is a handful of bytes or a single small allocation, so they
 /// do not justify the different chunking strategy below.
+/// Rows emitted per output chunk on the scalar path. Larger than the generic
+/// DataChunk default so per-chunk setup (schema, column buffers, aggregate
+/// argument evaluation) is amortised over more elements.
+constexpr size_t kUnwindChunkRows = 8192;
+
 bool isHeavyPassthrough(binder::BoundTypeKind kind) {
     switch (kind) {
     case binder::BoundTypeKind::LIST:
@@ -31,6 +36,39 @@ bool isHeavyPassthrough(binder::BoundTypeKind kind) {
     default:
         return false;
     }
+}
+
+/// Write one list element into the output element column.
+///
+/// The output column is typed when the list element type is a stable scalar
+/// (see the physical planner). Writing through the typed setter avoids a
+/// Value variant dispatch and the generic setValueImpl checks per produced row;
+/// NULLs and mixed/heavy kinds still go through setValue unchanged.
+inline void writeUnwindElement(Column& col, size_t row, const Value& value) {
+    if (col.form == VectorForm::FLAT) {
+        if (const auto* i = std::get_if<int64_t>(&value)) {
+            if (col.type == binder::BoundTypeKind::INT64) {
+                col.setInt64(row, *i);
+                return;
+            }
+        } else if (const auto* d = std::get_if<double>(&value)) {
+            if (col.type == binder::BoundTypeKind::DOUBLE) {
+                col.setDouble(row, *d);
+                return;
+            }
+        } else if (const auto* b = std::get_if<bool>(&value)) {
+            if (col.type == binder::BoundTypeKind::BOOL) {
+                col.setBool(row, *b);
+                return;
+            }
+        } else if (const auto* s = std::get_if<std::string>(&value)) {
+            if (col.type == binder::BoundTypeKind::STRING) {
+                col.setString(row, *s);
+                return;
+            }
+        }
+    }
+    col.setValue(row, value);
 }
 
 } // namespace
@@ -100,7 +138,7 @@ folly::coro::AsyncGenerator<DataChunk> UnwindPhysicalOp::executeChunk() {
                     // [x IN vs WHERE ...] 恒空、[x IN vs WHERE v > [0]] 得到 [null, null]。
                     // 单个 Value 拷贝（48 字节，重载荷走 shared_ptr 句柄）比正确性便宜得多。
                     for (size_t k = 0; k < n; ++k)
-                        one.columns[output_col_index_].setValue(k, list->elements[emitted + k].value);
+                        writeUnwindElement(one.columns[output_col_index_], k, list->elements[emitted + k].value);
 
                     one.count = n;
                     emitted += n;
@@ -115,7 +153,7 @@ folly::coro::AsyncGenerator<DataChunk> UnwindPhysicalOp::executeChunk() {
 
     DataChunk output;
     output.setSchema(output_types_);
-    output.reserve(DataChunk::DEFAULT_CAPACITY);
+    output.reserve(kUnwindChunkRows);
 
     size_t output_row = 0;
 
@@ -153,15 +191,15 @@ folly::coro::AsyncGenerator<DataChunk> UnwindPhysicalOp::executeChunk() {
                 // Pass the stored element directly rather than copying it into a
                 // temporary first: elem.value is a ValueStorage whose payload may be
                 // a full VertexValue.
-                output.columns[output_col_index_].setValue(output_row, elem.value);
+                writeUnwindElement(output.columns[output_col_index_], output_row, elem.value);
 
                 ++output_row;
-                if (output_row >= DataChunk::DEFAULT_CAPACITY) {
+                if (output_row >= kUnwindChunkRows) {
                     output.count = output_row;
                     co_yield output;
 
                     output.setSchema(output_types_);
-                    output.reserve(DataChunk::DEFAULT_CAPACITY);
+                    output.reserve(kUnwindChunkRows);
                     output_row = 0;
                 }
             }
