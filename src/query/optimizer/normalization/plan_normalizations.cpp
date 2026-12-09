@@ -17,16 +17,24 @@
 #include "query/planner/logical_plan/operator/bound_filter_op.hpp"
 #include "query/planner/logical_plan/operator/bound_foreach_op.hpp"
 #include "query/planner/logical_plan/operator/bound_label_scan_op.hpp"
+#include "query/planner/logical_plan/operator/bound_limit_op.hpp"
 #include "query/planner/logical_plan/operator/bound_merge_op.hpp"
 #include "query/planner/logical_plan/operator/bound_pattern_comprehension_apply_op.hpp"
+#include "query/planner/logical_plan/operator/bound_project_op.hpp"
 #include "query/planner/logical_plan/operator/bound_remove_op.hpp"
 #include "query/planner/logical_plan/operator/bound_scan_op.hpp"
 #include "query/planner/logical_plan/operator/bound_set_op.hpp"
+#include "query/planner/logical_plan/operator/bound_skip_op.hpp"
+#include "query/planner/logical_plan/operator/bound_sort_op.hpp"
 #include "query/planner/logical_plan/operator/bound_varlen_expand_op.hpp"
 
 #include <spdlog/spdlog.h>
 
+#include <cassert>
+#include <cstdint>
 #include <cstdlib>
+#include <limits>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -341,6 +349,70 @@ void JoinConditionNormalization::apply(binder::BoundLogicalOperator& root, Norma
 
 void JoinSafetyNormalization::apply(binder::BoundLogicalOperator& root, NormalizationContext& ctx) const {
     ctx.commute_safe = !subtreeNeedsConservativeJoinOrder(root);
+}
+
+namespace {
+
+/// Match the Top-N shape: constant LIMIT > 0, optional constant SKIP, zero or
+/// more row-preserving Projects, then a Sort.
+struct TopNMatch {
+    binder::BoundSortOp* sort = nullptr;
+    binder::BoundSkipOp* skip = nullptr;
+    uint64_t offset = 0;
+};
+
+std::optional<TopNMatch> matchTopN(binder::BoundLimitOp& limit) {
+    if (!limit.constant.has_value() || *limit.constant <= 0)
+        return std::nullopt; // LIMIT 0 keeps Limit's side-effect drain contract.
+    binder::BoundLogicalOperator* cur = &limit.child;
+    TopNMatch match;
+    if (auto* skip = std::get_if<std::unique_ptr<binder::BoundSkipOp>>(cur); skip && *skip) {
+        if (!(*skip)->constant.has_value() || *(*skip)->constant < 0)
+            return std::nullopt;
+        match.skip = skip->get();
+        match.offset = static_cast<uint64_t>(*(*skip)->constant);
+        cur = &(*skip)->child;
+    }
+    // Projects only reshape columns (one row in, one row out) and sort keys are
+    // evaluated below them, so they do not block the window.
+    while (true) {
+        auto* project = std::get_if<std::unique_ptr<binder::BoundProjectOp>>(cur);
+        if (project == nullptr || !*project)
+            break;
+        cur = &(*project)->child;
+    }
+    auto* sort = std::get_if<std::unique_ptr<binder::BoundSortOp>>(cur);
+    if (sort == nullptr || !*sort || (*sort)->items.empty())
+        return std::nullopt;
+    match.sort = sort->get();
+    return match;
+}
+
+/// Annotate one Limit subtree. The nodes stay in the logical tree: the LIMIT
+/// boundary is still needed by extraction's LateMaterialize split and by
+/// FilterPushdown as a barrier; physical lowering absorbs them via the flags.
+void annotateTopN(binder::BoundLogicalOperator& node) {
+    if (auto* limit = std::get_if<std::unique_ptr<binder::BoundLimitOp>>(&node); limit && *limit) {
+        if (const auto match = matchTopN(**limit); match.has_value()) {
+            const uint64_t rows = static_cast<uint64_t>(*(*limit)->constant);
+            const uint64_t capacity = rows > std::numeric_limits<uint64_t>::max() - match->offset
+                                          ? std::numeric_limits<uint64_t>::max()
+                                          : rows + match->offset;
+            match->sort->top_n = binder::BoundSortOp::TopNWindow{capacity, match->offset};
+            (*limit)->absorbed_by_top_n = true;
+            if (match->skip != nullptr)
+                match->skip->absorbed_by_top_n = true;
+        }
+    }
+    forEachLogicalChild(node, [](binder::BoundLogicalOperator& child) { annotateTopN(child); });
+}
+
+} // namespace
+
+void AnnotateTopNNormalization::apply(binder::BoundLogicalOperator& root, NormalizationContext& /*ctx*/) const {
+    if (std::getenv("EUGRAPH_TOPN_OFF") != nullptr)
+        return;
+    annotateTopN(root);
 }
 
 } // namespace optimizer

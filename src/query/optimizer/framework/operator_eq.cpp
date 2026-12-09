@@ -400,6 +400,10 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                     if (av->items[i].direction != bv->items[i].direction)
                         return false;
                 }
+                if (av->top_n.has_value() != bv->top_n.has_value())
+                    return false;
+                if (av->top_n && (av->top_n->capacity != bv->top_n->capacity || av->top_n->offset != bv->top_n->offset))
+                    return false;
                 return true;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundSkipOp>>) {
                 if (!av || !bv)
@@ -410,7 +414,7 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                     return false;
                 if (av->expr && !equalBoundExpression(*av->expr, *bv->expr))
                     return false;
-                return true;
+                return av->absorbed_by_top_n == bv->absorbed_by_top_n;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundLimitOp>>) {
                 if (!av || !bv)
                     return !av && !bv;
@@ -420,7 +424,7 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                     return false;
                 if (av->expr && !equalBoundExpression(*av->expr, *bv->expr))
                     return false;
-                return true;
+                return av->absorbed_by_top_n == bv->absorbed_by_top_n;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundDistinctOp>>) {
                 return static_cast<bool>(av) == static_cast<bool>(bv);
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundExpandOp>>) {

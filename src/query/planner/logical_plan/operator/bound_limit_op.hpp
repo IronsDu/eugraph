@@ -17,6 +17,14 @@ struct BoundLimitOp {
     /// guarantees the expression references no variables, so it can be
     /// evaluated once before pulling the child pipeline.
     std::optional<BoundExpression> expr;
+
+    /// Set by `AnnotateTopNNormalization` when a constant LIMIT/SKIP window was
+    /// folded into the child Sort (`BoundSortOp::top_n`). Physical lowering
+    /// must not instantiate this node: the Top-N operator already enforces the
+    /// window. The node stays in the logical tree so the LIMIT-boundary
+    /// LateMaterialize decision and the FilterPushdown barrier keep working.
+    bool absorbed_by_top_n = false;
+
     BoundLogicalOperator child;
 };
 

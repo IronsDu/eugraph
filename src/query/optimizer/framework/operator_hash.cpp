@@ -431,18 +431,24 @@ uint64_t hashBoundLogicalOperator(const binder::BoundLogicalOperator& op) {
                     seed = combine(seed, hashBoundExpression(it.expr));
                     seed = combine(seed, static_cast<uint64_t>(it.direction));
                 }
+                if (val->top_n) {
+                    seed = combine(seed, val->top_n->capacity);
+                    seed = combine(seed, val->top_n->offset);
+                }
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundSkipOp>>) {
                 if (!val)
                     return;
                 seed = combine(seed, static_cast<uint64_t>(val->constant.value_or(-1)));
                 if (val->expr)
                     seed = combine(seed, hashBoundExpression(*val->expr));
+                seed = combine(seed, val->absorbed_by_top_n ? 1u : 0u);
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundLimitOp>>) {
                 if (!val)
                     return;
                 seed = combine(seed, static_cast<uint64_t>(val->constant.value_or(-1)));
                 if (val->expr)
                     seed = combine(seed, hashBoundExpression(*val->expr));
+                seed = combine(seed, val->absorbed_by_top_n ? 1u : 0u);
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundDistinctOp>>) {
                 return;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundExpandOp>>) {

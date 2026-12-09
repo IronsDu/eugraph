@@ -17,6 +17,11 @@ struct BoundSkipOp {
     /// guarantees the expression references no variables, so it can be
     /// evaluated once before pulling the child pipeline.
     std::optional<BoundExpression> expr;
+
+    /// Set by `AnnotateTopNNormalization` when this SKIP is part of the fused
+    /// Top-N window (the operator applies the offset while emitting).
+    bool absorbed_by_top_n = false;
+
     BoundLogicalOperator child;
 };
 

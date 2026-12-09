@@ -56,6 +56,17 @@ static BoundLogicalOperator makeLabelScan(const std::string& var, uint32_t col) 
     return scan;
 }
 
+/// Sort over a label scan, keyed on `var`; used by the Top-N normalization tests.
+static std::unique_ptr<BoundSortOp> makeSortOverScan(const std::string& var, uint32_t col) {
+    auto sort = std::make_unique<BoundSortOp>();
+    BoundSortOp::SortItem item;
+    item.expr = BoundExpression(BoundColumnRef(col, BoundType::Any(), var));
+    item.direction = cypher::OrderBy::Direction::ASC;
+    sort->items.push_back(std::move(item));
+    sort->child = makeLabelScan(var, col);
+    return sort;
+}
+
 static BoundLogicalOperator makeLabelScanWithLabel(const std::string& var, uint32_t col, LabelId lid) {
     BoundLabelScanOp scan;
     scan.variable = var;
@@ -5897,4 +5908,115 @@ TEST(ExplainSymbolsTest, ResolvesEdgePropertySharedAcrossLabels) {
     ASSERT_NE(it, symbols.end());
     EXPECT_EQ(it->second.property, "since");
     EXPECT_EQ(it->second.display, "r.since");
+}
+
+// ==================== Top-N normalization (fused ORDER BY + LIMIT) ====================
+
+TEST(TopNFusionTest, AnnotatesConstantLimitAndSkipOnSort) {
+    auto project = std::make_unique<BoundProjectOp>();
+    project->child = BoundLogicalOperator(makeSortOverScan("n", 0));
+    auto skip = std::make_unique<BoundSkipOp>();
+    skip->constant = 3;
+    skip->child = BoundLogicalOperator(std::move(project));
+    auto limit = std::make_unique<BoundLimitOp>();
+    limit->constant = 2;
+    limit->child = BoundLogicalOperator(std::move(skip));
+    BoundLogicalOperator plan(std::move(limit));
+
+    AnnotateTopNNormalization pass;
+    NormalizationContext ctx;
+    pass.apply(plan, ctx);
+
+    // The LIMIT/SKIP nodes stay in the logical tree (LateMaterialize boundary +
+    // FilterPushdown barrier), but are marked absorbed; the Sort carries the
+    // window.
+    auto* limit_after = std::get_if<std::unique_ptr<BoundLimitOp>>(&plan);
+    ASSERT_TRUE(limit_after != nullptr && *limit_after);
+    EXPECT_TRUE((*limit_after)->absorbed_by_top_n);
+    auto* skip_after = std::get_if<std::unique_ptr<BoundSkipOp>>(&(*limit_after)->child);
+    ASSERT_TRUE(skip_after != nullptr && *skip_after);
+    EXPECT_TRUE((*skip_after)->absorbed_by_top_n);
+    auto* project_after = std::get_if<std::unique_ptr<BoundProjectOp>>(&(*skip_after)->child);
+    ASSERT_TRUE(project_after != nullptr && *project_after);
+    auto* sort = std::get_if<std::unique_ptr<BoundSortOp>>(&(*project_after)->child);
+    ASSERT_TRUE(sort != nullptr && *sort);
+    ASSERT_TRUE((*sort)->top_n.has_value());
+    EXPECT_EQ((*sort)->top_n->capacity, 5u);
+    EXPECT_EQ((*sort)->top_n->offset, 3u);
+
+    // The annotations must survive the Memo copy path (CBO/RBO both clone).
+    Memo memo;
+    auto gid = memo.copyIn(plan);
+    auto cloned = memo.copyOut(gid);
+    auto* cloned_limit = std::get_if<std::unique_ptr<BoundLimitOp>>(&cloned);
+    ASSERT_TRUE(cloned_limit != nullptr && *cloned_limit);
+    EXPECT_TRUE((*cloned_limit)->absorbed_by_top_n) << "clone must keep the absorbed LIMIT";
+    auto* cloned_skip = std::get_if<std::unique_ptr<BoundSkipOp>>(&(*cloned_limit)->child);
+    ASSERT_TRUE(cloned_skip != nullptr && *cloned_skip);
+    EXPECT_TRUE((*cloned_skip)->absorbed_by_top_n) << "clone must keep the absorbed SKIP";
+    auto* cloned_project = std::get_if<std::unique_ptr<BoundProjectOp>>(&(*cloned_skip)->child);
+    ASSERT_TRUE(cloned_project != nullptr && *cloned_project);
+    auto* cloned_sort = std::get_if<std::unique_ptr<BoundSortOp>>(&(*cloned_project)->child);
+    ASSERT_TRUE(cloned_sort != nullptr && *cloned_sort);
+    ASSERT_TRUE((*cloned_sort)->top_n.has_value()) << "clone must not drop the Top-N window";
+    EXPECT_EQ((*cloned_sort)->top_n->capacity, 5u);
+    EXPECT_EQ((*cloned_sort)->top_n->offset, 3u);
+}
+
+TEST(TopNFusionTest, KeepsParameterizedLimitAndDistinctShapes) {
+    {
+        auto sort = makeSortOverScan("n", 0);
+        auto limit = std::make_unique<BoundLimitOp>();
+        limit->expr = BoundLiteral(static_cast<int64_t>(2));
+        limit->child = BoundLogicalOperator(std::move(sort));
+        BoundLogicalOperator plan(std::move(limit));
+        AnnotateTopNNormalization pass;
+        NormalizationContext ctx;
+        pass.apply(plan, ctx);
+        EXPECT_TRUE(std::holds_alternative<std::unique_ptr<BoundLimitOp>>(plan));
+    }
+    {
+        auto sort = makeSortOverScan("n", 0);
+        auto distinct = std::make_unique<BoundDistinctOp>();
+        distinct->child = BoundLogicalOperator(std::move(sort));
+        auto limit = std::make_unique<BoundLimitOp>();
+        limit->constant = 2;
+        limit->child = BoundLogicalOperator(std::move(distinct));
+        BoundLogicalOperator plan(std::move(limit));
+        AnnotateTopNNormalization pass;
+        NormalizationContext ctx;
+        pass.apply(plan, ctx);
+        EXPECT_TRUE(std::holds_alternative<std::unique_ptr<BoundLimitOp>>(plan));
+    }
+}
+
+TEST(FilterPushdownTest, FilterAboveTopNNotPushed) {
+    auto sort = makeSortOverScan("n", 0);
+    sort->top_n = BoundSortOp::TopNWindow{5, 0};
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = BoundLiteral(true);
+    filter->child = BoundLogicalOperator(std::move(sort));
+
+    Memo memo;
+    BoundLogicalOperator rule_root(std::move(filter));
+    auto gid = memo.copyIn(rule_root);
+    GroupExpr& filter_expr = memo.getExpr(memo.getGroup(gid).logical_exprs.front());
+    FilterPushdownRule rule;
+    EXPECT_FALSE(rule.condition(filter_expr, memo))
+        << "Filter(TopN) must not become TopN(Filter): the filter would narrow the heap input";
+}
+
+TEST(TopNFusionTest, SortTopNWindowCapsLogicalCardinality) {
+    LogProp input;
+    input.cardinality = 100.0;
+    input.valid = true;
+    auto sort = std::make_unique<BoundSortOp>();
+    sort->items.push_back(
+        BoundSortOp::SortItem{BoundExpression(BoundLiteral(static_cast<int64_t>(1))), cypher::OrderBy::Direction::ASC});
+    sort->child = makeLabelScan("n", 0);
+    sort->top_n = BoundSortOp::TopNWindow{7, 2};
+
+    LogPropDeriver deriver(nullptr);
+    auto lp = deriver.derive(BoundLogicalOperator(std::move(sort)), {input});
+    EXPECT_DOUBLE_EQ(lp.cardinality, 5.0);
 }

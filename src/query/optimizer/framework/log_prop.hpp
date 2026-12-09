@@ -94,7 +94,7 @@ private:
     LogProp deriveFilter(const binder::BoundFilterOp& op, const LogProp& input) const;
     LogProp deriveProject(const binder::BoundProjectOp& op, const LogProp& input) const;
     LogProp deriveAggregate(const binder::BoundAggregateOp& op, const LogProp& input) const;
-    LogProp deriveSort(const LogProp& input) const;
+    LogProp deriveSort(const binder::BoundSortOp& op, const LogProp& input) const;
     LogProp deriveLimit(const binder::BoundLimitOp& op, const LogProp& input) const;
     LogProp deriveSkip(const binder::BoundSkipOp& op, const LogProp& input) const;
     LogProp deriveDistinct(const LogProp& input) const;

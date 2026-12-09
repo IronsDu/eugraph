@@ -77,7 +77,7 @@ LogProp LogPropDeriver::derive(const binder::BoundLogicalOperator& op, const std
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundAggregateOp>>) {
                 return deriveAggregate(*val, input_lps.at(0));
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundSortOp>>) {
-                return deriveSort(input_lps.at(0));
+                return deriveSort(*val, input_lps.at(0));
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundLimitOp>>) {
                 return deriveLimit(*val, input_lps.at(0));
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundSkipOp>>) {
@@ -405,9 +405,12 @@ LogProp LogPropDeriver::deriveAggregate(const binder::BoundAggregateOp& op, cons
     return lp;
 }
 
-LogProp LogPropDeriver::deriveSort(const LogProp& input) const {
+LogProp LogPropDeriver::deriveSort(const binder::BoundSortOp& op, const LogProp& input) const {
     LogProp lp;
     lp.cardinality = input.cardinality;
+    if (op.top_n)
+        // The fused LIMIT/SKIP window caps the output rows for every ancestor.
+        lp.cardinality = std::min(static_cast<double>(op.top_n->capacity - op.top_n->offset), input.cardinality);
     lp.columns = input.columns;
     lp.valid = true;
     return lp;

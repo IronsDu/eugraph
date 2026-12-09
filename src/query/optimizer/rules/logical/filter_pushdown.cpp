@@ -217,6 +217,16 @@ bool canPushThroughPredicate(const binder::BoundExpression& predicate, const bin
     if (!isPenetrable(child_type))
         return false;
 
+    // A Sort that carries the fused Top-N window is a row-window barrier:
+    // Filter(TopN(x)) keeps rows from the top-N, while TopN(Filter(x)) would
+    // first narrow the input. The LIMIT/SKIP nodes are gone after normalization,
+    // so the barrier must be expressed on the Sort annotation.
+    if (child_type == OptNodeType::Sort) {
+        const auto* sort = std::get_if<std::unique_ptr<binder::BoundSortOp>>(&child_op);
+        if (sort != nullptr && *sort && (*sort)->top_n.has_value())
+            return false;
+    }
+
     // Pushing a Filter through an operator that introduces new variables is
     // only safe if the predicate does not reference any of those variables.
     auto introduced = introducedVariableNames(child_op);

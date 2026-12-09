@@ -55,5 +55,25 @@ public:
     void apply(binder::BoundLogicalOperator& root, NormalizationContext& ctx) const override;
 };
 
+/// 标注/执行策略融合：常量 `LIMIT`（可带常量 `SKIP`）与其下 `Project*` 链末端的
+/// `Sort` 组成 Top-N 窗口：
+///
+///   Limit[L](Skip[O]?(Project*(Sort(X))))
+///
+/// `Sort` 上写 `TopNWindow{capacity=L+O, offset=O}`，并在 LIMIT/SKIP 上置
+/// `absorbed_by_top_n = true`；逻辑节点保留（LIMIT 边界 LateMaterialize 和
+/// FilterPushdown 屏障仍依赖它们），physical lowering 据此不实例化 LIMIT/SKIP，
+/// 改为有界 Top-N 算子。
+///
+/// 不产生 Cascades 候选：该窗口是语义等价、无成本替代的决策，且必须对 RBO 可见。
+/// 与 DuckDB 的 `TopN::Optimize` 同类（树重写/窗口融合），不是探索候选。
+class AnnotateTopNNormalization final : public NormalizationPass {
+public:
+    std::string name() const override {
+        return "AnnotateTopN";
+    }
+    void apply(binder::BoundLogicalOperator& root, NormalizationContext& ctx) const override;
+};
+
 } // namespace optimizer
 } // namespace eugraph

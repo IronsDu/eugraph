@@ -965,12 +965,14 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
                 c->constant = val->constant;
                 if (val->expr)
                     c->expr = cloneBoundExpression(*val->expr);
+                c->absorbed_by_top_n = val->absorbed_by_top_n;
                 return c;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundLimitOp>>) {
                 auto c = std::make_unique<binder::BoundLimitOp>();
                 c->constant = val->constant;
                 if (val->expr)
                     c->expr = cloneBoundExpression(*val->expr);
+                c->absorbed_by_top_n = val->absorbed_by_top_n;
                 return c;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundDistinctOp>>) {
                 return std::make_unique<binder::BoundDistinctOp>();
@@ -1094,6 +1096,9 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
                     ci.direction = item.direction;
                     c->items.push_back(std::move(ci));
                 }
+                // Top-N descriptor produced by AnnotateTopNNormalization; losing it
+                // would silently turn the bounded operator back into a full Sort.
+                c->top_n = val->top_n;
                 return c;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundProjectOp>>) {
                 auto c = std::make_unique<binder::BoundProjectOp>();
