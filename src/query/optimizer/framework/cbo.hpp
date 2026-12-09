@@ -1,6 +1,7 @@
 #pragma once
 
 #include "query/optimizer/analysis/materialization_req.hpp"
+#include "query/optimizer/framework/order_key.hpp"
 
 #include <cstdint>
 #include <string>
@@ -106,10 +107,23 @@ public:
         return order_;
     }
     bool isAny() const {
-        return order_ == SortOrder::any && materializations_.empty();
+        return order_ == SortOrder::any && order_keys_.empty() && materializations_.empty();
     }
     uint16_t propId() const {
         return prop_id_;
+    }
+
+    /// Ordered key list used by the physical-property search. Empty = no order
+    /// requirement/provision. Legacy single-key fields above are kept for
+    /// compatibility and existing diagnostics.
+    void setOrder(std::vector<OrderKey> keys) {
+        order_keys_ = std::move(keys);
+    }
+    const std::vector<OrderKey>& order() const {
+        return order_keys_;
+    }
+    bool hasOrder() const {
+        return !order_keys_.empty();
     }
 
     // --- Materialization accessors ---
@@ -138,6 +152,8 @@ public:
             return false;
         if (order_ != SortOrder::any && prop_id_ != o.prop_id_)
             return false;
+        if (order_keys_ != o.order_keys_)
+            return false;
         return materializations_ == o.materializations_;
     }
     bool operator!=(const PhysProp& o) const {
@@ -149,6 +165,7 @@ public:
 private:
     SortOrder order_ = SortOrder::any;
     uint16_t prop_id_ = 0;
+    std::vector<OrderKey> order_keys_;
     VarRequirements materializations_;
 };
 

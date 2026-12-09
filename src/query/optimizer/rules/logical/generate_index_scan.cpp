@@ -3,6 +3,8 @@
 #include "query/optimizer/analysis/index_condition.hpp"
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
 #include "query/optimizer/framework/memo.hpp"
+#include "query/planner/bound_expression/bound_property_ref.hpp"
+#include "query/planner/bound_expression/bound_unary_op.hpp"
 #include "query/planner/logical_plan/operator/bound_filter_op.hpp"
 #include "query/planner/logical_plan/operator/bound_label_scan_op.hpp"
 
@@ -171,6 +173,39 @@ void applyIndexAccessPaths(binder::BoundLogicalOperator& op, const catalog::Cata
     auto* filter_ptr = std::get_if<std::unique_ptr<binder::BoundFilterOp>>(&op);
     if (filter_ptr && *filter_ptr) {
         auto* scan = std::get_if<binder::BoundLabelScanOp>(&(*filter_ptr)->child);
+        // `prop IS NOT NULL` over a single-property index: a full index scan
+        // returns exactly the indexed (non-null) rows in key order. This is
+        // both an access path and the ordered provider for
+        // `ORDER BY prop LIMIT` without a range predicate.
+        if (scan != nullptr && scan->label_ids.size() == 1 && !scan->index_scan_values && semantics) {
+            const auto* unary = std::get_if<std::unique_ptr<binder::BoundUnaryOp>>(&(*filter_ptr)->predicate);
+            if (unary && *unary && (*unary)->op == cypher::UnaryOperator::IS_NOT_NULL) {
+                const auto* prop = std::get_if<std::unique_ptr<binder::BoundPropertyRef>>(&(*unary)->operand);
+                const auto label_it = catalog.allLabels().find(scan->label_ids[0]);
+                if (prop && *prop && (*prop)->candidates.size() == 1 && label_it != catalog.allLabels().end()) {
+                    const auto& candidate = (*prop)->candidates[0];
+                    for (const auto& index : label_it->second.indexes) {
+                        if (index.index_id == 0 || index.state != IndexState::PUBLIC || index.encoding_version != 2 ||
+                            index.accessors.size() != 1)
+                            continue;
+                        if (index.accessors[0].property_name != (*prop)->property_name)
+                            continue;
+                        scan->index_scan = true;
+                        scan->index_prefix = false;
+                        scan->index_id = index.index_id;
+                        scan->index_prop_ids = {candidate.prop_id};
+                        scan->index_eq_values.clear();
+                        scan->index_lower.reset();
+                        scan->index_upper.reset();
+                        scan->index_lower_inclusive = false;
+                        scan->index_upper_inclusive = false;
+                        auto child = std::move((*filter_ptr)->child);
+                        op = std::move(child);
+                        return;
+                    }
+                }
+            }
+        }
         if (scan && scan->label_ids.size() == 1 && !scan->index_scan_values && semantics) {
             auto label_it = catalog.allLabels().find(scan->label_ids[0]);
             if (label_it != catalog.allLabels().end()) {

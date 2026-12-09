@@ -225,6 +225,26 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
 
+                // ChosenPlan says the child already produces the requested
+                // order (index cursor order): no heap/full sort is needed.
+                // Enforce the Top-N window as a streaming Skip+Limit instead.
+                if (v.input_ordered) {
+                    if (!v.top_n.has_value())
+                        return cr; // order already provided; Sort is a no-op
+                    const uint64_t offset = v.top_n->offset;
+                    const uint64_t limit_rows = v.top_n->capacity - offset;
+                    std::unique_ptr<PhysicalOperator> child = std::move(cr.op);
+                    if (offset > 0) {
+                        child = std::make_unique<SkipPhysicalOp>(static_cast<int64_t>(offset), std::nullopt,
+                                                                 std::move(child));
+                    }
+                    auto result = std::make_unique<LimitPhysicalOp>(static_cast<int64_t>(limit_rows), std::nullopt,
+                                                                    std::move(child));
+                    result->setEvalContext(ctx.eval_ctx);
+                    return PlanOperatorResult{std::move(result), std::move(cr.output_schema),
+                                              std::move(cr.output_types), std::move(cr.slot_layout)};
+                }
+
                 std::vector<SortPhysicalOp::SortItem> sort_items;
                 for (auto& si : v.items) {
                     SortPhysicalOp::SortItem item;

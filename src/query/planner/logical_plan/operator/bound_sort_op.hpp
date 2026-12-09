@@ -37,6 +37,13 @@ struct BoundSortOp {
 
     /// Set only by AnnotateTopNNormalization; std::nullopt keeps the plain Sort.
     std::optional<TopNWindow> top_n;
+
+    /// Set by ChosenPlan materialization when the child already provides the
+    /// requested order (e.g. an index range scan). This is a post-CBO
+    /// lowering descriptor: the Sort is then implemented as a streaming
+    /// window/pass-through instead of a heap or full sort. The RBO fallback
+    /// keeps it false.
+    bool input_ordered = false;
 };
 
 } // namespace binder

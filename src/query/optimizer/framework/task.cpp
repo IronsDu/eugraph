@@ -1,5 +1,13 @@
 #include "query/optimizer/framework/task.hpp"
 
+#include <cstdio>
+
+#include "query/catalog/catalog.hpp"
+#include "query/planner/bound_expression/bound_column_ref.hpp"
+#include "query/planner/bound_expression/bound_property_ref.hpp"
+#include "query/planner/logical_plan/operator/bound_label_scan_op.hpp"
+#include "query/planner/logical_plan/operator/bound_sort_op.hpp"
+
 #include "common/config/env_vars.hpp"
 
 #include <spdlog/spdlog.h>
@@ -18,6 +26,116 @@ namespace {
 bool cboTrace() {
     static const bool enabled = std::getenv(config::kEnvCboTrace) != nullptr;
     return enabled;
+}
+
+bool isOrderPreservingTag(PhysicalOpTag tag) {
+    switch (tag) {
+    case PhysicalOpTag::Filter:
+    case PhysicalOpTag::Project:
+    case PhysicalOpTag::Limit:
+    case PhysicalOpTag::Skip:
+    case PhysicalOpTag::VertexEnrich:
+    case PhysicalOpTag::EdgeEnrich:
+    case PhysicalOpTag::PathEnrich:
+    case PhysicalOpTag::VertexPropertyExtract:
+    case PhysicalOpTag::EdgePropertyExtract:
+    case PhysicalOpTag::PathPropertyExtract:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool indexableOrderType(PropertyType type) {
+    return type == PropertyType::BOOL || type == PropertyType::INT64 || type == PropertyType::DOUBLE ||
+           type == PropertyType::STRING;
+}
+
+std::vector<uint16_t> indexOrderProps(const binder::BoundLabelScanOp& scan, const catalog::Catalog* catalog) {
+    if (scan.index_id == 0 || scan.label_ids.size() != 1 || catalog == nullptr)
+        return {};
+    const auto label_it = catalog->allLabels().find(scan.label_ids[0]);
+    if (label_it == catalog->allLabels().end())
+        return {};
+    const LabelDef& label = label_it->second;
+    auto propType = [&](uint16_t prop_id) -> std::optional<PropertyType> {
+        for (const auto& property : label.properties) {
+            if (property.id == prop_id)
+                return property.type;
+        }
+        return std::nullopt;
+    };
+    if (!scan.index_prop_ids.empty()) {
+        std::vector<uint16_t> order;
+        for (uint16_t prop_id : scan.index_prop_ids) {
+            const auto type = propType(prop_id);
+            if (!type.has_value() || !indexableOrderType(*type))
+                return {};
+            order.push_back(prop_id);
+        }
+        return order;
+    }
+    for (const auto& index : label.indexes) {
+        if (index.index_id != scan.index_id)
+            continue;
+        std::vector<uint16_t> order;
+        if (index.accessors.empty()) {
+            for (uint16_t prop_id : index.prop_ids) {
+                const auto type = propType(prop_id);
+                if (!type.has_value() || !indexableOrderType(*type))
+                    return {};
+                order.push_back(prop_id);
+            }
+            return order;
+        }
+        for (const auto& accessor : index.accessors) {
+            const PropertyDef* found = nullptr;
+            for (const auto& property : label.properties) {
+                if (property.name == accessor.property_name) {
+                    found = &property;
+                    break;
+                }
+            }
+            if (found == nullptr || !indexableOrderType(found->type))
+                return {};
+            order.push_back(found->id);
+        }
+        return order;
+    }
+    return {};
+}
+
+std::vector<OrderKey> indexOrderFor(const binder::BoundLabelScanOp& scan, const catalog::Catalog* catalog) {
+    if (!scan.index_scan || scan.index_scan_values || scan.index_prefix || scan.label_ids.size() != 1 ||
+        scan.slot_id == binder::INVALID_SLOT_ID)
+        return {};
+    const auto props = indexOrderProps(scan, catalog);
+    const size_t start = std::min<size_t>(scan.index_eq_values.size(), props.size());
+    if (start >= props.size())
+        return {};
+    std::vector<OrderKey> order;
+    for (size_t i = start; i < props.size(); ++i)
+        order.push_back(OrderKey{scan.slot_id, scan.label_ids[0], props[i], true});
+    return order;
+}
+
+std::vector<OrderKey> sortKeysUnambiguous(const binder::BoundLogicalOperator& source) {
+    const auto* sort = std::get_if<std::unique_ptr<binder::BoundSortOp>>(&source);
+    if (sort == nullptr || !*sort)
+        return {};
+    std::vector<OrderKey> keys;
+    for (const auto& item : (*sort)->items) {
+        const auto* prop = std::get_if<std::unique_ptr<binder::BoundPropertyRef>>(&item.expr);
+        if (prop == nullptr || !*prop || (*prop)->candidates.size() != 1)
+            return {};
+        const auto* object = std::get_if<binder::BoundColumnRef>(&(*prop)->object);
+        if (object == nullptr || object->slot_id == binder::INVALID_SLOT_ID)
+            return {};
+        const auto& candidate = (*prop)->candidates[0];
+        keys.push_back(OrderKey{object->slot_id, candidate.label_id, candidate.prop_id,
+                                item.direction == cypher::OrderBy::Direction::ASC});
+    }
+    return keys;
 }
 
 void mergeOnlyVariablesProducedBy(VarRequirements& dst, const VarRequirements& src, const LogProp& input_lp) {
@@ -424,13 +542,39 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
         Cost localCost = findLocalCost(expr.physOp().tag, group_lp, {}, &expr.physOp());
         PhysProp provided;
         provided.setMaterializations(expr.physOp().output_mat);
+        std::vector<OrderKey> provided_order;
+        if (expr.physOp().tag == PhysicalOpTag::IndexScan) {
+            if (const auto* scan = std::get_if<binder::BoundLabelScanOp>(&expr.physOp().source); scan != nullptr) {
+                provided_order = indexOrderFor(*scan, memo.getCatalog());
+                provided.setOrder(provided_order);
+            }
+        }
         LogPropDeriver deriver(memo.getCatalog());
         const double out_card = deriver.deriveCandidateCardinality(expr.physOp().source, group_lp, {});
-        group.newWinner(provided, expr_id_, localCost, /*done=*/last_, out_card);
+        const bool satisfies = provided.satisfies(localReqdProp);
+        if (satisfies) {
+            // Register under the requested property so searchCircle's exact
+            // lookup terminates; the actual order travels separately.
+            group.newWinner(localReqdProp, expr_id_, localCost, /*done=*/last_, out_card, provided_order);
+        } else {
+            // Enricher fallback: keep a materialisation-only property (no
+            // order) so a parent can still find the topology winner.
+            PhysProp fallback;
+            fallback.setMaterializations(expr.physOp().output_mat);
+            group.newWinner(fallback, expr_id_, localCost, /*done=*/last_, out_card);
+            if (!provided_order.empty()) {
+                // Order-only provision: the streaming Sort/order lookup must
+                // see the index order even when this leaf cannot satisfy the
+                // materialisation demand (extraction materialises later).
+                PhysProp order_only;
+                order_only.setOrder(provided_order);
+                group.newWinner(order_only, expr_id_, localCost, /*done=*/last_, out_card, provided_order);
+            }
+        }
         if (cboTrace())
-            spdlog::info("[CBO] g={} e={} tag={} leaf out_card={:.0f} local={:.1f}", group.id, expr_id_,
-                         static_cast<int>(expr.physOp().tag), out_card, localCost.value());
-        if (provided.satisfies(localReqdProp))
+            spdlog::info("[CBO] g={} e={} tag={} leaf out_card={:.0f} local={:.1f} order={}", group.id, expr_id_,
+                         static_cast<int>(expr.physOp().tag), out_card, localCost.value(), provided_order.size());
+        if (satisfies)
             memo.contexts()[context_id_].setUpperBound(localCost);
         return;
     }
@@ -480,15 +624,17 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
     bool allCosted = true;
     bool impossible = false;
     std::vector<double> input_cards(static_cast<size_t>(arity), -1.0);
+    std::vector<Winner*> input_winners(static_cast<size_t>(arity), nullptr);
 
     for (int i = 0; i < arity; i++) {
         Group& ig = memo.getGroup(expr.child_groups[i]);
         PhysProp inputProp = inputRequiredProp(i);
-
-        Winner* w = ig.getSatisfyingWinner(inputProp);
+        PhysProp lookupProp = inputProp;
+        Winner* w = ig.getSatisfyingWinner(lookupProp);
         if (w && w->done() && w->plan() != INVALID_EXPR_ID) {
             totalCost = totalCost + w->cost();
             input_cards[static_cast<size_t>(i)] = w->outputCardinality();
+            input_winners[static_cast<size_t>(i)] = w;
             continue;
         }
 
@@ -543,7 +689,10 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
         for (int i = 0; i < arity; i++) {
             Group& ig = memo.getGroup(expr.child_groups[i]);
             PhysProp inputProp = inputRequiredProp(i);
-            Winner* w = ig.getSatisfyingWinner(inputProp);
+            PhysProp lookupProp = inputProp;
+            if (expr.physOp().tag == PhysicalOpTag::Sort && expr.physOp().sort_streaming)
+                lookupProp.setOrder(sortKeysUnambiguous(expr.physOp().source));
+            Winner* w = ig.getSatisfyingWinner(lookupProp);
             if (!(w && w->done() && w->plan() != INVALID_EXPR_ID) && !ig.optimized && !ig.optimizing) {
                 Cost inputBound = localUpperBound;
                 if (!inputBound.isInfinity()) {
@@ -588,21 +737,31 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
     // Skipping registration entirely (the old behavior) left non-materialising
     // join groups without an any-winner, which made parent-side enforcer
     // insertion impossible.
+    std::vector<OrderKey> provided_order;
+    if (expr.physOp().tag == PhysicalOpTag::Sort) {
+        provided_order = sortKeysUnambiguous(expr.physOp().source);
+    } else if (isOrderPreservingTag(expr.physOp().tag) && arity == 1 && input_winners[0] != nullptr) {
+        provided_order = input_winners[0]->providedOrder();
+    }
+
     PhysProp provided;
     provided.setMaterializations(expr.physOp().output_mat);
+    provided.setOrder(provided_order);
     if (!provided.satisfies(localReqdProp)) {
         // 该算子不能满足父需求的物化属性：先按“实际提供”的属性注册候选，
         // 父层会插入 Enricher。注册的代价必须包含本算子 local cost；否则
         // 所有 join 算法都只按子输入代价比较，HashJoin/CrossProduct 会打平。
         totalCost = totalCost + effectiveLocal;
-        Winner* providedWinner = group.getWinner(provided);
+        PhysProp fallback;
+        fallback.setMaterializations(expr.physOp().output_mat);
+        Winner* providedWinner = group.getWinner(fallback);
         if (cboTrace())
             spdlog::info("[CBO] g={} e={} tag={} provided out_card={:.0f} local={:.1f} total={:.1f} best={:.1f}",
                          group.id, expr_id_, static_cast<int>(expr.physOp().tag), out_card, effectiveLocal.value(),
                          totalCost.value(), providedWinner ? providedWinner->cost().value() : -1.0);
         if (providedWinner && providedWinner->plan() != INVALID_EXPR_ID && totalCost >= providedWinner->cost())
             return;
-        group.newWinner(provided, expr_id_, totalCost, /*done=*/last_, out_card);
+        group.newWinner(fallback, expr_id_, totalCost, /*done=*/last_, out_card);
         return;
     }
 
@@ -626,7 +785,7 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
         }
     }
 
-    group.newWinner(localReqdProp, expr_id_, totalCost, /*done=*/last_, out_card);
+    group.newWinner(localReqdProp, expr_id_, totalCost, /*done=*/last_, out_card, provided_order);
     memo.contexts()[context_id_].setUpperBound(totalCost);
 }
 

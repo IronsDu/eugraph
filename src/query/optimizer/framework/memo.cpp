@@ -1,19 +1,25 @@
 #include "query/optimizer/framework/memo.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <spdlog/spdlog.h>
 #include <unordered_set>
 
+#include "query/catalog/catalog.hpp"
 #include "query/optimizer/analysis/requirement_collector.hpp"
 #include "query/optimizer/framework/operator_eq.hpp"
 #include "query/optimizer/framework/operator_hash.hpp"
+#include "query/planner/bound_expression/bound_column_ref.hpp"
+#include "query/planner/bound_expression/bound_property_ref.hpp"
 #include "query/planner/bound_logical_plan.hpp"
 #include "query/planner/logical_plan/operator/bound_binary_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_foreach_op.hpp"
 #include "query/planner/logical_plan/operator/bound_index_join_op.hpp"
+#include "query/planner/logical_plan/operator/bound_label_scan_op.hpp"
 #include "query/planner/logical_plan/operator/bound_left_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_pattern_comprehension_fork_op.hpp"
 #include "query/planner/logical_plan/operator/bound_semi_join_op.hpp"
+#include "query/planner/logical_plan/operator/bound_sort_op.hpp"
 #include "query/planner/logical_plan/operator/bound_unwind_op.hpp"
 #include "query/planner/logical_plan/operator/bound_varlen_expand_op.hpp"
 
@@ -26,6 +32,147 @@ bool isEnricherTag(PhysicalOpTag tag) {
     return tag == PhysicalOpTag::VertexEnrich || tag == PhysicalOpTag::EdgeEnrich || tag == PhysicalOpTag::PathEnrich ||
            tag == PhysicalOpTag::VertexPropertyExtract || tag == PhysicalOpTag::EdgePropertyExtract ||
            tag == PhysicalOpTag::PathPropertyExtract;
+}
+
+/// Index cursor order: key = sortable(indexed values...) + entity_id. The
+/// vertex index metadata keeps accessor names rather than prop_ids; resolve
+/// them through the label so callers get a stable property-id order.
+bool indexableOrderType(PropertyType type) {
+    // The sortable index encoding only orders these faithfully; temporal and
+    // array values fall back to a single 0xFE tag and cannot provide order.
+    return type == PropertyType::BOOL || type == PropertyType::INT64 || type == PropertyType::DOUBLE ||
+           type == PropertyType::STRING;
+}
+
+std::vector<uint16_t> indexOrderProps(const binder::BoundLabelScanOp& scan, const catalog::Catalog* catalog) {
+    if (scan.index_id == 0 || scan.label_ids.size() != 1 || catalog == nullptr)
+        return {};
+    const auto label_it = catalog->allLabels().find(scan.label_ids[0]);
+    if (label_it == catalog->allLabels().end())
+        return {};
+    const LabelDef& label = label_it->second;
+    auto propType = [&](uint16_t prop_id) -> std::optional<PropertyType> {
+        for (const auto& property : label.properties) {
+            if (property.id == prop_id)
+                return property.type;
+        }
+        return std::nullopt;
+    };
+    if (!scan.index_prop_ids.empty()) {
+        std::vector<uint16_t> order;
+        order.reserve(scan.index_prop_ids.size());
+        for (uint16_t prop_id : scan.index_prop_ids) {
+            const auto type = propType(prop_id);
+            if (!type.has_value() || !indexableOrderType(*type))
+                return {};
+            order.push_back(prop_id);
+        }
+        return order;
+    }
+    for (const auto& index : label.indexes) {
+        if (index.index_id != scan.index_id)
+            continue;
+        std::vector<uint16_t> order;
+        order.reserve(index.accessors.empty() ? index.prop_ids.size() : index.accessors.size());
+        if (index.accessors.empty()) {
+            for (uint16_t prop_id : index.prop_ids) {
+                const auto type = propType(prop_id);
+                if (!type.has_value() || !indexableOrderType(*type))
+                    return {};
+                order.push_back(prop_id);
+            }
+            return order;
+        }
+        for (const auto& accessor : index.accessors) {
+            const PropertyDef* found = nullptr;
+            for (const auto& property : label.properties) {
+                if (property.name == accessor.property_name) {
+                    found = &property;
+                    break;
+                }
+            }
+            if (found == nullptr || !indexableOrderType(found->type))
+                return {};
+            order.push_back(found->id);
+        }
+        return order;
+    }
+    return {};
+}
+
+std::vector<OrderKey> indexProvidedOrder(const binder::BoundLabelScanOp& scan, const catalog::Catalog* catalog) {
+    if (!scan.index_scan || scan.index_scan_values || scan.index_prefix || scan.label_ids.size() != 1)
+        return {};
+    const auto props = indexOrderProps(scan, catalog);
+    if (scan.slot_id == binder::INVALID_SLOT_ID)
+        return {};
+    // Leading equality components are constant for the whole scan; the order
+    // that can satisfy ORDER BY starts at the first non-equality component.
+    const size_t start = std::min<size_t>(scan.index_eq_values.size(), props.size());
+    if (start >= props.size())
+        return {};
+    std::vector<OrderKey> order;
+    order.reserve(props.size() - start);
+    for (size_t i = start; i < props.size(); ++i)
+        order.push_back(OrderKey{scan.slot_id, scan.label_ids[0], props[i], true});
+    return order;
+}
+
+/// Sort keys are bound as property refs; weak access (n.name) can have several
+/// label candidates. Use the child's provided order to pick the candidate that
+/// belongs to the scan actually chosen for that position.
+std::vector<OrderKey> sortRequiredOrder(const binder::BoundSortOp& sort, const std::vector<OrderKey>& child_order) {
+    std::vector<OrderKey> order;
+    order.reserve(sort.items.size());
+    for (size_t i = 0; i < sort.items.size(); ++i) {
+        const auto* prop = std::get_if<std::unique_ptr<binder::BoundPropertyRef>>(&sort.items[i].expr);
+        if (prop == nullptr || !*prop)
+            return {};
+        const auto* object = std::get_if<binder::BoundColumnRef>(&(*prop)->object);
+        if (object == nullptr || object->slot_id == binder::INVALID_SLOT_ID)
+            return {};
+        const binder::BoundPropertyRef::ResolvedProperty* chosen = nullptr;
+        if (i < child_order.size() && child_order[i].slot_id == object->slot_id) {
+            for (const auto& candidate : (*prop)->candidates) {
+                if (candidate.label_id == child_order[i].label_id && candidate.prop_id == child_order[i].prop_id) {
+                    chosen = &candidate;
+                    break;
+                }
+            }
+        } else if ((*prop)->candidates.size() == 1) {
+            chosen = &(*prop)->candidates[0];
+        }
+        if (chosen == nullptr)
+            return {};
+        order.push_back(OrderKey{object->slot_id, chosen->label_id, chosen->prop_id,
+                                 sort.items[i].direction == cypher::OrderBy::Direction::ASC});
+    }
+    return order;
+}
+
+std::vector<OrderKey> chosenProvidedOrder(const ChosenPlan& plan, const catalog::Catalog* catalog) {
+    switch (plan.tag) {
+    case PhysicalOpTag::IndexScan: {
+        const auto* scan = std::get_if<binder::BoundLabelScanOp>(&plan.op);
+        return scan != nullptr ? indexProvidedOrder(*scan, catalog) : std::vector<OrderKey>{};
+    }
+    case PhysicalOpTag::Sort:
+        // Derived inline from the chosen child order; see extractChosen.
+        return {};
+    case PhysicalOpTag::Filter:
+    case PhysicalOpTag::Project:
+    case PhysicalOpTag::Limit:
+    case PhysicalOpTag::Skip:
+    case PhysicalOpTag::VertexEnrich:
+    case PhysicalOpTag::EdgeEnrich:
+    case PhysicalOpTag::PathEnrich:
+    case PhysicalOpTag::VertexPropertyExtract:
+    case PhysicalOpTag::EdgePropertyExtract:
+    case PhysicalOpTag::PathPropertyExtract:
+        return plan.children.size() == 1 ? plan.children[0]->provided_order : std::vector<OrderKey>{};
+    default:
+        return {};
+    }
 }
 
 void mergeOnlyVariablesProducedBy(VarRequirements& dst, const VarRequirements& src, const LogProp& input_lp) {
@@ -525,6 +672,7 @@ std::unique_ptr<ChosenPlan> Memo::extractChosen(GroupId root_gid, const PhysProp
     plan->build_left = expr.physOp().build_left;
     plan->batch_shortest_path = expr.physOp().batch_shortest_path;
     plan->exists_probe = expr.physOp().exists_probe;
+    plan->input_ordered = expr.physOp().sort_streaming;
     plan->op = cloneBoundLogicalOperator(expr.physOp().source);
     plan->enrich_variable = expr.physOp().enrich_variable;
     plan->enrich_output = expr.physOp().output_mat;
@@ -581,10 +729,26 @@ std::unique_ptr<ChosenPlan> Memo::extractChosen(GroupId root_gid, const PhysProp
             // Fallback: try with any-prop (covers cases where the child
             // winner was registered under a less-specific property).
             child_plan = extractChosen(child_gid, PhysProp{});
-            if (!child_plan)
+            if (!child_plan) {
                 return nullptr;
+            }
         }
         plan->children.push_back(std::move(child_plan));
+    }
+
+    if (plan->tag == PhysicalOpTag::Sort) {
+        const auto* sort = std::get_if<std::unique_ptr<binder::BoundSortOp>>(&plan->op);
+        if (sort != nullptr && *sort && !plan->children.empty()) {
+            const auto required = sortRequiredOrder(**sort, plan->children[0]->provided_order);
+            plan->provided_order = required;
+            // The streaming Sort candidate already proved the property at
+            // cost time. Keep the P8.1 chosen-child check as a fallback for
+            // ambiguous sort keys / older candidates.
+            plan->input_ordered = plan->input_ordered || (std::getenv("EUGRAPH_INDEX_ORDER_OFF") == nullptr &&
+                                                          orderCovers(plan->children[0]->provided_order, required));
+        }
+    } else {
+        plan->provided_order = chosenProvidedOrder(*plan, catalog_);
     }
 
     return plan;
@@ -1099,6 +1263,7 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
                 // Top-N descriptor produced by AnnotateTopNNormalization; losing it
                 // would silently turn the bounded operator back into a full Sort.
                 c->top_n = val->top_n;
+                c->input_ordered = val->input_ordered;
                 return c;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundProjectOp>>) {
                 auto c = std::make_unique<binder::BoundProjectOp>();
@@ -1499,7 +1664,11 @@ Winner* Group::getSatisfyingWinner(const PhysProp& prop) {
     for (auto& w : winners) {
         if (!w.done() || w.plan() == INVALID_EXPR_ID)
             continue;
-        if (!w.physProp().satisfies(prop))
+        // The winner is keyed by the property it was costed for; its actual
+        // order lives separately. Check both dimensions against the provision.
+        PhysProp provided = w.physProp();
+        provided.setOrder(w.providedOrder());
+        if (!provided.satisfies(prop))
             continue;
         if (best == nullptr || w.cost() < best->cost())
             best = &w;
@@ -1507,17 +1676,19 @@ Winner* Group::getSatisfyingWinner(const PhysProp& prop) {
     return best;
 }
 
-void Group::newWinner(PhysProp prop, ExprId plan, Cost cost, bool done, double output_cardinality) {
+void Group::newWinner(PhysProp prop, ExprId plan, Cost cost, bool done, double output_cardinality,
+                      std::vector<OrderKey> provided_order) {
     for (auto& w : winners) {
         if (w.physProp() == prop) {
             w.setPlan(plan);
             w.setCost(std::move(cost));
             w.setDone(done);
             w.setOutputCardinality(output_cardinality);
+            w.setProvidedOrder(std::move(provided_order));
             return;
         }
     }
-    winners.emplace_back(plan, std::move(prop), std::move(cost), done, output_cardinality);
+    winners.emplace_back(plan, std::move(prop), std::move(cost), done, output_cardinality, std::move(provided_order));
 }
 
 bool Group::searchCircle(const Context& ctx, bool& moreSearch) const {
@@ -1693,8 +1864,12 @@ std::string PhysProp::dump() const {
 }
 
 bool PhysProp::satisfies(const PhysProp& required) const {
-    // Sort dimension: exact match required, except when `required` is any.
-    if (required.order_ != SortOrder::any) {
+    // Ordered-key dimension: provider must cover the required prefix.
+    if (!required.order_keys_.empty()) {
+        if (!orderCovers(order_keys_, required.order_keys_))
+            return false;
+    } else if (required.order_ != SortOrder::any) {
+        // Legacy single-key dimension: exact match.
         if (order_ != required.order_ || prop_id_ != required.prop_id_)
             return false;
     }

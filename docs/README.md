@@ -66,6 +66,7 @@ DDL 操作（CREATE GRAPH / DROP LABEL 等）由 `EuGraphHandler` 直接协调�
 | 添加/修改 Cypher 语法 | [query/syntax/cypher-syntax.md], [query/syntax/cypher-parser-design.md], [query/engine/query-engine-design.md] | `src/query/parser/`, `planner/` |
 | 添加查询算子 | [query/engine/query-engine-design.md] | `src/query/physical_plan/`, `executor/` |
 | ORDER BY + LIMIT / Top-N 算子 / 排序物化边界 | [query/engine/topn-operator.md](query/engine/topn-operator.md) | `src/query/optimizer/extraction/materialization_boundary.cpp`, `src/query/physical_plan/operator/topn_physical_op.*`, `src/query/physical_plan/planner/plan_projection_operators.cpp` |
+| Index-ordered scan / 流式有序扫描（索引顺序满足 ORDER BY） | [query/engine/index-ordered-scan.md](query/engine/index-ordered-scan.md) | `src/query/optimizer/framework/memo.cpp`, `src/query/optimizer/framework/chosen_plan.hpp`, `src/query/physical_plan/planner/plan_projection_operators.cpp` |
 | 实现 PROFILE / 查询诊断 | [query/engine/profile-design.md] | `src/query/physical_plan/`, `src/query/executor/`, `src/service/bolt/` |
 | 添加优化规则 | [query/optimizer/cascades-optimizer.md] | `src/query/optimizer/` |
 | 继续 optimizer 待办（slot ownership / enforcer / 统计 / 规则化） | [query/engine/optimizer-next-steps.md](query/engine/optimizer-next-steps.md) §3 + §5, [query/engine/module-responsibilities.md](query/engine/module-responsibilities.md), [query/engine/user-slot-ownership-design.md](query/engine/user-slot-ownership-design.md)（P1.1 设计） | `src/query/optimizer/`, `src/query/physical_plan/` |
