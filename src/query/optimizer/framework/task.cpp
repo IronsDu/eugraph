@@ -659,9 +659,9 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
                         Cost wrapped =
                             (any_w && any_w->done() && any_w->plan() != INVALID_EXPR_ID) ? any_w->cost() : Cost(0.0);
                         Cost enforcer_total = enforcer_local + wrapped;
-                        const double enforcer_card =
-                            (any_w && any_w->done() && any_w->plan() != INVALID_EXPR_ID) ? any_w->outputCardinality()
-                                                                                        : -1.0;
+                        const double enforcer_card = (any_w && any_w->done() && any_w->plan() != INVALID_EXPR_ID)
+                                                         ? any_w->outputCardinality()
+                                                         : -1.0;
                         ig.newWinner(inputProp, enforcer_id, enforcer_total, /*done=*/true, enforcer_card);
                         totalCost = totalCost + enforcer_total;
                         input_cards[static_cast<size_t>(i)] = enforcer_card;

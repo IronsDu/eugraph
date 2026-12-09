@@ -3152,6 +3152,28 @@ TEST_F(QueryExecutorTest, DuplicateOrderByEliminatedAcrossExpand) {
     EXPECT_EQ(std::get<std::string>(result.rows[1][1]), "p3");
     EXPECT_EQ(std::get<int64_t>(result.rows[2][0]), 15);
     EXPECT_EQ(std::get<std::string>(result.rows[2][1]), "p4");
+
+    // The outer order is only redundant when it is the same left-side keys
+    // and direction. A right-side key or a different direction keeps it.
+    auto countSorts = [](const std::string& text) {
+        size_t count = 0;
+        for (size_t pos = text.find("Sort("); pos != std::string::npos; pos = text.find("Sort(", pos + 1))
+            ++count;
+        for (size_t pos = text.find("TopN("); pos != std::string::npos; pos = text.find("TopN(", pos + 1))
+            ++count;
+        return count;
+    };
+    const std::string right_key = "MATCH (n:Person) WHERE n.age IS NOT NULL "
+                                  "WITH n, n.age AS age ORDER BY age LIMIT 5 "
+                                  "MATCH (n)-[:KNOWS]->(m) "
+                                  "RETURN age, m.name AS name ORDER BY m.name LIMIT 3";
+    EXPECT_EQ(countSorts(getExplainPlanText(*executor_, right_key)), 2u);
+
+    const std::string wrong_direction = "MATCH (n:Person) WHERE n.age IS NOT NULL "
+                                        "WITH n, n.age AS age ORDER BY age ASC LIMIT 5 "
+                                        "MATCH (n)-[:KNOWS]->(m) "
+                                        "RETURN age, m.name AS name ORDER BY age DESC LIMIT 3";
+    EXPECT_EQ(countSorts(getExplainPlanText(*executor_, wrong_direction)), 2u);
 }
 
 /// `prop IS NOT NULL` can be served by a full single-property index scan:

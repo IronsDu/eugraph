@@ -3,6 +3,7 @@
 #include "query/catalog/catalog.hpp"
 #include "query/optimizer/analysis/expand_strategy.hpp"
 #include "query/optimizer/analysis/materialization_req.hpp"
+#include "query/optimizer/analysis/physical_properties.hpp"
 #include "query/optimizer/analysis/plan_analysis.hpp"
 #include "query/optimizer/analysis/plan_refs.hpp"
 #include "query/optimizer/analysis/property_demand.hpp"
@@ -6058,6 +6059,12 @@ TEST(PhysPropOrderTest, RequiredOrderIsAPrefix) {
     PhysProp two_keys;
     two_keys.setOrder({key, second});
     EXPECT_FALSE(provided.satisfies(two_keys)) << "a shorter provider cannot satisfy a longer requirement";
+
+    OrderKey column_key = OrderKey::column(key.slot_id, true);
+    PhysProp column_order;
+    column_order.setOrder({column_key});
+    EXPECT_FALSE(provided.satisfies(column_order))
+        << "a property key is not interchangeable with a bare column/alias key";
 }
 
 TEST(PhysPropOrderTest, WinnerIsKeyedByRequiredOrder) {
@@ -6079,7 +6086,7 @@ TEST(PhysPropOrderTest, WinnerIsKeyedByRequiredOrder) {
     EXPECT_EQ(group.getWinner(wrong), nullptr);
 }
 
-TEST(ImplRuleTest, SortStreamingRequiresIndexProvider) {
+TEST(ImplRuleTest, SortEmitsStreamingCandidateForUnambiguousKeys) {
     auto prop = std::make_unique<BoundPropertyRef>();
     prop->property_name = "age";
     prop->object = BoundExpression(BoundColumnRef(0, BoundType::Any(), "n", 1));
@@ -6103,8 +6110,46 @@ TEST(ImplRuleTest, SortStreamingRequiresIndexProvider) {
     GroupExpr& expr = memo.getExpr(memo.getGroup(gid).logical_exprs.front());
     ImplSortRule rule;
     auto candidates = rule.substitute(expr, memo);
-    // No catalog / no logical index descriptor on the child: the gate keeps
-    // the streaming candidate off; the normal Sort is the only candidate.
-    ASSERT_EQ(candidates.size(), 1u);
-    EXPECT_FALSE(candidates[0]->physOp().sort_streaming);
+    ASSERT_EQ(candidates.size(), 2u);
+    size_t streaming = 0;
+    for (const auto& candidate : candidates) {
+        ASSERT_TRUE(candidate->isPhysical());
+        streaming += candidate->physOp().sort_streaming ? 1 : 0;
+    }
+    EXPECT_EQ(streaming, 1u);
+}
+
+TEST(PhysicalPropertiesTest, HashJoinPropagatesOrderToProbeSide) {
+    OrderKey key = OrderKey::column(1, true);
+    PhysProp required;
+    required.setOrder({key});
+
+    binder::SlotSemanticMap semantics;
+    semantics[1].slot = 1;
+    semantics[1].name = "n";
+    Memo memo;
+    memo.setSlotSemantics(&semantics);
+
+    LogProp input_lp;
+    optimizer::ColumnInfo column;
+    column.variable = "n";
+    input_lp.columns.push_back(column);
+
+    PhysicalExpr hash_join;
+    hash_join.tag = PhysicalOpTag::HashJoin;
+    hash_join.build_left = false;
+    auto left = PhysicalProperties::inputReqdProp(hash_join, required, 0, input_lp, memo);
+    EXPECT_TRUE(left.possible);
+    EXPECT_EQ(left.order.size(), 1u);
+    auto right = PhysicalProperties::inputReqdProp(hash_join, required, 1, input_lp, memo);
+    EXPECT_TRUE(right.possible);
+    EXPECT_TRUE(right.order.empty());
+
+    hash_join.build_left = true;
+    auto build_left = PhysicalProperties::inputReqdProp(hash_join, required, 0, input_lp, memo);
+    EXPECT_TRUE(build_left.possible);
+    EXPECT_TRUE(build_left.order.empty());
+    auto probe_right = PhysicalProperties::inputReqdProp(hash_join, required, 1, input_lp, memo);
+    EXPECT_TRUE(probe_right.possible);
+    EXPECT_EQ(probe_right.order.size(), 1u);
 }

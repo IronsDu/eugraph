@@ -1,7 +1,14 @@
 # Physical properties / order propagation（P8.3 / P16）
 
-> 状态：设计已确认，实装中。目标分支 `perf/order-propagation`（基于
-> `perf/index-ordered-scan`，PR #368）；#368 合并后 rebase 到 main。
+> 状态：2026-12-09 核心实装完成（P8.3）。分支 `perf/order-propagation`，
+> 基于 `perf/index-ordered-scan`（PR #368）；#368 合并后 rebase 到 main。
+>
+> 已实现：exact required-property winner、`InputReqdProp`/`FindPhysProp`、
+> O_INPUTS required-order context、Sort 双候选（无逻辑 gate）、Project/alias
+> order 映射、Expand/VLE/Apply/LeftJoin/IndexJoin 左序、HashJoin probe/build、
+> 重复 ORDER BY 端到端测试。
+> 未实现：Columbia `O_GROUP` 的 concurrent ANY-context fallback、`InterestingProps`
+> / M_WINNER 预热；当前显式 Sort 的 required-order context 已能覆盖 P16。
 >
 > 参考实现：Columbia Optimizer（`/home/dodo/code/fuck/columbia`）。
 > 相关代码：`optimizer/framework/{cbo,memo,task,physical_expr,cost_model}`、
@@ -40,6 +47,33 @@ LIMIT 3
 内层 Sort+Limit 决定 message 组顺序；第二段 MATCH 如果保留左序（Expand/VLE/Apply
 或 HashJoin 且 message 是 probe），外层同名 ORDER BY 是冗余的，外层 Sort 可消除。
 内层 Sort 不能消除。
+
+## 1.1 实现状态
+
+已完成：
+
+- `analysis/order_analysis.*`：column/property OrderKey、sort/index order、schema containment；
+- `analysis/physical_properties.*`：`inputReqdProp` / `findPhysProp`；
+- Winner exact（required property key）+ `getWinner`；`getSatisfyingWinner` 已删除；
+- O_INPUTS 在 child 无 exact winner 时请求一次 child context；
+- Sort normal/pass-through 双候选，删除 `childGroupProvidesOrder` gate；
+- Project alias 的顺序映射（输出 alias slot ↔ 输入 property/column）；
+- Expand / VLE / MultiExpand / PathBuild / Apply / LeftJoin / SemiJoin /
+  IndexJoin / IndexProbeJoin / CorrelatedVertexProbe 左序传播；
+- HashJoin 按 `build_left` 选择 probe 侧；
+- `OrderKey::column`，property/column 不互相冒充；
+- 测试：`DuplicateOrderByEliminatedAcrossExpand`（inner TopN + Expand，外层 Sort 消失）、
+  `HashJoinPropagatesOrderToProbeSide`、P8.2/P8.1 回归。
+
+未完成/偏差：
+
+- `O_GROUP` 没有 Columbia 的 sorted + ANY 并发 context；当前由 O_INPUTS 按候选
+  请求 child context。这个简化对显式 Sort 有效，但 join/group 的全局 order
+  探索仍不完整。
+- `InterestingProps` / `M_WINNER` 没有实现；没有 join-key / group-by-key 预热。
+- `extractChosen` 对 ordered child 仍允许一次 order-only / any 的 materialization
+  回退；这是物理提取边界，不是 winner 语义。
+- P16 的真实 SF1 LDBC query 未在本机数据上跑（只有小 fixture 端到端测试）。
 
 ## 2. Columbia 对照
 
@@ -126,9 +160,10 @@ PhysProp findPhysProp(const PhysicalExpr&, const std::vector<const PhysProp*>& i
 
 ### 4.3 O_GROUP / O_INPUTS
 
-- O_GROUP sorted context：同时 push 当前 sorted 和 ANY context；
+- O_GROUP sorted context：设计上同时 push 当前 sorted 和 ANY context；
+  **当前实现只做了 O_INPUTS 的按需 context**（见 1.1 未完成）；
 - O_INPUTS：`InputReqdProp` → `possible` → child exact winner →
-  缺 context 就 push `O_GROUP(child, reqProp)`；
+  缺 context 就 push 一次 `O_GROUP(child, reqProp)`；
 - 所有输入 cost 后，候选 `FindPhysProp` 必须 satisfies local required；
 - `extractChosen` 用选中 expr 的 `InputReqdProp` 递归取 child，不再事后兜底；
 - 删除 `getSatisfyingWinner` 在计划选择中的使用。
@@ -146,7 +181,7 @@ pass-through: child sorted keys, local = 0
 flag 进入 hash/equal/clone。Sort 的 `ChosenPlan.input_ordered` 只由 pass-through
 候选设置。
 
-### 4.5 InterestingProps
+### 4.5 InterestingProps（未实现）
 
 - `Memo::interestingOrders` 从 JOIN equality keys、ORDER BY、GROUP BY 收集；
 - 每个 group 建 `interesting_props`（any + 相关 order）；
@@ -185,8 +220,9 @@ output materializations。这样“需要物化但已有序”的输入不会丢
 
 ## 6. 验收
 
-- 上述 LDBC query 在 SF1 上 EXPLAIN 只剩内层一个 Sort/TopN；
-- 与 fallback（强制保留外层 Sort）逐行一致；
+- 上述 LDBC query 在 SF1 上 EXPLAIN 只剩内层一个 Sort/TopN（待 SF1 数据验证）；
+- 小 fixture 的 `DuplicateOrderByEliminatedAcrossExpand` 已通过：inner TopN + Expand，
+  外层 Sort 消失，结果逐行一致；
 - 负向：外层 key 来自右侧变量、方向不同、多 key、HashJoin build 侧、
   Distinct/Aggregate，仍保留外层 Sort；
 - Unit：winner exact、InputReqdProp possible/schema、Sort 双候选、
@@ -209,9 +245,11 @@ T2：改动 winner circle / O_GROUP / O_INPUTS / chosen extraction，可能改�
 
 ## 9. 实施步骤
 
-1. `FindPhysProp` / `InputReqdProp` + `OrderKey` column + `LogProp` schema containment；
-2. Winner exact + `searchCircle` + `O_GROUP` sorted/ANY + `O_INPUTS` contexts；
-3. Sort 双候选（删除逻辑 gate）+ `extractChosen` 按 InputReqdProp；
-4. 左序算子 + HashJoin probe/build + enricher；
-5. InterestingProps；
-6. P16 query / 负向 / 全量回归 / 文档。
+1. ✅ `FindPhysProp` / `InputReqdProp` + `OrderKey` column + schema containment；
+2. ✅ Winner exact + `searchCircle` + `O_INPUTS` contexts；
+   ⏳ `O_GROUP` sorted/ANY 并发 context（未做）；
+3. ✅ Sort 双候选（删除逻辑 gate）+ `extractChosen` 按 InputReqdProp；
+4. ✅ 左序算子 + HashJoin probe/build；⏳ enricher 顺序保留在 ordered+materialization
+   同时要求的场景仍用 order-only context；
+5. ⏳ InterestingProps；
+6. ✅ P16 小 fixture / 负向 / 全量回归；⏳ SF1 LDBC 对照。
