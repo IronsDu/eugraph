@@ -105,6 +105,36 @@ private:
 };
 
 // ============================================================
+// BuildDone — closes the physical enumeration phase.
+// ============================================================
+class BuildDoneTask : public Task {
+public:
+    BuildDoneTask(GroupId group_id, int context_id, size_t logical_count, bool last = true)
+        : Task(context_id, last), group_id_(group_id), logical_count_(logical_count) {}
+
+    void perform(Memo& memo, RuleSet& rules, TaskQueue& queue) override;
+
+private:
+    GroupId group_id_;
+    size_t logical_count_;
+};
+
+// ============================================================
+// CostContext — cost every physical expression under one context, then close.
+// ============================================================
+class CostContextTask : public Task {
+public:
+    CostContextTask(GroupId group_id, int context_id, size_t next_expr, bool last = true)
+        : Task(context_id, last), group_id_(group_id), next_expr_(next_expr) {}
+
+    void perform(Memo& memo, RuleSet& rules, TaskQueue& queue) override;
+
+private:
+    GroupId group_id_;
+    size_t next_expr_;
+};
+
+// ============================================================
 // O_EXPR — optimize/explore a GroupExpr (Columbia: O_EXPR)
 //
 // Pushes APPLY_RULE for matching rules first, then E_GROUP for
@@ -176,8 +206,9 @@ private:
 // ============================================================
 class OInputsTask : public Task {
 public:
-    OInputsTask(ExprId expr_id, int context_id = 0, bool last = false, int pushed_input = -1)
-        : Task(context_id, last), expr_id_(expr_id), pushed_input_(pushed_input) {}
+    OInputsTask(ExprId expr_id, int context_id = 0, bool last = false, int pushed_input = -1,
+                int next_physical = -1)
+        : Task(context_id, last), expr_id_(expr_id), pushed_input_(pushed_input), next_physical_(next_physical) {}
 
     ~OInputsTask() override;
 
@@ -188,7 +219,10 @@ private:
     /// Input whose O_GROUP context we already pushed once. A second visit
     /// without a winner means the required property is impossible.
     int pushed_input_ = -1;
-    Memo* memo_ = nullptr; // set in perform() so the destructor can mark the group
+    /// When >= 0 this O_INPUTS is part of a CostContext chain; on terminal
+    /// success/failure it schedules the next physical expression.
+    int next_physical_ = -1;
+    Memo* memo_ = nullptr; // set in perform()
 };
 
 } // namespace optimizer

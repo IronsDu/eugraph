@@ -1,14 +1,15 @@
 # Physical properties / order propagation（P8.3 / P16）
 
-> 状态：2026-12-09 核心实装完成（P8.3）。分支 `perf/order-propagation`，
-> 基于 `perf/index-ordered-scan`（PR #368）；#368 合并后 rebase 到 main。
+> 状态：2026-12-09 P8.3 核心实装完成（含 context 生命周期）。分支
+> `perf/order-propagation`，基于 `perf/index-ordered-scan`（PR #368）；
+> #368 合并后 rebase 到 main。
 >
 > 已实现：exact required-property winner、`InputReqdProp`/`FindPhysProp`、
-> O_INPUTS required-order context、Sort 双候选（无逻辑 gate）、Project/alias
-> order 映射、Expand/VLE/Apply/LeftJoin/IndexJoin 左序、HashJoin probe/build、
-> 重复 ORDER BY 端到端测试。
-> 未实现：Columbia `O_GROUP` 的 concurrent ANY-context fallback、`InterestingProps`
-> / M_WINNER 预热；当前显式 Sort 的 required-order context 已能覆盖 P16。
+> 两阶段 physical build + per-context CostContext 链、Sort 双候选（无逻辑 gate）、
+> Project/alias order 映射、Expand/VLE/Apply/LeftJoin/IndexJoin 左序、
+> HashJoin probe/build、Enricher 自引用拓扑输入、重复 ORDER BY 端到端测试。
+> 未实现：`InterestingProps` / M_WINNER 预热、ordered+materialization 同时要求
+> 的完整 Enricher 顺序属性、SF1 LDBC 真实数据对照。
 >
 > 参考实现：Columbia Optimizer（`/home/dodo/code/fuck/columbia`）。
 > 相关代码：`optimizer/framework/{cbo,memo,task,physical_expr,cost_model}`、
@@ -75,68 +76,37 @@ LIMIT 3
   回退；这是物理提取边界，不是 winner 语义。
 - P16 的真实 SF1 LDBC query 未在本机数据上跑（只有小 fixture 端到端测试）。
 
-### 1.2 O_GROUP ANY 尝试记录（已回退）
+### 1.2 Context 生命周期（已实装）
 
-尝试过两种方式让 sorted context 先优化 ANY：
+前几次在 O_GROUP 里加 ANY context / pending context / 两阶段 BuildDone 都失败，
+根因不是 ANY 本身，而是 **context close 所有权**：
 
-1. 在 sorted context 的 O_GROUP 里同时 push 当前 context 和 ANY context；
-2. 增加 `pending_order_contexts`，ANY cascade 关闭 group 后再 resume sorted context。
+- `APPLY_RULE` 创建物理表达式时推入的 O_INPUTS 都是 `last=false`；
+- 依赖“最后一个 O_INPUTS”关闭 context 不可靠；
+- materialization Enricher 的 child group 是自身，O_INPUTS 向自身再要 context，
+  会无限生成新 context（实测 g0 ctx=6..54，最后 100000 次迭代）。
+
+最终实现：
+
+1. **Build 阶段**：O_GROUP 直接在 ANY context 下枚举 logical expressions；
+   `APPLY_RULE` 在 `group.building` 时不 push O_INPUTS；
+2. **BuildDoneTask**：记录 build 开始的 logical 数量；O_EXPR/APPLY_RULE 完成后
+   标记 `physical_built`，按 LIFO 先 cost ANY build context，再 cost 被挂起的
+   sorted contexts；
+3. **CostContextTask**：每个 context 一条显式成本链
+   `CostContext(i) → O_INPUTS(expr i) → CostContext(i+1) → CloseContext`；
+   Close 是唯一 context done / winner done 的点，不依赖 task `last`；
+4. **O_INPUTS**：只负责 cost / 注册 winner / 请求 child context；不再关闭 context；
+5. **Enricher 自引用**：当 `child_groups[i] == group.id` 且 tag 是
+   Enrich/PropertyExtract 时，直接使用该 group 的 topology `PhysProp{}` winner，
+   不请求 self context；
+6. O_GROUP ANY 语义由“先 cost ANY build context、再 cost sorted context”实现，
+   不再需要并发 context。
 
 结果：
 
-- 方案 1 触发 100000 次迭代上限，CBO plan 变 null，ordered tests 回退 RBO；
-- 方案 2 不再死循环，但 streaming Sort 候选没有重新 cost，计划退回普通 TopN；
-- 两种都回退，保留当前 O_INPUTS 按需请求 child order context 的稳定实现。
-
-根因：当前任务的 group `optimized` 是 group 级单一状态，没有 Columbia
-`CONT::vc` + 每 context 的 winner circle 状态机；仅靠 task 重排无法安全表达
-“ANY 完成后重新 cost sorted”。要做正统版本，需要把 group 优化状态和 winner
-查询改成 per-context/per-property，而不是在 O_GROUP 里补一个 task。
-
-后续又尝试了 per-context `ContextState{optimizing,optimized}`，把
-O_GROUP/O_EXPR/O_INPUTS 的关闭逻辑从 group 级迁到 context 级：
-
-- ordered-index 的 7 个测试可以通过；
-- `DuplicateOrderByEliminatedAcrossExpand` 仍触发 100000 次迭代上限，CBO plan 回退 RBO；
-- 说明只改“状态字段”不够：O_EXPR 关闭、O_INPUTS 关闭、APPLY_RULE 新建物理表达式
-  三者的 last 传播必须由一个显式的 context 生命周期任务串起来。
-
-**未提交**，避免把半成品留在分支。稳定实现仍是 current per-required-context。
-
-### CostContextTask 链的实测结论
-
-按“BuildDone → 每个 context 一条 CostContext 链 → 最后 CloseContext”实现后：
-
-- g4/g1 等普通 group 的 context 能按 `CostContext idx0 → idx1 → CLOSE` 正常关闭；
-- g0 在 `CostContext idx1` 停住，随后出现 ctx=6..54 的 context 无限增长，100000 次迭代；
-- g0 的 physical_exprs=2：基础算子 + **materialization Enricher**；Enricher 的 child_group
-  是同一个 g0（自引用）。
-
-根因：O_INPUTS 把 Enricher 当普通物理算子 cost，向 `child_gid == group.id` 请求一个
-新的 context；这个自引用 context 永远拿不到 winner，于是每轮生成新 context。
-
-Columbia 的 enforcer 不是这样：enforcer 由规则插入，`InputReqdProp` 明确它的输入是
-topology/any winner，不向自身 group 再要一个 context。我们的 `extractChosen` 对
-Enricher 自引用已有特殊处理，但 `O_INPUTS` 没有。
-
-正确修法：在 `O_INPUTS` 中，对 Enricher/PropertyExtract 且
-`child_groups[i] == group.id` 的输入，直接使用该 group 的 `PhysProp{}`/topology winner
-（或 any context 的 winner），不得请求新的 self context；CostContext 链条只对
-非自引用 physical_exprs 生效。这个修法应放在 `O_INPUTS` 的 InputReqdProp 之前，
-而不是在 context 调度层打补丁。
-
-随后又尝试两阶段 `BuildDoneTask`：ANY 枚举一次物理表达式，BuildDone 后所有 context
-只做 O_INPUTS。ordered-index 部分用例仍失败/RBO；调试显示 BuildDone 恢复的 context
-拿到的 O_INPUTS `last` 归属不稳定（APPLY_RULE 创建物理表达式时 last=false），
-context 无法可靠关闭。结论：不能继续用 Task `last` 包装来表达 context 生命周期，
-需要独立于全局 TaskQueue 的 per-context scheduler（FIFO + 显式 CloseContext）。
-下一步要做的是专门的 context 生命周期，而不是继续在 O_GROUP 里加状态分支：
-
-1. `ContextState` 只负责 context；`Group::optimized` 不再参与调度；
-2. 每个 context 一个 `Enumerate(any) -> BuildPhysical -> CostAll -> CloseContext` 串行任务链；
-3. `CloseContext` 负责标记 context done / winner done；
-4. ANY 与 sorted context 由 group 级 context 队列串行；
-5. 加 context/winner trace，先让 P16 用例通过再打开 ANY fallback。
+- ordered-index 7 个用例 + `DuplicateOrderByEliminatedAcrossExpand` 全部通过；
+- 全量 `optimizer_tests 218/218`、`query_executor_tests 753/753`。
 
 ## 2. Columbia 对照
 
@@ -223,8 +193,8 @@ PhysProp findPhysProp(const PhysicalExpr&, const std::vector<const PhysProp*>& i
 
 ### 4.3 O_GROUP / O_INPUTS
 
-- O_GROUP sorted context：设计上同时 push 当前 sorted 和 ANY context；
-  **当前实现只做了 O_INPUTS 的按需 context**（见 1.1 未完成）；
+- O_GROUP：ANY build context 先 cost，再按 `pending_contexts` 执行每个
+  sorted context 的 CostContext 链（见 1.2）；
 - O_INPUTS：`InputReqdProp` → `possible` → child exact winner →
   缺 context 就 push 一次 `O_GROUP(child, reqProp)`；
 - 所有输入 cost 后，候选 `FindPhysProp` 必须 satisfies local required；
@@ -310,9 +280,9 @@ T2：改动 winner circle / O_GROUP / O_INPUTS / chosen extraction，可能改�
 
 1. ✅ `FindPhysProp` / `InputReqdProp` + `OrderKey` column + schema containment；
 2. ✅ Winner exact + `searchCircle` + `O_INPUTS` contexts；
-   ⏳ `O_GROUP` sorted/ANY 并发 context（未做）；
+   ✅ 两阶段 BuildDone + CostContext 显式 context 生命周期（含 ANY 先 cost）；
 3. ✅ Sort 双候选（删除逻辑 gate）+ `extractChosen` 按 InputReqdProp；
 4. ✅ 左序算子 + HashJoin probe/build；⏳ enricher 顺序保留在 ordered+materialization
    同时要求的场景仍用 order-only context；
-5. ⏳ InterestingProps；
+5. ⏳ InterestingProps / M_WINNER 预热；
 6. ✅ P16 小 fixture / 负向 / 全量回归；⏳ SF1 LDBC 对照。

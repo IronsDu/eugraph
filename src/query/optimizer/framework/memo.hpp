@@ -109,6 +109,21 @@ public:
     bool explored = false;
     bool optimizing = false; // CBO: is optimization in progress?
     bool optimized = false;  // CBO: has the group been fully optimized?
+    // Two-phase CBO: physical expressions are enumerated once under an ANY
+    // context, then each required context costs the frozen set through an
+    // explicit CostContext chain.
+    bool building = false;
+    bool physical_built = false;
+    std::vector<int> pending_contexts;
+
+    // ----- Per-context optimization state (Cascades CONT) -----
+    struct ContextState {
+        bool optimizing = false;
+        bool optimized = false;
+    };
+    ContextState& contextState(int context_id) {
+        return context_states[context_id];
+    }
 
     // ----- Winner's circle (CBO) -----
 
@@ -132,6 +147,7 @@ public:
     bool hasDoneWinner() const;
 
     std::vector<Winner> winners;
+    std::unordered_map<int, ContextState> context_states;
 
     // ----- LogProp (CBO Phase 3) -----
 
