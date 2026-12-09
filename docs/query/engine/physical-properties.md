@@ -75,6 +75,24 @@ LIMIT 3
   回退；这是物理提取边界，不是 winner 语义。
 - P16 的真实 SF1 LDBC query 未在本机数据上跑（只有小 fixture 端到端测试）。
 
+### 1.2 O_GROUP ANY 尝试记录（已回退）
+
+尝试过两种方式让 sorted context 先优化 ANY：
+
+1. 在 sorted context 的 O_GROUP 里同时 push 当前 context 和 ANY context；
+2. 增加 `pending_order_contexts`，ANY cascade 关闭 group 后再 resume sorted context。
+
+结果：
+
+- 方案 1 触发 100000 次迭代上限，CBO plan 变 null，ordered tests 回退 RBO；
+- 方案 2 不再死循环，但 streaming Sort 候选没有重新 cost，计划退回普通 TopN；
+- 两种都回退，保留当前 O_INPUTS 按需请求 child order context 的稳定实现。
+
+根因：当前任务的 group `optimized` 是 group 级单一状态，没有 Columbia
+`CONT::vc` + 每 context 的 winner circle 状态机；仅靠 task 重排无法安全表达
+“ANY 完成后重新 cost sorted”。要做正统版本，需要把 group 优化状态和 winner
+查询改成 per-context/per-property，而不是在 O_GROUP 里补一个 task。
+
 ## 2. Columbia 对照
 
 Columbia 的正统结构（详见 `header/ssp.h`、`cpp/tasks.cpp`、`cpp/physop.cpp`、
