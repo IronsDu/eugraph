@@ -6082,7 +6082,7 @@ TEST(PhysPropOrderTest, SatisfyingWinnerUsesProvidedOrder) {
     EXPECT_EQ(group.getSatisfyingWinner(wrong), nullptr);
 }
 
-TEST(ImplRuleTest, SortEmitsStreamingCandidateForUnambiguousKeys) {
+TEST(ImplRuleTest, SortStreamingRequiresIndexProvider) {
     auto prop = std::make_unique<BoundPropertyRef>();
     prop->property_name = "age";
     prop->object = BoundExpression(BoundColumnRef(0, BoundType::Any(), "n", 1));
@@ -6106,11 +6106,8 @@ TEST(ImplRuleTest, SortEmitsStreamingCandidateForUnambiguousKeys) {
     GroupExpr& expr = memo.getExpr(memo.getGroup(gid).logical_exprs.front());
     ImplSortRule rule;
     auto candidates = rule.substitute(expr, memo);
-    ASSERT_EQ(candidates.size(), 2u);
-    size_t streaming = 0;
-    for (const auto& candidate : candidates) {
-        ASSERT_TRUE(candidate->isPhysical());
-        streaming += candidate->physOp().sort_streaming ? 1 : 0;
-    }
-    EXPECT_EQ(streaming, 1u);
+    // No catalog / no logical index descriptor on the child: the gate keeps
+    // the streaming candidate off; the normal Sort is the only candidate.
+    ASSERT_EQ(candidates.size(), 1u);
+    EXPECT_FALSE(candidates[0]->physOp().sort_streaming);
 }
