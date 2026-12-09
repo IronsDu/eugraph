@@ -93,6 +93,23 @@ LIMIT 3
 “ANY 完成后重新 cost sorted”。要做正统版本，需要把 group 优化状态和 winner
 查询改成 per-context/per-property，而不是在 O_GROUP 里补一个 task。
 
+后续又尝试了 per-context `ContextState{optimizing,optimized}`，把
+O_GROUP/O_EXPR/O_INPUTS 的关闭逻辑从 group 级迁到 context 级：
+
+- ordered-index 的 7 个测试可以通过；
+- `DuplicateOrderByEliminatedAcrossExpand` 仍触发 100000 次迭代上限，CBO plan 回退 RBO；
+- 说明只改“状态字段”不够：O_EXPR 关闭、O_INPUTS 关闭、APPLY_RULE 新建物理表达式
+  三者的 last 传播必须由一个显式的 context 生命周期任务串起来。
+
+**未提交**，避免把半成品留在分支。稳定实现仍是 current per-required-context。
+下一步要做的是专门的 context 生命周期，而不是继续在 O_GROUP 里加状态分支：
+
+1. `ContextState` 只负责 context；`Group::optimized` 不再参与调度；
+2. 每个 context 一个 `Enumerate(any) -> BuildPhysical -> CostAll -> CloseContext` 串行任务链；
+3. `CloseContext` 负责标记 context done / winner done；
+4. ANY 与 sorted context 由 group 级 context 队列串行；
+5. 加 context/winner trace，先让 P16 用例通过再打开 ANY fallback。
+
 ## 2. Columbia 对照
 
 Columbia 的正统结构（详见 `header/ssp.h`、`cpp/tasks.cpp`、`cpp/physop.cpp`、
