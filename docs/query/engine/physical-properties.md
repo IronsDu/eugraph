@@ -103,6 +103,28 @@ O_GROUP/O_EXPR/O_INPUTS 的关闭逻辑从 group 级迁到 context 级：
 
 **未提交**，避免把半成品留在分支。稳定实现仍是 current per-required-context。
 
+### CostContextTask 链的实测结论
+
+按“BuildDone → 每个 context 一条 CostContext 链 → 最后 CloseContext”实现后：
+
+- g4/g1 等普通 group 的 context 能按 `CostContext idx0 → idx1 → CLOSE` 正常关闭；
+- g0 在 `CostContext idx1` 停住，随后出现 ctx=6..54 的 context 无限增长，100000 次迭代；
+- g0 的 physical_exprs=2：基础算子 + **materialization Enricher**；Enricher 的 child_group
+  是同一个 g0（自引用）。
+
+根因：O_INPUTS 把 Enricher 当普通物理算子 cost，向 `child_gid == group.id` 请求一个
+新的 context；这个自引用 context 永远拿不到 winner，于是每轮生成新 context。
+
+Columbia 的 enforcer 不是这样：enforcer 由规则插入，`InputReqdProp` 明确它的输入是
+topology/any winner，不向自身 group 再要一个 context。我们的 `extractChosen` 对
+Enricher 自引用已有特殊处理，但 `O_INPUTS` 没有。
+
+正确修法：在 `O_INPUTS` 中，对 Enricher/PropertyExtract 且
+`child_groups[i] == group.id` 的输入，直接使用该 group 的 `PhysProp{}`/topology winner
+（或 any context 的 winner），不得请求新的 self context；CostContext 链条只对
+非自引用 physical_exprs 生效。这个修法应放在 `O_INPUTS` 的 InputReqdProp 之前，
+而不是在 context 调度层打补丁。
+
 随后又尝试两阶段 `BuildDoneTask`：ANY 枚举一次物理表达式，BuildDone 后所有 context
 只做 O_INPUTS。ordered-index 部分用例仍失败/RBO；调试显示 BuildDone 恢复的 context
 拿到的 O_INPUTS `last` 归属不稳定（APPLY_RULE 创建物理表达式时 last=false），
