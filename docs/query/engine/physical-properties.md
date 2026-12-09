@@ -102,6 +102,12 @@ O_GROUP/O_EXPR/O_INPUTS 的关闭逻辑从 group 级迁到 context 级：
   三者的 last 传播必须由一个显式的 context 生命周期任务串起来。
 
 **未提交**，避免把半成品留在分支。稳定实现仍是 current per-required-context。
+
+随后又尝试两阶段 `BuildDoneTask`：ANY 枚举一次物理表达式，BuildDone 后所有 context
+只做 O_INPUTS。ordered-index 部分用例仍失败/RBO；调试显示 BuildDone 恢复的 context
+拿到的 O_INPUTS `last` 归属不稳定（APPLY_RULE 创建物理表达式时 last=false），
+context 无法可靠关闭。结论：不能继续用 Task `last` 包装来表达 context 生命周期，
+需要独立于全局 TaskQueue 的 per-context scheduler（FIFO + 显式 CloseContext）。
 下一步要做的是专门的 context 生命周期，而不是继续在 O_GROUP 里加状态分支：
 
 1. `ContextState` 只负责 context；`Group::optimized` 不再参与调度；
