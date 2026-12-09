@@ -3114,6 +3114,46 @@ TEST_F(QueryExecutorTest, OrderedIndexScanKeepsRboFallback) {
     EXPECT_EQ(std::get<std::string>(result.rows[1][0]), "p3");
 }
 
+/// Duplicate ORDER BY: the inner WITH Sort+Limit establishes message order;
+/// a per-left Expand preserves it, so the outer same-key Sort is redundant.
+TEST_F(QueryExecutorTest, DuplicateOrderByEliminatedAcrossExpand) {
+    insertAgedPeople();
+    {
+        auto txn = sync_data_->beginTransaction();
+        // Leave one outgoing KNOWS edge per person: 1->2, 2->3, 3->4, 4->5.
+        ASSERT_TRUE(sync_data_->deleteEdge(txn, 3, KNOWS_LABEL, 1, 3));
+        ASSERT_TRUE(sync_data_->deleteEdge(txn, 4, KNOWS_LABEL, 1, 4));
+        ASSERT_TRUE(sync_data_->deleteEdge(txn, 5, KNOWS_LABEL, 1, 5));
+        ASSERT_TRUE(sync_data_->insertEdge(txn, 10, 2, 3, KNOWS_LABEL, {}));
+        ASSERT_TRUE(sync_data_->insertEdge(txn, 11, 3, 4, KNOWS_LABEL, {}));
+        ASSERT_TRUE(sync_data_->insertEdge(txn, 12, 4, 5, KNOWS_LABEL, {}));
+        ASSERT_TRUE(sync_data_->commitTransaction(txn));
+    }
+
+    const std::string query = "MATCH (n:Person) WHERE n.age IS NOT NULL "
+                              "WITH n, n.age AS age ORDER BY age LIMIT 5 "
+                              "MATCH (n)-[:KNOWS]->(m) "
+                              "RETURN age, m.name AS name ORDER BY age LIMIT 3";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    size_t sort_count = 0;
+    for (size_t pos = plan.find("Sort("); pos != std::string::npos; pos = plan.find("Sort(", pos + 1))
+        ++sort_count;
+    for (size_t pos = plan.find("TopN("); pos != std::string::npos; pos = plan.find("TopN(", pos + 1))
+        ++sort_count;
+    EXPECT_EQ(sort_count, 1u) << plan;
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 3u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 5);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][1]), "p2");
+    EXPECT_EQ(std::get<int64_t>(result.rows[1][0]), 10);
+    EXPECT_EQ(std::get<std::string>(result.rows[1][1]), "p3");
+    EXPECT_EQ(std::get<int64_t>(result.rows[2][0]), 15);
+    EXPECT_EQ(std::get<std::string>(result.rows[2][1]), "p4");
+}
+
 /// `prop IS NOT NULL` can be served by a full single-property index scan:
 /// the index already contains exactly the non-null rows in key order, so
 /// ORDER BY prop LIMIT needs neither a Filter nor a Sort.

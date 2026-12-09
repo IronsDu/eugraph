@@ -1,11 +1,12 @@
 #include "query/optimizer/framework/memo.hpp"
 
 #include <algorithm>
-#include <cstdlib>
 #include <spdlog/spdlog.h>
 #include <unordered_set>
 
 #include "query/catalog/catalog.hpp"
+#include "query/optimizer/analysis/order_analysis.hpp"
+#include "query/optimizer/analysis/physical_properties.hpp"
 #include "query/optimizer/analysis/requirement_collector.hpp"
 #include "query/optimizer/framework/operator_eq.hpp"
 #include "query/optimizer/framework/operator_hash.hpp"
@@ -559,13 +560,11 @@ binder::BoundLogicalOperator Memo::copyOut(GroupId root_gid) {
 binder::BoundLogicalOperator Memo::copyOut(GroupId root_gid, const PhysProp& prop) {
     Group& group = getGroup(root_gid);
 
-    // CBO: try winner's circle first. Prefer an exact-property winner so
-    // self-referential Enricher winners are not picked for "any" and cause
-    // recursive copyOut. Fall back to satisfying lookup for winners that
-    // provide a superset of the requested property.
+    // Winner circles are keyed by the exact required property (Columbia
+    // GROUP::GetWinner). A candidate with a stronger provided property is
+    // registered under the required property after validation, so no
+    // satisfying scan is needed here.
     Winner* winner = group.getWinner(prop);
-    if (!winner || !winner->done() || winner->plan() == INVALID_EXPR_ID)
-        winner = group.getSatisfyingWinner(prop);
     if (winner && winner->done() && winner->plan() != INVALID_EXPR_ID) {
         GroupExpr& expr = getExpr(winner->plan());
         // For physical expressions, use the cloned source operator;
@@ -650,14 +649,14 @@ std::unique_ptr<ChosenPlan> Memo::extractChosen(GroupId root_gid, const PhysProp
     Winner* winner = nullptr;
     if (preferred_winner != INVALID_EXPR_ID) {
         for (Winner& w : group.winners) {
-            if (w.plan() == preferred_winner && w.done() && w.physProp().satisfies(prop)) {
+            if (w.plan() == preferred_winner && w.done() && w.physProp() == prop) {
                 winner = &w;
                 break;
             }
         }
     }
     if (!winner)
-        winner = group.getSatisfyingWinner(prop);
+        winner = group.getWinner(prop);
     if (!winner || !winner->done() || winner->plan() == INVALID_EXPR_ID) {
         return nullptr;
     }
@@ -724,31 +723,33 @@ std::unique_ptr<ChosenPlan> Memo::extractChosen(GroupId root_gid, const PhysProp
 
         PhysProp child_prop;
         child_prop.setMaterializations(std::move(child_mat));
+        auto order = PhysicalProperties::inputReqdProp(expr.physOp(), prop, i, child_lp, *this);
+        if (!order.possible)
+            return nullptr;
+        child_prop.setOrder(std::move(order.order));
         auto child_plan = extractChosen(child_gid, child_prop);
-        if (!child_plan) {
-            // Fallback: try with any-prop (covers cases where the child
-            // winner was registered under a less-specific property).
-            child_plan = extractChosen(child_gid, PhysProp{});
-            if (!child_plan) {
-                return nullptr;
-            }
+        if (!child_plan && !child_prop.order().empty()) {
+            // Materialisation is a lowering/extraction concern for ordered
+            // inputs; the CBO winner may only exist for the order context.
+            PhysProp order_only;
+            order_only.setOrder(child_prop.order());
+            child_plan = extractChosen(child_gid, order_only);
         }
+        if (!child_plan && child_prop.order().empty())
+            child_plan = extractChosen(child_gid, PhysProp{});
+        if (!child_plan)
+            return nullptr;
         plan->children.push_back(std::move(child_plan));
     }
 
     if (plan->tag == PhysicalOpTag::Sort) {
         const auto* sort = std::get_if<std::unique_ptr<binder::BoundSortOp>>(&plan->op);
-        if (sort != nullptr && *sort && !plan->children.empty()) {
-            const auto required = sortRequiredOrder(**sort, plan->children[0]->provided_order);
-            plan->provided_order = required;
-            // The streaming Sort candidate already proved the property at
-            // cost time. Keep the P8.1 chosen-child check as a fallback for
-            // ambiguous sort keys / older candidates.
-            plan->input_ordered = plan->input_ordered || (std::getenv("EUGRAPH_INDEX_ORDER_OFF") == nullptr &&
-                                                          orderCovers(plan->children[0]->provided_order, required));
-        }
+        if (sort != nullptr && *sort)
+            plan->provided_order = sortKeysOf(**sort, nullptr, getSlotSemantics());
+        else
+            plan->provided_order = prop.order();
     } else {
-        plan->provided_order = chosenProvidedOrder(*plan, catalog_);
+        plan->provided_order = prop.order();
     }
 
     return plan;
@@ -1659,36 +1660,18 @@ Winner* Group::getWinner(const PhysProp& prop) {
     return nullptr;
 }
 
-Winner* Group::getSatisfyingWinner(const PhysProp& prop) {
-    Winner* best = nullptr;
-    for (auto& w : winners) {
-        if (!w.done() || w.plan() == INVALID_EXPR_ID)
-            continue;
-        // The winner is keyed by the property it was costed for; its actual
-        // order lives separately. Check both dimensions against the provision.
-        PhysProp provided = w.physProp();
-        provided.setOrder(w.providedOrder());
-        if (!provided.satisfies(prop))
-            continue;
-        if (best == nullptr || w.cost() < best->cost())
-            best = &w;
-    }
-    return best;
-}
 
-void Group::newWinner(PhysProp prop, ExprId plan, Cost cost, bool done, double output_cardinality,
-                      std::vector<OrderKey> provided_order) {
+void Group::newWinner(PhysProp prop, ExprId plan, Cost cost, bool done, double output_cardinality) {
     for (auto& w : winners) {
         if (w.physProp() == prop) {
             w.setPlan(plan);
             w.setCost(std::move(cost));
             w.setDone(done);
             w.setOutputCardinality(output_cardinality);
-            w.setProvidedOrder(std::move(provided_order));
             return;
         }
     }
-    winners.emplace_back(plan, std::move(prop), std::move(cost), done, output_cardinality, std::move(provided_order));
+    winners.emplace_back(plan, std::move(prop), std::move(cost), done, output_cardinality);
 }
 
 bool Group::searchCircle(const Context& ctx, bool& moreSearch) const {

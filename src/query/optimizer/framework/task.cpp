@@ -3,6 +3,8 @@
 #include <cstdio>
 
 #include "query/catalog/catalog.hpp"
+#include "query/optimizer/analysis/order_analysis.hpp"
+#include "query/optimizer/analysis/physical_properties.hpp"
 #include "query/planner/bound_expression/bound_column_ref.hpp"
 #include "query/planner/bound_expression/bound_property_ref.hpp"
 #include "query/planner/logical_plan/operator/bound_label_scan_op.hpp"
@@ -530,50 +532,26 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
     // cost = cardinality), not 0. Using 0 here made every leaf free, which
     // distorted downstream comparisons.
     if (arity == 0) {
-        // Phase C: always register the winner under the property the leaf
-        // actually provides (its `output_mat`). For topology-stage leaves
-        // (Scan, Expand) this is "any". The parent's input lookup uses
-        // getSatisfyingWinner, which finds this winner when the parent's
-        // required input property is a SUBSET of provided. When the parent
-        // demands materialization the leaf cannot satisfy, the parent's
-        // enforcer-insertion path picks up the any-winner and wraps it
-        // with an Enricher.
         LogProp group_lp = group.getLogProp(memo, memo.getCatalog());
         Cost localCost = findLocalCost(expr.physOp().tag, group_lp, {}, &expr.physOp());
-        PhysProp provided;
-        provided.setMaterializations(expr.physOp().output_mat);
-        std::vector<OrderKey> provided_order;
-        if (expr.physOp().tag == PhysicalOpTag::IndexScan) {
-            if (const auto* scan = std::get_if<binder::BoundLabelScanOp>(&expr.physOp().source); scan != nullptr) {
-                provided_order = indexOrderFor(*scan, memo.getCatalog());
-                provided.setOrder(provided_order);
-            }
-        }
+        PhysProp provided = PhysicalProperties::findPhysProp(expr.physOp(), {}, memo);
         LogPropDeriver deriver(memo.getCatalog());
         const double out_card = deriver.deriveCandidateCardinality(expr.physOp().source, group_lp, {});
         const bool satisfies = provided.satisfies(localReqdProp);
         if (satisfies) {
-            // Register under the requested property so searchCircle's exact
-            // lookup terminates; the actual order travels separately.
-            group.newWinner(localReqdProp, expr_id_, localCost, /*done=*/last_, out_card, provided_order);
+            // Register under the exact required property; the candidate's
+            // stronger provided order is validated above, not stored.
+            group.newWinner(localReqdProp, expr_id_, localCost, /*done=*/last_, out_card);
         } else {
-            // Enricher fallback: keep a materialisation-only property (no
-            // order) so a parent can still find the topology winner.
+            // Enricher fallback: materialisation-only property (no order) so a
+            // parent can still find the topology winner and wrap it.
             PhysProp fallback;
             fallback.setMaterializations(expr.physOp().output_mat);
             group.newWinner(fallback, expr_id_, localCost, /*done=*/last_, out_card);
-            if (!provided_order.empty()) {
-                // Order-only provision: the streaming Sort/order lookup must
-                // see the index order even when this leaf cannot satisfy the
-                // materialisation demand (extraction materialises later).
-                PhysProp order_only;
-                order_only.setOrder(provided_order);
-                group.newWinner(order_only, expr_id_, localCost, /*done=*/last_, out_card, provided_order);
-            }
         }
         if (cboTrace())
             spdlog::info("[CBO] g={} e={} tag={} leaf out_card={:.0f} local={:.1f} order={}", group.id, expr_id_,
-                         static_cast<int>(expr.physOp().tag), out_card, localCost.value(), provided_order.size());
+                         static_cast<int>(expr.physOp().tag), out_card, localCost.value(), provided.order().size());
         if (satisfies)
             memo.contexts()[context_id_].setUpperBound(localCost);
         return;
@@ -584,130 +562,134 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
     LogProp group_lp = group.getLogProp(memo, memo.getCatalog());
     std::vector<LogProp> input_lps;
     input_lps.reserve(arity);
-    for (int i = 0; i < arity; i++) {
+    for (int i = 0; i < arity; i++)
         input_lps.push_back(memo.getGroup(expr.child_groups[i]).getLogProp(memo, memo.getCatalog()));
-    }
     Cost localCost = findLocalCost(expr.physOp().tag, group_lp, input_lps, &expr.physOp());
 
-    // Build per-input required materializations: union of what this operator
-    // declares for that input and the subset of the parent demand that this
-    // input can actually produce. Variables produced by the other join side
-    // (or introduced by this operator) are intentionally NOT passed down —
-    // an Enricher wrapping THIS group will satisfy them instead.
-    //
-    // Enricher enforcers are exempt: they PROVIDE materialization (so they
-    // satisfy the parent's demand themselves) and their input is the same
-    // group's topology-form winner — they must NOT propagate the parent's
-    // materialization demand to the input, or they recurse forever.
-    auto inputRequiredProp = [&](int i) -> PhysProp {
+    // Build per-input required properties: the materialisation subset this
+    // operator declares plus the parent demand, and the order requirement
+    // derived by the operator's InputReqdProp contract.
+    auto inputRequiredProp = [&](int i, bool& possible) -> PhysProp {
+        possible = true;
         PhysicalOpTag tag = expr.physOp().tag;
         if (tag == PhysicalOpTag::VertexEnrich || tag == PhysicalOpTag::EdgeEnrich ||
             tag == PhysicalOpTag::PathEnrich || tag == PhysicalOpTag::VertexPropertyExtract ||
             tag == PhysicalOpTag::EdgePropertyExtract || tag == PhysicalOpTag::PathPropertyExtract) {
             return PhysProp{}; // any — enricher/extract provides its own materializations
         }
-        VarRequirements mat;
         const LogProp& input_lp = memo.getGroup(expr.child_groups[i]).getLogProp(memo, memo.getCatalog());
+        auto order = PhysicalProperties::inputReqdProp(expr.physOp(), localReqdProp, i, input_lp, memo);
+        if (!order.possible) {
+            possible = false;
+            return PhysProp{};
+        }
+        // Order contexts are searched independently of materialisation.
+        // Materialisation on an ordered chain is handled by extraction /
+        // the normal (unordered) candidate; forcing it through an Enricher
+        // here would either lose the order or create a context that cannot be
+        // satisfied by a topology-form provider.
+        if (!order.order.empty()) {
+            PhysProp p;
+            p.setOrder(std::move(order.order));
+            return p;
+        }
+        VarRequirements mat;
         if (i < static_cast<int>(expr.physOp().required_input_mat.size()))
             mergeOnlyVariablesProducedBy(mat, expr.physOp().required_input_mat[i], input_lp);
         mergeOnlyVariablesProducedBy(mat, localReqdMat, input_lp);
         PhysProp p;
         p.setMaterializations(std::move(mat));
+        p.setOrder(std::move(order.order));
         return p;
     };
 
-    // Cost pass: check each input for a satisfying done winner. The winner's
-    // plan-dependent output cardinality (if known) is what the parent's local
-    // cost and cardinality must use; the group LogProp is plan-independent and
-    // cannot see e.g. a point-lookup's selectivity.
     Cost totalCost(0.0);
-    bool allCosted = true;
     bool impossible = false;
     std::vector<double> input_cards(static_cast<size_t>(arity), -1.0);
     std::vector<Winner*> input_winners(static_cast<size_t>(arity), nullptr);
+    std::vector<PhysProp> input_props(static_cast<size_t>(arity));
+
+    auto pushInputContext = [&](int i, const PhysProp& prop) {
+        queue.push(std::make_unique<OInputsTask>(expr_id_, context_id_, last_, i));
+        last_ = false;
+        Cost inputBound = localUpperBound;
+        if (!inputBound.isInfinity()) {
+            Cost costSoFar = localCost + totalCost;
+            inputBound = inputBound - costSoFar;
+            if (inputBound < Cost(0.0))
+                inputBound = Cost::infinity();
+        }
+        Context inputCtx(prop, inputBound);
+        int inputCtxId = memo.addContext(std::move(inputCtx));
+        queue.push(std::make_unique<OGroupTask>(expr.child_groups[i], inputCtxId, /*last=*/true));
+    };
 
     for (int i = 0; i < arity; i++) {
         Group& ig = memo.getGroup(expr.child_groups[i]);
-        PhysProp inputProp = inputRequiredProp(i);
-        PhysProp lookupProp = inputProp;
-        Winner* w = ig.getSatisfyingWinner(lookupProp);
+        bool possible = true;
+        PhysProp inputProp = inputRequiredProp(i, possible);
+        if (!possible) {
+            impossible = true;
+            break;
+        }
+        Winner* w = ig.getWinner(inputProp);
         if (w && w->done() && w->plan() != INVALID_EXPR_ID) {
             totalCost = totalCost + w->cost();
             input_cards[static_cast<size_t>(i)] = w->outputCardinality();
             input_winners[static_cast<size_t>(i)] = w;
+            input_props[static_cast<size_t>(i)] = w->physProp();
             continue;
         }
 
-        // No satisfying winner. If the input is fully optimized, attempt
-        // Enricher enforcer insertion.
         if (ig.optimized && !ig.optimizing) {
-            if (inputProp.hasMaterializations()) {
+            // Materialisation can be bridged by an Enricher enforcer. Order
+            // cannot: an ordered winner must come from the child's own
+            // property search, so request its context once.
+            if (!inputProp.hasOrder() && inputProp.hasMaterializations()) {
                 ExprId enforcer_id = memo.insertEnricherEnforcer(expr.child_groups[i], inputProp.materializations());
                 if (enforcer_id != INVALID_EXPR_ID) {
                     GroupExpr& enforcer_expr = memo.getExpr(enforcer_id);
-                    PhysProp provided;
-                    provided.setMaterializations(enforcer_expr.physOp().output_mat);
-                    if (!provided.satisfies(inputProp)) {
-                        impossible = true;
-                        break;
-                    }
-
-                    // Cost the enforcer: local cost (input cardinality) +
-                    // wrapped "any"-winner cost.
-                    LogProp child_lp = ig.getLogProp(memo, memo.getCatalog());
-                    Cost enforcer_local = findLocalCost(enforcer_expr.physOp().tag, child_lp, {child_lp});
                     Winner* any_w = ig.getWinner(PhysProp{});
-                    Cost wrapped =
-                        (any_w && any_w->done() && any_w->plan() != INVALID_EXPR_ID) ? any_w->cost() : Cost(0.0);
-                    Cost enforcer_total = enforcer_local + wrapped;
-                    const double enforcer_card = (any_w && any_w->done() && any_w->plan() != INVALID_EXPR_ID)
-                                                     ? any_w->outputCardinality()
-                                                     : -1.0;
-                    ig.newWinner(inputProp, enforcer_id, enforcer_total, /*done=*/true, enforcer_card);
-                    totalCost = totalCost + enforcer_total;
-                    input_cards[static_cast<size_t>(i)] = enforcer_card;
-                    continue;
+                    std::vector<const PhysProp*> any_props = {any_w ? &any_w->physProp() : nullptr};
+                    PhysProp provided = PhysicalProperties::findPhysProp(enforcer_expr.physOp(), any_props, memo);
+                    provided.setMaterializations(enforcer_expr.physOp().output_mat);
+                    if (provided.satisfies(inputProp)) {
+                        LogProp child_lp = ig.getLogProp(memo, memo.getCatalog());
+                        Cost enforcer_local = findLocalCost(enforcer_expr.physOp().tag, child_lp, {child_lp});
+                        Cost wrapped =
+                            (any_w && any_w->done() && any_w->plan() != INVALID_EXPR_ID) ? any_w->cost() : Cost(0.0);
+                        Cost enforcer_total = enforcer_local + wrapped;
+                        const double enforcer_card =
+                            (any_w && any_w->done() && any_w->plan() != INVALID_EXPR_ID) ? any_w->outputCardinality()
+                                                                                        : -1.0;
+                        ig.newWinner(inputProp, enforcer_id, enforcer_total, /*done=*/true, enforcer_card);
+                        totalCost = totalCost + enforcer_total;
+                        input_cards[static_cast<size_t>(i)] = enforcer_card;
+                        input_props[static_cast<size_t>(i)] = inputProp;
+                        continue;
+                    }
                 }
+            }
+            if (pushed_input_ != i) {
+                pushInputContext(i, inputProp);
+                return;
             }
             impossible = true;
             break;
         }
 
-        allCosted = false;
-    }
-
-    if (impossible) {
-        return; // Can't cost this plan
-    }
-
-    if (!allCosted) {
-        // Push O_GROUP for uncosted inputs (under input-specific property),
-        // then re-push self.
-        queue.push(std::make_unique<OInputsTask>(expr_id_, context_id_, last_));
-        last_ = false;
-
-        for (int i = 0; i < arity; i++) {
-            Group& ig = memo.getGroup(expr.child_groups[i]);
-            PhysProp inputProp = inputRequiredProp(i);
-            PhysProp lookupProp = inputProp;
-            if (expr.physOp().tag == PhysicalOpTag::Sort && expr.physOp().sort_streaming)
-                lookupProp.setOrder(sortKeysUnambiguous(expr.physOp().source));
-            Winner* w = ig.getSatisfyingWinner(lookupProp);
-            if (!(w && w->done() && w->plan() != INVALID_EXPR_ID) && !ig.optimized && !ig.optimizing) {
-                Cost inputBound = localUpperBound;
-                if (!inputBound.isInfinity()) {
-                    Cost costSoFar = localCost + totalCost;
-                    inputBound = inputBound - costSoFar;
-                    if (inputBound < Cost(0.0))
-                        inputBound = Cost::infinity();
-                }
-                Context inputCtx(inputProp, inputBound);
-                int inputCtxId = memo.addContext(std::move(inputCtx));
-                queue.push(std::make_unique<OGroupTask>(expr.child_groups[i], inputCtxId, /*last=*/true));
-            }
+        // Child not optimized yet: ask its group for the exact property once,
+        // then re-run this task.
+        if (pushed_input_ != i) {
+            pushInputContext(i, inputProp);
+            return;
         }
-        return;
+        impossible = true;
+        break;
     }
+
+    if (impossible)
+        return;
 
     // Plan-dependent cost/cardinality: replace each input's plan-independent
     // LogProp cardinality with the chosen child winner's estimate.
@@ -737,20 +719,15 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
     // Skipping registration entirely (the old behavior) left non-materialising
     // join groups without an any-winner, which made parent-side enforcer
     // insertion impossible.
-    std::vector<OrderKey> provided_order;
-    if (expr.physOp().tag == PhysicalOpTag::Sort) {
-        provided_order = sortKeysUnambiguous(expr.physOp().source);
-    } else if (isOrderPreservingTag(expr.physOp().tag) && arity == 1 && input_winners[0] != nullptr) {
-        provided_order = input_winners[0]->providedOrder();
-    }
-
-    PhysProp provided;
-    provided.setMaterializations(expr.physOp().output_mat);
-    provided.setOrder(provided_order);
+    std::vector<const PhysProp*> input_prop_ptrs;
+    input_prop_ptrs.reserve(input_props.size());
+    for (const auto& p : input_props)
+        input_prop_ptrs.push_back(&p);
+    PhysProp provided = PhysicalProperties::findPhysProp(expr.physOp(), input_prop_ptrs, memo);
     if (!provided.satisfies(localReqdProp)) {
-        // 该算子不能满足父需求的物化属性：先按“实际提供”的属性注册候选，
-        // 父层会插入 Enricher。注册的代价必须包含本算子 local cost；否则
-        // 所有 join 算法都只按子输入代价比较，HashJoin/CrossProduct 会打平。
+        // The candidate cannot satisfy the parent's required property (usually
+        // materialisation). Register its materialisation-only form so a parent
+        // Enricher can wrap it; order is not promised here.
         totalCost = totalCost + effectiveLocal;
         PhysProp fallback;
         fallback.setMaterializations(expr.physOp().output_mat);
@@ -785,7 +762,7 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
         }
     }
 
-    group.newWinner(localReqdProp, expr_id_, totalCost, /*done=*/last_, out_card, provided_order);
+    group.newWinner(localReqdProp, expr_id_, totalCost, /*done=*/last_, out_card);
     memo.contexts()[context_id_].setUpperBound(totalCost);
 }
 

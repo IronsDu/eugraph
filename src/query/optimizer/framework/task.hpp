@@ -176,7 +176,8 @@ private:
 // ============================================================
 class OInputsTask : public Task {
 public:
-    OInputsTask(ExprId expr_id, int context_id = 0, bool last = false) : Task(context_id, last), expr_id_(expr_id) {}
+    OInputsTask(ExprId expr_id, int context_id = 0, bool last = false, int pushed_input = -1)
+        : Task(context_id, last), expr_id_(expr_id), pushed_input_(pushed_input) {}
 
     ~OInputsTask() override;
 
@@ -184,6 +185,9 @@ public:
 
 private:
     ExprId expr_id_;
+    /// Input whose O_GROUP context we already pushed once. A second visit
+    /// without a winner means the required property is impossible.
+    int pushed_input_ = -1;
     Memo* memo_ = nullptr; // set in perform() so the destructor can mark the group
 };
 
