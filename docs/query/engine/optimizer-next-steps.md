@@ -81,10 +81,9 @@ Physical planner
 
 ## 3. 待办优先级队列（新会话从这里开始）
 
-> **当前焦点（2026-12-02）**：R12-1/R12-2 已合并（#344）；P5 已合并（#347）；
-> extraction lowering 已拆到独立 `query/lowering/`（本 PR），LDBC complex-2 的 `__fwd_*`
-> 宽度收敛为后续 PR。
-> 之后做 R13。P2 成本化、R14/R6 策略候选化依赖 P3 统计，按顺序解锁。
+> **当前焦点（2026-12-09）**：新增 P8–P15（TopN 之后的算子/能力盘点，见下方补充说明）；
+> **P8 Index-ordered scan 已开始**。R12-1/R12-2、P5 已完成；P2 成本化、R14/R6 策略
+> 候选化依赖 P3 统计，按顺序解锁。
 > 已完成的 PhysicalPlanner 纯度、V3/actual kind/Phase E/deferred_slots、correlated
 > EXISTS probe、R2、R12-1/R12-2 记录见 §1。
 
@@ -96,6 +95,14 @@ Physical planner
 | **P5** | **EXPLAIN 全面使用 SlotSemantics**（IndexScan 属性名、Filter/Projection、Bolt/Web） | 完成（PR #347 已合并） | — | 无 `<prop#N>` 泄漏 |
 | **P6** | **执行层性能**：c5 批量边属性/friends 下推、c14 共享邻居、c10 去相关、c12 VLE 早剪、c9/c3 统计后重评、PE/Expand 批量化 | 待办（独立性能项） | 独立性能项 | 见 benchmark 表 |
 | **P7** | **Q1 correlated EXISTS 后续性能**：当前 5.2s = VLE 1..3 跳 ~2.8s + per-left EXISTS probe ~2.6s。候选：probe 批量化/目标 label 成员缓存（带预算与回退）或 LIKES→Comment 源集合候选；VLE 1..3 跳 top-N/批量化。必须 rule/descriptor 或 execution-local policy + 可观测性 + 短提案 | 待办（前置 P3/R1/P6） | P3/R1/P6；先 profile + 提案 | Q1 结果逐行一致；有 rule/descriptor 与同机 A/B；不设硬目标直至设计确认 |
+| **P8** | **Index-ordered scan / 流式有序扫描**：索引扫描直接按索引键序输出；当 `ORDER BY` 与索引键前缀/方向匹配时省掉 Sort/TopN。需要 index descriptor 携带“有序流”事实、规则候选与成本、physical cursor 顺序保证。首个切片建议：单列或全键前缀、ASC；DESC/部分前缀/类型不匹配回退 Sort。 | **进行中（2026-12-09 开始）** | rules/logical + storage index cursor；P3 前成本用保守模型 | 计划出现有序扫描且无 Sort；结果与 Sort 路径逐行一致；所有不匹配形状回退；同机 A/B |
+| **P9** | **TopN 后续能力**：(a) 运行时边界值下推 scan/Expand（dynamic filter/bloom）；(b) 有统计后加 DuckDB `CanOptimize`（大 limit 回退全排序）；(c) sort-key 编码 / TopOne 快路径。 | 待办（(a) 可先做；(b) 依赖 P3） | rules/analysis + descriptor；P3 | 输入行减少或大 limit 不回退；fallback 可强制；回归 + A/B |
+| **P10** | **Spill + MemoryTracker**：Sort / HashAggregate / HashJoin / Distinct / DynamicIndexJoin 的磁盘 spill；先落统一的 MemoryTracker/预算接口，再按算子接 spill。HashJoin 当前超预算直接抛错；DynamicIndexJoin 已有 spill 路线（见 [dynamic-index-join-shared-source.md](dynamic-index-join-shared-source.md)）。 | 待办（先设计评审） | [Issue #216](https://github.com/IronsDu/eugraph/issues/216)；MemoryTracker 先行 | 大查询不 OOM/不因预算报错；spill 结果与内存版逐行一致；预算可强制；回退明确 |
+| **P11** | **每查询并行执行**：Exchange/Morsel 调度、并行 scan/aggregate/join、并行 TopN。当前 compute 线程只用于多查询，单条大查询吃不满多核。 | 待办（战略项，单独设计） | 执行模型/线程模型评审；依赖 MemoryTracker | 单条大查询用满多核；结果一致；小查询不回退；有开关/回退 |
+| **P12** | **Index-only / covering scan**：索引覆盖查询所需属性时不回表；index descriptor 记录覆盖列，physical scan 直接输出。 | 待办 | storage index metadata + rules | 覆盖查询无 vertex_data 读；非覆盖回退；EXPLAIN 标记 |
+| **P13** | **MergeJoin（低优先）**：仅当两侧按 join key 有序时作为候选；依赖 P8 提供有序输入。 | 待办（低优先） | P8 有序输入 | 有序输入下成本胜出；无序回退 HashJoin |
+| **P14** | **Limit-aware join/aggregate**：LIMIT 早停/下推到 Join/Aggregate/Expand（当前 limit hint 只穿透行保持算子）；需要区分纯读/写与语义安全。 | 待办 | rules/analysis + descriptor | 语义等价、写副作用不变；计划标记；A/B |
+| **P15** | **count/degree 元数据 + `count(*)`/EXISTS 融合**：P3 负责 degree/selectivity 的存储与统计；本项负责执行侧融合，避免为计数展开全部边。 | 待办（与 P3 一起设计） | P3 元数据/统计 | count/EXISTS 从 O(E) 降到 O(V)/O(1)；结果一致；回退明确 |
 | **R1** | **VLE 方向规则化**：从目的 label 反向开始作为带守卫的规则候选 + 成本（“源侧谓词/索引不可丢”）；c12 需要（~415→~165ms） | 待办 | rules/logical + cost | c12 ≤ ~300ms，结果不变 |
 | **R2** | **IndexJoin 跨 label 索引守卫**：`find_idx` 在目标 label 无索引时遍历所有 label 借索引（可能漏行/错绑）；加“索引 label ∈ 目的 label 集合”守卫 + 回归测试，或禁用 fallback（J8 统计后重开） | 完成（PR #346 已合并） | **正确性风险**（优化器规则内） | 单测覆盖“借索引被拒”+ 正常候选择 |
 | **R3** | **c14 shared-anchor 规则化**（[Issue #338](https://github.com/IronsDu/eugraph/issues/338)）：863.1 vs 同机 main 586.7（1.47×）；设计已改为 shared-prefix fork（共享到端点 Filter 之后），见 [设计](pattern-comprehension-shared-prefix-design.md) | **已完成（2026-12-02/03）**：fork 规则/IR/physical + labels PE 延迟物化 + endpoint-id hoisting；SF1 c14 **377.9 vs 842.7 ms（约 −55%）**，12 行一致，**≤600ms 目标达成** | — | c14 ≤ ~600ms，12 行不变 |
@@ -107,6 +114,10 @@ Physical planner
 | **R12** | **extraction 分层**：R12-1 数据边界（`plan_data`、`slot_representation`、analysis/explain 依赖收敛）与 R12-2 实现拆分（`slot_resolution`/`requirement_collection`/`pe_plan_builder`/`materialization_boundary`）已完成；expression lowering 已移到 `query/lowering/`，需求 shaping 归 `requirement_normalization`（设计见 [extraction-lowering-placement-design.md](extraction-lowering-placement-design.md)）；LDBC complex-2 的 `__fwd_*` 宽度收敛待办 | 部分完成（R12-1/2 #344 已合并；lowering 拆分本 PR；宽度收敛待办） | P2 前置 | planner 不依赖 extraction lowering；各文件单一职责；complex-2 3 行/1.7ms、EXPLAIN 宽度下降 |
 | **R13** | **rules 分类与可组合性**：`rules/logical` 拆 transformation 与 access-path 候选；`ResolveIndexProbe`/`Prune*` 明确为 refinement/prune；`FilterPushdown` 拆 Project-alias 与通用下推；`impl_rules.cpp` 按规则/族拆文件；去掉/文档化 `group.logical_exprs.size()==1` 的顺序依赖 | 待办（R12-3 后） | rules 维护 | 规则顺序无关（或显式声明 phase 依赖）；候选由 CBO 选 |
 | **R14** | **策略与标注的候选化**：`analysis/expand_strategy`（V2–V5）与 `normalization` 的 `probe_bound_dst`/endpoint probe 标注是 interim policy；P3 后升级为 Impl 候选/成本属性，analysis 只保留事实 | 待办（依赖 P3） | P3 统计 | 无“非 rule 隐藏选择”；EXPLAIN 可见 |
+
+> **2026-12-09 补充**：P8–P15 来自 TopN 之后的算子/能力盘点。Window、Intersect/Except、
+> grouping sets、递归 CTE 不属于当前 Cypher 需求，不列入；MergeJoin 依赖有序输入，列 P13
+> 低优先。Sort/Aggregate/Join 的 spill 与每查询并行是两项独立的大工程，先设计评审再排期。
 
 ### 3.1 R12 extraction 拆分顺序（当前优先，行为不变为主线）
 
