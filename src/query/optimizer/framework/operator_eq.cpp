@@ -404,7 +404,7 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                     return false;
                 if (av->top_n && (av->top_n->capacity != bv->top_n->capacity || av->top_n->offset != bv->top_n->offset))
                     return false;
-                return true;
+                return av->input_ordered == bv->input_ordered;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundSkipOp>>) {
                 if (!av || !bv)
                     return !av && !bv;

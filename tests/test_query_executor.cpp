@@ -3021,6 +3021,171 @@ TEST_F(QueryExecutorTest, TopNDrainsWriteSideEffects) {
     EXPECT_EQ(std::get<int64_t>(count.rows[0][0]), 4);
 }
 
+// ==================== Index-ordered scan ====================
+
+/// `GenerateOrderedScan` replaces Sort with the already-chosen index range
+/// scan when the forward index order satisfies the single ASC key. CBO must
+/// pick the scan candidate, so EXPLAIN has no Sort/TopN and LIMIT still
+/// enforces the window.
+TEST_F(QueryExecutorTest, OrderedIndexScanEliminatesSortForAscLimit) {
+    insertAgedPeople();
+    ASSERT_TRUE(execSync(*executor_, "CREATE INDEX idx_person_age_ordered FOR (n:Person) ON (n.age)").error.empty());
+
+    const std::string query =
+        "MATCH (n:Person) WHERE n.age >= 10 RETURN n.name AS name, n.age AS age ORDER BY n.age LIMIT 2";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("IndexScan"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Sort("), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("TopN("), std::string::npos) << plan;
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "p2");
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][1]), 10);
+    EXPECT_EQ(std::get<std::string>(result.rows[1][0]), "p3");
+    EXPECT_EQ(std::get<int64_t>(result.rows[1][1]), 15);
+}
+
+/// SKIP is still enforced by the LIMIT/SKIP window after the Sort is removed.
+TEST_F(QueryExecutorTest, OrderedIndexScanKeepsSkipWindow) {
+    insertAgedPeople();
+    ASSERT_TRUE(
+        execSync(*executor_, "CREATE INDEX idx_person_age_ordered_skip FOR (n:Person) ON (n.age)").error.empty());
+
+    const std::string query = "MATCH (n:Person) WHERE n.age >= 10 RETURN n.name AS name, n.age AS age "
+                              "ORDER BY n.age SKIP 1 LIMIT 2";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("IndexScan"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Sort("), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("TopN("), std::string::npos) << plan;
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "p3");
+    EXPECT_EQ(std::get<std::string>(result.rows[1][0]), "p4");
+}
+
+/// Composite index with an equality prefix: the first non-equality component
+/// is already cursor-ordered, so `a = 10 ORDER BY b` needs no Sort.
+TEST_F(QueryExecutorTest, OrderedIndexScanEqualityPrefixSuffix) {
+    insertAgedPeople();
+    ASSERT_TRUE(execSync(*executor_, "CREATE (:Person {name: 'p6', age: 10})").error.empty());
+    ASSERT_TRUE(
+        execSync(*executor_, "CREATE INDEX idx_person_age_name_order FOR (n:Person) ON (n.age, n.name)").error.empty());
+
+    const std::string query = "MATCH (n:Person) WHERE n.age = 10 AND n.name >= 'p' "
+                              "RETURN n.name AS name ORDER BY n.name LIMIT 2";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("IndexScan"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Sort("), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("TopN("), std::string::npos) << plan;
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "p2");
+    EXPECT_EQ(std::get<std::string>(result.rows[1][0]), "p6");
+}
+
+/// The RBO fallback has no ChosenPlan order descriptor; it must keep the
+/// regular Sort/TopN plan and still return the same rows.
+TEST_F(QueryExecutorTest, OrderedIndexScanKeepsRboFallback) {
+    insertAgedPeople();
+    ASSERT_TRUE(execSync(*executor_, "CREATE INDEX idx_person_age_order_rbo FOR (n:Person) ON (n.age)").error.empty());
+
+    const std::string query =
+        "MATCH (n:Person) WHERE n.age >= 10 RETURN n.name AS name, n.age AS age ORDER BY n.age LIMIT 2";
+    ExecutionResult result;
+    std::string plan;
+    {
+        ScopedEnvVar force_rbo("EUGRAPH_OPTIMIZER_FORCE_RBO", "1");
+        plan = getExplainPlanText(*executor_, query);
+        result = execSync(*executor_, query);
+    }
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    EXPECT_TRUE(plan.find("Sort(") != std::string::npos || plan.find("TopN(") != std::string::npos) << plan;
+    ASSERT_EQ(result.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "p2");
+    EXPECT_EQ(std::get<std::string>(result.rows[1][0]), "p3");
+}
+
+/// `prop IS NOT NULL` can be served by a full single-property index scan:
+/// the index already contains exactly the non-null rows in key order, so
+/// ORDER BY prop LIMIT needs neither a Filter nor a Sort.
+TEST_F(QueryExecutorTest, OrderedIndexScanFullScanForIsNotNull) {
+    insertAgedPeople();
+    ASSERT_TRUE(execSync(*executor_, "CREATE INDEX idx_person_age_notnull FOR (n:Person) ON (n.age)").error.empty());
+
+    const std::string query = "MATCH (n:Person) WHERE n.age IS NOT NULL "
+                              "RETURN n.name AS name, n.age AS age ORDER BY n.age LIMIT 2";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("IndexScan"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Sort("), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("TopN("), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Filter("), std::string::npos) << plan;
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "p1");
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][1]), 5);
+    EXPECT_EQ(std::get<std::string>(result.rows[1][0]), "p2");
+    EXPECT_EQ(std::get<int64_t>(result.rows[1][1]), 10);
+}
+
+/// DESC, a different sort key, or no index-selecting predicate must keep the
+/// regular Sort/TopN path.
+TEST_F(QueryExecutorTest, OrderedIndexScanFallsBackWhenOrderDoesNotMatch) {
+    insertAgedPeople();
+    ASSERT_TRUE(execSync(*executor_, "CREATE INDEX idx_person_age_ordered_fb FOR (n:Person) ON (n.age)").error.empty());
+
+    for (const std::string& query :
+         {std::string("MATCH (n:Person) WHERE n.age >= 10 RETURN n.name AS name ORDER BY n.age DESC LIMIT 2"),
+          std::string("MATCH (n:Person) WHERE n.age >= 10 RETURN n.name AS name ORDER BY n.name LIMIT 2"),
+          std::string("MATCH (n:Person) RETURN n.name AS name ORDER BY n.age LIMIT 2"),
+          std::string("MATCH (n:Person) WHERE n.age >= 10 RETURN n.name AS name ORDER BY n.age, n.name LIMIT 2"),
+          std::string("MATCH (a:Person), (b:Person) WHERE a.age >= 10 RETURN b.name AS name ORDER BY b.age LIMIT 2")}) {
+        SCOPED_TRACE(query);
+        const std::string plan = getExplainPlanText(*executor_, query);
+        ASSERT_FALSE(plan.empty()) << query;
+        EXPECT_TRUE(plan.find("Sort(") != std::string::npos || plan.find("TopN(") != std::string::npos) << plan;
+    }
+}
+
+/// The env switch must restore the Sort/TopN path and identical rows.
+TEST_F(QueryExecutorTest, OrderedIndexScanSwitchFallsBackToSort) {
+    insertAgedPeople();
+    ASSERT_TRUE(execSync(*executor_, "CREATE INDEX idx_person_age_ordered_ab FOR (n:Person) ON (n.age)").error.empty());
+
+    const std::string query =
+        "MATCH (n:Person) WHERE n.age >= 10 RETURN n.name AS name, n.age AS age ORDER BY n.age LIMIT 2";
+    auto ordered = execSync(*executor_, query);
+    ASSERT_TRUE(ordered.error.empty()) << ordered.error;
+
+    ExecutionResult fallback;
+    std::string fallback_plan;
+    {
+        ScopedEnvVar off("EUGRAPH_INDEX_ORDER_OFF", "1");
+        fallback_plan = getExplainPlanText(*executor_, query);
+        fallback = execSync(*executor_, query);
+    }
+    ASSERT_TRUE(fallback.error.empty()) << fallback.error;
+    EXPECT_TRUE(fallback_plan.find("Sort(") != std::string::npos || fallback_plan.find("TopN(") != std::string::npos)
+        << fallback_plan;
+    ASSERT_EQ(fallback.rows.size(), ordered.rows.size());
+    for (size_t r = 0; r < ordered.rows.size(); ++r) {
+        ASSERT_EQ(ordered.rows[r].size(), fallback.rows[r].size());
+        for (size_t c = 0; c < ordered.rows[r].size(); ++c)
+            EXPECT_EQ(ordered.rows[r][c], fallback.rows[r][c]) << "row " << r << " col " << c;
+    }
+}
+
 // ==================== M4: ORDER BY Tests ====================
 
 TEST_F(QueryExecutorTest, OrderByPropertyAsc) {

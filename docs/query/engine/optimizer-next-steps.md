@@ -82,7 +82,8 @@ Physical planner
 ## 3. 待办优先级队列（新会话从这里开始）
 
 > **当前焦点（2026-12-09）**：新增 P8–P15（TopN 之后的算子/能力盘点，见下方补充说明）；
-> **P8 Index-ordered scan 已开始**。R12-1/R12-2、P5 已完成；P2 成本化、R14/R6 策略
+> **P8.1/P8.2 core（Index-ordered scan）已完成**；DESC/reverse、required-property
+> full scan、InterestingProps/join-group order 未做。R12-1/R12-2、P5 已完成；P2 成本化、R14/R6 策略
 > 候选化依赖 P3 统计，按顺序解锁。
 > 已完成的 PhysicalPlanner 纯度、V3/actual kind/Phase E/deferred_slots、correlated
 > EXISTS probe、R2、R12-1/R12-2 记录见 §1。
@@ -95,7 +96,7 @@ Physical planner
 | **P5** | **EXPLAIN 全面使用 SlotSemantics**（IndexScan 属性名、Filter/Projection、Bolt/Web） | 完成（PR #347 已合并） | — | 无 `<prop#N>` 泄漏 |
 | **P6** | **执行层性能**：c5 批量边属性/friends 下推、c14 共享邻居、c10 去相关、c12 VLE 早剪、c9/c3 统计后重评、PE/Expand 批量化 | 待办（独立性能项） | 独立性能项 | 见 benchmark 表 |
 | **P7** | **Q1 correlated EXISTS 后续性能**：当前 5.2s = VLE 1..3 跳 ~2.8s + per-left EXISTS probe ~2.6s。候选：probe 批量化/目标 label 成员缓存（带预算与回退）或 LIKES→Comment 源集合候选；VLE 1..3 跳 top-N/批量化。必须 rule/descriptor 或 execution-local policy + 可观测性 + 短提案 | 待办（前置 P3/R1/P6） | P3/R1/P6；先 profile + 提案 | Q1 结果逐行一致；有 rule/descriptor 与同机 A/B；不设硬目标直至设计确认 |
-| **P8** | **Index-ordered scan / 流式有序扫描**：索引扫描直接按索引键序输出；当 `ORDER BY` 与索引键前缀/方向匹配时省掉 Sort/TopN。需要 index descriptor 携带“有序流”事实、规则候选与成本、physical cursor 顺序保证。首个切片建议：单列或全键前缀、ASC；DESC/部分前缀/类型不匹配回退 Sort。 | **进行中（2026-12-09 开始）** | rules/logical + storage index cursor；P3 前成本用保守模型 | 计划出现有序扫描且无 Sort；结果与 Sort 路径逐行一致；所有不匹配形状回退；同机 A/B |
+| **P8** | **Index-ordered scan / 流式有序扫描**：P8.1（chosen-plan provided order）+ P8.2 core（`PhysProp.order_keys`、`Winner.provided_order`、streaming Sort candidate 成本 0、winner-provided order、IndexScan provider）已实装；支持 ASC、索引 key 前缀、等值前缀之后排序、`IS NOT NULL` 全索引扫描、slot 身份、orderable 标量类型。未完成：DESC/reverse cursor、required-property 无 Filter full scan、`InterestingProps`/join/group interesting-order、O_INPUTS order Context 传播。 | **P8.1/P8.2 完成（2026-12-09）；扩展项待办** | `framework/cbo.hpp`/`task.cpp`/`memo.cpp`/`impl_rules.cpp` | 计划无 Sort/TopN、CBO 可在普通/streaming Sort 间按 cost 选择、结果逐行一致、不匹配形状回退、同机 A/B |
 | **P9** | **TopN 后续能力**：(a) 运行时边界值下推 scan/Expand（dynamic filter/bloom）；(b) 有统计后加 DuckDB `CanOptimize`（大 limit 回退全排序）；(c) sort-key 编码 / TopOne 快路径。 | 待办（(a) 可先做；(b) 依赖 P3） | rules/analysis + descriptor；P3 | 输入行减少或大 limit 不回退；fallback 可强制；回归 + A/B |
 | **P10** | **Spill + MemoryTracker**：Sort / HashAggregate / HashJoin / Distinct / DynamicIndexJoin 的磁盘 spill；先落统一的 MemoryTracker/预算接口，再按算子接 spill。HashJoin 当前超预算直接抛错；DynamicIndexJoin 已有 spill 路线（见 [dynamic-index-join-shared-source.md](dynamic-index-join-shared-source.md)）。 | 待办（先设计评审） | [Issue #216](https://github.com/IronsDu/eugraph/issues/216)；MemoryTracker 先行 | 大查询不 OOM/不因预算报错；spill 结果与内存版逐行一致；预算可强制；回退明确 |
 | **P11** | **每查询并行执行**：Exchange/Morsel 调度、并行 scan/aggregate/join、并行 TopN。当前 compute 线程只用于多查询，单条大查询吃不满多核。 | 待办（战略项，单独设计） | 执行模型/线程模型评审；依赖 MemoryTracker | 单条大查询用满多核；结果一致；小查询不回退；有开关/回退 |
@@ -103,6 +104,7 @@ Physical planner
 | **P13** | **MergeJoin（低优先）**：仅当两侧按 join key 有序时作为候选；依赖 P8 提供有序输入。 | 待办（低优先） | P8 有序输入 | 有序输入下成本胜出；无序回退 HashJoin |
 | **P14** | **Limit-aware join/aggregate**：LIMIT 早停/下推到 Join/Aggregate/Expand（当前 limit hint 只穿透行保持算子）；需要区分纯读/写与语义安全。 | 待办 | rules/analysis + descriptor | 语义等价、写副作用不变；计划标记；A/B |
 | **P15** | **count/degree 元数据 + `count(*)`/EXISTS 融合**：P3 负责 degree/selectivity 的存储与统计；本项负责执行侧融合，避免为计数展开全部边。 | 待办（与 P3 一起设计） | P3 元数据/统计 | count/EXISTS 从 O(E) 降到 O(V)/O(1)；结果一致；回退明确 |
+| **P16** | **跨算子的重复 `ORDER BY` / order propagation（P8.3）**：内层 `Sort+Limit` 已按 `(date DESC, id ASC)` 排序后，若中间的 Expand / VLE / Apply / LeftJoin / IndexJoin 是 per-left-row 执行、保留左行顺序，且外层 `ORDER BY` 是同 slot 同方向的前缀，则外层 Sort 可以消除（外层 LIMIT 直接流式）。需要：① `provided_order` 继承到这些“保留左序”的算子；② sort key 支持 `BoundColumnRef`/alias（当前 streaming 候选只认 `BoundPropertyRef`）；③ 明确 HashJoin/BinaryJoin/Distinct/Aggregate 不保留顺序；④ 有左序/无序两种 join 实现时由物理属性选择。典型：`WITH ... ORDER BY date DESC, id ASC LIMIT 10 MATCH ... RETURN ... ORDER BY date DESC, id ASC LIMIT 3`。 | 待办（P8.3） | P8.2；Expand/Apply/LeftJoin 的 provided order；alias order keys；CBO join 形状 | 外层计划无重复 Sort；有序 expand 下结果逐行一致；HashJoin/Distinct 回退 Sort；同机 A/B |
 | **R1** | **VLE 方向规则化**：从目的 label 反向开始作为带守卫的规则候选 + 成本（“源侧谓词/索引不可丢”）；c12 需要（~415→~165ms） | 待办 | rules/logical + cost | c12 ≤ ~300ms，结果不变 |
 | **R2** | **IndexJoin 跨 label 索引守卫**：`find_idx` 在目标 label 无索引时遍历所有 label 借索引（可能漏行/错绑）；加“索引 label ∈ 目的 label 集合”守卫 + 回归测试，或禁用 fallback（J8 统计后重开） | 完成（PR #346 已合并） | **正确性风险**（优化器规则内） | 单测覆盖“借索引被拒”+ 正常候选择 |
 | **R3** | **c14 shared-anchor 规则化**（[Issue #338](https://github.com/IronsDu/eugraph/issues/338)）：863.1 vs 同机 main 586.7（1.47×）；设计已改为 shared-prefix fork（共享到端点 Filter 之后），见 [设计](pattern-comprehension-shared-prefix-design.md) | **已完成（2026-12-02/03）**：fork 规则/IR/physical + labels PE 延迟物化 + endpoint-id hoisting；SF1 c14 **377.9 vs 842.7 ms（约 −55%）**，12 行一致，**≤600ms 目标达成** | — | c14 ≤ ~600ms，12 行不变 |

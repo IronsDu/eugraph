@@ -35,6 +35,10 @@ binder::BoundLogicalOperator materializeChosen(const optimizer::ChosenPlan& chos
 
     // Non-Enricher nodes: materialize conventionally.
     binder::BoundLogicalOperator result = optimizer::cloneBoundLogicalOperator(chosen.op);
+    // Physical descriptor → logical lowering annotation. The RBO path does not
+    // have a ChosenPlan and keeps the default (false).
+    if (auto* sort = std::get_if<std::unique_ptr<binder::BoundSortOp>>(&result); sort && *sort)
+        (*sort)->input_ordered = chosen.input_ordered;
 
     if (std::holds_alternative<std::unique_ptr<binder::BoundPatternComprehensionForkOp>>(result) &&
         chosen.children.size() >= 2) {

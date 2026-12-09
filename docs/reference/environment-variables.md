@@ -29,6 +29,7 @@
 | `EUGRAPH_ENDPOINT_HOIST_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 `startNode(r).id`/`endNode(r).id` 的 post-CBO 提升 | A/B 诊断；结果不变 |
 | `EUGRAPH_VLE_OR_SPLIT_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 index-anchored VLE OR split 候选（`SplitVarlenOrByIndex`） | 同二进制交错 A/B 用；结果不变，只影响计划选择 |
 | `EUGRAPH_AGG_PROP_DEFERRAL_OFF` | 关闭 | optimizer/extraction | 值为 `1` 时禁用 Aggregate 边界的 flat-property 延迟物化 | 同二进制交错 A/B 用；结果不变，只影响物化位置 |
+| `EUGRAPH_INDEX_ORDER_OFF` | 关闭 | optimizer/framework | 值为 `1` 时禁止 `ChosenPlan.provided_order` 让 Sort 走流式 ordered 路径 | 同二进制交错 A/B 用；结果不变，只影响执行路径 |
 | `EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF` | 关闭 | optimizer/analysis | 值为 `1`/`true` 时禁用 Filter 目标属性谓词向 Expand 下推 | A/B 诊断；结果不变，只关闭冗余预过滤 |
 | `EUGRAPH_EXPAND_PUSHDOWN_GUARD_MIN` | 1024 | Expand 执行 | 无属性统计时运行期采样的最小行数；采样通过率 >80% 后对剩余 chunk 关闭预过滤 | 0 或非法值回退默认；只影响执行策略，结果不变 |
 | `EUGRAPH_FORK_SPOOL_MAX_ROWS` | 8000000 | PatternComprehensionFork 执行 | 单个 outer batch 的 anchor spool 行数上限；超过则 fail-fast 报错 | 防止无界 batch 物化；仅限制单批锚点行数 |

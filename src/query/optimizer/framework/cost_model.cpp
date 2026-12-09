@@ -158,6 +158,8 @@ Cost findLocalCost(PhysicalOpTag tag, const LogProp& group_lp, const std::vector
 
     // Sort: n log n
     case PhysicalOpTag::Sort: {
+        if (phys != nullptr && phys->sort_streaming)
+            return Cost(0.0);
         double n = input0Card();
         if (n <= 1.0)
             return Cost(1.0);

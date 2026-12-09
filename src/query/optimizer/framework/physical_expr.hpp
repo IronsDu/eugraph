@@ -52,6 +52,10 @@ struct PhysicalExpr {
     /// per-row bidirectional search needs source-NDV / degree statistics, so the
     /// second candidate and the cost comparison arrive with the P3 statistics.
     bool batch_shortest_path = false;
+    /// Sort only: child must provide the Sort's order, so the operator is a
+    /// streaming enforcer (no heap/full sort, local cost 0). The normal Sort
+    /// candidate keeps this false and sorts an "any"-ordered child.
+    bool sort_streaming = false;
     /// ExistsProbe only: edge/destination descriptor produced by the analysis
     /// and selected by ImplExistsProbeRule. Lowering forwards it; it must not
     /// re-derive it from the source shape.

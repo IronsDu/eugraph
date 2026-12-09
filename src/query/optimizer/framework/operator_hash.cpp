@@ -435,6 +435,7 @@ uint64_t hashBoundLogicalOperator(const binder::BoundLogicalOperator& op) {
                     seed = combine(seed, val->top_n->capacity);
                     seed = combine(seed, val->top_n->offset);
                 }
+                seed = combine(seed, val->input_ordered ? 1u : 0u);
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundSkipOp>>) {
                 if (!val)
                     return;

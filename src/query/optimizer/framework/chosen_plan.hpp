@@ -5,6 +5,7 @@
 #include "query/optimizer/framework/cost_model.hpp"
 // Full bound_logical_plan.hpp needed because ChosenPlan holds BoundLogicalOperator
 // by value, which requires complete operator alternative types.
+#include "query/optimizer/framework/order_key.hpp"
 #include "query/planner/bound_logical_plan.hpp"
 
 #include <memory>
@@ -40,6 +41,15 @@ struct ChosenPlan {
     bool batch_shortest_path = false;
     /// ExistsProbe only: descriptor chosen by ImplExistsProbeRule.
     std::optional<ExistsProbeDesc> exists_probe;
+    /// Order this physical plan already provides (index cursor order or Sort
+    /// output). Empty = no order guarantee. Consumed by the Sort enforcer:
+    /// a Sort whose child provides its keys does not need to sort/materialise.
+    std::vector<OrderKey> provided_order;
+    /// Sort only: the child already provides the requested keys, so lowering
+    /// implements the Sort as a streaming window (or pass-through) instead of
+    /// a heap/full sort. Computed by Memo::extractChosen from the child
+    /// winner, never inferred in physical lowering.
+    bool input_ordered = false;
     binder::BoundLogicalOperator op;
     std::vector<std::unique_ptr<ChosenPlan>> children;
 

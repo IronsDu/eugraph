@@ -6020,3 +6020,97 @@ TEST(TopNFusionTest, SortTopNWindowCapsLogicalCardinality) {
     auto lp = deriver.derive(BoundLogicalOperator(std::move(sort)), {input});
     EXPECT_DOUBLE_EQ(lp.cardinality, 5.0);
 }
+
+// ==================== Physical order property (P8.2) ====================
+
+TEST(PhysPropOrderTest, RequiredOrderIsAPrefix) {
+    OrderKey key;
+    key.slot_id = 1;
+    key.label_id = 7;
+    key.prop_id = 3;
+    key.ascending = true;
+
+    PhysProp provided;
+    provided.setOrder({key});
+    PhysProp required;
+    required.setOrder({key});
+    EXPECT_TRUE(provided.satisfies(required));
+
+    OrderKey second = key;
+    second.prop_id = 4;
+    PhysProp longer;
+    longer.setOrder({key, second});
+    EXPECT_TRUE(longer.satisfies(required));
+
+    PhysProp wrong_prop;
+    OrderKey different = key;
+    different.prop_id = 9;
+    wrong_prop.setOrder({different});
+    EXPECT_FALSE(provided.satisfies(wrong_prop));
+
+    PhysProp wrong_direction;
+    OrderKey desc = key;
+    desc.ascending = false;
+    wrong_direction.setOrder({desc});
+    EXPECT_FALSE(provided.satisfies(wrong_direction));
+
+    PhysProp two_keys;
+    two_keys.setOrder({key, second});
+    EXPECT_FALSE(provided.satisfies(two_keys)) << "a shorter provider cannot satisfy a longer requirement";
+}
+
+TEST(PhysPropOrderTest, SatisfyingWinnerUsesProvidedOrder) {
+    OrderKey key;
+    key.slot_id = 2;
+    key.label_id = 5;
+    key.prop_id = 1;
+    key.ascending = true;
+
+    Group group(GroupId{1});
+    group.newWinner(PhysProp{}, ExprId{1}, Cost(4.0), /*done=*/true, /*output_cardinality=*/10.0, {key});
+
+    PhysProp required;
+    required.setOrder({key});
+    Winner* found = group.getSatisfyingWinner(required);
+    ASSERT_NE(found, nullptr);
+    EXPECT_EQ(found->plan(), ExprId{1});
+
+    OrderKey other = key;
+    other.prop_id = 8;
+    PhysProp wrong;
+    wrong.setOrder({other});
+    EXPECT_EQ(group.getSatisfyingWinner(wrong), nullptr);
+}
+
+TEST(ImplRuleTest, SortEmitsStreamingCandidateForUnambiguousKeys) {
+    auto prop = std::make_unique<BoundPropertyRef>();
+    prop->property_name = "age";
+    prop->object = BoundExpression(BoundColumnRef(0, BoundType::Any(), "n", 1));
+    BoundPropertyRef::ResolvedProperty resolved;
+    resolved.label_id = LabelId{1};
+    resolved.prop_id = 2;
+    resolved.type = BoundType::Any();
+    prop->candidates.push_back(resolved);
+
+    auto sort = std::make_unique<BoundSortOp>();
+    BoundSortOp::SortItem item;
+    item.expr = BoundExpression(std::move(prop));
+    item.direction = cypher::OrderBy::Direction::ASC;
+    sort->items.push_back(std::move(item));
+    sort->child = makeLabelScan("n", 0);
+
+    BoundLogicalPlan plan;
+    plan.root = BoundLogicalOperator(std::move(sort));
+    Memo memo;
+    auto gid = memo.copyIn(plan.root);
+    GroupExpr& expr = memo.getExpr(memo.getGroup(gid).logical_exprs.front());
+    ImplSortRule rule;
+    auto candidates = rule.substitute(expr, memo);
+    ASSERT_EQ(candidates.size(), 2u);
+    size_t streaming = 0;
+    for (const auto& candidate : candidates) {
+        ASSERT_TRUE(candidate->isPhysical());
+        streaming += candidate->physOp().sort_streaming ? 1 : 0;
+    }
+    EXPECT_EQ(streaming, 1u);
+}
