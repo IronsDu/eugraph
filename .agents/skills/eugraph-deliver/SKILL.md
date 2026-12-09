@@ -1,14 +1,22 @@
 ---
 name: eugraph-deliver
-description: 当任务需要收尾、提交、推送、创建/更新 PR、生成 PR 标题/描述或创建 Issue 时使用（关键词：提交、commit、push、PR、pull request、issue、收尾、交付、合并前）。自动完成自审、验证、文档同步、commit 折叠、push、PR 标题/描述/label/关联 Issue，并报告 CI 状态；永不 merge/force-push。
+description: 当开发者明确要求收尾、提交、推送、创建/更新 PR、生成 PR 标题/描述或创建 Issue 时使用（关键词：提交、commit、push、PR、pull request、issue、收尾、交付、合并前、开 PR）。只在开发者已确认代码结果后执行验证/交付；自动完成自审、验证、文档同步、commit 折叠、push、PR 标题/描述/label/关联 Issue，并报告 CI 状态；永不 merge/force-push。
 ---
 
 # EuGraph 交付：commit / push / PR / Issue
 
 ## 何时使用
 
-- 用户说“收尾”“提交”“推送”“建 PR”“写 PR 描述”“记个 issue”；
+- 用户说“收尾”“提交”“推送”“建 PR”“写 PR 描述”“记个 issue”，或看完代码汇报后明确说“可以 / 继续 / 跑测试 / 开 PR”；
 - 功能完成、准备 review/merge 前。
+
+## 前置条件（强制）
+
+- 只有开发者**明确确认交付**后，才能执行第 2 步及以后（验证、文档同步、commit、push、PR）。
+- “任务完成”“AI 自认为完成”“最初下达需求”都**不构成**交付授权；
+- 未确认前只允许：只读检查、自审 diff、向开发者汇报（见“第 0 步”），不得跑全量测试/TCK、
+  不得 commit（除非开发期已授权本地 commit）、不得 push、不得创建 PR。
+- 若开发者只要求“先看看结果”，执行第 0 步后停止。
 
 ## 前置检查
 
@@ -20,7 +28,18 @@ git log --oneline origin/main..HEAD
 
 - 任务分支已存在；当前分支不是 `main`/`develop`；
 - 若涉及 T2（兼容面/发布/merge/force-push），先确认；
-- 先按 `eugraph-verify` 做 L2（PR 前）；L3 全量 TCK 优先交给 CI。
+- 获得开发者交付确认后，再按 `eugraph-verify` 做 L2（PR 前）；L3 全量 TCK 优先交给 CI。
+
+## 第 0 步：代码完成后先汇报，等确认（强制）
+
+代码完成/走到可 review 的状态后，先给开发者一份汇报并停下：
+
+- 改了什么（模块/关键决策/计划形状变化）；
+- 已做的**开发期定向**验证（格式化、构建、定向单测/单条查询）及结果；
+- 未验证项、已知风险、待决问题；
+- 明确询问是否可以进入交付级验证/PR。
+
+第 1 步自审可在汇报前完成；得到明确确认后，才进入第 2 步及以后。
 
 ## 第 1 步：自审 diff
 
@@ -29,7 +48,7 @@ git log --oneline origin/main..HEAD
 - 测试覆盖了变更（fail-before/反向用例）；
 - commit 能按逻辑拆分（功能 / 测试 / 文档 / 修复）。
 
-## 第 2 步：验证
+## 第 2 步：验证（需已获交付确认）
 
 按 `eugraph-verify` 执行 L2：
 
@@ -56,7 +75,7 @@ git log --oneline origin/main..HEAD
 git push -u origin "$(git branch --show-current)"
 ```
 
-- 预授权：任务分支 push 不用问；
+- push 必须在开发者明确确认交付后执行；
 - **禁止 force-push**（除非用户明确授权）；
 - 不直接推 `main`/`develop`。
 
@@ -146,6 +165,14 @@ gh pr view <number> --json mergeStateStatus,statusCheckRollup
 - 失败：拉日志（`gh run view <run-id> --log-failed`）定位；能修则修，不能修则报告；
 - `mergeStateStatus=BLOCKED` 时说明缺哪项（checks/review）；
 - **永不代替用户 merge**；不 auto-merge、不 force-push、不发布，除非明确授权。
+
+## 未获交付确认时
+
+不要执行第 2 步及以后。只做：
+
+1. `git status --short --branch` + 自审 diff；
+2. 汇报改动、定向验证、未验证项、风险；
+3. 等待明确确认；确认后再从第 2 步开始。
 
 ## 安全与边界
 
