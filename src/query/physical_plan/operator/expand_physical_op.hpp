@@ -4,6 +4,7 @@
 #include "query/dataset/data_chunk.hpp"
 #include "query/optimizer/analysis/expand_pushed_predicate.hpp"
 #include "query/parser/ast.hpp"
+#include "query/physical_plan/operator/topn_boundary_state.hpp"
 #include "query/physical_plan/physical_operator_base.hpp"
 #include "query/planner/bound_type.hpp"
 #include "storage/data/i_async_graph_data_store.hpp"
@@ -74,6 +75,13 @@ public:
     /// any uncertainty is always safe.
     void setPushedPredicate(optimizer::ExpandPushedPredicate predicate) {
         pushed_predicate_ = std::move(predicate);
+    }
+
+    /// P9a: dynamic Top-N boundary published by an upstream TopN. Only attached
+    /// together with a pushed predicate on the same destination property, so
+    /// the property read already happens here.
+    void setTopNBoundary(std::shared_ptr<TopNBoundaryState> state) {
+        topn_boundary_ = std::move(state);
     }
 
     /// Diagnostics: rows dropped by pushed destination-property predicates and
@@ -223,6 +231,7 @@ private:
     /// Destination scalar-property pre-filter decided by optimizer/analysis.
     /// Null means the baseline path; the operator never derives eligibility.
     std::optional<optimizer::ExpandPushedPredicate> pushed_predicate_;
+    std::shared_ptr<TopNBoundaryState> topn_boundary_;
     bool pushed_filter_disabled_ = false;
     uint64_t pushed_sample_seen_ = 0;
     uint64_t pushed_sample_passed_ = 0;

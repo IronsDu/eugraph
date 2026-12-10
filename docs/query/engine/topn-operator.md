@@ -209,8 +209,66 @@ Top-N 与 LIMIT 边界延迟物化的交互。
 ## 8. 后续
 
 1. P3 统计落地后加入 DuckDB 式 `CanOptimize`（limit 占子基数比例过大时回退全排序）；
-2. Top-N 边界动态 filter 下推 scan（需要 optimizer/analysis 事实 + descriptor）；
+2. ~~Top-N 边界动态 filter 下推~~ **已实现 v1（P9a，Expand + 第一 key，见 §9）**；后续：scan/IndexScan producer、dynamic-only 属性读、c9 order-driven early stop；
 3. order-preserving sort-key 编码 + `TopOne` 快路径；
 4. 若后续引入独立 logical Top-N 变体（例如为了多算子融合），可把 `BoundSortOp::top_n`
    与 `absorbed_by_top_n` 迁移到该节点；当前 normalization + 标注已把决策留在 optimizer，
    physical 不再判断形状；LIMIT 节点保留也保证 LateMaterialize/Filter 屏障不需要重写。
+
+## 9. P9(a) 运行时边界值下推（v1：Expand + 第一 sort key）
+
+> 状态：2026-12-10，分支 `perf/topn-dynamic-boundary`。设计目标与取舍见
+> [optimizer-next-steps.md](optimizer-next-steps.md) §3.2；实现只覆盖 c9/c2 形状。
+
+### 9.1 形状与归属
+
+```text
+TopN(first key = vertex.prop, limit=n, offset=k)   ← optimizer/analysis 产事实
+  └─ Filter*                                       ← 仅行保持算子
+       └─ Expand(dst = 该 vertex, 已有同属性 pushedPredicate)
+```
+
+- analysis：`optimizer/analysis/topn_boundary.*` 只产 `TopNBoundaryPlan`（TopN/producer
+  指针、dst slot、property、方向、capacity=limit+offset），不选 winner；
+- descriptor：`PlanContext.topn_boundary_by_{sort,expand}`（keyed by materialized
+  logical node），physical lowering 只把共享 `TopNBoundaryState` 接到两个算子；
+- 运行时：TopN 在 heap 满后、每个输入 chunk 结束时发布 `heap.front().keys[0]`；
+  Expand 在 `applyPushedPredicate` 的属性读之后，丢弃**严格差于**边界的行
+  （DESC: `key < boundary`；ASC: `key > boundary`）。等值保留；NULL/无效边界不剪。
+
+### 9.2 安全边界
+
+- 只比较第一 key；严格差于第 k 名第一 key 的行不可能进入 top-N；
+- `capacity = limit + offset`，边界是第 capacity 名；offset 仍由 TopN 丢弃；
+- 单协程执行（TopN 与 Expand 不并行），共享状态无锁；若未来 per-query 并行需重评；
+- v1 要求 Expand 已有同属性 `pushedPredicate`（属性读本来就在发生），否则不产候选；
+- 拒绝：无 `top_n` / `input_ordered` / 非 property key / 中间有 Project/Aggregate/Join/
+  VLE / `probe_bound_dst` / 无或 property 不匹配的 pushed predicate / producer 多处消费 /
+  写计划；
+- `EUGRAPH_TOPN_BOUNDARY_OFF=1` 关闭分析，计划与旧版逐字一致；EXPLAIN 在 TopN 与
+  Expand 上显示 `dynamicBoundary=<property> <ASC|DESC>`。
+
+### 9.3 实测（SF1 `eugraph-data-sf1-fix`，8/4/2048，warm）
+
+| 查询 | OFF（`EUGRAPH_TOPN_BOUNDARY_OFF=1`） | ON | 结果 |
+|---|---:|---:|---|
+| c9 | 1094.88 / 1100.23 ms | **819.24 / 834.45 ms（−25.2%）** | 20 行一致 |
+| c2（同形状，附带获益） | 31.56 ms | 27.74 ms（噪声内） | 20 行一致 |
+
+c9 PROFILE：Expand 输出 **120,248 → 11,353** 行；两个 PE 294 → 28.6 ms；Expand self
+810 → 787 ms（**916k 边扫描/属性读不变**，这是 P3/P6/P8 的范围）。21 条 LDBC spot 中只有
+c2/c9 出现 `dynamicBoundary`，其余计划逐字不变。
+
+> 重复复测（VLE 目的标签 cache fast path 合入后，同一二进制/数据）：c9 OFF
+> **1122.88/1185.40** → ON **816.43/832.84 ms（min/p50 −27.3%/−29.7%）**；
+> 两次测量都落在 −25%~−30%，20 行值一致；21 条 LDBC 与 neo4j 仍 **21/21**。
+> 该 fast path 是 R1 的 CI 修复：VLE 每边 `co_await hasDstLabels` 在 cache hit 时也会
+> 嵌套 coroutine 帧，2k 边 hub 在 ASan 下栈溢出；改为同步 cache 检查，DFS 的
+> "是否继续下探"语义不变。
+
+### 9.4 测试
+
+- `tests/test_optimizer.cpp`：`TopNBoundaryAnalysisTest.*`（配对/方向/capacity/8 类拒绝）；
+- `tests/test_query_executor.cpp`：`TopNBoundaryStateTest.*`（严格差/等值/NULL）、
+  `TopNDynamicBoundaryKeepsResultsAndAttaches`（5000 行跨 chunk、SKIP+LIMIT、ties、多 key、
+  小输入、EXPLAIN 标记）。

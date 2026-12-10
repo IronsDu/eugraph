@@ -269,6 +269,10 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                         static_cast<size_t>(std::min<uint64_t>(v.top_n->offset, std::numeric_limits<size_t>::max()));
                     auto result = std::make_unique<TopNPhysicalOp>(std::move(topn_items), limit_rows, skip_rows,
                                                                    std::move(cr.op));
+                    // P9a: optimizer/analysis decided a dynamic boundary for
+                    // this TopN; lowering only wires the shared runtime state.
+                    if (auto boundary = ctx.topn_boundary_by_sort.find(&v); boundary != ctx.topn_boundary_by_sort.end())
+                        result->setTopNBoundary(boundary->second);
                     result->setEvalContext(ctx.eval_ctx);
                     return PlanOperatorResult{std::move(result), std::move(cr.output_schema),
                                               std::move(cr.output_types), std::move(cr.slot_layout)};

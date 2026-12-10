@@ -10,6 +10,7 @@
 #include "query/optimizer/analysis/property_demand.hpp"
 #include "query/optimizer/analysis/requirement_collector.hpp"
 #include "query/optimizer/analysis/slot_validation.hpp"
+#include "query/optimizer/analysis/topn_boundary.hpp"
 #include "query/optimizer/analysis/varlen_direction.hpp"
 #include "query/optimizer/analysis/varlen_or_conditions.hpp"
 #include "query/optimizer/extraction/materialization_boundary.hpp"
@@ -6546,4 +6547,169 @@ TEST(VarLenDirectionDescriptorTest, CloneAndEqualityCarryDescriptor) {
     const auto* anchored_clone_vle = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&anchored_clone);
     ASSERT_TRUE(anchored_clone_vle != nullptr && *anchored_clone_vle);
     EXPECT_TRUE((*anchored_clone_vle)->anchor_at_destination) << "clone must not drop the descriptor (AGENTS §5.3)";
+}
+
+// ==================== TopN dynamic boundary analysis (P9a v1) ====================
+
+namespace {
+
+struct TopNBoundaryFixture {
+    BoundLogicalOperator root;
+    const BoundExpandOp* expand = nullptr;
+};
+
+/// Sort(top_n) -> [Filter] -> [Project] -> Expand -> LabelScan
+TopNBoundaryFixture makeTopNBoundaryPlan(bool with_filter = true, bool with_project = false, bool with_topn = true,
+                                         uint64_t capacity = 20, bool input_ordered = false,
+                                         const std::string& key_variable = "m",
+                                         const std::string& key_property = "creationDate",
+                                         const std::string& expand_dst = "m", bool probe_bound_dst = false,
+                                         cypher::OrderBy::Direction direction = cypher::OrderBy::Direction::DESC) {
+    auto expand = std::make_unique<BoundExpandOp>();
+    expand->src_variable = "f";
+    expand->dst_variable = expand_dst;
+    expand->dst_slot_id = SlotId{7};
+    expand->edge_label_ids = {EdgeLabelId{2}};
+    expand->probe_bound_dst = probe_bound_dst;
+    expand->child = makeLabelScanWithLabel("f", 0, LabelId{1});
+    const BoundExpandOp* expand_ptr = expand.get();
+
+    BoundLogicalOperator child = std::move(expand);
+    if (with_filter) {
+        auto filter = std::make_unique<BoundFilterOp>();
+        filter->predicate = BoundExpression(BoundLiteral(true));
+        filter->child = std::move(child);
+        child = std::move(filter);
+    }
+    if (with_project) {
+        auto project = std::make_unique<BoundProjectOp>();
+        project->child = std::move(child);
+        child = std::move(project);
+    }
+
+    auto property = std::make_unique<BoundPropertyRef>();
+    property->property_name = key_property;
+    property->object = BoundExpression(BoundColumnRef(0, BoundType::VertexRef(), key_variable, SlotId{7}));
+    BoundPropertyRef::ResolvedProperty candidate;
+    candidate.label_id = LabelId{2};
+    candidate.prop_id = 0;
+    candidate.type = BoundType::Int64();
+    property->candidates.push_back(candidate);
+    property->result_type = BoundType::Int64();
+
+    auto sort = std::make_unique<BoundSortOp>();
+    BoundSortOp::SortItem item;
+    item.expr = BoundExpression(std::move(property));
+    item.direction = direction;
+    sort->items.push_back(std::move(item));
+    if (with_topn)
+        sort->top_n = BoundSortOp::TopNWindow{capacity, 0};
+    sort->input_ordered = input_ordered;
+    sort->child = std::move(child);
+    return TopNBoundaryFixture{BoundLogicalOperator(std::move(sort)), expand_ptr};
+}
+
+ExpandPushedPredicateMap makeTopNBoundaryPushedMap(const BoundExpandOp* expand,
+                                                   const std::string& property = "creationDate",
+                                                   LabelId label = LabelId{2}) {
+    ExpandPushedPredicateMap map;
+    if (expand == nullptr)
+        return map;
+    ExpandPushedPredicate predicate;
+    predicate.dst_slot = SlotId{7};
+    predicate.property_name = property;
+    predicate.candidates = {{label, 0}};
+    predicate.comparisons.push_back(PushedComparison{PredicateCompare::LT, PropertyValue{int64_t(1000)}});
+    map.emplace(expand, std::move(predicate));
+    return map;
+}
+
+} // namespace
+
+TEST(TopNBoundaryAnalysisTest, PairsTopNWithExpandAndFirstKey) {
+    auto fixture = makeTopNBoundaryPlan();
+    auto plans =
+        analyzeTopNBoundaryPushdown(fixture.root, makeTopNBoundaryPushedMap(fixture.expand), /*read_only=*/true);
+    ASSERT_EQ(plans.size(), 1u);
+    EXPECT_EQ(plans[0].producer, fixture.expand);
+    EXPECT_EQ(plans[0].dst_slot, SlotId{7});
+    EXPECT_EQ(plans[0].property_name, "creationDate");
+    EXPECT_FALSE(plans[0].ascending);
+    EXPECT_EQ(plans[0].capacity, 20u);
+    EXPECT_EQ(plans[0].explainLabel(), "creationDate DESC");
+    EXPECT_NE(plans[0].sort, nullptr);
+}
+
+TEST(TopNBoundaryAnalysisTest, AscendingAndOffsetCapacity) {
+    auto fixture = makeTopNBoundaryPlan(true, false, true, 25, false, "m", "creationDate", "m", false,
+                                        cypher::OrderBy::Direction::ASC);
+    auto plans = analyzeTopNBoundaryPushdown(fixture.root, makeTopNBoundaryPushedMap(fixture.expand), true);
+    ASSERT_EQ(plans.size(), 1u);
+    EXPECT_TRUE(plans[0].ascending);
+    EXPECT_EQ(plans[0].capacity, 25u);
+}
+
+TEST(TopNBoundaryAnalysisTest, RefusesIneligibleShapes) {
+    auto refuses = [](TopNBoundaryFixture fixture, ExpandPushedPredicateMap pushed, bool read_only = true) {
+        return analyzeTopNBoundaryPushdown(fixture.root, pushed, read_only).empty();
+    };
+
+    // No Top-N window.
+    {
+        auto fixture = makeTopNBoundaryPlan(true, false, /*with_topn=*/false);
+        auto pushed = makeTopNBoundaryPushedMap(fixture.expand);
+        EXPECT_TRUE(refuses(std::move(fixture), std::move(pushed)));
+    }
+    // Streaming Sort: no heap/boundary.
+    {
+        auto fixture = makeTopNBoundaryPlan(true, false, true, 20, /*input_ordered=*/true);
+        auto pushed = makeTopNBoundaryPushedMap(fixture.expand);
+        EXPECT_TRUE(refuses(std::move(fixture), std::move(pushed)));
+    }
+    // Key binding does not match the Expand destination.
+    {
+        auto fixture = makeTopNBoundaryPlan(true, false, true, 20, false, "other");
+        auto pushed = makeTopNBoundaryPushedMap(fixture.expand);
+        EXPECT_TRUE(refuses(std::move(fixture), std::move(pushed)));
+    }
+    {
+        auto fixture = makeTopNBoundaryPlan(true, false, true, 20, false, "m", "creationDate", "other");
+        auto pushed = makeTopNBoundaryPushedMap(fixture.expand);
+        EXPECT_TRUE(refuses(std::move(fixture), std::move(pushed)));
+    }
+    // Endpoint-probe Expand: the pushed predicate path is not the producer path.
+    {
+        auto fixture = makeTopNBoundaryPlan(true, false, true, 20, false, "m", "creationDate", "m", true);
+        auto pushed = makeTopNBoundaryPushedMap(fixture.expand);
+        EXPECT_TRUE(refuses(std::move(fixture), std::move(pushed)));
+    }
+    // Row-shape-changing operator between TopN and producer.
+    {
+        auto fixture = makeTopNBoundaryPlan(true, /*with_project=*/true);
+        auto pushed = makeTopNBoundaryPushedMap(fixture.expand);
+        EXPECT_TRUE(refuses(std::move(fixture), std::move(pushed)));
+    }
+    // No pushed predicate on the same Expand.
+    {
+        auto fixture = makeTopNBoundaryPlan();
+        EXPECT_TRUE(refuses(std::move(fixture), ExpandPushedPredicateMap{}));
+    }
+    // Pushed predicate is on another property / candidate set.
+    {
+        auto fixture = makeTopNBoundaryPlan();
+        auto pushed = makeTopNBoundaryPushedMap(fixture.expand, "other");
+        EXPECT_TRUE(refuses(std::move(fixture), std::move(pushed)));
+    }
+    {
+        auto fixture = makeTopNBoundaryPlan();
+        auto pushed = makeTopNBoundaryPushedMap(fixture.expand, "creationDate", LabelId{3});
+        EXPECT_TRUE(refuses(std::move(fixture), std::move(pushed)));
+    }
+    // Write plans never get the descriptor.
+    {
+        auto fixture = makeTopNBoundaryPlan();
+        auto pushed = makeTopNBoundaryPushedMap(fixture.expand);
+        auto plans = analyzeTopNBoundaryPushdown(fixture.root, pushed, /*read_only=*/false);
+        EXPECT_TRUE(plans.empty());
+    }
 }
