@@ -313,6 +313,11 @@ LogProp LogPropDeriver::deriveVarLenExpand(const binder::BoundVarLenExpandOp& op
     if (op.cost_cardinality_hint >= 0.0) {
         // Rule-published bound for an anchored traversal.
         lp.cardinality = op.cost_cardinality_hint;
+    } else if (op.anchor_at_destination) {
+        // Optimizer direction candidate: same output multiset as the forward
+        // orientation, scaled by the anchor input fraction (I1 in
+        // docs/query/engine/varlen-direction-cbo-design.md).
+        lp.cardinality = estimateAnchoredVarLenRows(op, input.cardinality, input);
     } else {
         double avgDeg = 0.0;
         for (const auto& elid : op.edge_label_ids) {
@@ -339,19 +344,47 @@ LogProp LogPropDeriver::deriveVarLenExpand(const binder::BoundVarLenExpandOp& op
         lp.cardinality = input.cardinality * factor;
     }
 
-    lp.columns = input.columns;
+    if (op.anchor_at_destination) {
+        // Reverse traversal descriptor: `src_variable` is the anchor (pattern
+        // destination), `dst_variable` is the reached endpoint (pattern
+        // source). The group's output schema is canonical binder order, i.e.
+        // [reached(pattern src), anchor(pattern dst)] — the physical lowering
+        // emits exactly that, so no Project is needed. Column-info positions
+        // here are local output positions, not the op's binder indices.
+        ColumnInfo reachedCol;
+        reachedCol.variable = op.dst_variable;
+        reachedCol.column_index = 0;
+        reachedCol.type_kind = binder::BoundTypeKind::VERTEX_REF;
+        reachedCol.label_ids = op.dst_label_ids;
 
-    ColumnInfo edgeCol;
-    edgeCol.variable = op.edge_variable;
-    edgeCol.column_index = op.edge_column_index;
-    edgeCol.type_kind = binder::BoundTypeKind::LIST;
-    lp.columns.push_back(std::move(edgeCol));
+        ColumnInfo anchorCol;
+        anchorCol.variable = op.src_variable;
+        anchorCol.column_index = 1;
+        anchorCol.type_kind = binder::BoundTypeKind::VERTEX_REF;
+        for (const auto& column : input.columns) {
+            if (column.variable == op.src_variable && !column.label_ids.empty()) {
+                anchorCol.label_ids = column.label_ids;
+                break;
+            }
+        }
 
-    ColumnInfo dstCol;
-    dstCol.variable = op.dst_variable;
-    dstCol.column_index = op.dst_column_index;
-    dstCol.type_kind = binder::BoundTypeKind::VERTEX_REF;
-    lp.columns.push_back(std::move(dstCol));
+        lp.columns.push_back(std::move(reachedCol));
+        lp.columns.push_back(std::move(anchorCol));
+    } else {
+        lp.columns = input.columns;
+
+        ColumnInfo edgeCol;
+        edgeCol.variable = op.edge_variable;
+        edgeCol.column_index = op.edge_column_index;
+        edgeCol.type_kind = binder::BoundTypeKind::LIST;
+        lp.columns.push_back(std::move(edgeCol));
+
+        ColumnInfo dstCol;
+        dstCol.variable = op.dst_variable;
+        dstCol.column_index = op.dst_column_index;
+        dstCol.type_kind = binder::BoundTypeKind::VERTEX_REF;
+        lp.columns.push_back(std::move(dstCol));
+    }
 
     if (!op.path_variable.empty()) {
         ColumnInfo pathCol;
@@ -363,6 +396,68 @@ LogProp LogPropDeriver::deriveVarLenExpand(const binder::BoundVarLenExpandOp& op
 
     lp.valid = true;
     return lp;
+}
+
+double LogPropDeriver::estimateAnchoredVarLenRows(const binder::BoundVarLenExpandOp& op, double input_card,
+                                                  const LogProp& columns_source) const {
+    // Reverse traversal descriptor: `dst_variable` is the reached endpoint
+    // (pattern source) and `dst_label_ids` filters it; `src_variable` is the
+    // anchor (pattern destination, bound by the child).
+    //
+    // The path multiset is direction-invariant (every path reverses to a path),
+    // so estimate the total paths in the pattern's forward orientation and scale
+    // by the anchor input fraction:
+    //   output = total_paths * (anchor_rows / |anchor_label|)
+    // Forward estimation is untouched; the reverse traversal needs no in-degree
+    // statistic because it shares this total.
+    double pattern_src_vertices = 0.0;
+    for (LabelId lid : op.dst_label_ids) {
+        uint64_t cnt = catalog_ ? catalog_->getVertexCount(lid) : 0;
+        pattern_src_vertices += (cnt > 0) ? static_cast<double>(cnt) : kDefaultVertexCount;
+    }
+    if (pattern_src_vertices <= 0.0)
+        pattern_src_vertices = kDefaultVertexCount;
+
+    double avgDeg = 0.0;
+    for (const auto& elid : op.edge_label_ids) {
+        double deg = catalog_ ? catalog_->getAvgOutDegree(elid) : 0.0;
+        if (deg > 0)
+            avgDeg = std::max(avgDeg, deg);
+    }
+    if (avgDeg == 0.0 && catalog_ != nullptr) {
+        double edges = 0.0;
+        for (const auto& elid : op.edge_label_ids)
+            edges += static_cast<double>(catalog_->getEdgeCount(elid));
+        if (edges > 0.0)
+            avgDeg = edges / pattern_src_vertices;
+    }
+    if (avgDeg == 0.0)
+        avgDeg = kDefaultAvgOutDegree;
+
+    const int64_t hops = op.max_hops < 0 ? 4 : std::min<int64_t>(op.max_hops, 4);
+    const int64_t first_hop = std::max<int64_t>(0, op.min_hops);
+    double factor = 0.0;
+    for (int64_t h = first_hop; h <= hops; ++h)
+        factor += std::pow(avgDeg, static_cast<double>(h));
+
+    double anchor_vertices = 0.0;
+    for (const auto& column : columns_source.columns) {
+        if (column.variable != op.src_variable || column.label_ids.empty())
+            continue;
+        for (LabelId lid : column.label_ids) {
+            uint64_t cnt = catalog_ ? catalog_->getVertexCount(lid) : 0;
+            anchor_vertices += (cnt > 0) ? static_cast<double>(cnt) : kDefaultVertexCount;
+        }
+        break;
+    }
+    if (anchor_vertices <= 0.0)
+        anchor_vertices = input_card; // unknown anchor label: no selectivity scaling
+
+    const double total_paths = pattern_src_vertices * factor;
+    double rows = anchor_vertices > 0.0 ? total_paths * (input_card / anchor_vertices) : total_paths;
+    if (op.min_hops == 0)
+        rows = std::max(rows, input_card); // identity (0-hop) rows are always emitted
+    return rows;
 }
 
 LogProp LogPropDeriver::deriveFilter(const binder::BoundFilterOp& op, const LogProp& input) const {
@@ -671,6 +766,8 @@ double LogPropDeriver::deriveCandidateCardinality(const binder::BoundLogicalOper
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundVarLenExpandOp>>) {
                 if (val && val->cost_cardinality_hint >= 0.0)
                     return val->cost_cardinality_hint;
+                if (val && val->anchor_at_destination)
+                    return estimateAnchoredVarLenRows(*val, in0 >= 0.0 ? in0 : fallback, group_lp);
                 if (!val || in0 < 0.0)
                     return fallback;
                 LogProp pseudo = group_lp;

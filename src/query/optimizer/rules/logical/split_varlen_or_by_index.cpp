@@ -2,6 +2,7 @@
 
 #include "common/config/env_vars.hpp"
 #include "query/catalog/catalog.hpp"
+#include "query/optimizer/analysis/varlen_direction.hpp"
 #include "query/optimizer/analysis/varlen_or_conditions.hpp"
 #include "query/optimizer/framework/log_prop.hpp"
 #include "query/optimizer/framework/memo.hpp"
@@ -106,14 +107,15 @@ std::vector<std::unique_ptr<GroupExpr>> SplitVarlenOrByIndexRule::substitute(Gro
     if (catalog == nullptr)
         return {};
 
-    Group& vle_group = memo.getGroup(expr.child_groups[0]);
-    if (vle_group.logical_exprs.size() != 1)
+    // Direction candidates add a second VarLenExpand expression to the same
+    // group; find the binder-oriented one instead of assuming a single expr.
+    const GroupExpr* vle_expr = findForwardVarLenExpr(memo, expr.child_groups[0]);
+    if (vle_expr == nullptr || vle_expr->child_groups.size() != 1)
         return {};
-    GroupExpr& vle_expr = memo.getExpr(vle_group.logical_exprs[0]);
-    const auto* vle = std::get_if<std::unique_ptr<binder::BoundVarLenExpandOp>>(&vle_expr.op);
-    if (vle == nullptr || !*vle || vle_expr.child_groups.size() != 1)
+    const auto* vle = std::get_if<std::unique_ptr<binder::BoundVarLenExpandOp>>(&vle_expr->op);
+    if (vle == nullptr || !*vle)
         return {};
-    Group& scan_group = memo.getGroup(vle_expr.child_groups[0]);
+    Group& scan_group = memo.getGroup(vle_expr->child_groups[0]);
     if (scan_group.logical_exprs.size() != 1)
         return {};
     const GroupExpr& scan_expr = memo.getExpr(scan_group.logical_exprs[0]);
@@ -121,7 +123,7 @@ std::vector<std::unique_ptr<GroupExpr>> SplitVarlenOrByIndexRule::substitute(Gro
     if (scan == nullptr)
         return {};
 
-    auto fact = analyzeVarlenOrConditions(**filter, vle_expr.op, scan_expr.op, *catalog, memo.getSlotSemantics());
+    auto fact = analyzeVarlenOrConditions(**filter, vle_expr->op, scan_expr.op, *catalog, memo.getSlotSemantics());
     if (!fact)
         return {};
 
@@ -148,7 +150,7 @@ std::vector<std::unique_ptr<GroupExpr>> SplitVarlenOrByIndexRule::substitute(Gro
     // Branch A: source index -> forward VLE -> residual (dst does not match).
     binder::BoundLogicalOperator scan_a =
         makeIndexScan(*scan, src.index_id, src.prop_id, src.value, indexProbeRows(*catalog, src.label), src.slot);
-    binder::BoundLogicalOperator forward_op = cloneBoundLogicalOperator(vle_expr.op);
+    binder::BoundLogicalOperator forward_op = cloneBoundLogicalOperator(vle_expr->op);
     auto* forward = std::get_if<std::unique_ptr<binder::BoundVarLenExpandOp>>(&forward_op);
     const uint32_t forward_src_column = (*forward)->src_column_index;
     const uint32_t forward_dst_column = (*forward)->dst_column_index;
@@ -184,7 +186,7 @@ std::vector<std::unique_ptr<GroupExpr>> SplitVarlenOrByIndexRule::substitute(Gro
     scan_b.cost_cardinality_hint = indexProbeRows(*catalog, dst.label);
     binder::BoundLogicalOperator scan_b_op(std::move(scan_b));
 
-    binder::BoundLogicalOperator reverse_op = cloneBoundLogicalOperator(vle_expr.op);
+    binder::BoundLogicalOperator reverse_op = cloneBoundLogicalOperator(vle_expr->op);
     auto* reverse = std::get_if<std::unique_ptr<binder::BoundVarLenExpandOp>>(&reverse_op);
     (*reverse)->src_variable = dst.variable;
     (*reverse)->src_column_index = 0;

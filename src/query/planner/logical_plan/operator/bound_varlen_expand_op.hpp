@@ -35,6 +35,17 @@ struct BoundVarLenExpandOp {
     /// Pattern declared node labels but none exist in catalog; varlen must
     /// return zero rows instead of treating empty label list as no filter.
     bool dst_label_missing = false;
+    /// Optimizer-owned direction descriptor (docs: varlen-direction-cbo-design.md).
+    /// false: binder orientation. true: this descriptor describes the *reverse
+    /// traversal* of the same pattern — the rule swaps `src_variable`/
+    /// `dst_variable` (and their slots) and sets `direction` to the reversed
+    /// direction, so `src_variable` is the anchor (the pattern destination,
+    /// bound by the child) and `dst_variable` is the reached endpoint (the
+    /// pattern source). `dst_label_ids` is the reached-end label filter.
+    /// The group's logical output schema stays in binder column order: the
+    /// physical lowering emits [reached, anchor], i.e. pattern [src, dst].
+    /// Participation in clone/eq/hash is mandatory (cross-layer field).
+    bool anchor_at_destination = false;
     // P1: named path variable (p = (a)-[*1..3]->(b))
     std::string path_variable;
     uint32_t path_column_index = 0;

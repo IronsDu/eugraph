@@ -13998,12 +13998,16 @@ TEST_F(QueryExecutorTest, ReverseDestinationChainRangeUsesTargetIndex) {
 }
 
 TEST_F(QueryExecutorTest, VleDirectionIsNotRewrittenInLowering) {
-    // Starting a zero-or-more VLE from the destination label (join-order style)
-    // is a *plan decision*: it belongs to an optimizer rule, not to lowering.
-    // The old lowering rewrite replaced the child subtree, which silently
-    // dropped a pushed-down source predicate (LDBC short-6 returned 3M rows
-    // instead of 1). Until the optimizer owns the direction choice, lowering
-    // keeps the binder's direction and must not replace the child.
+    // Starting a zero-or-more VLE from the destination label is a *plan
+    // decision* owned by optimizer direction candidates
+    // (`GenerateVarLenDestinationAnchor/Probe`, see
+    // docs/query/engine/varlen-direction-cbo-design.md). Lowering still must
+    // never rewrite the direction itself: the old lowering rewrite replaced the
+    // child subtree and silently dropped a pushed-down source predicate
+    // (LDBC short-6 returned 3M rows instead of 1). This fixture has one Person
+    // and one City, so forward and reverse candidates tie and the binder
+    // orientation stays; the source-predicate/refusal regression is covered by
+    // VarLenReverseAnchorRefusesSourcePredicateAndPathOutputs.
     ASSERT_TRUE(execSync(*executor_, "CREATE (p:Person {name:'p1'}), (c:City {name:'c1'}), "
                                      "(p)-[:LIVES_IN]->(c)")
                     .error.empty());
@@ -14015,4 +14019,144 @@ TEST_F(QueryExecutorTest, VleDirectionIsNotRewrittenInLowering) {
     auto plan = getExplainPlanText(*executor_, query);
     EXPECT_NE(plan.find("VarLenExpand(src=p"), std::string::npos) << plan;
     EXPECT_EQ(plan.find("VarLenExpand(src=c"), std::string::npos) << plan;
+}
+
+// ==================== VLE reverse direction candidate (docs: varlen-direction-cbo-design.md) ====================
+
+TEST_F(QueryExecutorTest, VarLenReverseAnchorProducesSameRows) {
+    ASSERT_TRUE(execSync(*executor_, "CREATE (p1:Person {name:'p1'}), (p2:Person {name:'p2'}), "
+                                     "(p3:Person {name:'p3'}), (c1:City {name:'c1'}), "
+                                     "(p1)-[:LIVES_IN]->(c1), (p2)-[:LIVES_IN]->(c1), (p3)-[:LIVES_IN]->(c1), "
+                                     "(p1)-[:LIVES_IN]->(c1)")
+                    .error.empty());
+    ASSERT_TRUE(execSync(*executor_, "CREATE INDEX idx_city_name_reverse FOR (n:City) ON (n.name)").error.empty());
+
+    const std::string query =
+        "MATCH (p:Person)-[:LIVES_IN*1..1]->(c:City) WHERE c.name='c1' RETURN p.name AS n ORDER BY n";
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    // p1 has two parallel LIVES_IN edges: the reverse traversal must preserve
+    // the forward endpoint multiset (no dedup, no lost rows).
+    ASSERT_EQ(result.rows.size(), 4u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "p1");
+    EXPECT_EQ(std::get<std::string>(result.rows[1][0]), "p1");
+    EXPECT_EQ(std::get<std::string>(result.rows[2][0]), "p2");
+    EXPECT_EQ(std::get<std::string>(result.rows[3][0]), "p3");
+
+    // The reverse candidate must be a CBO decision visible in EXPLAIN: the
+    // destination index probe feeds a reversed VarLenExpand, and the output
+    // columns stay in binder order (no Project wrapper is required).
+    auto plan = getExplainPlanText(*executor_, query);
+    EXPECT_NE(plan.find("anchor=dst"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("VarLenExpand(src=c, dst=p"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("direction=IN"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("IndexScan(variable=c"), std::string::npos) << plan;
+}
+
+TEST_F(QueryExecutorTest, VarLenReverseAnchorKeepsReachedSidePredicate) {
+    ASSERT_TRUE(execSync(*executor_, "CREATE (p1:Person {name:'p1'}), (p2:Person {name:'p2'}), "
+                                     "(c1:City {name:'c1'}), (p1)-[:LIVES_IN]->(c1), (p2)-[:LIVES_IN]->(c1)")
+                    .error.empty());
+    ASSERT_TRUE(
+        execSync(*executor_, "CREATE INDEX idx_city_name_reverse_guard FOR (n:City) ON (n.name)").error.empty());
+
+    // `p.name` is on the reached side of the anchored traversal; the residual
+    // Filter must stay above the VLE (not be pushed into the City anchor).
+    const std::string query = "MATCH (p:Person)-[:LIVES_IN*1..1]->(c:City) WHERE c.name='c1' AND p.name='p2' "
+                              "RETURN p.name AS n";
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "p2");
+
+    // The optimizations must not change the answer relative to the same query
+    // with the source side unconstrained.
+    auto all = execSync(*executor_, "MATCH (p:Person)-[:LIVES_IN*1..1]->(c:City) WHERE c.name='c1' "
+                                    "RETURN count(*) AS n");
+    ASSERT_TRUE(all.error.empty()) << all.error;
+    ASSERT_EQ(all.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(all.rows[0][0]), 2);
+}
+
+TEST_F(QueryExecutorTest, VarLenReverseAnchorRefusesSourcePredicateAndPathOutputs) {
+    ASSERT_TRUE(execSync(*executor_, "CREATE (p1:Person {name:'p1'}), (p2:Person {name:'p2'}), "
+                                     "(c1:City {name:'c1'}), (p1)-[:LIVES_IN]->(c1), (p2)-[:LIVES_IN]->(c1)")
+                    .error.empty());
+    ASSERT_TRUE(
+        execSync(*executor_, "CREATE INDEX idx_city_name_reverse_guards FOR (n:City) ON (n.name)").error.empty());
+
+    struct Case {
+        const char* name;
+        const char* query;
+        int64_t rows;
+    };
+    const Case cases[] = {
+        // Source predicate: the child is no longer a plain label scan, so the
+        // direction candidate must not be offered (short-6 regression).
+        {"source_predicate",
+         "MATCH (p:Person {name:'p1'})-[:LIVES_IN*1..1]->(c:City) WHERE c.name='c1' RETURN count(*) AS n", 1},
+        {"path_variable", "MATCH pth=(p:Person)-[:LIVES_IN*1..1]->(c:City) WHERE c.name='c1' RETURN count(*) AS n", 2},
+        {"edge_variable", "MATCH (p:Person)-[e:LIVES_IN*1..1]->(c:City) WHERE c.name='c1' RETURN count(*) AS n", 2},
+    };
+    for (const auto& test_case : cases) {
+        auto result = execSync(*executor_, test_case.query);
+        ASSERT_TRUE(result.error.empty()) << test_case.name << ": " << result.error;
+        ASSERT_EQ(result.rows.size(), 1u) << test_case.name;
+        EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), test_case.rows) << test_case.name;
+        auto plan = getExplainPlanText(*executor_, test_case.query);
+        EXPECT_EQ(plan.find("anchor=dst"), std::string::npos) << test_case.name << ":\n" << plan;
+        EXPECT_NE(plan.find("VarLenExpand(src=p"), std::string::npos) << test_case.name << ":\n" << plan;
+    }
+
+    // shortestPath keeps the forward plan and the path output.
+    const std::string shortest =
+        "MATCH pth=shortestPath((p:Person)-[:LIVES_IN*1..1]->(c:City)) WHERE c.name='c1' RETURN count(*) AS n";
+    auto shortest_result = execSync(*executor_, shortest);
+    ASSERT_TRUE(shortest_result.error.empty()) << shortest_result.error;
+    ASSERT_EQ(shortest_result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(shortest_result.rows[0][0]), 2);
+    auto shortest_plan = getExplainPlanText(*executor_, shortest);
+    EXPECT_EQ(shortest_plan.find("anchor=dst"), std::string::npos) << shortest_plan;
+}
+
+TEST_F(QueryExecutorTest, VarLenReverseAnchorHonorsPatternDirection) {
+    ASSERT_TRUE(execSync(*executor_, "CREATE (p1:Person {name:'p1'}), (p2:Person {name:'p2'}), "
+                                     "(c1:City {name:'c1'}), (p1)-[:LIVES_IN]->(c1), (p2)-[:LIVES_IN]->(c1)")
+                    .error.empty());
+    ASSERT_TRUE(execSync(*executor_, "CREATE INDEX idx_city_name_reverse_dir FOR (n:City) ON (n.name)").error.empty());
+
+    // Pattern direction IN: the reverse candidate must flip it back to OUT (or
+    // keep the forward orientation) and still return the same endpoint rows.
+    const std::string query =
+        "MATCH (c:City)<-[:LIVES_IN*1..1]-(p:Person) WHERE c.name='c1' RETURN p.name AS n ORDER BY n";
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "p1");
+    EXPECT_EQ(std::get<std::string>(result.rows[1][0]), "p2");
+}
+
+TEST_F(QueryExecutorTest, VarLenReverseAnchorCrossesChunkBoundary) {
+    // The anchored emission path writes [reached, anchor] instead of the
+    // generic [child..., reached]. More rows than DataChunk::DEFAULT_CAPACITY
+    // exercise the mid-traversal yield, which must not skip the remaining DFS
+    // work for the current source row.
+    ASSERT_TRUE(execSync(*executor_, "CREATE (p:Person {name:'p1'}), (c:City {name:'c1'}), "
+                                     "(p)-[:LIVES_IN]->(c)")
+                    .error.empty());
+    ASSERT_TRUE(execSync(*executor_, "MATCH (p:Person {name:'p1'}), (c:City {name:'c1'}) "
+                                     "UNWIND range(1, 2100) AS i CREATE (p)-[:LIVES_IN]->(c)")
+                    .error.empty());
+    ASSERT_TRUE(
+        execSync(*executor_, "CREATE INDEX idx_city_name_reverse_chunks FOR (n:City) ON (n.name)").error.empty());
+
+    const std::string query = "MATCH (p:Person)-[:LIVES_IN*1..1]->(c:City) WHERE c.name='c1' RETURN count(*) AS n";
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    // 2101 parallel edges (one from CREATE, 2100 from UNWIND) => 2101 rows.
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 2101);
+
+    auto plan = getExplainPlanText(*executor_, query);
+    EXPECT_NE(plan.find("anchor=dst"), std::string::npos) << plan;
 }
