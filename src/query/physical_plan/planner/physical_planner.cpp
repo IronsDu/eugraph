@@ -140,8 +140,9 @@ void setupTopNBoundaries(const binder::BoundLogicalOperator& root, PlanContext& 
     for (const auto& plan :
          optimizer::analyzeTopNBoundaryPushdown(root, ctx.expand_strategy.pushed_predicates, ctx.read_only)) {
         auto state = std::make_shared<TopNBoundaryState>(plan.ascending, plan.explainLabel());
-        ctx.topn_boundary_by_sort.emplace(plan.sort, state);
-        ctx.topn_boundary_by_expand.emplace(plan.producer, state);
+        PlanContext::TopNBoundaryBinding binding{state, plan.producerKind()};
+        ctx.topn_boundary_by_sort.emplace(plan.sort_node, binding);
+        ctx.topn_boundary_by_producer.emplace(plan.producer_node, std::move(binding));
     }
 }
 

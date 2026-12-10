@@ -10,8 +10,8 @@
 namespace eugraph {
 namespace compute {
 
-/// Runtime state shared by one `TopN -> ... -> Expand` pair decided by
-/// `optimizer::analyzeTopNBoundaryPushdown` (P9a v1).
+/// Runtime state shared by one `TopN -> ... -> producer` pair decided by
+/// `optimizer::analyzeTopNBoundaryPushdown`.
 ///
 /// The TopN publishes the current k-th best first sort-key value after it has
 /// retained `capacity` rows; the producer drops rows whose first key is
@@ -39,13 +39,23 @@ public:
     }
 
     /// True when `property` is strictly worse than the current boundary under
-    /// the sort direction, i.e. it can never enter the Top-N. NULL values and an
-    /// invalid boundary never prune.
-    bool rejects(const Value& property) const {
-        if (!valid_ || std::holds_alternative<std::monostate>(property))
+    /// the sort direction, i.e. it can never enter the Top-N. NULL values, an
+    /// invalid boundary, and a guard-disabled state never prune.
+    ///
+    /// Also runs the low-rejection guard: a boundary that rejects < 1% of the
+    /// rows it has seen (after a warm-up) is not worth a comparison per row;
+    /// disable pruning (results are unaffected) and record it for PROFILE.
+    bool observe(const Value& property) {
+        if (!valid_ || guard_disabled_ || std::holds_alternative<std::monostate>(property))
             return false;
+        ++seen_;
         const int cmp = cypherCompareValues(property, boundary_);
-        return ascending_ ? cmp > 0 : cmp < 0;
+        const bool reject = ascending_ ? cmp > 0 : cmp < 0;
+        if (reject)
+            ++rejected_;
+        if (seen_ >= kGuardMinSeen && rejected_ * 100 < seen_ * kGuardMaxRejectedPercent)
+            guard_disabled_ = true;
+        return reject;
     }
 
     bool valid() const {
@@ -64,25 +74,34 @@ public:
         return label_;
     }
 
-    void noteRejected() {
-        ++rejected_rows_;
+    bool guardDisabled() const {
+        return guard_disabled_;
     }
 
     uint64_t updates() const {
         return updates_;
     }
 
+    uint64_t seenRows() const {
+        return seen_;
+    }
+
     uint64_t rejectedRows() const {
-        return rejected_rows_;
+        return rejected_;
     }
 
 private:
+    static constexpr uint64_t kGuardMinSeen = 4096;
+    static constexpr uint64_t kGuardMaxRejectedPercent = 1;
+
     bool ascending_ = false;
     std::string label_;
     bool valid_ = false;
+    bool guard_disabled_ = false;
     Value boundary_;
     uint64_t updates_ = 0;
-    uint64_t rejected_rows_ = 0;
+    uint64_t seen_ = 0;
+    uint64_t rejected_ = 0;
 };
 
 } // namespace compute

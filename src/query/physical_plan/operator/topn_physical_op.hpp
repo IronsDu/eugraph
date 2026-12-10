@@ -48,6 +48,7 @@ public:
     folly::coro::AsyncGenerator<DataChunk> executeChunk() override;
 
     std::string toString() const override;
+    std::string profileDetails() const override;
     std::vector<const PhysicalOperator*> children() const override {
         return {child_.get()};
     }

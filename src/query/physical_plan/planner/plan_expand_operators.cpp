@@ -140,9 +140,10 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                     // read as the pushed predicate; only attach when that
                     // predicate is actually active on this Expand.
                     if (pushed_attached) {
-                        if (auto boundary = ctx.topn_boundary_by_expand.find(&v);
-                            boundary != ctx.topn_boundary_by_expand.end())
-                            result->setTopNBoundary(boundary->second);
+                        if (auto boundary = ctx.topn_boundary_by_producer.find(&op);
+                            boundary != ctx.topn_boundary_by_producer.end() &&
+                            boundary->second.producer_kind == optimizer::TopKBoundaryProducerKind::Expand)
+                            result->setTopNBoundary(boundary->second.state);
                     }
                 }
                 // Input index for a PE directly above this Expand.

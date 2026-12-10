@@ -322,6 +322,18 @@ std::string ExpandPhysicalOp::toString() const {
     return s;
 }
 
+std::string ExpandPhysicalOp::profileDetails() const {
+    std::string details = toString();
+    if (!topn_boundary_)
+        return details;
+    details += ", dynamicBoundary=" + topn_boundary_->label();
+    details += ", dynamicBoundarySeen=" + std::to_string(topn_boundary_->seenRows());
+    details += ", dynamicBoundaryRejected=" + std::to_string(topn_boundary_->rejectedRows());
+    details += ", dynamicBoundaryUpdates=" + std::to_string(topn_boundary_->updates());
+    details += std::string(", dynamicBoundaryDisabled=") + (topn_boundary_->guardDisabled() ? "1" : "0");
+    return details;
+}
+
 folly::coro::Task<void> ExpandPhysicalOp::probeBoundDst(const DataChunk& chunk, size_t input_rows,
                                                         const std::vector<VertexId>& row_src_ids,
                                                         std::vector<EdgeEntryScratch>& edges) {
@@ -1123,11 +1135,9 @@ folly::coro::Task<void> ExpandPhysicalOp::applyPushedPredicate(std::vector<EdgeE
         // P9a: drop rows that cannot enter the upstream Top-N. Only the first
         // key is compared and only when the static pushed predicate used the
         // same single coalesced property value; equal keys are kept.
-        if (keep && topn_boundary_ && topn_boundary_->valid() && i < data.size() && data[i].size() == 1) {
-            if (topn_boundary_->rejects(propertyValueToValue(data[i].front()))) {
+        if (keep && topn_boundary_ && i < data.size() && data[i].size() == 1) {
+            if (topn_boundary_->observe(propertyValueToValue(data[i].front())))
                 keep = false;
-                topn_boundary_->noteRejected();
-            }
         }
         if (keep)
             edges[kept++] = edges[i];

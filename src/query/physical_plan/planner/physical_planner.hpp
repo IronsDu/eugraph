@@ -3,6 +3,7 @@
 #include "query/dataset/row.hpp"
 #include "query/optimizer/analysis/exists_probe.hpp"
 #include "query/optimizer/analysis/expand_strategy.hpp"
+#include "query/optimizer/analysis/topn_boundary.hpp"
 #include "query/optimizer/extraction/plan_data.hpp"
 #include "query/optimizer/extraction/slot_representation.hpp"
 #include "query/optimizer/extraction/slot_resolution.hpp"
@@ -86,9 +87,15 @@ struct PlanContext {
     /// optimizer/analysis-decided Expand strategies. Lowering forwards them; it
     /// must not infer strategy from the lowered operator tree.
     optimizer::ExpandStrategy expand_strategy;
-    /// P9a: TopN -> Expand dynamic boundary pairs (optimizer/analysis decision).
-    std::unordered_map<const binder::BoundSortOp*, std::shared_ptr<TopNBoundaryState>> topn_boundary_by_sort;
-    std::unordered_map<const binder::BoundExpandOp*, std::shared_ptr<TopNBoundaryState>> topn_boundary_by_expand;
+    /// P9a: TopN -> producer dynamic boundary pairs (optimizer/analysis
+    /// decision). Keyed by materialized node identity; lowering checks the
+    /// producer kind before wiring the state.
+    struct TopNBoundaryBinding {
+        std::shared_ptr<TopNBoundaryState> state;
+        optimizer::TopKBoundaryProducerKind producer_kind = optimizer::TopKBoundaryProducerKind::Expand;
+    };
+    std::unordered_map<const binder::BoundLogicalOperator*, TopNBoundaryBinding> topn_boundary_by_sort;
+    std::unordered_map<const binder::BoundLogicalOperator*, TopNBoundaryBinding> topn_boundary_by_producer;
     /// optimizer/analysis-derived column representation (topology ref vs
     /// constructed object). Lowering uses it for Project/Aggregate output
     /// types instead of inspecting already-planned children.

@@ -271,8 +271,9 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                                                                    std::move(cr.op));
                     // P9a: optimizer/analysis decided a dynamic boundary for
                     // this TopN; lowering only wires the shared runtime state.
-                    if (auto boundary = ctx.topn_boundary_by_sort.find(&v); boundary != ctx.topn_boundary_by_sort.end())
-                        result->setTopNBoundary(boundary->second);
+                    if (auto boundary = ctx.topn_boundary_by_sort.find(&op);
+                        boundary != ctx.topn_boundary_by_sort.end())
+                        result->setTopNBoundary(boundary->second.state);
                     result->setEvalContext(ctx.eval_ctx);
                     return PlanOperatorResult{std::move(result), std::move(cr.output_schema),
                                               std::move(cr.output_types), std::move(cr.slot_layout)};

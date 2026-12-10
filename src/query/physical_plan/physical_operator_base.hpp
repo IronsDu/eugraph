@@ -35,6 +35,11 @@ public:
     folly::coro::AsyncGenerator<DataChunk> executeChunkTraced();
 
     virtual std::string toString() const = 0;
+    /// Details shown in PROFILE after execution. The default is the trace/debug
+    /// name; operators with runtime counters override it.
+    virtual std::string profileDetails() const {
+        return toString();
+    }
     /// User-facing EXPLAIN details. The default is the short trace/debug name;
     /// operators with semantic details (predicate/labels/index/keys) override
     /// this without changing toString() used by tracing/logging.

@@ -14166,20 +14166,45 @@ TEST_F(QueryExecutorTest, VarLenReverseAnchorCrossesChunkBoundary) {
 TEST(TopNBoundaryStateTest, RejectsOnlyStrictlyWorseFirstKeys) {
     TopNBoundaryState descending(/*ascending=*/false, "creationDate DESC");
     descending.setBoundary(Value(int64_t(100)));
-    EXPECT_TRUE(descending.rejects(Value(int64_t(99))));
-    EXPECT_FALSE(descending.rejects(Value(int64_t(100))));
-    EXPECT_FALSE(descending.rejects(Value(int64_t(101))));
-    EXPECT_FALSE(descending.rejects(Value())); // NULL never prunes
+    EXPECT_TRUE(descending.observe(Value(int64_t(99))));
+    EXPECT_FALSE(descending.observe(Value(int64_t(100))));
+    EXPECT_FALSE(descending.observe(Value(int64_t(101))));
+    EXPECT_FALSE(descending.observe(Value())); // NULL never prunes
+    EXPECT_EQ(descending.updates(), 1u);
+    EXPECT_EQ(descending.seenRows(), 3u);
 
     TopNBoundaryState ascending(/*ascending=*/true, "creationDate ASC");
     ascending.setBoundary(Value(int64_t(100)));
-    EXPECT_TRUE(ascending.rejects(Value(int64_t(101))));
-    EXPECT_FALSE(ascending.rejects(Value(int64_t(100))));
-    EXPECT_FALSE(ascending.rejects(Value(int64_t(99))));
+    EXPECT_TRUE(ascending.observe(Value(int64_t(101))));
+    EXPECT_FALSE(ascending.observe(Value(int64_t(100))));
+    EXPECT_FALSE(ascending.observe(Value(int64_t(99))));
 
     descending.setBoundary(Value());
     EXPECT_FALSE(descending.valid());
-    EXPECT_FALSE(descending.rejects(Value(int64_t(1))));
+    EXPECT_FALSE(descending.observe(Value(int64_t(1))));
+}
+
+TEST(TopNBoundaryStateTest, LowRejectionGuardDisablesPruning) {
+    TopNBoundaryState state(/*ascending=*/false, "creationDate DESC");
+    state.setBoundary(Value(int64_t(100)));
+    for (int i = 0; i < 4096; ++i)
+        EXPECT_FALSE(state.observe(Value(int64_t(100))));
+    EXPECT_TRUE(state.guardDisabled());
+    EXPECT_EQ(state.seenRows(), 4096u);
+    EXPECT_EQ(state.rejectedRows(), 0u);
+    // Guard-disabled: a worse value is no longer pruned, and is not counted.
+    EXPECT_FALSE(state.observe(Value(int64_t(99))));
+    EXPECT_EQ(state.rejectedRows(), 0u);
+    EXPECT_EQ(state.seenRows(), 4096u);
+}
+
+TEST(TopNBoundaryStateTest, HighRejectionKeepsPruning) {
+    TopNBoundaryState state(/*ascending=*/false, "creationDate DESC");
+    state.setBoundary(Value(int64_t(100)));
+    for (int i = 0; i < 4096; ++i)
+        EXPECT_TRUE(state.observe(Value(int64_t(99))));
+    EXPECT_FALSE(state.guardDisabled());
+    EXPECT_EQ(state.rejectedRows(), 4096u);
 }
 
 TEST_F(QueryExecutorTest, TopNDynamicBoundaryKeepsResultsAndAttaches) {
@@ -14255,4 +14280,13 @@ TEST_F(QueryExecutorTest, TopNDynamicBoundaryKeepsResultsAndAttaches) {
     auto all_result = execSync(*executor_, all);
     ASSERT_TRUE(all_result.error.empty()) << all_result.error;
     EXPECT_EQ(all_result.rows.size(), 5002u);
+
+    // Low-rejection guard: capacity close to the row count; the boundary is
+    // valid but barely prunes, so execution disables the per-row comparison.
+    // Results must be unchanged.
+    const std::string loose = "MATCH (p:Person {name:'p'})-[:CREATED]->(m:Message) "
+                              "RETURN m.creationDate ORDER BY m.creationDate DESC LIMIT 4000";
+    auto loose_result = execSync(*executor_, loose);
+    ASSERT_TRUE(loose_result.error.empty()) << loose_result.error;
+    EXPECT_EQ(loose_result.rows.size(), 4000u);
 }
