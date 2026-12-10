@@ -514,14 +514,15 @@ jobs:
         java-version: '17'
 
     # Maven Central rate-limits shared GitHub runner IPs (HTTP 429). The
-    # resolved driver + transitive jars are version-stable, so cache them and
-    # only touch Maven on a cache miss; a miss retries with backoff.
+    # resolved 5.28 driver + transitive jars and the pinned 4.4 matrix jar are
+    # version-stable, so cache them and only touch the network on a cache miss;
+    # a miss retries with backoff.
     - name: Restore Neo4j Java driver cache
       id: neo4j_java_driver_cache
       uses: actions/cache/restore@v4
       with:
         path: ${{ runner.temp }}/neo4j-driver/lib
-        key: neo4j-java-driver-5.28.14-${{ runner.os }}-v1
+        key: neo4j-java-driver-5.28.14-${{ runner.os }}-v2
 
     - name: Resolve Neo4j Java driver (cache miss)
       if: steps.neo4j_java_driver_cache.outputs.cache-hit != 'true'
@@ -542,14 +543,19 @@ jobs:
           </dependencies>
         </project>
         POM
+        # Also pre-provision the Bolt 4.4 matrix jar: the pytest matrix used to
+        # download it at runtime and hit the same Maven Central 429.
         for attempt in 1 2 3 4 5; do
           if mvn -q -f "$RUNNER_TEMP/neo4j-driver/pom.xml" \
               -Dmaven.repo.local="$RUNNER_TEMP/neo4j-driver/m2" \
               org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies \
-              -DoutputDirectory="$RUNNER_TEMP/neo4j-driver/lib"; then
+              -DoutputDirectory="$RUNNER_TEMP/neo4j-driver/lib" && \
+             curl -fL --retry 5 --retry-all-errors --retry-delay 5 \
+              -o "$RUNNER_TEMP/neo4j-driver/lib/neo4j-java-driver-4.4.3.jar" \
+              "https://repo1.maven.org/maven2/org/neo4j/driver/neo4j-java-driver/4.4.3/neo4j-java-driver-4.4.3.jar"; then
             exit 0
           fi
-          echo "Maven attempt ${attempt} failed (likely HTTP 429); retrying..."
+          echo "Maven/4.4 driver attempt ${attempt} failed (likely HTTP 429); retrying..."
           sleep $((attempt * 15))
         done
         echo "Neo4j Java driver resolution failed (Maven Central 429?)" >&2
@@ -565,7 +571,7 @@ jobs:
       uses: actions/cache/save@v4
       with:
         path: ${{ runner.temp }}/neo4j-driver/lib
-        key: neo4j-java-driver-5.28.14-${{ runner.os }}-v1
+        key: neo4j-java-driver-5.28.14-${{ runner.os }}-v2
 
     - name: Install Neo4j Java driver
       run: |
@@ -854,14 +860,15 @@ jobs:
         java-version: '17'
 
     # Maven Central rate-limits shared GitHub runner IPs (HTTP 429). The
-    # resolved driver + transitive jars are version-stable, so cache them and
-    # only touch Maven on a cache miss; a miss retries with backoff.
+    # resolved 5.28 driver + transitive jars and the pinned 4.4 matrix jar are
+    # version-stable, so cache them and only touch the network on a cache miss;
+    # a miss retries with backoff.
     - name: Restore Neo4j Java driver cache
       id: neo4j_java_driver_cache
       uses: actions/cache/restore@v4
       with:
         path: ${{ runner.temp }}/neo4j-driver/lib
-        key: neo4j-java-driver-5.28.14-${{ runner.os }}-v1
+        key: neo4j-java-driver-5.28.14-${{ runner.os }}-v2
 
     - name: Resolve Neo4j Java driver (cache miss)
       if: steps.neo4j_java_driver_cache.outputs.cache-hit != 'true'
@@ -882,14 +889,19 @@ jobs:
           </dependencies>
         </project>
         POM
+        # Also pre-provision the Bolt 4.4 matrix jar: the pytest matrix used to
+        # download it at runtime and hit the same Maven Central 429.
         for attempt in 1 2 3 4 5; do
           if mvn -q -f "$RUNNER_TEMP/neo4j-driver/pom.xml" \
               -Dmaven.repo.local="$RUNNER_TEMP/neo4j-driver/m2" \
               org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies \
-              -DoutputDirectory="$RUNNER_TEMP/neo4j-driver/lib"; then
+              -DoutputDirectory="$RUNNER_TEMP/neo4j-driver/lib" && \
+             curl -fL --retry 5 --retry-all-errors --retry-delay 5 \
+              -o "$RUNNER_TEMP/neo4j-driver/lib/neo4j-java-driver-4.4.3.jar" \
+              "https://repo1.maven.org/maven2/org/neo4j/driver/neo4j-java-driver/4.4.3/neo4j-java-driver-4.4.3.jar"; then
             exit 0
           fi
-          echo "Maven attempt ${attempt} failed (likely HTTP 429); retrying..."
+          echo "Maven/4.4 driver attempt ${attempt} failed (likely HTTP 429); retrying..."
           sleep $((attempt * 15))
         done
         echo "Neo4j Java driver resolution failed (Maven Central 429?)" >&2
@@ -905,7 +917,7 @@ jobs:
       uses: actions/cache/save@v4
       with:
         path: ${{ runner.temp }}/neo4j-driver/lib
-        key: neo4j-java-driver-5.28.14-${{ runner.os }}-v1
+        key: neo4j-java-driver-5.28.14-${{ runner.os }}-v2
 
     - name: Install Neo4j Java driver
       run: |
