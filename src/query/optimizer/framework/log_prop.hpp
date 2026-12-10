@@ -91,6 +91,14 @@ private:
     double expandDegree(const std::vector<EdgeLabelId>& edge_labels, const LogProp& input,
                         const std::string& src_var) const;
     LogProp deriveVarLenExpand(const binder::BoundVarLenExpandOp& op, const LogProp& input) const;
+    /// Reverse VLE candidate (descriptor: traversal from the pattern destination):
+    /// the path multiset is the same as the forward orientation (path reversal
+    /// bijection), so estimate the total paths from the pattern source labels and
+    /// scale by the anchor input fraction. Forward estimation is untouched
+    /// (behavior-preserving). `columns_source` supplies the anchor label ids
+    /// (input LogProp for group derivation, group LogProp for candidate cards).
+    double estimateAnchoredVarLenRows(const binder::BoundVarLenExpandOp& op, double input_card,
+                                      const LogProp& columns_source) const;
     LogProp deriveFilter(const binder::BoundFilterOp& op, const LogProp& input) const;
     LogProp deriveProject(const binder::BoundProjectOp& op, const LogProp& input) const;
     LogProp deriveAggregate(const binder::BoundAggregateOp& op, const LogProp& input) const;

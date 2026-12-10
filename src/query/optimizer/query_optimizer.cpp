@@ -10,6 +10,7 @@
 #include "query/optimizer/rules/logical/generate_index_join.hpp"
 #include "query/optimizer/rules/logical/generate_index_probe.hpp"
 #include "query/optimizer/rules/logical/generate_index_scan.hpp"
+#include "query/optimizer/rules/logical/generate_reverse_varlen.hpp"
 #include "query/optimizer/rules/logical/join_associate.hpp"
 #include "query/optimizer/rules/logical/join_commute.hpp"
 #include "query/optimizer/rules/logical/path_count_fusion.hpp"
@@ -143,6 +144,12 @@ void QueryOptimizer::initRules() {
         // on the destination index. Same group as Filter(VLE); CBO chooses.
         rules_.addRule(std::make_unique<SplitVarlenOrByIndexRule>());
     }
+    // Direction candidates for VarLenExpand (docs: varlen-direction-cbo-design.md).
+    // Shape-only: they start the traversal from the destination endpoint and set
+    // the optimizer descriptor; access paths are chosen by the existing rules on
+    // the anchor child group, and CBO compares against the binder orientation.
+    rules_.addRule(std::make_unique<GenerateVarLenDestinationAnchorRule>());
+    rules_.addRule(std::make_unique<GenerateVarLenDestinationProbeRule>());
     rules_.addRule(std::make_unique<FilterPushdownRule>());
     rules_.addRule(std::make_unique<JoinCommuteRule>());
     rules_.addRule(std::make_unique<JoinAssociateRule>());

@@ -10,6 +10,7 @@
 #include "query/optimizer/analysis/property_demand.hpp"
 #include "query/optimizer/analysis/requirement_collector.hpp"
 #include "query/optimizer/analysis/slot_validation.hpp"
+#include "query/optimizer/analysis/varlen_direction.hpp"
 #include "query/optimizer/analysis/varlen_or_conditions.hpp"
 #include "query/optimizer/extraction/materialization_boundary.hpp"
 #include "query/optimizer/extraction/requirement_collection.hpp"
@@ -28,6 +29,7 @@
 #include "query/optimizer/rules/logical/filter_pushdown.hpp"
 #include "query/optimizer/rules/logical/generate_index_join.hpp"
 #include "query/optimizer/rules/logical/generate_index_probe.hpp"
+#include "query/optimizer/rules/logical/generate_reverse_varlen.hpp"
 #include "query/optimizer/rules/logical/join_associate.hpp"
 #include "query/optimizer/rules/logical/join_commute.hpp"
 #include "query/optimizer/rules/logical/prune_expand_edge_labels.hpp"
@@ -6176,4 +6178,372 @@ TEST(PhysPropOrderTest, ResolvedAliasSatisfiesWeakPropertyOrder) {
     OrderKey weak = OrderKey::weakProperty(1, "creationDate", false);
     EXPECT_TRUE(orderCoversResolved({alias}, {weak}, &semantics));
     EXPECT_FALSE(orderCovers({OrderKey::weakProperty(1, "id", false)}, {weak}));
+}
+
+// ==================== VLE direction candidates (docs: varlen-direction-cbo-design.md) ====================
+
+namespace {
+
+/// `Filter? -> VarLenExpand(tag -> tc) -> LabelScan(tag)`; tc = TagClass (label 1,
+/// indexed), tag = Tag (label 2, indexed) — the c12 orientation.
+BoundLogicalOperator makeVleDirectionPlan(bool include_filter, bool path_var = false, bool edge_var = false,
+                                          bool shortest = false) {
+    auto vle = std::make_unique<BoundVarLenExpandOp>();
+    vle->src_variable = "tag";
+    vle->src_column_index = 0;
+    vle->src_slot_id = SlotId{2};
+    vle->dst_variable = "tc";
+    vle->dst_column_index = 1;
+    vle->dst_slot_id = SlotId{1};
+    vle->edge_label_ids = {EdgeLabelId{2}};
+    vle->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    vle->min_hops = 1;
+    vle->max_hops = 3;
+    vle->dst_label_ids = {LabelId{1}};
+    if (path_var)
+        vle->path_variable = "p";
+    if (edge_var)
+        vle->edge_variable = "e";
+    if (shortest)
+        vle->shortest_path = true;
+    vle->child = makeLabelScanWithLabel("tag", 0, LabelId{2});
+    if (!include_filter)
+        return vle;
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = makePropertyEq("tc", LabelId{1}, "name", "x");
+    filter->child = std::move(vle);
+    return filter;
+}
+
+BoundLogicalOperator makeVleDirectionPlanWithChild(BoundLogicalOperator child) {
+    auto vle = makeVleDirectionPlan(false);
+    std::get<std::unique_ptr<BoundVarLenExpandOp>>(vle)->child = std::move(child);
+    return vle;
+}
+
+BoundLogicalOperator makeFilterOver(BoundLogicalOperator child, BoundExpression predicate) {
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = std::move(predicate);
+    filter->child = std::move(child);
+    return filter;
+}
+
+} // namespace
+
+TEST(GenerateVarLenDestinationAnchorTest, BuildsReverseDescriptor) {
+    auto schema = makeVleOrCatalog();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    auto root = makeVleDirectionPlan(/*include_filter=*/false);
+    Memo memo;
+    memo.setCatalog(&catalog);
+    GroupId gid = memo.copyIn(root);
+    GroupExpr& vle_expr = memo.getExpr(memo.getGroup(gid).logical_exprs.at(0));
+
+    GenerateVarLenDestinationAnchorRule rule;
+    auto produced = rule.substitute(vle_expr, memo);
+    ASSERT_EQ(produced.size(), 1u) << "a plain source label scan must produce the reverse candidate";
+
+    const auto* anchored = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&produced[0]->op);
+    ASSERT_TRUE(anchored != nullptr && *anchored);
+    EXPECT_TRUE((*anchored)->anchor_at_destination);
+    // The reverse traversal swaps the endpoints: src = pattern destination
+    // (anchor, bound by the child), dst = pattern source (reached).
+    EXPECT_EQ((*anchored)->src_variable, "tc");
+    EXPECT_EQ((*anchored)->src_slot_id, SlotId{1});
+    EXPECT_EQ((*anchored)->dst_variable, "tag");
+    EXPECT_EQ((*anchored)->dst_slot_id, SlotId{2});
+    EXPECT_EQ((*anchored)->dst_label_ids, std::vector<LabelId>{LabelId{2}});
+    EXPECT_EQ((*anchored)->direction, cypher::RelationshipDirection::RIGHT_TO_LEFT);
+    EXPECT_EQ((*anchored)->min_hops, 1);
+    EXPECT_EQ((*anchored)->max_hops, 3);
+    EXPECT_LT((*anchored)->cost_cardinality_hint, 0.0) << "generic direction candidates must not fabricate hints";
+
+    ASSERT_EQ(produced[0]->child_groups.size(), 1u);
+    const Group& anchor_group = memo.getGroup(produced[0]->child_groups[0]);
+    ASSERT_EQ(anchor_group.logical_exprs.size(), 1u);
+    const auto* scan = std::get_if<BoundLabelScanOp>(&memo.getExpr(anchor_group.logical_exprs[0]).op);
+    ASSERT_TRUE(scan != nullptr);
+    EXPECT_EQ(scan->variable, "tc");
+    EXPECT_EQ(scan->label_ids, std::vector<LabelId>{LabelId{1}});
+    EXPECT_EQ(scan->slot_id, SlotId{1});
+    EXPECT_FALSE(scan->index_scan) << "the rule must not choose an index; access-path rules own that";
+}
+
+TEST(GenerateVarLenDestinationAnchorTest, RefusesUnsafeShapes) {
+    auto schema = makeVleOrCatalog();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    GenerateVarLenDestinationAnchorRule rule;
+
+    auto refuses = [&](BoundLogicalOperator root) {
+        Memo memo;
+        memo.setCatalog(&catalog);
+        GroupId gid = memo.copyIn(root);
+        GroupExpr& expr = memo.getExpr(memo.getGroup(gid).logical_exprs.at(0));
+        return rule.substitute(expr, memo).empty();
+    };
+
+    EXPECT_TRUE(refuses(makeVleDirectionPlan(false, /*path_var=*/true)));
+    EXPECT_TRUE(refuses(makeVleDirectionPlan(false, false, /*edge_var=*/true)));
+    EXPECT_TRUE(refuses(makeVleDirectionPlan(false, false, false, /*shortest=*/true)));
+
+    // A source-side predicate already lives in the child subtree: replacing it
+    // would drop the pushed predicate (the short-6 regression).
+    {
+        auto child = makeFilterOver(makeLabelScanWithLabel("tag", 0, LabelId{2}),
+                                    makePropertyEq("tag", LabelId{2}, "name", "y"));
+        EXPECT_TRUE(refuses(makeVleDirectionPlanWithChild(std::move(child))));
+    }
+    // An index scan on the source side is an access-path decision; keep it.
+    {
+        auto scan = makeLabelScanWithLabel("tag", 0, LabelId{2});
+        std::get<BoundLabelScanOp>(scan).index_scan = true;
+        EXPECT_TRUE(refuses(makeVleDirectionPlanWithChild(std::move(scan))));
+    }
+    // Hint-bearing / allow-set descriptors belong to other candidates.
+    {
+        auto root = makeVleDirectionPlan(false);
+        std::get<std::unique_ptr<BoundVarLenExpandOp>>(root)->cost_cardinality_hint = 5.0;
+        EXPECT_TRUE(refuses(std::move(root)));
+    }
+    {
+        auto root = makeVleDirectionPlan(false);
+        auto* vle = &std::get<std::unique_ptr<BoundVarLenExpandOp>>(root);
+        (*vle)->dst_filter_index_id = 12;
+        EXPECT_TRUE(refuses(std::move(root)));
+    }
+    // Multiple destination labels: the anchor label would be ambiguous.
+    {
+        auto root = makeVleDirectionPlan(false);
+        std::get<std::unique_ptr<BoundVarLenExpandOp>>(root)->dst_label_ids = {LabelId{1}, LabelId{2}};
+        EXPECT_TRUE(refuses(std::move(root)));
+    }
+    // Already a direction candidate: never reverse twice.
+    {
+        auto root = makeVleDirectionPlan(false);
+        std::get<std::unique_ptr<BoundVarLenExpandOp>>(root)->anchor_at_destination = true;
+        EXPECT_TRUE(refuses(std::move(root)));
+    }
+}
+
+TEST(GenerateVarLenDestinationProbeTest, BuildsAnchorChildAndKeepsParentFilter) {
+    auto schema = makeVleOrCatalog();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    auto root = makeVleDirectionPlan(/*include_filter=*/true);
+    Memo memo;
+    memo.setCatalog(&catalog);
+    GroupId gid = memo.copyIn(root);
+    GroupExpr& filter_expr = memo.getExpr(memo.getGroup(gid).logical_exprs.at(0));
+
+    GenerateVarLenDestinationProbeRule rule;
+    auto produced = rule.substitute(filter_expr, memo);
+    ASSERT_EQ(produced.size(), 1u) << "a destination equality must produce the probe candidate";
+    // I5: the parent Filter is kept (the anchor child only pre-filters).
+    EXPECT_TRUE(std::holds_alternative<std::unique_ptr<BoundFilterOp>>(produced[0]->op));
+    ASSERT_EQ(produced[0]->child_groups.size(), 1u);
+
+    const Group& anchored_group = memo.getGroup(produced[0]->child_groups[0]);
+    ASSERT_EQ(anchored_group.logical_exprs.size(), 1u);
+    const GroupExpr& anchored_expr = memo.getExpr(anchored_group.logical_exprs[0]);
+    const auto* anchored = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&anchored_expr.op);
+    ASSERT_TRUE(anchored != nullptr && *anchored);
+    EXPECT_TRUE((*anchored)->anchor_at_destination);
+    EXPECT_EQ((*anchored)->src_variable, "tc");
+    EXPECT_EQ((*anchored)->dst_variable, "tag");
+    EXPECT_EQ((*anchored)->dst_label_ids, std::vector<LabelId>{LabelId{2}});
+    EXPECT_EQ((*anchored)->direction, cypher::RelationshipDirection::RIGHT_TO_LEFT);
+
+    // Anchor subtree: Filter(dst predicate) -> LabelScan(dst label), with the
+    // predicate rebound to the anchor's local column 0 (slot identity kept).
+    ASSERT_EQ(anchored_expr.child_groups.size(), 1u);
+    const GroupExpr& anchor_filter_expr = memo.getExpr(memo.getGroup(anchored_expr.child_groups[0]).logical_exprs[0]);
+    const auto* anchor_filter = std::get_if<std::unique_ptr<BoundFilterOp>>(&anchor_filter_expr.op);
+    ASSERT_TRUE(anchor_filter != nullptr && *anchor_filter);
+    const auto* comparison = std::get_if<std::unique_ptr<BoundBinaryOp>>(&(*anchor_filter)->predicate);
+    ASSERT_TRUE(comparison != nullptr && *comparison);
+    EXPECT_EQ((*comparison)->op, cypher::BinaryOperator::EQ);
+    const auto* property = std::get_if<std::unique_ptr<BoundPropertyRef>>(&(*comparison)->left);
+    ASSERT_TRUE(property != nullptr && *property);
+    EXPECT_EQ((*property)->property_name, "name");
+    const auto* object = std::get_if<BoundColumnRef>(&(*property)->object);
+    ASSERT_TRUE(object != nullptr);
+    EXPECT_EQ(object->column_index, 0);
+    EXPECT_EQ(object->slot_id, SlotId{1});
+    EXPECT_EQ(object->name, "tc");
+
+    ASSERT_EQ(anchor_filter_expr.child_groups.size(), 1u);
+    const auto* anchor_scan = std::get_if<BoundLabelScanOp>(
+        &memo.getExpr(memo.getGroup(anchor_filter_expr.child_groups[0]).logical_exprs[0]).op);
+    ASSERT_TRUE(anchor_scan != nullptr);
+    EXPECT_EQ(anchor_scan->variable, "tc");
+    EXPECT_EQ(anchor_scan->label_ids, std::vector<LabelId>{LabelId{1}});
+}
+
+TEST(GenerateVarLenDestinationProbeTest, RefusesPredicatesItCannotMove) {
+    auto schema = makeVleOrCatalog();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    GenerateVarLenDestinationProbeRule rule;
+
+    auto refuses = [&](BoundLogicalOperator root) {
+        Memo memo;
+        memo.setCatalog(&catalog);
+        GroupId gid = memo.copyIn(root);
+        GroupExpr& expr = memo.getExpr(memo.getGroup(gid).logical_exprs.at(0));
+        return rule.substitute(expr, memo).empty();
+    };
+
+    // Source-only equality: nothing can anchor the destination.
+    {
+        auto root = makeFilterOver(makeVleDirectionPlan(false), makePropertyEq("tag", LabelId{2}, "name", "x"));
+        EXPECT_TRUE(refuses(std::move(root)));
+    }
+    // OR predicate: no top-level destination conjunct can be pushed.
+    {
+        auto left = makePropertyEq("tc", LabelId{1}, "name", "x");
+        auto right = makePropertyEq("tag", LabelId{2}, "name", "y");
+        auto or_op = std::make_unique<BoundBinaryOp>();
+        or_op->op = cypher::BinaryOperator::OR;
+        or_op->left = std::move(left);
+        or_op->right = std::move(right);
+        or_op->result_type = BoundType::Bool();
+        auto root = makeFilterOver(makeVleDirectionPlan(false), BoundExpression(std::move(or_op)));
+        EXPECT_TRUE(refuses(std::move(root)));
+    }
+    // Destination predicate but the source child is not a plain label scan.
+    {
+        auto child = makeFilterOver(makeLabelScanWithLabel("tag", 0, LabelId{2}),
+                                    makePropertyEq("tag", LabelId{2}, "name", "y"));
+        auto root = makeFilterOver(makeVleDirectionPlanWithChild(std::move(child)),
+                                   makePropertyEq("tc", LabelId{1}, "name", "x"));
+        EXPECT_TRUE(refuses(std::move(root)));
+    }
+}
+
+TEST(VarlenDirectionGroupTest, ForwardExpressionStaysFindableWithReverseAlternative) {
+    auto schema = makeVleOrCatalog();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    auto root = makeVleDirectionPlan(false);
+    Memo memo;
+    memo.setCatalog(&catalog);
+    GroupId gid = memo.copyIn(root);
+    GroupId vle_gid = gid;
+
+    const GroupExpr* forward = findForwardVarLenExpr(memo, vle_gid);
+    ASSERT_TRUE(forward != nullptr);
+    const GroupExpr& forward_expr = *forward;
+    auto anchored_op = cloneBoundLogicalOperator(forward_expr.op);
+    auto* anchored = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&anchored_op);
+    ASSERT_TRUE(anchored != nullptr && *anchored);
+    (*anchored)->anchor_at_destination = true;
+    memo.insertExpr(
+        std::make_unique<GroupExpr>(INVALID_EXPR_ID, vle_gid, std::move(anchored_op), forward_expr.child_groups),
+        vle_gid);
+
+    ASSERT_EQ(memo.getGroup(vle_gid).logical_exprs.size(), 2u);
+    const GroupExpr* still_forward = findForwardVarLenExpr(memo, vle_gid);
+    ASSERT_TRUE(still_forward != nullptr);
+    const auto* op = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&still_forward->op);
+    ASSERT_TRUE(op != nullptr && *op);
+    EXPECT_FALSE((*op)->anchor_at_destination);
+}
+
+TEST(VarLenDirectionCostTest, ReverseCandidateSharesForwardOutputCardinality) {
+    auto schema = makeVleOrCatalog();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelVertexCounts({{LabelId{1}, 10}, {LabelId{2}, 100}});
+    catalog.setEdgeLabelStats(EdgeLabelId{2}, 200, 2.0);
+
+    auto make_vle = [](bool anchored) {
+        auto vle = std::make_unique<BoundVarLenExpandOp>();
+        vle->edge_label_ids = {EdgeLabelId{2}};
+        vle->min_hops = 0;
+        vle->max_hops = 2;
+        vle->anchor_at_destination = anchored;
+        if (anchored) {
+            // Reverse traversal: start at tc (TagClass, 10 vertices), reach tag (Tag, 100).
+            vle->src_variable = "tc";
+            vle->src_column_index = 0;
+            vle->src_slot_id = SlotId{1};
+            vle->dst_variable = "tag";
+            vle->dst_column_index = 1;
+            vle->dst_slot_id = SlotId{2};
+            vle->dst_label_ids = {LabelId{2}};
+            vle->direction = cypher::RelationshipDirection::RIGHT_TO_LEFT;
+        } else {
+            vle->src_variable = "tag";
+            vle->src_column_index = 0;
+            vle->src_slot_id = SlotId{2};
+            vle->dst_variable = "tc";
+            vle->dst_column_index = 1;
+            vle->dst_slot_id = SlotId{1};
+            vle->dst_label_ids = {LabelId{1}};
+            vle->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+        }
+        return vle;
+    };
+    auto input_lp = [](const std::string& variable, LabelId label, double card) {
+        LogProp lp;
+        lp.cardinality = card;
+        optimizer::ColumnInfo column;
+        column.variable = variable;
+        column.type_kind = BoundTypeKind::VERTEX_REF;
+        column.label_ids = {label};
+        lp.columns.push_back(std::move(column));
+        lp.valid = true;
+        return lp;
+    };
+
+    LogPropDeriver deriver(&catalog);
+
+    BoundLogicalOperator forward_op = make_vle(false);
+    LogProp forward_lp = deriver.derive(forward_op, {input_lp("tag", LabelId{2}, 100.0)});
+    // avgdeg=2, hops 0..2 -> 1+2+4 = 7; 100 * 7 = 700.
+    EXPECT_DOUBLE_EQ(forward_lp.cardinality, 700.0);
+
+    BoundLogicalOperator reverse_op = make_vle(true);
+    LogProp reverse_lp = deriver.derive(reverse_op, {input_lp("tc", LabelId{1}, 10.0)});
+    // Same path multiset (I1): pattern source is Tag (100), anchor is the full
+    // TagClass label (10) -> 100 * 7 * (10/10) = 700.
+    EXPECT_DOUBLE_EQ(reverse_lp.cardinality, 700.0);
+
+    LogProp probe_lp = deriver.derive(reverse_op, {input_lp("tc", LabelId{1}, 2.0)});
+    // A selective anchor scales the shared total: 700 * (2/10) = 140.
+    EXPECT_DOUBLE_EQ(probe_lp.cardinality, 140.0);
+}
+
+TEST(VarLenDirectionDescriptorTest, CloneAndEqualityCarryDescriptor) {
+    auto vle = std::make_unique<BoundVarLenExpandOp>();
+    vle->src_variable = "tag";
+    vle->dst_variable = "tc";
+    vle->src_slot_id = SlotId{2};
+    vle->dst_slot_id = SlotId{1};
+    vle->direction = cypher::RelationshipDirection::RIGHT_TO_LEFT;
+    vle->min_hops = 1;
+    vle->max_hops = 2;
+    BoundLogicalOperator forward(std::move(vle));
+
+    BoundLogicalOperator clone = cloneBoundLogicalOperator(forward);
+    const auto* clone_vle = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&clone);
+    ASSERT_TRUE(clone_vle != nullptr && *clone_vle);
+    EXPECT_FALSE((*clone_vle)->anchor_at_destination);
+    EXPECT_TRUE(equalBoundLogicalOperator(forward, clone));
+
+    BoundLogicalOperator anchored = cloneBoundLogicalOperator(forward);
+    auto* anchored_vle = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&anchored);
+    ASSERT_TRUE(anchored_vle != nullptr && *anchored_vle);
+    (*anchored_vle)->anchor_at_destination = true;
+    EXPECT_FALSE(equalBoundLogicalOperator(forward, anchored));
+
+    BoundLogicalOperator anchored_clone = cloneBoundLogicalOperator(anchored);
+    const auto* anchored_clone_vle = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&anchored_clone);
+    ASSERT_TRUE(anchored_clone_vle != nullptr && *anchored_clone_vle);
+    EXPECT_TRUE((*anchored_clone_vle)->anchor_at_destination) << "clone must not drop the descriptor (AGENTS §5.3)";
 }

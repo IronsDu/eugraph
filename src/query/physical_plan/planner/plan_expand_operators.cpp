@@ -180,6 +180,49 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                 if (!v.all_edge_labels)
                     label_filters = v.edge_label_ids;
 
+                if (v.anchor_at_destination) {
+                    // Optimizer descriptor (docs: varlen-direction-cbo-design.md):
+                    // the child binds the pattern destination and the traversal
+                    // starts there. Emit the canonical schema [src, dst] so
+                    // parents keep binder column positions without a Project.
+                    if (child_schema.size() != 1 || child_schema[0] != v.src_variable)
+                        return std::string("VarLenExpand: anchored child must bind exactly the anchor variable '" +
+                                           v.src_variable + "'");
+                    if (!v.path_variable.empty() || !v.edge_variable.empty() || v.bound_edge_list)
+                        return std::string("VarLenExpand: anchored direction does not support path/edge outputs");
+
+                    // Canonical binder order: [reached (pattern src), anchor (pattern dst)].
+                    Schema anchored_schema{v.dst_variable, v.src_variable};
+                    std::vector<binder::BoundType> anchored_types{binder::BoundType::VertexRef(),
+                                                                  binder::BoundType::VertexRef()};
+                    TupleSlotLayout anchored_layout;
+                    anchored_layout.append(v.dst_slot_id != binder::INVALID_SLOT_ID
+                                               ? v.dst_slot_id
+                                               : userSlotForColumn(ctx, v.dst_variable));
+                    anchored_layout.append(v.src_slot_id != binder::INVALID_SLOT_ID
+                                               ? v.src_slot_id
+                                               : userSlotForColumn(ctx, v.src_variable));
+                    auto result = std::make_unique<VarLenExpandPhysicalOp>(
+                        v.src_variable, // traversal start = the bound anchor (pattern dst)
+                        v.dst_variable, // reached endpoint = pattern src (introduced here)
+                        std::move(label_filters),
+                        v.direction, // the rule already wrote the reverse traversal direction
+                        v.min_hops, v.max_hops, store, std::move(child_schema), std::move(anchored_types),
+                        std::move(child_op), std::unordered_map<LabelId, std::vector<uint16_t>>{}, std::string{},
+                        std::string{}, v.edge_prop_filters, v.edge_prop_filter_exprs, v.dst_label_ids,
+                        /*dst_bound=*/false, /*dst_col_idx=*/-1, /*edge_list_bound=*/false,
+                        /*edge_list_col_idx=*/-1, std::string{}, /*prev_edge_col_idx=*/-1,
+                        /*dst_label_missing=*/false, /*src_filter_index_id=*/0, PropertyValue{},
+                        /*dst_filter_index_id=*/0, PropertyValue{}, /*anchored_output=*/true);
+                    result->setEvalContext(ctx.eval_ctx);
+                    auto plan_result = PlanOperatorResult{
+                        std::move(result), std::move(anchored_schema),
+                        std::vector<binder::BoundType>{binder::BoundType::VertexRef(), binder::BoundType::VertexRef()},
+                        std::move(anchored_layout)};
+                    plan_result = dispatchProjectionExtract(std::move(plan_result), store, ctx, false, deferred);
+                    return plan_result;
+                }
+
                 int dst_existing = v.dst_variable.empty() ? -1 : findColumn(child_schema, v.dst_variable);
                 bool dst_bound = dst_existing >= 0;
                 if (v.all_edge_labels && dst_bound && !label_filters.has_value()) {

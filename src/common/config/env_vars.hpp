@@ -21,6 +21,11 @@ inline constexpr const char* kEnvSharedPrefixOff = "EUGRAPH_SHARED_PREFIX_OFF";
 /// A/B diagnostic: disable the index-anchored VLE OR split candidate
 /// (SplitVarlenOrByIndex) so the same binary serves both plans interleaved.
 inline constexpr const char* kEnvVleOrSplitOff = "EUGRAPH_VLE_OR_SPLIT_OFF";
+/// A/B diagnostic: disable the destination-first VLE direction candidates
+/// (GenerateVarLenDestinationAnchor / GenerateVarLenDestinationProbe) so the
+/// same binary serves both plans interleaved. Design:
+/// docs/query/engine/varlen-direction-cbo-design.md.
+inline constexpr const char* kEnvVleReverseOff = "EUGRAPH_VLE_REVERSE_OFF";
 /// Diagnostic: log the shared-prefix rule's candidate/bail reasons.
 inline constexpr const char* kEnvSharedPrefixDebug = "EUGRAPH_SHARED_PREFIX_DEBUG";
 /// A/B diagnostic: disable the post-CBO endpoint-id hoisting

@@ -72,7 +72,10 @@ std::string VarLenExpandPhysicalOp::toString() const {
         }
         s += "]";
     }
-    s += ", direction=" + dir + ")";
+    s += ", direction=" + dir;
+    if (anchored_output_)
+        s += ", anchor=dst";
+    s += ")";
     return s;
 }
 
@@ -203,6 +206,20 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
         const bool ok = labelsAllowed(labels);
         dst_label_cache.emplace(vid, ok);
         co_return ok;
+    };
+
+    // Cache-hit fast path. Awaiting a ready coroutine once per edge grows the
+    // resume stack with the adjacency size (ASan: stack overflow on a 2k-edge
+    // hub; the same pattern also costs a coroutine frame per edge on release).
+    // The label cache is preloaded for each frontier by scanAll/preloadDstLabels,
+    // so the hot loop normally never suspends here.
+    auto cachedDstLabels = [&](VertexId vid) -> std::optional<bool> {
+        if (dst_label_ids_.empty())
+            return true;
+        auto it = dst_label_cache.find(vid);
+        if (it != dst_label_cache.end())
+            return it->second;
+        return std::nullopt;
     };
 
     // A VLE frontier can have thousands of neighbors. Checking labels one
@@ -346,6 +363,44 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
         std::vector<OutputEntry> output_buffer;
         output_buffer.reserve(DataChunk::DEFAULT_CAPACITY);
 
+        // Anchored direction descriptor (optimizer-owned): the child binds the
+        // traversal start (pattern destination). Emit the canonical column order
+        // [reached(pattern src), anchor(pattern dst)] so parents keep binder
+        // column positions without an extra Project. Path/edge outputs are
+        // rejected by the eligibility analysis, so exactly two columns exist.
+        auto build_anchored_output = [&]() -> DataChunk {
+            const size_t row_count = output_buffer.size();
+            DataChunk output;
+            output.columns.reserve(2);
+            output.columns.push_back(Column::flat(binder::BoundTypeKind::VERTEX_REF, row_count));
+            for (size_t i = 0; i < row_count; ++i)
+                output.setValue(0, i, Value(VertexRef{output_buffer[i].dst_id}));
+
+            const Column& anchor = chunk->columns[0];
+            if ((anchor.form == VectorForm::FLAT || anchor.form == VectorForm::DICTIONARY) && anchor.buffer) {
+                SelectionVector mapped;
+                mapped.is_identity = false;
+                mapped.indices.reserve(row_count);
+                for (const auto& entry : output_buffer) {
+                    uint32_t physical = static_cast<uint32_t>(entry.src_row);
+                    if (anchor.form == VectorForm::DICTIONARY)
+                        mapped.indices.push_back(anchor.dict_sel[physical]);
+                    else
+                        mapped.indices.push_back(physical);
+                }
+                mapped.count = row_count;
+                output.columns.push_back(Column::dict(anchor.buffer, mapped));
+            } else if (anchor.form == VectorForm::CONSTANT) {
+                output.columns.push_back(Column::constant(anchor.constant_value));
+            } else {
+                output.columns.push_back(Column::flat(anchor.type, row_count));
+                for (size_t i = 0; i < row_count; ++i)
+                    output.setValue(1, i, anchor.getValue(output_buffer[i].src_row));
+            }
+            output.count = row_count;
+            return output;
+        };
+
         // DFS stack frame
         struct StackFrame {
             VertexId vertex;
@@ -413,7 +468,14 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
             }
 
             // Emit identity path when min_hops == 0 (zero-hop: src == dst)
-            if (min_hops_ == 0 && co_await hasDstLabels(src_id)) {
+            bool src_has_dst_labels = true;
+            if (min_hops_ == 0) {
+                if (auto cached = cachedDstLabels(src_id); cached.has_value())
+                    src_has_dst_labels = *cached;
+                else
+                    src_has_dst_labels = co_await hasDstLabels(src_id);
+            }
+            if (min_hops_ == 0 && src_has_dst_labels) {
                 bool emit_identity = true;
                 if (dst_bound_) {
                     VertexId bound_dst = vertexIdFromValue(chunk->columns[dst_col_idx_].getValue(src_row));
@@ -533,8 +595,16 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
 
                 int next_depth = frame.depth + 1;
 
-                if (next_depth >= min_hops_ && (src_matches || dst_matches(edge.neighbor_id)) &&
-                    co_await hasDstLabels(edge.neighbor_id)) {
+                const bool reaches_min = next_depth >= min_hops_;
+                const bool endpoint_matches = src_matches || dst_matches(edge.neighbor_id);
+                bool dst_has_labels = true;
+                if (reaches_min && endpoint_matches) {
+                    if (auto cached = cachedDstLabels(edge.neighbor_id); cached.has_value())
+                        dst_has_labels = *cached;
+                    else
+                        dst_has_labels = co_await hasDstLabels(edge.neighbor_id);
+                }
+                if (reaches_min && endpoint_matches && dst_has_labels) {
                     OutputEntry entry;
                     entry.src_row = src_row;
                     entry.dst_id = edge.neighbor_id;
@@ -605,63 +675,69 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
                         output_buffer.push_back(std::move(entry));
 
                     if (output_buffer.size() >= DataChunk::DEFAULT_CAPACITY) {
-                        // Build and yield a full DataChunk
-                        DataChunk output;
-                        output.columns.reserve(output_types_.size());
+                        if (anchored_output_) {
+                            DataChunk anchored_chunk = build_anchored_output();
+                            co_yield std::move(anchored_chunk);
+                            output_buffer.clear();
+                        } else {
+                            // Build and yield a full DataChunk
+                            DataChunk output;
+                            output.columns.reserve(output_types_.size());
 
-                        for (size_t c = 0; c < input_cols; ++c) {
-                            auto& src_col = chunk->columns[c];
-                            if ((src_col.form == VectorForm::FLAT || src_col.form == VectorForm::DICTIONARY) &&
-                                src_col.buffer) {
-                                SelectionVector mapped;
-                                mapped.is_identity = false;
-                                mapped.indices.reserve(output_buffer.size());
-                                for (const auto& e : output_buffer) {
-                                    uint32_t physical = static_cast<uint32_t>(e.src_row);
-                                    if (src_col.form == VectorForm::DICTIONARY) {
-                                        mapped.indices.push_back(src_col.dict_sel[physical]);
-                                    } else {
-                                        mapped.indices.push_back(physical);
+                            for (size_t c = 0; c < input_cols; ++c) {
+                                auto& src_col = chunk->columns[c];
+                                if ((src_col.form == VectorForm::FLAT || src_col.form == VectorForm::DICTIONARY) &&
+                                    src_col.buffer) {
+                                    SelectionVector mapped;
+                                    mapped.is_identity = false;
+                                    mapped.indices.reserve(output_buffer.size());
+                                    for (const auto& e : output_buffer) {
+                                        uint32_t physical = static_cast<uint32_t>(e.src_row);
+                                        if (src_col.form == VectorForm::DICTIONARY) {
+                                            mapped.indices.push_back(src_col.dict_sel[physical]);
+                                        } else {
+                                            mapped.indices.push_back(physical);
+                                        }
                                     }
+                                    mapped.count = output_buffer.size();
+                                    output.columns.push_back(Column::dict(src_col.buffer, mapped));
+                                } else if (src_col.form == VectorForm::CONSTANT) {
+                                    output.columns.push_back(Column::constant(src_col.constant_value));
+                                } else {
+                                    output.columns.push_back(Column::flat(src_col.type, output_buffer.size()));
                                 }
-                                mapped.count = output_buffer.size();
-                                output.columns.push_back(Column::dict(src_col.buffer, mapped));
-                            } else if (src_col.form == VectorForm::CONSTANT) {
-                                output.columns.push_back(Column::constant(src_col.constant_value));
-                            } else {
-                                output.columns.push_back(Column::flat(src_col.type, output_buffer.size()));
                             }
-                        }
 
-                        for (size_t c = input_cols; c < output_types_.size(); ++c) {
-                            output.columns.push_back(Column::flat(output_types_[c].kind, output_buffer.size()));
-                        }
+                            for (size_t c = input_cols; c < output_types_.size(); ++c) {
+                                output.columns.push_back(Column::flat(output_types_[c].kind, output_buffer.size()));
+                            }
 
-                        if (!dst_bound_) {
-                            for (size_t i = 0; i < output_buffer.size(); ++i) {
-                                size_t dst_col_idx = input_cols;
-                                output.setValue(dst_col_idx, i, Value(VertexRef{output_buffer[i].dst_id}));
+                            if (!dst_bound_) {
+                                for (size_t i = 0; i < output_buffer.size(); ++i) {
+                                    size_t dst_col_idx = input_cols;
+                                    output.setValue(dst_col_idx, i, Value(VertexRef{output_buffer[i].dst_id}));
+                                }
                             }
-                        }
-                        // Fill path column if present
-                        if (!path_var_.empty()) {
-                            size_t path_col_idx = input_cols + (dst_bound_ ? 0 : 1);
-                            for (size_t i = 0; i < output_buffer.size(); ++i) {
-                                output.setValue(path_col_idx, i,
-                                                Value(mk<PathValue>(std::move(output_buffer[i].path))));
+                            // Fill path column if present
+                            if (!path_var_.empty()) {
+                                size_t path_col_idx = input_cols + (dst_bound_ ? 0 : 1);
+                                for (size_t i = 0; i < output_buffer.size(); ++i) {
+                                    output.setValue(path_col_idx, i,
+                                                    Value(mk<PathValue>(std::move(output_buffer[i].path))));
+                                }
                             }
-                        }
-                        // Fill edge list column if present
-                        if (!edge_var_.empty() && !edge_list_bound_) {
-                            size_t edge_col_idx = input_cols + (dst_bound_ ? 0 : 1) + (path_var_.empty() ? 0 : 1);
-                            for (size_t i = 0; i < output_buffer.size(); ++i) {
-                                output.setValue(edge_col_idx, i,
-                                                Value(mk<ListValue>(std::move(output_buffer[i].edge_list))));
+                            // Fill edge list column if present
+                            if (!edge_var_.empty() && !edge_list_bound_) {
+                                size_t edge_col_idx = input_cols + (dst_bound_ ? 0 : 1) + (path_var_.empty() ? 0 : 1);
+                                for (size_t i = 0; i < output_buffer.size(); ++i) {
+                                    output.setValue(edge_col_idx, i,
+                                                    Value(mk<ListValue>(std::move(output_buffer[i].edge_list))));
+                                }
                             }
+                            output.count = output_buffer.size();
+                            co_yield std::move(output);
+                            output_buffer.clear();
                         }
-                        output.count = output_buffer.size();
-                        co_yield std::move(output);
-                        output_buffer.clear();
                     }
                 }
 
@@ -700,58 +776,64 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
 
         // Yield remaining output
         if (!output_buffer.empty()) {
-            DataChunk output;
-            output.columns.reserve(output_types_.size());
+            if (anchored_output_) {
+                DataChunk anchored_chunk = build_anchored_output();
+                co_yield std::move(anchored_chunk);
+            } else {
+                DataChunk output;
+                output.columns.reserve(output_types_.size());
 
-            for (size_t c = 0; c < input_cols; ++c) {
-                auto& src_col = chunk->columns[c];
-                if ((src_col.form == VectorForm::FLAT || src_col.form == VectorForm::DICTIONARY) && src_col.buffer) {
-                    SelectionVector mapped;
-                    mapped.is_identity = false;
-                    mapped.indices.reserve(output_buffer.size());
-                    for (const auto& e : output_buffer) {
-                        uint32_t physical = static_cast<uint32_t>(e.src_row);
-                        if (src_col.form == VectorForm::DICTIONARY) {
-                            mapped.indices.push_back(src_col.dict_sel[physical]);
-                        } else {
-                            mapped.indices.push_back(physical);
+                for (size_t c = 0; c < input_cols; ++c) {
+                    auto& src_col = chunk->columns[c];
+                    if ((src_col.form == VectorForm::FLAT || src_col.form == VectorForm::DICTIONARY) &&
+                        src_col.buffer) {
+                        SelectionVector mapped;
+                        mapped.is_identity = false;
+                        mapped.indices.reserve(output_buffer.size());
+                        for (const auto& e : output_buffer) {
+                            uint32_t physical = static_cast<uint32_t>(e.src_row);
+                            if (src_col.form == VectorForm::DICTIONARY) {
+                                mapped.indices.push_back(src_col.dict_sel[physical]);
+                            } else {
+                                mapped.indices.push_back(physical);
+                            }
                         }
+                        mapped.count = output_buffer.size();
+                        output.columns.push_back(Column::dict(src_col.buffer, mapped));
+                    } else if (src_col.form == VectorForm::CONSTANT) {
+                        output.columns.push_back(Column::constant(src_col.constant_value));
+                    } else {
+                        output.columns.push_back(Column::flat(src_col.type, output_buffer.size()));
                     }
-                    mapped.count = output_buffer.size();
-                    output.columns.push_back(Column::dict(src_col.buffer, mapped));
-                } else if (src_col.form == VectorForm::CONSTANT) {
-                    output.columns.push_back(Column::constant(src_col.constant_value));
-                } else {
-                    output.columns.push_back(Column::flat(src_col.type, output_buffer.size()));
                 }
-            }
 
-            for (size_t c = input_cols; c < output_types_.size(); ++c) {
-                output.columns.push_back(Column::flat(output_types_[c].kind, output_buffer.size()));
-            }
+                for (size_t c = input_cols; c < output_types_.size(); ++c) {
+                    output.columns.push_back(Column::flat(output_types_[c].kind, output_buffer.size()));
+                }
 
-            if (!dst_bound_) {
-                for (size_t i = 0; i < output_buffer.size(); ++i) {
-                    size_t dst_col_idx = input_cols;
-                    output.setValue(dst_col_idx, i, Value(VertexRef{output_buffer[i].dst_id}));
+                if (!dst_bound_) {
+                    for (size_t i = 0; i < output_buffer.size(); ++i) {
+                        size_t dst_col_idx = input_cols;
+                        output.setValue(dst_col_idx, i, Value(VertexRef{output_buffer[i].dst_id}));
+                    }
                 }
-            }
-            // Fill path column if present
-            if (!path_var_.empty()) {
-                size_t path_col_idx = input_cols + (dst_bound_ ? 0 : 1);
-                for (size_t i = 0; i < output_buffer.size(); ++i) {
-                    output.setValue(path_col_idx, i, Value(mk<PathValue>(std::move(output_buffer[i].path))));
+                // Fill path column if present
+                if (!path_var_.empty()) {
+                    size_t path_col_idx = input_cols + (dst_bound_ ? 0 : 1);
+                    for (size_t i = 0; i < output_buffer.size(); ++i) {
+                        output.setValue(path_col_idx, i, Value(mk<PathValue>(std::move(output_buffer[i].path))));
+                    }
                 }
-            }
-            // Fill edge list column if present
-            if (!edge_var_.empty() && !edge_list_bound_) {
-                size_t edge_col_idx = input_cols + (dst_bound_ ? 0 : 1) + (path_var_.empty() ? 0 : 1);
-                for (size_t i = 0; i < output_buffer.size(); ++i) {
-                    output.setValue(edge_col_idx, i, Value(mk<ListValue>(std::move(output_buffer[i].edge_list))));
+                // Fill edge list column if present
+                if (!edge_var_.empty() && !edge_list_bound_) {
+                    size_t edge_col_idx = input_cols + (dst_bound_ ? 0 : 1) + (path_var_.empty() ? 0 : 1);
+                    for (size_t i = 0; i < output_buffer.size(); ++i) {
+                        output.setValue(edge_col_idx, i, Value(mk<ListValue>(std::move(output_buffer[i].edge_list))));
+                    }
                 }
+                output.count = output_buffer.size();
+                co_yield std::move(output);
             }
-            output.count = output_buffer.size();
-            co_yield std::move(output);
         }
     }
 }
@@ -779,6 +861,8 @@ void VarLenExpandPhysicalOp::explain(ExplainNode& node, const ExplainContext& ct
                           ? "OUT"
                           : (direction_ == cypher::RelationshipDirection::RIGHT_TO_LEFT ? "IN" : "ANY");
     node.details.push_back(std::string("direction=") + dir);
+    if (anchored_output_)
+        node.details.push_back("anchor=dst");
     if (!dst_label_ids_.empty())
         node.details.push_back("dstLabels=[" + explainLabelList(dst_label_ids_, ctx) + "]");
 }

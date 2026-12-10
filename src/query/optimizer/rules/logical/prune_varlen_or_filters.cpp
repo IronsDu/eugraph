@@ -1,6 +1,7 @@
 #include "query/optimizer/rules/logical/prune_varlen_or_filters.hpp"
 
 #include "query/optimizer/analysis/index_condition.hpp"
+#include "query/optimizer/analysis/varlen_direction.hpp"
 #include "query/optimizer/framework/memo.hpp"
 #include "query/planner/logical_plan/operator/bound_filter_op.hpp"
 #include "query/planner/logical_plan/operator/bound_label_scan_op.hpp"
@@ -43,13 +44,13 @@ std::vector<std::unique_ptr<GroupExpr>> PruneVarlenOrFiltersRule::substitute(Gro
     if (!or_op || !*or_op || (*or_op)->op != cypher::BinaryOperator::OR)
         return {};
 
-    // Child group must contain exactly one VarLenExpand expression.
-    Group& child_group = memo.getGroup(expr.child_groups[0]);
-    if (child_group.logical_exprs.size() != 1)
+    // Direction candidates add a second VarLenExpand expression to the same
+    // group; the allow-set descriptor applies to the binder-oriented one.
+    const GroupExpr* child_expr = findForwardVarLenExpr(memo, expr.child_groups[0]);
+    if (child_expr == nullptr || child_expr->child_groups.size() != 1)
         return {};
-    GroupExpr& child_expr = memo.getExpr(child_group.logical_exprs[0]);
-    const auto* vle = std::get_if<std::unique_ptr<binder::BoundVarLenExpandOp>>(&child_expr.op);
-    if (!vle || !*vle || child_expr.child_groups.size() != 1)
+    const auto* vle = std::get_if<std::unique_ptr<binder::BoundVarLenExpandOp>>(&child_expr->op);
+    if (!vle || !*vle)
         return {};
     const binder::BoundVarLenExpandOp& expand = **vle;
 
@@ -86,7 +87,7 @@ std::vector<std::unique_ptr<GroupExpr>> PruneVarlenOrFiltersRule::substitute(Gro
         return {};
 
     LabelId src_label = INVALID_LABEL_ID;
-    const auto& scan_expr = memo.getExpr(child_expr.child_groups[0]);
+    const auto& scan_expr = memo.getExpr(child_expr->child_groups[0]);
     if (const auto* scan = std::get_if<binder::BoundLabelScanOp>(&scan_expr.op); scan && scan->label_ids.size() == 1)
         src_label = scan->label_ids.front();
     const LabelId dst_label = expand.dst_label_ids.size() == 1 ? expand.dst_label_ids.front() : INVALID_LABEL_ID;
@@ -104,7 +105,7 @@ std::vector<std::unique_ptr<GroupExpr>> PruneVarlenOrFiltersRule::substitute(Gro
     if (effective_src == 0 || effective_dst == 0)
         return {};
 
-    auto pruned = std::get<std::unique_ptr<binder::BoundVarLenExpandOp>>(cloneBoundLogicalOperator(child_expr.op));
+    auto pruned = std::get<std::unique_ptr<binder::BoundVarLenExpandOp>>(cloneBoundLogicalOperator(child_expr->op));
     if (!pruned)
         return {};
     if (src_index != 0) {
@@ -118,7 +119,7 @@ std::vector<std::unique_ptr<GroupExpr>> PruneVarlenOrFiltersRule::substitute(Gro
 
     std::vector<std::unique_ptr<GroupExpr>> result;
     result.push_back(std::make_unique<GroupExpr>(INVALID_EXPR_ID, expr.group_id, std::move(pruned),
-                                                 std::vector<GroupId>{child_expr.child_groups[0]}));
+                                                 std::vector<GroupId>{child_expr->child_groups[0]}));
     return result;
 }
 
