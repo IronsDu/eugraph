@@ -130,9 +130,20 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                     // Destination-property pre-filter descriptor. The Filter
                     // and its property demand are untouched (Phase 1); the
                     // operator executes the already-decided comparison.
+                    bool pushed_attached = false;
                     if (auto pushed = ctx.expand_strategy.pushed_predicates.find(&v);
-                        pushed != ctx.expand_strategy.pushed_predicates.end())
+                        pushed != ctx.expand_strategy.pushed_predicates.end()) {
                         result->setPushedPredicate(pushed->second);
+                        pushed_attached = true;
+                    }
+                    // P9a: the dynamic TopN boundary shares the same property
+                    // read as the pushed predicate; only attach when that
+                    // predicate is actually active on this Expand.
+                    if (pushed_attached) {
+                        if (auto boundary = ctx.topn_boundary_by_expand.find(&v);
+                            boundary != ctx.topn_boundary_by_expand.end())
+                            result->setTopNBoundary(boundary->second);
+                    }
                 }
                 // Input index for a PE directly above this Expand.
                 int expand_dst_col = -1;

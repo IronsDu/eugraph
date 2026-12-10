@@ -97,7 +97,7 @@ Physical planner
 | **P6** | **执行层性能**：c5 批量边属性/friends 下推、c14 共享邻居、c10 去相关、c12 VLE 早剪、c9/c3 统计后重评、PE/Expand 批量化 | 待办（独立性能项） | 独立性能项 | 见 benchmark 表 |
 | **P7** | **Q1 correlated EXISTS 后续性能**：当前 5.2s = VLE 1..3 跳 ~2.8s + per-left EXISTS probe ~2.6s。候选：probe 批量化/目标 label 成员缓存（带预算与回退）或 LIKES→Comment 源集合候选；VLE 1..3 跳 top-N/批量化。必须 rule/descriptor 或 execution-local policy + 可观测性 + 短提案 | 待办（前置 P3/R1/P6） | P3/R1/P6；先 profile + 提案 | Q1 结果逐行一致；有 rule/descriptor 与同机 A/B；不设硬目标直至设计确认 |
 | **P8** | **Index-ordered scan / 流式有序扫描**：P8.1（chosen-plan provided order）+ P8.2 core（`PhysProp.order_keys`、`Winner.provided_order`、streaming Sort candidate 成本 0、winner-provided order、IndexScan provider）已实装；支持 ASC、索引 key 前缀、等值前缀之后排序、`IS NOT NULL` 全索引扫描、slot 身份、orderable 标量类型。未完成：DESC/reverse cursor、required-property 无 Filter full scan、`InterestingProps`/join/group interesting-order、O_INPUTS order Context 传播。 | **P8.1/P8.2 完成（2026-12-09）；扩展项待办** | `framework/cbo.hpp`/`task.cpp`/`memo.cpp`/`impl_rules.cpp` | 计划无 Sort/TopN、CBO 可在普通/streaming Sort 间按 cost 选择、结果逐行一致、不匹配形状回退、同机 A/B |
-| **P9** | **TopN 后续能力**：(a) 运行时边界值下推 scan/Expand（dynamic filter/bloom）；(b) 有统计后加 DuckDB `CanOptimize`（大 limit 回退全排序）；(c) sort-key 编码 / TopOne 快路径。 | 待办（(a) 可先做；(b) 依赖 P3） | rules/analysis + descriptor；P3 | 输入行减少或大 limit 不回退；fallback 可强制；回归 + A/B |
+| **P9** | **TopN 后续能力**：(a) 运行时边界值下推：**(a1) v1 已实现（PR #372，Expand + 第一 key，c9/c2 形状）**；a2a `TopKBoundary` capability 抽象（前置）、a2b scan/IndexScan producer、a3 dynamic-only 属性读、a4 c9 order-driven early stop、a5 边界 guard/观测、a6 descriptor 身份审计、a7 复合 key、a8 通用 dynamic-filter 待办；(b) 有统计后加 DuckDB `CanOptimize`（依赖 P3）；(c) sort-key 编码 / TopOne 快路径。机制归属见 [topn-operator.md](topn-operator.md) §9.1.1，差距/路线图见 §9.1.2 与 §3.2。 | **(a1) 实现完成（PR #372）；a2a–a8/(b)/(c) 待办** | rules/analysis + descriptor；P3 | 输入行减少、结果不变、fallback 可强制；c9 −25~27%；回归 + 同机 A/B |
 | **P10** | **Spill + MemoryTracker**：Sort / HashAggregate / HashJoin / Distinct / DynamicIndexJoin 的磁盘 spill；先落统一的 MemoryTracker/预算接口，再按算子接 spill。HashJoin 当前超预算直接抛错；DynamicIndexJoin 已有 spill 路线（见 [dynamic-index-join-shared-source.md](dynamic-index-join-shared-source.md)）。 | 待办（先设计评审） | [Issue #216](https://github.com/IronsDu/eugraph/issues/216)；MemoryTracker 先行 | 大查询不 OOM/不因预算报错；spill 结果与内存版逐行一致；预算可强制；回退明确 |
 | **P11** | **每查询并行执行**：Exchange/Morsel 调度、并行 scan/aggregate/join、并行 TopN。当前 compute 线程只用于多查询，单条大查询吃不满多核。 | 待办（战略项，单独设计） | 执行模型/线程模型评审；依赖 MemoryTracker | 单条大查询用满多核；结果一致；小查询不回退；有开关/回退 |
 | **P12** | **Index-only / covering scan**：索引覆盖查询所需属性时不回表；index descriptor 记录覆盖列，physical scan 直接输出。 | 待办 | storage index metadata + rules | 覆盖查询无 vertex_data 读；非覆盖回退；EXPLAIN 标记 |
@@ -171,6 +171,40 @@ Physical planner
    - Q2 的 `__fwd_*` 重复列：优先跳过已被显式 ProjectItem 覆盖的 PE 列，或复用
      PE flat slot；只做可证明等价的收敛，不做冒险的 object 化；
    - 验收：Q2 仍 3 行/1.7ms 量级，EXPLAIN 宽度下降；planner 不依赖 extraction lowering。
+
+### 3.2 会话交接待办（2026-12-10）
+
+> 承接上一会话的优先级清单，避免遗忘；已完成项保留状态，未完成项按依赖顺序排列。
+> 口径纠正（2026-12-10 实测）：正确参数下 SF1 为 c3 1 行 / c4 0 / c5 20 / c11 10、
+> short-4/5/6 各 1 / short-7 0；SF0.1 为 c3 0 / c4 0 / c5 20 / c11 4、short-4/5/6 各 1 /
+> short-7 0；两引擎逐条一致，SF1/SF0.1 各 21/21。c12 430ms 是冷启动 / OR-off / 无索引
+> 数据，warm 为 145–150ms；c6 1.9s 来自 P16 spot 的无索引 reflink 副本，当前 `-fix`
+> 数据为 11.76ms。
+
+> **机制归属（2026-12-10 评审）**：运行时过滤、不换计划 → optimizer/analysis +
+> descriptor，physical 只接线（TopN 边界、`expand_strategy`、`ExistsProbe`…）；
+> 换访问路径/join/计划形状/成本 → Memo rule + candidate + cost（R1 方向、P9a-4
+> order-driven、换 scan/index）。新增 producer 前先抽 capability（P9a-2a），不要在
+> analysis 里继续堆形状分支；详细取舍见 [topn-operator.md](topn-operator.md)
+> §9.1.1/§9.1.2。
+
+| # | 项 | 状态 | 说明 / 验收 |
+|---|---|---|---|
+| 1 | **P16 收尾** | **代码已合并（main `747b3c6e`，2026-12-10）；语义 21/21 已验；docs closeout 待开 docs PR** | 本地 `docs/p16-closeout`（`78544a33`）已修 P8 旧描述（O_INPUTS order context 已传播）、补 P16 SF1 快照与 `physical-properties.md` §1.4；#370 已合并，rebase 后开 docs PR。 |
+| 2 | **R1 VLE 方向规则化** | **完成，PR #370 已合并（main `747b3c6e`，2026-12-10）** | c12 仍走 OR split（warm 145–150ms、4 行）；新候选在 `mon_fwd` 形状 239→0.75ms、`all_fwd` 201→58ms；Phase 2（OR 谓词拆分组合）、Phase 3（path/edge、统计）见 [varlen-direction-cbo-design.md](varlen-direction-cbo-design.md)。 |
+| 3 | **P9(a) TopN 运行时边界** | **(a1) 完成（PR #372 draft）；a2a–a8 待办** | v1 = Expand producer + 第一 sort key（c9/c2 形状）；c9 1.095→0.819s（−25%），复测 1.123→0.816s（−27%）；Expand 输出 120,248→11,353 行，结果一致；Expand 的 916k 边扫描不变。机制/差距见 [topn-operator.md](topn-operator.md) §9.1.1/§9.1.2。 |
+| 4 | **P3 统计 / join order** | 待设计评审 | profile 证据：c9 Expand 810ms/916k 边、c5 Expand 617ms/833k 行、c3 Expand 863ms/1.83M dbHits；解锁 P2/R6/R14/probe/batch 成本化。 |
+| 5 | **P6 c6/c9 执行层 profile** | **已完成（2026-12-10）** | c6 = 11.76ms（不是 1.9s；DynamicIndexJoin 5.7ms）；c9 热点 = `Expand(HAS_CREATOR)` 810ms + PE 294ms；c5 = Expand 617ms + PE 420ms + Aggregate 317ms；c3 = Expand 863ms；c10 258ms；c14 400ms。 |
+| 6 | **P9(a2a) `TopKBoundary` capability 抽象（前置）** | 待办（a2b/a3 前置） | TopN 发 requirement（first key/dir/capacity），沿 row-preserving 算子传播，producer 声明 `canEnforce` 并返回 descriptor；静态配对仍由 analysis 产事实，运行时 state 不变；补组合/拒绝测试。目的：避免为每个 producer 增加形状分支，保持 Cascades 可组合性。 |
+| 7 | **P9(a2b) scan / IndexScan producer** | 待办（Phase 2） | 复用 a2a capability。只给已选定的 scan 加运行时过滤 → descriptor；若为了利用边界**切换 scan/index/访问路径** → 必须走 rule + candidate + cost，不能沿用 descriptor。 |
+| 8 | **P9(a3) dynamic-only 属性读** | 待办 | 没有静态 `pushedPredicate` 的 Expand/scan 也能使用边界；先做预算（属性读成本 vs 剪枝收益）+ 运行时 guard，再启用；不要默认全开。 |
+| 9 | **P9(a4) c9 order-driven early stop** | 待办（更大项） | P8 DESC index-ordered scan（`Message.creationDate DESC`）+ 反向 `HAS_CREATOR` probe/join + 在有序流上提前停；**必须 rule + candidate + cost**，不能是 post-hoc descriptor；直击 c9 的 916k 边扫描。 |
+| 10 | **P9(a5) 边界 guard / 观测** | 待办 | 采样 rejected/seen，低于阈值关闭比较；把 `TopNBoundaryState` 的 `updates/rejectedRows` 暴露到 PROFILE/debug EXPLAIN；必要时再做静态成本估计；补 A/B（低剪枝率形状）。 |
+| 11 | **P9(a6) descriptor 身份/生命周期审计** | 待办 | descriptor 按 materialized 逻辑节点指针索引，与现有 `chosen_*` 一致；补 materialize/clone 顺序变化的身份回归；descriptor 集合变大时迁到 plan-level descriptor。 |
+| 12 | **P9(a7) 复合 key 边界** | 待办（低优先） | 第一 key 等值时用后续 key 做字典序剪枝；等值必须保留；依赖 a5 的 guard/观测，避免过度比较。 |
+| 13 | **P9(a8) 通用 dynamic-filter capability** | 待办（设计评审） | 把 capability 扩到 bloom/range 等其他运行时过滤；与 a2a 一起设计，避免每个 filter 一套特判。 |
+| 14 | **P9(b) DuckDB `CanOptimize`** | 待办（依赖 P3） | 大 limit 相对子基数比例过大时回退全排序。 |
+| 15 | **P9(c) sort-key 编码 / TopOne** | 低优先 | order-preserving 编码 + TopOne 快路径。 |
 
 ## 4. 验收原则
 

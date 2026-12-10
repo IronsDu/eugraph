@@ -21,6 +21,10 @@ inline constexpr const char* kEnvSharedPrefixOff = "EUGRAPH_SHARED_PREFIX_OFF";
 /// A/B diagnostic: disable the index-anchored VLE OR split candidate
 /// (SplitVarlenOrByIndex) so the same binary serves both plans interleaved.
 inline constexpr const char* kEnvVleOrSplitOff = "EUGRAPH_VLE_OR_SPLIT_OFF";
+/// A/B diagnostic: disable the Top-N runtime boundary pushdown into the
+/// producer (P9a). `1` = no descriptor is produced; the plan is byte-identical
+/// to the pre-P9a plan. Design: docs/query/engine/topn-operator.md.
+inline constexpr const char* kEnvTopNBoundaryOff = "EUGRAPH_TOPN_BOUNDARY_OFF";
 /// A/B diagnostic: disable the destination-first VLE direction candidates
 /// (GenerateVarLenDestinationAnchor / GenerateVarLenDestinationProbe) so the
 /// same binary serves both plans interleaved. Design:

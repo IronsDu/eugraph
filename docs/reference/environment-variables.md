@@ -28,6 +28,7 @@
 | `EUGRAPH_SHARED_PREFIX_DEBUG` | 关闭 | 优化器 | 值为任意非空时输出 shared-prefix 规则的候选/放弃原因 | 诊断用；只影响日志 |
 | `EUGRAPH_ENDPOINT_HOIST_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 `startNode(r).id`/`endNode(r).id` 的 post-CBO 提升 | A/B 诊断；结果不变 |
 | `EUGRAPH_VLE_OR_SPLIT_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 index-anchored VLE OR split 候选（`SplitVarlenOrByIndex`） | 同二进制交错 A/B 用；结果不变，只影响计划选择 |
+| `EUGRAPH_TOPN_BOUNDARY_OFF` | 关闭 | 优化器/执行 | 值为 `1` 时禁用 TopN 动态边界下推（P9a，Expand producer） | 同二进制交错 A/B 用；结果不变，只影响执行路径；设计见 [topn-operator.md](../query/engine/topn-operator.md) §9 |
 | `EUGRAPH_VLE_REVERSE_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 VLE 目的端反向候选（`GenerateVarLenDestinationAnchor` / `GenerateVarLenDestinationProbe`） | 同二进制交错 A/B 用；结果不变，只影响计划选择；设计见 [varlen-direction-cbo-design.md](../query/engine/varlen-direction-cbo-design.md) |
 | `EUGRAPH_AGG_PROP_DEFERRAL_OFF` | 关闭 | optimizer/extraction | 值为 `1` 时禁用 Aggregate 边界的 flat-property 延迟物化 | 同二进制交错 A/B 用；结果不变，只影响物化位置 |
 | `EUGRAPH_INDEX_ORDER_OFF` | 关闭 | optimizer/framework | 值为 `1` 时禁止 `ChosenPlan.provided_order` 让 Sort 走流式 ordered 路径 | 同二进制交错 A/B 用；结果不变，只影响执行路径 |

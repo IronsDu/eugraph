@@ -14160,3 +14160,99 @@ TEST_F(QueryExecutorTest, VarLenReverseAnchorCrossesChunkBoundary) {
     auto plan = getExplainPlanText(*executor_, query);
     EXPECT_NE(plan.find("anchor=dst"), std::string::npos) << plan;
 }
+
+// ==================== P9a: TopN dynamic boundary pushdown ====================
+
+TEST(TopNBoundaryStateTest, RejectsOnlyStrictlyWorseFirstKeys) {
+    TopNBoundaryState descending(/*ascending=*/false, "creationDate DESC");
+    descending.setBoundary(Value(int64_t(100)));
+    EXPECT_TRUE(descending.rejects(Value(int64_t(99))));
+    EXPECT_FALSE(descending.rejects(Value(int64_t(100))));
+    EXPECT_FALSE(descending.rejects(Value(int64_t(101))));
+    EXPECT_FALSE(descending.rejects(Value())); // NULL never prunes
+
+    TopNBoundaryState ascending(/*ascending=*/true, "creationDate ASC");
+    ascending.setBoundary(Value(int64_t(100)));
+    EXPECT_TRUE(ascending.rejects(Value(int64_t(101))));
+    EXPECT_FALSE(ascending.rejects(Value(int64_t(100))));
+    EXPECT_FALSE(ascending.rejects(Value(int64_t(99))));
+
+    descending.setBoundary(Value());
+    EXPECT_FALSE(descending.valid());
+    EXPECT_FALSE(descending.rejects(Value(int64_t(1))));
+}
+
+TEST_F(QueryExecutorTest, TopNDynamicBoundaryKeepsResultsAndAttaches) {
+    // Message/creationDate is the sort key and the Expand destination property;
+    // CREATED is a single-hop Expand producer for the TopN.
+    auto message_label = blockingWait(async_meta_->createLabel("Message"));
+    ASSERT_NE(message_label, INVALID_LABEL_ID);
+    blockingWait(async_meta_->addVertexLabelProperties(
+        "Message", {{"creationDate", PropertyType::INT64}, {"seq", PropertyType::INT64}}));
+    auto created_label = blockingWait(async_meta_->createEdgeLabel("CREATED"));
+    ASSERT_NE(created_label, INVALID_EDGE_LABEL_ID);
+    blockingWait(async_data_->createLabel(message_label));
+    blockingWait(async_data_->createEdgeLabel(created_label));
+
+    ASSERT_TRUE(execSync(*executor_, "CREATE (p:Person {name:'p'})").error.empty());
+    // 5000 rows: the TopN retains 2, so the boundary is published after the
+    // first 2048-row chunk and prunes the following chunks.
+    ASSERT_TRUE(execSync(*executor_, "UNWIND range(1, 5000) AS i "
+                                     "CREATE (m:Message {creationDate: i, seq: i})")
+                    .error.empty());
+    ASSERT_TRUE(execSync(*executor_, "MATCH (p:Person {name:'p'}), (m:Message) "
+                                     "CREATE (p)-[:CREATED]->(m)")
+                    .error.empty());
+
+    const std::string top2 = "MATCH (p:Person {name:'p'})-[:CREATED]->(m:Message) WHERE m.creationDate < 100000 "
+                             "RETURN m.creationDate ORDER BY m.creationDate DESC LIMIT 2";
+    auto result = execSync(*executor_, top2);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 2u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 5000);
+    EXPECT_EQ(std::get<int64_t>(result.rows[1][0]), 4999);
+    auto plan = getExplainPlanText(*executor_, top2);
+    EXPECT_NE(plan.find("dynamicBoundary=creationDate DESC"), std::string::npos) << plan;
+
+    // SKIP+LIMIT: capacity = limit+offset = 4; the boundary is the 4th best, so
+    // rows [0,4) survive and the window still emits rows 2,3.
+    const std::string skipped = "MATCH (p:Person {name:'p'})-[:CREATED]->(m:Message) WHERE m.creationDate < 100000 "
+                                "RETURN m.creationDate ORDER BY m.creationDate DESC SKIP 2 LIMIT 2";
+    auto skipped_result = execSync(*executor_, skipped);
+    ASSERT_TRUE(skipped_result.error.empty()) << skipped_result.error;
+    ASSERT_EQ(skipped_result.rows.size(), 2u);
+    EXPECT_EQ(std::get<int64_t>(skipped_result.rows[0][0]), 4998);
+    EXPECT_EQ(std::get<int64_t>(skipped_result.rows[1][0]), 4997);
+
+    // Two more messages with the boundary key value: equal keys must never be
+    // pruned, so LIMIT 3 returns all three 5000s.
+    ASSERT_TRUE(execSync(*executor_, "MATCH (p:Person {name:'p'}) "
+                                     "CREATE (p)-[:CREATED]->(:Message {creationDate: 5000, seq: 5001}), "
+                                     "(p)-[:CREATED]->(:Message {creationDate: 5000, seq: 5002})")
+                    .error.empty());
+    const std::string ties = "MATCH (p:Person {name:'p'})-[:CREATED]->(m:Message) WHERE m.creationDate < 100000 "
+                             "RETURN m.creationDate ORDER BY m.creationDate DESC LIMIT 3";
+    auto ties_result = execSync(*executor_, ties);
+    ASSERT_TRUE(ties_result.error.empty()) << ties_result.error;
+    ASSERT_EQ(ties_result.rows.size(), 3u);
+    for (const auto& row : ties_result.rows)
+        EXPECT_EQ(std::get<int64_t>(row[0]), 5000);
+
+    // Multi-key: the boundary only uses the first key; the second key still
+    // resolves ties and the result must stay correct.
+    const std::string multi = "MATCH (p:Person {name:'p'})-[:CREATED]->(m:Message) WHERE m.creationDate < 100000 "
+                              "RETURN m.creationDate ORDER BY m.creationDate DESC, m.seq DESC LIMIT 3";
+    auto multi_result = execSync(*executor_, multi);
+    ASSERT_TRUE(multi_result.error.empty()) << multi_result.error;
+    ASSERT_EQ(multi_result.rows.size(), 3u);
+    for (const auto& row : multi_result.rows)
+        EXPECT_EQ(std::get<int64_t>(row[0]), 5000);
+
+    // Small input: the heap never fills, the boundary is never valid, every row
+    // is returned.
+    const std::string all = "MATCH (p:Person {name:'p'})-[:CREATED]->(m:Message) "
+                            "RETURN m.creationDate ORDER BY m.creationDate DESC LIMIT 10000";
+    auto all_result = execSync(*executor_, all);
+    ASSERT_TRUE(all_result.error.empty()) << all_result.error;
+    EXPECT_EQ(all_result.rows.size(), 5002u);
+}

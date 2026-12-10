@@ -2,6 +2,7 @@
 
 #include "query/dataset/data_chunk.hpp"
 #include "query/physical_plan/expression_compiler.hpp"
+#include "query/physical_plan/operator/topn_boundary_state.hpp"
 #include "query/physical_plan/physical_operator_base.hpp"
 #include "query/planner/bound_expression/bound_expression.hpp"
 
@@ -51,6 +52,12 @@ public:
         return {child_.get()};
     }
 
+    /// P9a: publish the current k-th best first key to the producer (decided by
+    /// optimizer/analysis; lowering only wires the state).
+    void setTopNBoundary(std::shared_ptr<TopNBoundaryState> state) {
+        topn_boundary_ = std::move(state);
+    }
+
     void compileExpressions(const TupleSlotLayout& input_layout) override {
         ExpressionCompiler compiler(input_layout);
         for (auto& item : sort_items_)
@@ -64,6 +71,7 @@ private:
     size_t limit_;
     size_t offset_;
     std::unique_ptr<PhysicalOperator> child_;
+    std::shared_ptr<TopNBoundaryState> topn_boundary_;
 };
 
 } // namespace compute

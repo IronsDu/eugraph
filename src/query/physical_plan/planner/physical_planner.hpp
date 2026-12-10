@@ -7,6 +7,7 @@
 #include "query/optimizer/extraction/slot_representation.hpp"
 #include "query/optimizer/extraction/slot_resolution.hpp"
 #include "query/optimizer/framework/cost_model.hpp"
+#include "query/physical_plan/operator/topn_boundary_state.hpp"
 #include "query/physical_plan/physical_operator.hpp"
 #include "query/physical_plan/slot_layout.hpp"
 #include "query/planner/bound_logical_plan_fwd.hpp"
@@ -35,6 +36,9 @@ namespace compute {
 
 class ExpandPhysicalOp;
 
+/// P9a runtime boundary states keyed by the materialized logical node address;
+/// optimizer/analysis decides the pair, physical lowering only wires the shared
+/// state into the TopN and its producer.
 struct PlanContext {
     const std::unordered_map<std::string, LabelId>& label_name_to_id;
     std::unordered_map<std::string, EdgeLabelId>& edge_label_name_to_id;
@@ -82,6 +86,9 @@ struct PlanContext {
     /// optimizer/analysis-decided Expand strategies. Lowering forwards them; it
     /// must not infer strategy from the lowered operator tree.
     optimizer::ExpandStrategy expand_strategy;
+    /// P9a: TopN -> Expand dynamic boundary pairs (optimizer/analysis decision).
+    std::unordered_map<const binder::BoundSortOp*, std::shared_ptr<TopNBoundaryState>> topn_boundary_by_sort;
+    std::unordered_map<const binder::BoundExpandOp*, std::shared_ptr<TopNBoundaryState>> topn_boundary_by_expand;
     /// optimizer/analysis-derived column representation (topology ref vs
     /// constructed object). Lowering uses it for Project/Aggregate output
     /// types instead of inspecting already-planned children.

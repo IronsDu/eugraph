@@ -29,6 +29,8 @@ std::string TopNPhysicalOp::toString() const {
     std::string text = "TopN(limit=" + std::to_string(limit_);
     if (offset_ > 0)
         text += ", skip=" + std::to_string(offset_);
+    if (topn_boundary_)
+        text += ", dynamicBoundary=" + topn_boundary_->label();
     return text + ")";
 }
 
@@ -45,6 +47,8 @@ void TopNPhysicalOp::explain(ExplainNode& node, const ExplainContext& ctx) const
     node.details.push_back("limit=" + std::to_string(limit_));
     if (offset_ > 0)
         node.details.push_back("skip=" + std::to_string(offset_));
+    if (topn_boundary_)
+        node.details.push_back("dynamicBoundary=" + topn_boundary_->label());
 }
 
 folly::coro::AsyncGenerator<DataChunk> TopNPhysicalOp::executeChunk() {
@@ -133,6 +137,13 @@ folly::coro::AsyncGenerator<DataChunk> TopNPhysicalOp::executeChunk() {
             heap.push_back(std::move(candidate));
             std::push_heap(heap.begin(), heap.end(), better);
         }
+        // P9a: publish the current k-th best first key for the producer's next
+        // chunk. The child is suspended while this chunk is processed, so the
+        // value is observed exactly at the next child pull. Only the first key
+        // is published; equal first keys are kept by the producer (later keys
+        // may still change the ranking).
+        if (topn_boundary_ && heap.size() == capacity && !heap.front().keys.empty())
+            topn_boundary_->setBoundary(heap.front().keys.front());
     }
 
     if (heap.empty())

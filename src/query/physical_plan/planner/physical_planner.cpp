@@ -12,6 +12,7 @@
 #include "query/optimizer/analysis/plan_refs.hpp"
 #include "query/optimizer/analysis/property_demand.hpp"
 #include "query/optimizer/analysis/slot_validation.hpp"
+#include "query/optimizer/analysis/topn_boundary.hpp"
 #include "query/optimizer/extraction/materialization_boundary.hpp"
 #include "query/optimizer/extraction/pe_plan_builder.hpp"
 #include "query/optimizer/extraction/requirement_collection.hpp"
@@ -128,6 +129,24 @@ static std::string auditPlanSlots(const binder::BoundLogicalOperator& root, cons
     return {};
 }
 
+namespace {
+
+/// P9a: create the shared runtime boundary states from the optimizer analysis.
+/// Called after `analyzeExpandStrategy` on the same materialized tree, so the
+/// TopN/Expand pointers the lowering sees are the keys used here.
+void setupTopNBoundaries(const binder::BoundLogicalOperator& root, PlanContext& ctx) {
+    if (!ctx.read_only)
+        return;
+    for (const auto& plan :
+         optimizer::analyzeTopNBoundaryPushdown(root, ctx.expand_strategy.pushed_predicates, ctx.read_only)) {
+        auto state = std::make_shared<TopNBoundaryState>(plan.ascending, plan.explainLabel());
+        ctx.topn_boundary_by_sort.emplace(plan.sort, state);
+        ctx.topn_boundary_by_expand.emplace(plan.producer, state);
+    }
+}
+
+} // namespace
+
 std::variant<std::unique_ptr<PhysicalOperator>, std::string>
 PhysicalPlanner::planBound(binder::BoundLogicalPlan& bound_plan, IAsyncGraphDataStore& store,
                            IAsyncGraphMetaStore& meta, PlanContext& ctx) {
@@ -143,6 +162,7 @@ PhysicalPlanner::planBound(binder::BoundLogicalPlan& bound_plan, IAsyncGraphData
     if (auto audit_error = auditPlanSlots(bound_plan.root, ctx, "planBound"); !audit_error.empty())
         return audit_error;
     ctx.expand_strategy = optimizer::analyzeExpandStrategy(bound_plan.root, ctx.read_only, ctx.eval_ctx.catalog);
+    setupTopNBoundaries(bound_plan.root, ctx);
 
     // Phase 0: slot identities are assigned by the binder (ProjectItem::slot,
     // Every user SlotId exists before planning). Lowering only derives the
@@ -238,6 +258,7 @@ PhysicalPlanner::planChosen(const optimizer::ChosenPlan& chosen, IAsyncGraphData
     if (auto audit_error = auditPlanSlots(materialized, ctx, "planChosen"); !audit_error.empty())
         return audit_error;
     ctx.expand_strategy = optimizer::analyzeExpandStrategy(materialized, ctx.read_only, ctx.eval_ctx.catalog);
+    setupTopNBoundaries(materialized, ctx);
     optimizer::normalizeEdgeUniquenessRefs(materialized, ctx.var_slots);
     optimizer::normalizePredicateRefs(materialized, ctx.var_slots);
     ctx.alias_map = optimizer::collectAliasSlotMap(materialized, ctx.var_slots);

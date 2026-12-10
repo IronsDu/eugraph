@@ -1,5 +1,7 @@
 #include "query/physical_plan/operator/expand_physical_op.hpp"
+
 #include "common/config/env_vars.hpp"
+#include "query/physical_plan/operator/property_value_convert.hpp"
 
 #include "common/types/graph_types.hpp"
 
@@ -1111,11 +1113,21 @@ folly::coro::Task<void> ExpandPhysicalOp::applyPushedPredicate(std::vector<EdgeE
     uint64_t sampled = 0;
     uint64_t passed = 0;
     for (size_t i = 0; i < edges.size(); ++i) {
-        const bool keep = i >= data.size() ? true : pushedPredicateKeeps(data[i], descriptor.comparisons);
+        const bool static_keep = i >= data.size() ? true : pushedPredicateKeeps(data[i], descriptor.comparisons);
         if (guard_active) {
             ++sampled;
-            if (keep)
+            if (static_keep)
                 ++passed;
+        }
+        bool keep = static_keep;
+        // P9a: drop rows that cannot enter the upstream Top-N. Only the first
+        // key is compared and only when the static pushed predicate used the
+        // same single coalesced property value; equal keys are kept.
+        if (keep && topn_boundary_ && topn_boundary_->valid() && i < data.size() && data[i].size() == 1) {
+            if (topn_boundary_->rejects(propertyValueToValue(data[i].front()))) {
+                keep = false;
+                topn_boundary_->noteRejected();
+            }
         }
         if (keep)
             edges[kept++] = edges[i];
@@ -1273,6 +1285,8 @@ void ExpandPhysicalOp::explain(ExplainNode& node, const ExplainContext& ctx) con
         node.details.push_back("pushedFilterDropped=" + std::to_string(pushed_dropped_));
         node.details.push_back(std::string("pushedFilterDisabled=") + (pushed_filter_disabled_ ? "1" : "0"));
     }
+    if (topn_boundary_)
+        node.details.push_back("dynamicBoundary=" + topn_boundary_->label());
 }
 
 } // namespace compute
