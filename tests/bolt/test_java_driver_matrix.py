@@ -1,16 +1,19 @@
 """Run the Bolt integration suite with several official Neo4j Java drivers.
 
-The Java driver is not installed through a package manager in CI; the 5.28
-driver comes from the Neo4j distribution (NEO4J_JAVA_DRIVER_LIB_DIR), while the
-Bolt 4.4 driver is downloaded from Maven Central into the build cache.  The
-matrix is intentionally explicit so the tested protocol/driver generations are
-visible in one place, matching the Python and JS matrices.
+The Java driver is not installed through a package manager in CI; both matrix
+jars are pre-provisioned in NEO4J_JAVA_DRIVER_LIB_DIR by the workflow (the 5.28
+driver comes from the Neo4j distribution / Maven, the 4.4 driver from Maven
+Central).  If the 4.4 jar is absent (local dev), it is downloaded into the build
+cache with retries.  The matrix is intentionally explicit so the tested
+protocol/driver generations are visible in one place, matching the Python and
+JS matrices.
 """
 
 import os
 import re
 import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -63,6 +66,14 @@ def _driver_jar_for_version(version):
         assert jar.is_file(), f"driver jar not found: {jar}"
         return jar
 
+    # CI pre-provisions both matrix jars in the driver lib directory; prefer
+    # that over a runtime Maven Central download (shared runner IPs get 429).
+    lib_dir = os.environ.get("NEO4J_JAVA_DRIVER_LIB_DIR")
+    if lib_dir:
+        candidate = Path(lib_dir) / f"neo4j-java-driver-{version}.jar"
+        if candidate.is_file():
+            return candidate
+
     if version.startswith("4.4."):
         jar = _cache_root() / f"neo4j-java-driver-{version}.jar"
         if not jar.is_file():
@@ -71,10 +82,17 @@ def _driver_jar_for_version(version):
                 "https://repo1.maven.org/maven2/org/neo4j/driver/"
                 f"neo4j-java-driver/{version}/neo4j-java-driver-{version}.jar"
             )
-            try:
-                urllib.request.urlretrieve(url, jar)
-            except Exception as exc:  # noqa: BLE001 - fail with a useful message
-                pytest.fail(f"cannot download Neo4j Java driver {version}: {exc}")
+            last_error = None
+            for attempt in range(3):
+                try:
+                    urllib.request.urlretrieve(url, jar)
+                    last_error = None
+                    break
+                except Exception as exc:  # noqa: BLE001 - retry transient 429s
+                    last_error = exc
+                    time.sleep(5 * (attempt + 1))
+            if last_error is not None:
+                pytest.fail(f"cannot download Neo4j Java driver {version}: {last_error}")
         return jar
 
     lib_dir = os.environ.get("NEO4J_JAVA_DRIVER_LIB_DIR")
