@@ -370,6 +370,8 @@ add_library(eugraph_query_engine STATIC
     src/query/physical_plan/explain/explain_symbols.cpp
     src/query/physical_plan/explain/label_order.cpp
     src/query/executor/query_executor.cpp
+    src/query/optimizer/analysis/order_analysis.cpp
+    src/query/optimizer/analysis/physical_properties.cpp
     src/query/optimizer/framework/memo.cpp
     src/query/optimizer/extraction/slot_resolution.cpp
     src/query/optimizer/extraction/requirement_collection.cpp

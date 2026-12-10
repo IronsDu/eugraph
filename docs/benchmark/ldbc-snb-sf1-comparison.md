@@ -260,3 +260,102 @@ PROFILE（fork ON，labels PE 已延迟到 anchor 端点 Filter 之后）关键�
   机器/进程状态异常）；
 - 相对基线约 **−53%**，12 行结果逐行一致；设计文档 §14 记录实现位置（driving
   UNWIND 之上，不能进 anchor）与 internal-slot 方案。
+
+### 全 LDBC interactive A/B（main vs P16）
+
+同机 release，SF1 数据（reflink 独立副本），`--compute-threads 8 / storage-io 4 / cache 2048 / sync none`；
+`bench_ldbc_interactive.py --person-id 933 --warmup 1 --iters 3`，main `01afe8aa` 与 P16 各跑两轮，
+取稳定轮（第二轮，排除首轮冷启动/热漂移）：
+
+| query | rows | main min ms | P16 min ms | Δ min |
+|---|---:|---:|---:|---:|
+| interactive-complex-1 | 20 | 60.1 | 58.0 | -3.5% |
+| interactive-complex-10 | 10 | 247.5 | 254.5 | +2.8% |
+| interactive-complex-11 | 0 | 65.2 | 62.6 | -4.0% |
+| interactive-complex-12 | 4 | 416.2 | 439.2 | +5.5% |
+| interactive-complex-13 | 1 | 12.5 | 12.1 | -3.2% |
+| interactive-complex-14 | 12 | 382.1 | 369.0 | -3.4% |
+| interactive-complex-2 | 20 | 34.6 | 36.1 | +4.3% |
+| interactive-complex-3 | 0 | 902.5 | 914.9 | +1.4% |
+| interactive-complex-4 | 0 | 51.8 | 52.1 | +0.6% |
+| interactive-complex-5 | 0 | 134.2 | 131.0 | -2.4% |
+| interactive-complex-6 | 10 | 1900.9 | 1747.0 | -8.1% |
+| interactive-complex-7 | 5 | 10.2 | 10.2 | +0.0% |
+| interactive-complex-8 | 20 | 8.5 | 7.9 | -7.1% |
+| interactive-complex-9 | 20 | 1145.9 | 1133.1 | -1.1% |
+| interactive-short-1 | 1 | 6.5 | 6.8 | +4.6% |
+| interactive-short-2 | 10 | 7.9 | 8.0 | +1.3% |
+| interactive-short-3 | 5 | 6.7 | 6.2 | -7.5% |
+| interactive-short-4 | 0 | 1685.4 | 1657.4 | -1.7% |
+| interactive-short-5 | 0 | 1704.1 | 1650.5 | -3.1% |
+| interactive-short-6 | 0 | 1719.6 | 1747.3 | +1.6% |
+| interactive-short-7 | 0 | 1715.5 | 1658.9 | -3.3% |
+
+- 全部 21 条 min 无 >5.5% 的回退；c6 −8.1%、c8 −7.1%、c14 −3.4%，其余在噪声范围。
+- c12 单条复核（warmup 3 + iters 7，两轮交错）：main 422.4 / 432.1 ms，P16 419.6 / 425.6 ms，无回退。
+- c3 的 median 在第二轮出现 21.7% 离群，但 min 仅 +1.4%；不作为回退结论。
+- 首轮 P16 跑在 main 之后出现整体偏慢，属机器热漂移；交错/复跑后消失。
+
+## 2026-12-09 P16 外层重复 ORDER BY 消除（release SF1）
+
+同一 host、release 二进制（P16 分支）、SF1 数据目录的 reflink 副本（graph `sf1`），
+`--compute-threads 8 --storage-io-threads 4 --wt-cache-size-mb 2048 --wt-txn-sync none`；
+`scripts/bench_ldbc_interactive.py --person-id 933 --warmup 1 --iters 3`：
+
+| query | rows | min ms | median ms |
+|---|---:|---:|---:|
+| interactive-complex-1 | 20 | 56.6 | 56.7 |
+| interactive-complex-2 | 20 | 34.4 | 35.5 |
+| interactive-complex-3 | 0 | 920.6 | 930.2 |
+| interactive-complex-4 | 0 | 52.3 | 52.9 |
+| interactive-complex-5 | 0 | 131.1 | 132.0 |
+| interactive-complex-6 | 10 | 1886.3 | 1893.9 |
+| interactive-complex-7 | 5 | 9.8 | 10.3 |
+| interactive-complex-8 | 20 | 8.4 | 9.0 |
+| interactive-complex-9 | 20 | 1167.1 | 1168.0 |
+| interactive-complex-10 | 10 | 247.6 | 248.2 |
+| interactive-complex-11 | 0 | 63.4 | 63.5 |
+| interactive-complex-12 | 4 | 427.4 | 433.7 |
+| interactive-complex-13 | 1 | 12.7 | 12.9 |
+| interactive-complex-14 | 12 | 384.1 | 391.8 |
+| interactive-short-1 | 1 | 6.7 | 6.8 |
+| interactive-short-2 | 10 | 8.1 | 8.1 |
+| interactive-short-3 | 5 | 6.8 | 6.9 |
+| interactive-short-4..7 | 0 | 1746–1761 | 1751–1770 |
+
+说明：
+
+- c3/c4/c5/c11 及 short-4..7 的部分参数默认值在当前 SF1 子集里没有匹配数据，
+  因此 0 行；这些行不作为 P16 的性能结论。
+- 本表是同一 release 的一次 SF1 spot run，不是与 main 的同二进制 A/B；P16 的
+  计划变化用下面的目标 query 证明。
+
+### 目标 query：外层重复 ORDER BY
+
+```cypher
+MATCH (:Person {id: 933})<-[:HAS_CREATOR]-(message)
+WITH message, message.id AS messageId, message.creationDate AS messageCreationDate
+ORDER BY messageCreationDate DESC, messageId ASC LIMIT 10
+MATCH (message)-[:REPLY_OF*0..]->(post:Post), (post)-[:HAS_CREATOR]->(person)
+RETURN messageId, coalesce(message.imageFile,message.content) AS messageContent,
+       post.id AS postId, person.id AS personId,
+       person.firstName AS personFirstName, person.lastName AS personLastName
+ORDER BY messageCreationDate DESC, messageId ASC LIMIT 3
+```
+
+EXPLAIN：
+
+```text
+Limit(3)
+  └─ Expand(post → person)
+     └─ VarLenExpand(message → post)
+        └─ Project(...)
+           └─ TopN([message.creationDate DESC, message.id ASC], limit=10)
+```
+
+外层 TopN 已消失，只有内层 TopN。2 warmup + 5 轮：3 行，min **7.85 ms**，
+p50 **8.06 ms**。该 query 不在官方 21 条文件里，属于本设计的回归用例。
+
+关键前提：`message.creationDate` / `message.id` 是 weak property（label 在 plan 时
+不唯一），OrderKey 用 `(object slot, property name)` 作为稳定身份；Project alias
+通过 `SlotSemantics.source_slot/property_name` 归一化后与 weak property 比较。
