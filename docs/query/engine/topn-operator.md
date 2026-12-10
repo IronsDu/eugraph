@@ -236,6 +236,65 @@ TopN(first key = vertex.prop, limit=n, offset=k)   ← optimizer/analysis 产事
   Expand 在 `applyPushedPredicate` 的属性读之后，丢弃**严格差于**边界的行
   （DESC: `key < boundary`；ASC: `key > boundary`）。等值保留；NULL/无效边界不剪。
 
+### 9.1.1 机制归属：runtime descriptor，不是 Memo rule/cost
+
+> 结论：本方案符合我们 Cascades 实现的 **post-winner analysis / descriptor →
+> physical 只消费** 机制；它不是 Memo 的 rule/candidate/cost 选择，v1 也不需要是。
+
+Cascades 的核心是在 Memo/Group/GroupExpr 上探索等价候选、physical properties、
+cost/winner。本方案**不改变计划形状、访问路径、join 算法、物化边界**：TopN 和 Expand
+已经由 CBO 选定，运行时边界只把“当前第 k 名的第一 key”告诉 producer，剪掉严格更差的行。
+没有候选可比较，也就没有 rule/cost 的落点。
+
+| 决策类型 | 本仓库机制 | 例子 |
+|---|---|---|
+| 计划形状 / 访问路径 / join / 成本 | Memo rules + candidate + cost/winner | R1 VLE 方向；P9a-4 order-driven early stop；换 scan/index |
+| winner 之后、不换计划的执行事实 | optimizer/analysis 产 descriptor，physical 只接线 | `expand_strategy`、`chosen_exists_probes`、`chosen_join_attrs`、`top_n`、本方案的 `TopNBoundaryPlan` |
+| 数据依赖的运行时值 | 算子间 runtime contract（共享状态） | `TopNBoundaryState` 的 boundary |
+
+- **静态部分**（配对、方向、capacity、资格）在 `optimizer/analysis/topn_boundary.*`；
+  physical lowering 只把共享状态接到 TopN/Expand，不在 physical 里判断形状；
+- **运行时部分**（第 k 名 key 的值）天然是数据依赖的，无法作为静态 physical property；
+  把它建模成 property 反而要额外传递运行时值；
+- 剪枝是单向安全的：只剪严格更差；等值保留、NULL/无效边界不剪、capacity=limit+offset，
+  结果集合单调不增，不存在“加了 filter 反而选错计划”的问题（只有每行比较开销，见 9.1.2）。
+
+**必须走 rule/cost 的边界**：任何改变访问路径、join、计划形状或成本的改动，例如
+P9a-4 的 c9 order-driven early stop（P8 DESC index-ordered scan + 反向 probe/早停）、
+为了利用边界而切换 scan/index，必须作为 Memo 的候选 + 成本比较，不能沿用本节的
+post-hoc descriptor。只给**已选定的** producer 加运行时过滤（不换计划）才属于 descriptor。
+
+### 9.1.2 与“教科书式 Cascades”的差距与采用的做法
+
+v1 是保守的第一个落点；下面的差距不是正确性问题，而是**可组合性/成本/维护性**的后续：
+
+| 差距 | 采用的做法 | 落点 |
+|---|---|---|
+| 资格判断是 `TopN → Filter* → Expand` 的具体形状匹配，加 producer 会堆 `get_if` 分支 | 在 Phase 2 之前抽 `TopKBoundary` capability/property：TopN 发 requirement（first key/dir/capacity），沿 row-preserving 算子传播，producer 声明 `canEnforce` 并返回 descriptor；静态配对仍由 analysis 产事实，运行时 state 不变 | P9a-2a（前置），再 P9a-2b scan/IndexScan |
+| 没有成本/收益门槛；边界几乎不剪时仍有每行比较 | 运行时 guard：采样 rejected/seen，低于阈值就关闭比较；把 `TopNBoundaryState` 的 `updates/rejectedRows` 暴露到 PROFILE/debug EXPLAIN；需要时再做静态成本估计 | P9a-5 |
+| descriptor 按 materialized 逻辑节点指针索引 | 与现有 `chosen_*` 一致；补 materialize/clone 顺序变化的身份回归；descriptor 集合变大时迁到 plan-level descriptor | P9a-6 |
+| 只剪第一 key；第一 key 等值时后续 key 未利用 | 在 guard/cost 之后做复合 key 的字典序边界；等值必须保留 | P9a-7 |
+| 依赖同属性 `pushedPredicate`（共享属性读） | 没有静态谓词时先做预算（属性读成本 vs 剪枝收益），再做 dynamic-only；不要默认全开 | P9a-3 |
+| 单协程、共享状态无锁 | 引入 per-query 并行前改成锁/原子或 per-driver 状态，并补并发测试 | 与 P9a-5 一起评审 |
+| 单一 Expand producer | capability 抽象后扩到 scan/IndexScan；通用 dynamic-filter（bloom/range）同机制 | P9a-2b / P9a-8 |
+
+**推荐的长期形态**（不是现在就要做）：
+
+```text
+TopN requirement: {first_key, direction, capacity}
+  └─ 沿 row-preserving 算子传播（Filter；Project 若 key 直通）
+       └─ producer.canEnforce(requirement) → descriptor {producer, state}
+            └─ physical lowering: 只接线 runtime state
+```
+
+- 只给现有计划加运行时过滤的 producer：继续 analysis + descriptor；
+- 需要换访问路径/join/早停才能利用边界的：rule + candidate + cost；
+- 两种决策不要混在同一个 analysis 里，否则会重演“在 physical 里做计划选择”的越界。
+
+这些待办已按依赖顺序写入 [optimizer-next-steps.md](optimizer-next-steps.md) §3.2
+（P9a-2a/2b/3/4/5/6/7/8）。v1 的验收不依赖它们：当前 descriptor 不改变计划，
+21/21 语义、同机 A/B、EXPLAIN/开关都已覆盖。
+
 ### 9.2 安全边界
 
 - 只比较第一 key；严格差于第 k 名第一 key 的行不可能进入 top-N；
