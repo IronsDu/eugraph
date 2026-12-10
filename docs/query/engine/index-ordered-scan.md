@@ -1,6 +1,10 @@
 # Index-ordered scan / 流式有序扫描（P8.1 + P8.2 core）
 
 > 状态：2026-12-09 实装（P8.1 + P8.2 core）。分支 `perf/index-ordered-scan`。
+> P8.3 已把本设计中的 chosen-plan 特判替换为 exact required-property +
+> `InputReqdProp`/`FindPhysProp` + required-order context，见
+> [physical-properties.md](physical-properties.md)。本文件保留 P8.1/P8.2 首切片记录。
+>
 > 相关代码：`optimizer/framework/{order_key,cbo,chosen_plan,memo,task,physical_expr,cost_model}.*`、
 > `optimizer/rules/physical/impl_rules.cpp`（双 Sort 候选）、
 > `optimizer/rules/logical/generate_index_scan.cpp`（IS NOT NULL 全扫描）、

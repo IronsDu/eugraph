@@ -82,8 +82,8 @@ Physical planner
 ## 3. 待办优先级队列（新会话从这里开始）
 
 > **当前焦点（2026-12-09）**：新增 P8–P15（TopN 之后的算子/能力盘点，见下方补充说明）；
-> **P8.1/P8.2 core（Index-ordered scan）已完成**；DESC/reverse、required-property
-> full scan、InterestingProps/join-group order 未做。R12-1/R12-2、P5 已完成；P2 成本化、R14/R6 策略
+> **P8.1/P8.2 core、P8.3 核心（order propagation）已完成**；DESC/reverse、
+> required-property full scan、InterestingProps/join-group order、O_GROUP ANY 未做。R12-1/R12-2、P5 已完成；P2 成本化、R14/R6 策略
 > 候选化依赖 P3 统计，按顺序解锁。
 > 已完成的 PhysicalPlanner 纯度、V3/actual kind/Phase E/deferred_slots、correlated
 > EXISTS probe、R2、R12-1/R12-2 记录见 §1。
@@ -104,7 +104,7 @@ Physical planner
 | **P13** | **MergeJoin（低优先）**：仅当两侧按 join key 有序时作为候选；依赖 P8 提供有序输入。 | 待办（低优先） | P8 有序输入 | 有序输入下成本胜出；无序回退 HashJoin |
 | **P14** | **Limit-aware join/aggregate**：LIMIT 早停/下推到 Join/Aggregate/Expand（当前 limit hint 只穿透行保持算子）；需要区分纯读/写与语义安全。 | 待办 | rules/analysis + descriptor | 语义等价、写副作用不变；计划标记；A/B |
 | **P15** | **count/degree 元数据 + `count(*)`/EXISTS 融合**：P3 负责 degree/selectivity 的存储与统计；本项负责执行侧融合，避免为计数展开全部边。 | 待办（与 P3 一起设计） | P3 元数据/统计 | count/EXISTS 从 O(E) 降到 O(V)/O(1)；结果一致；回退明确 |
-| **P16** | **跨算子的重复 `ORDER BY` / order propagation（P8.3）**：内层 `Sort+Limit` 已按 `(date DESC, id ASC)` 排序后，若中间的 Expand / VLE / Apply / LeftJoin / IndexJoin 是 per-left-row 执行、保留左行顺序，且外层 `ORDER BY` 是同 slot 同方向的前缀，则外层 Sort 可以消除（外层 LIMIT 直接流式）。需要：① `provided_order` 继承到这些“保留左序”的算子；② sort key 支持 `BoundColumnRef`/alias（当前 streaming 候选只认 `BoundPropertyRef`）；③ 明确 HashJoin/BinaryJoin/Distinct/Aggregate 不保留顺序；④ 有左序/无序两种 join 实现时由物理属性选择。典型：`WITH ... ORDER BY date DESC, id ASC LIMIT 10 MATCH ... RETURN ... ORDER BY date DESC, id ASC LIMIT 3`。 | 待办（P8.3） | P8.2；Expand/Apply/LeftJoin 的 provided order；alias order keys；CBO join 形状 | 外层计划无重复 Sort；有序 expand 下结果逐行一致；HashJoin/Distinct 回退 Sort；同机 A/B |
+| **P16** | **跨算子的重复 `ORDER BY` / order propagation（P8.3，设计见 [physical-properties.md](physical-properties.md)）**：exact required-property winner、`InputReqdProp`/`FindPhysProp`、O_INPUTS order context、Sort 双候选、Project alias 映射、Expand/VLE/Apply/LeftJoin/IndexJoin 左序、HashJoin probe/build 已实装；小 fixture 的 inner TopN + Expand + outer 同 key `ORDER BY` 已消除外层 Sort。已补：两阶段 physical build + per-context CostContext 显式生命周期、Enricher 自引用 topology 输入、weak property/alias order、SF1 目标 query 外层 Sort 消除（8.06 ms p50，3 行）。未完成：`InterestingProps`/M_WINNER、ordered+materialization 同时要求的完整 enricher 顺序属性、全量 LDBC 21 条语义逐行对照。 | **P8.3 核心完成（2026-12-09）；剩余扩展待办** | P8.2；`analysis/{order_analysis,physical_properties}`；`framework/{memo,task}` | 外层计划无重复 Sort；有序 expand 结果逐行一致；HashJoin probe/build、右 key/反向 key 回退；全量回归 |
 | **R1** | **VLE 方向规则化**：从目的 label 反向开始作为带守卫的规则候选 + 成本（“源侧谓词/索引不可丢”）；c12 需要（~415→~165ms） | 待办 | rules/logical + cost | c12 ≤ ~300ms，结果不变 |
 | **R2** | **IndexJoin 跨 label 索引守卫**：`find_idx` 在目标 label 无索引时遍历所有 label 借索引（可能漏行/错绑）；加“索引 label ∈ 目的 label 集合”守卫 + 回归测试，或禁用 fallback（J8 统计后重开） | 完成（PR #346 已合并） | **正确性风险**（优化器规则内） | 单测覆盖“借索引被拒”+ 正常候选择 |
 | **R3** | **c14 shared-anchor 规则化**（[Issue #338](https://github.com/IronsDu/eugraph/issues/338)）：863.1 vs 同机 main 586.7（1.47×）；设计已改为 shared-prefix fork（共享到端点 Filter 之后），见 [设计](pattern-comprehension-shared-prefix-design.md) | **已完成（2026-12-02/03）**：fork 规则/IR/physical + labels PE 延迟物化 + endpoint-id hoisting；SF1 c14 **377.9 vs 842.7 ms（约 −55%）**，12 行一致，**≤600ms 目标达成** | — | c14 ≤ ~600ms，12 行不变 |

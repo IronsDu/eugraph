@@ -39,10 +39,9 @@ class Memo; // forward declaration (Group methods reference Memo)
 // ============================================================
 class Winner {
 public:
-    Winner(ExprId plan, PhysProp prop, Cost cost, bool done = false, double output_cardinality = -1.0,
-           std::vector<OrderKey> provided_order = {})
+    Winner(ExprId plan, PhysProp prop, Cost cost, bool done = false, double output_cardinality = -1.0)
         : plan_(plan), prop_(std::move(prop)), cost_(std::move(cost)), done_(done),
-          output_cardinality_(output_cardinality), provided_order_(std::move(provided_order)) {}
+          output_cardinality_(output_cardinality) {}
 
     ExprId plan() const {
         return plan_;
@@ -76,24 +75,12 @@ public:
         output_cardinality_ = rows;
     }
 
-    /// Order this winning plan actually provides. Kept separately from
-    /// `prop_` because winners are keyed by the required property; a winner
-    /// registered for "any" can still advertise index order to a later
-    /// satisfying-winner lookup.
-    const std::vector<OrderKey>& providedOrder() const {
-        return provided_order_;
-    }
-    void setProvidedOrder(std::vector<OrderKey> order) {
-        provided_order_ = std::move(order);
-    }
-
 private:
     ExprId plan_ = INVALID_EXPR_ID;
     PhysProp prop_;
     Cost cost_;
     bool done_ = false;
     double output_cardinality_ = -1.0;
-    std::vector<OrderKey> provided_order_;
 };
 
 // ============================================================
@@ -122,6 +109,21 @@ public:
     bool explored = false;
     bool optimizing = false; // CBO: is optimization in progress?
     bool optimized = false;  // CBO: has the group been fully optimized?
+    // Two-phase CBO: physical expressions are enumerated once under an ANY
+    // context, then each required context costs the frozen set through an
+    // explicit CostContext chain.
+    bool building = false;
+    bool physical_built = false;
+    std::vector<int> pending_contexts;
+
+    // ----- Per-context optimization state (Cascades CONT) -----
+    struct ContextState {
+        bool optimizing = false;
+        bool optimized = false;
+    };
+    ContextState& contextState(int context_id) {
+        return context_states[context_id];
+    }
 
     // ----- Winner's circle (CBO) -----
 
@@ -132,11 +134,9 @@ public:
     // property (i.e. provides at least the required sort + materializations).
     // Used by OInputsTask when looking up input costs — a winner that
     // materialises more than required is still a valid input.
-    Winner* getSatisfyingWinner(const PhysProp& prop);
 
     // Create or update a winner for the given physical property.
-    void newWinner(PhysProp prop, ExprId plan, Cost cost, bool done, double output_cardinality = -1.0,
-                   std::vector<OrderKey> provided_order = {});
+    void newWinner(PhysProp prop, ExprId plan, Cost cost, bool done, double output_cardinality = -1.0);
 
     // Columbia: search_circle — check winner status for a context.
     // Returns true if a satisfying winner exists.
@@ -147,6 +147,7 @@ public:
     bool hasDoneWinner() const;
 
     std::vector<Winner> winners;
+    std::unordered_map<int, ContextState> context_states;
 
     // ----- LogProp (CBO Phase 3) -----
 

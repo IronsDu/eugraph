@@ -4,6 +4,7 @@
 
 #include "query/catalog/catalog.hpp"
 #include "query/optimizer/analysis/exists_probe.hpp"
+#include "query/optimizer/analysis/order_analysis.hpp"
 
 #include "query/optimizer/framework/memo.hpp"
 
@@ -225,90 +226,13 @@ std::vector<std::unique_ptr<GroupExpr>> ImplVarLenExpandRule::substitute(GroupEx
 PatternNode ImplSortRule::pattern() const {
     return {OptNodeType::Sort, {{}}};
 }
-namespace {
-
-/// Weak property refs can have several label candidates; the streaming Sort
-/// candidate is only offered when the sort keys are unambiguous. Ambiguous
-/// ones stay on the P8.1 chosen-child fallback (provided order attached to the
-/// winner) instead of guessing a label.
-std::vector<OrderKey> unambiguousSortKeys(const binder::BoundSortOp& sort) {
-    std::vector<OrderKey> keys;
-    keys.reserve(sort.items.size());
-    for (const auto& item : sort.items) {
-        const auto* prop = std::get_if<std::unique_ptr<binder::BoundPropertyRef>>(&item.expr);
-        if (prop == nullptr || !*prop || (*prop)->candidates.size() != 1)
-            return {};
-        const auto* object = std::get_if<binder::BoundColumnRef>(&(*prop)->object);
-        if (object == nullptr || object->slot_id == binder::INVALID_SLOT_ID)
-            return {};
-        const auto& candidate = (*prop)->candidates[0];
-        keys.push_back(OrderKey{object->slot_id, candidate.label_id, candidate.prop_id,
-                                item.direction == cypher::OrderBy::Direction::ASC});
-    }
-    return keys;
-}
-
-/// Only offer the streaming candidate when the chosen child group already has
-/// a logical index scan whose cursor order covers the sort keys. This keeps
-/// the candidate sound for DESC/mismatched-key queries even before CBO costs
-/// the child.
-std::vector<uint16_t> indexOrderPropsForGate(const binder::BoundLabelScanOp& scan, const catalog::Catalog* catalog) {
-    if (scan.index_id == 0 || scan.label_ids.size() != 1 || catalog == nullptr)
-        return {};
-    if (!scan.index_prop_ids.empty())
-        return scan.index_prop_ids;
-    const auto label_it = catalog->allLabels().find(scan.label_ids[0]);
-    if (label_it == catalog->allLabels().end())
-        return {};
-    for (const auto& index : label_it->second.indexes) {
-        if (index.index_id != scan.index_id)
-            continue;
-        if (!index.prop_ids.empty())
-            return index.prop_ids;
-        std::vector<uint16_t> props;
-        for (const auto& accessor : index.accessors) {
-            for (const auto& property : label_it->second.properties) {
-                if (property.name == accessor.property_name) {
-                    props.push_back(property.id);
-                    break;
-                }
-            }
-        }
-        return props;
-    }
-    return {};
-}
-
-bool childGroupProvidesOrder(const GroupExpr& sort_expr, Memo& memo, const std::vector<OrderKey>& keys) {
-    if (sort_expr.child_groups.empty() || memo.getCatalog() == nullptr)
-        return false;
-    const Group& child = memo.getGroup(sort_expr.child_groups[0]);
-    for (ExprId eid : child.logical_exprs) {
-        const auto* scan = std::get_if<binder::BoundLabelScanOp>(&memo.getExpr(eid).op);
-        if (scan == nullptr || !scan->index_scan || scan->index_scan_values || scan->index_prefix ||
-            scan->label_ids.size() != 1 || scan->slot_id == binder::INVALID_SLOT_ID)
-            continue;
-        const auto props = indexOrderPropsForGate(*scan, memo.getCatalog());
-        const size_t start = std::min<size_t>(scan->index_eq_values.size(), props.size());
-        if (start >= props.size())
-            continue;
-        std::vector<OrderKey> order;
-        for (size_t i = start; i < props.size(); ++i)
-            order.push_back(OrderKey{scan->slot_id, scan->label_ids[0], props[i], true});
-        if (orderCovers(order, keys))
-            return true;
-    }
-    return false;
-}
-
-} // namespace
 
 std::vector<std::unique_ptr<GroupExpr>> ImplSortRule::substitute(GroupExpr& expr, Memo& memo) const {
     std::vector<std::unique_ptr<GroupExpr>> result = makePhysicalExpr(expr, memo, PhysicalOpTag::Sort);
     const auto* sort = std::get_if<std::unique_ptr<binder::BoundSortOp>>(&expr.op);
-    const auto keys = (sort != nullptr && *sort) ? unambiguousSortKeys(**sort) : std::vector<OrderKey>{};
-    if (!keys.empty() && std::getenv("EUGRAPH_INDEX_ORDER_OFF") == nullptr &&
-        childGroupProvidesOrder(expr, memo, keys)) {
+    const auto keys =
+        (sort != nullptr && *sort) ? sortKeysOf(**sort, nullptr, memo.getSlotSemantics()) : std::vector<OrderKey>{};
+    if (!keys.empty() && std::getenv("EUGRAPH_INDEX_ORDER_OFF") == nullptr) {
         auto streaming = makePhysicalExpr(expr, memo, PhysicalOpTag::Sort, /*build_left=*/false,
                                           /*batch_shortest_path=*/false, std::nullopt, /*sort_streaming=*/true);
         for (auto& candidate : streaming)
