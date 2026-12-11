@@ -95,14 +95,14 @@ TEST_F(KeyCodecTest, VertexDataAdjacencyStateValue) {
     EXPECT_EQ(state, KeyCodec::AdjacencyCacheState::COMPLETE);
     EXPECT_EQ(count, 64u);
 
-    auto overflow = KeyCodec::encodeAdjacencyState(KeyCodec::AdjacencyCacheState::OVERFLOW, 0);
+    auto overflow = KeyCodec::encodeAdjacencyState(KeyCodec::AdjacencyCacheState::OVERFLOWED, 0);
     auto [s2, c2] = KeyCodec::decodeAdjacencyState(overflow);
-    EXPECT_EQ(s2, KeyCodec::AdjacencyCacheState::OVERFLOW);
+    EXPECT_EQ(s2, KeyCodec::AdjacencyCacheState::OVERFLOWED);
     EXPECT_EQ(c2, 0u);
 }
 
 TEST_F(KeyCodecTest, AdjacencyStateRoundTripsBoundaries) {
-    for (auto state : {KeyCodec::AdjacencyCacheState::COMPLETE, KeyCodec::AdjacencyCacheState::OVERFLOW}) {
+    for (auto state : {KeyCodec::AdjacencyCacheState::COMPLETE, KeyCodec::AdjacencyCacheState::OVERFLOWED}) {
         for (uint32_t count : {0u, 1u, 0xFFFFFFFFu}) {
             auto encoded = KeyCodec::encodeAdjacencyState(state, count);
             ASSERT_EQ(encoded.size(), 5u);
@@ -119,7 +119,7 @@ TEST_F(KeyCodecTest, AdjacencyStateRejectsTruncatedValue) {
     for (size_t n = 0; n < 5; ++n) {
         std::string short_value(n, '\0');
         auto [state, count] = KeyCodec::decodeAdjacencyState(short_value);
-        EXPECT_EQ(state, KeyCodec::AdjacencyCacheState::OVERFLOW) << "size=" << n;
+        EXPECT_EQ(state, KeyCodec::AdjacencyCacheState::OVERFLOWED) << "size=" << n;
         EXPECT_EQ(count, 0u) << "size=" << n;
     }
 }

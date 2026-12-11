@@ -7,6 +7,7 @@
 #include <folly/io/async/AsyncServerSocket.h>
 #include <folly/io/async/AsyncSocket.h>
 #include <folly/io/async/EventBaseManager.h>
+#include <folly/synchronization/Baton.h>
 
 #include <atomic>
 #include <deque>
@@ -165,10 +166,19 @@ public:
         server_->handleAccepted(fd, clientAddr, evb_);
     }
     void acceptError(const std::exception& ex) noexcept override;
+    void acceptStopped() noexcept override {
+        stopped_.post();
+    }
+
+    /// Signalled once folly has finished the accept callback teardown.
+    folly::Baton<>& stopped() noexcept {
+        return stopped_;
+    }
 
 private:
     BoltServer* server_;
     folly::EventBase* evb_;
+    folly::Baton<> stopped_;
 };
 
 } // namespace bolt

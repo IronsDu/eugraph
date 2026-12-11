@@ -1400,7 +1400,7 @@ bool SyncGraphDataStore::promoteAdjacency(WT_SESSION* session, VertexId vid, Dir
             return false;
     for (const auto& key : keys)
         wt::table_del(session, TABLE_VERTEX_DATA, key);
-    return putAdjacencyState(session, vid, direction, KeyCodec::AdjacencyCacheState::OVERFLOW, 0);
+    return putAdjacencyState(session, vid, direction, KeyCodec::AdjacencyCacheState::OVERFLOWED, 0);
 }
 
 bool SyncGraphDataStore::insertAdjacencyEdge(WT_SESSION* session, VertexId vid, Direction direction,
@@ -1411,7 +1411,7 @@ bool SyncGraphDataStore::insertAdjacencyEdge(WT_SESSION* session, VertexId vid, 
         return wt::table_put(session, TABLE_EDGE_INDEX, KeyCodec::encodeEdgeIndexKey(idx), edge_val);
     }
     auto state = getAdjacencyState(session, vid, direction);
-    if (!state || state->state == KeyCodec::AdjacencyCacheState::OVERFLOW) {
+    if (!state || state->state == KeyCodec::AdjacencyCacheState::OVERFLOWED) {
         KeyCodec::EdgeIndexKey idx{vid, direction, label_id, neighbor_id, eid};
         return wt::table_put(session, TABLE_EDGE_INDEX, KeyCodec::encodeEdgeIndexKey(idx), edge_val);
     }

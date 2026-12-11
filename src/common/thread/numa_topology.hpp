@@ -9,7 +9,9 @@
 /// pthread_setaffinity_np with a CPU set built from that list. The parsing and node lookup are
 /// pure functions, so they are unit-testable without any NUMA hardware.
 #include <pthread.h>
-#include <sched.h>
+#if defined(__linux__)
+#include <sched.h> // cpu_set_t / CPU_SET / pthread_setaffinity_np (GNU affinity API)
+#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -106,6 +108,7 @@ public:
     /// interchangeable for load balancing, while node-local L3 and memory are preserved.
     /// Returns false when the node is unknown or the affinity call fails.
     bool bindCurrentThreadToNode(size_t node) const {
+#if defined(__linux__)
         const auto& cpus = cpusOfNode(node);
         if (cpus.empty())
             return false;
@@ -116,6 +119,13 @@ public:
                 CPU_SET(cpu, &set);
         }
         return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
+#else
+        // Non-Linux platforms (e.g. macOS) have no GNU cpu_set_t / pthread_setaffinity_np.
+        // Topology discovery is sysfs-based as well, so there is nothing to bind to: report
+        // "not bound" and let callers run unpinned.
+        (void)node;
+        return false;
+#endif
     }
 
 private:

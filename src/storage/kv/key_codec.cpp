@@ -178,7 +178,7 @@ std::string KeyCodec::encodeAdjacencyState(AdjacencyCacheState state, uint32_t c
 
 std::pair<KeyCodec::AdjacencyCacheState, uint32_t> KeyCodec::decodeAdjacencyState(std::string_view value) {
     if (value.size() < 5)
-        return {AdjacencyCacheState::OVERFLOW, 0};
+        return {AdjacencyCacheState::OVERFLOWED, 0};
     uint32_t count = (static_cast<uint32_t>(static_cast<uint8_t>(value[1])) << 24) |
                      (static_cast<uint32_t>(static_cast<uint8_t>(value[2])) << 16) |
                      (static_cast<uint32_t>(static_cast<uint8_t>(value[3])) << 8) |
