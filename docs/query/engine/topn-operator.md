@@ -281,13 +281,20 @@ v1 是保守的第一个落点；下面的差距不是正确性问题，而是**
 
 | 差距 | 采用的做法 | 落点 |
 |---|---|---|
-| 资格判断是 `TopN → Filter* → Expand` 的具体形状匹配，加 producer 会堆 `get_if` 分支 | **a2a 已实现（含 A+B）**：`TopKBoundaryRequirement` + `TopKBoundaryCapabilityResult`（typed producer、access）+ `shouldEnforce` policy；analysis 只做 requirement 推导、`Filter*` 传播和 descriptor 构造，producer 检查封装在 capability 里；当前 registry 仅 Expand，a2b 加 scan/IndexScan entry + lowering 查询即可 | P9a-2a（已完成）/ P9a-2b |
-| 没有成本/收益门槛；边界几乎不剪时仍有每行比较 | **a5 已实现**：`observe` 采样 seen/rejected，seen≥4096 且 rejected<1% 关闭比较（结果不变）；PROFILE 暴露 `dynamicBoundarySeen/Rejected/Updates/Disabled`；静态成本估计作为可选后续（当前比较开销有界，guard 已兜底） | P9a-5（已完成）/ 可选静态成本 |
-| descriptor 按 materialized 逻辑节点指针索引 | **a6 已实现**：plan 存 typed `producer` + `sort_node`/`producer_node`；`TopNBoundaryBinding` 带 `producer_kind`，lowering 先校验；单测检查 `sort_node`/`producer_node` 身份；analysis/lowering 共用同一 materialized tree 的不变式写入注释。descriptor 集合变大时再迁 plan-level | P9a-6（已完成） |
+| 资格判断是 `TopN → Filter* → Expand` 的具体形状匹配，加 producer 会堆 `get_if` 分支 | **a2a 已实现（含 A+B，PR #373）**：`TopKBoundaryRequirement` + `TopKBoundaryCapabilityResult`（typed producer、access）+ `shouldEnforce` policy；analysis 只做 requirement 推导、`Filter*` 传播和 descriptor 构造，producer 检查封装在 capability 里；当前 registry 仅 Expand；a2b 已评估 no-go（见下） | P9a-2a（#373 已合并）/ P9a-2b（no-go） |
+| 没有成本/收益门槛；边界几乎不剪时仍有每行比较 | **a5 已实现（#373）**：`observe` 采样 seen/rejected，seen≥4096 且 rejected<1% 关闭比较（结果不变）；PROFILE 暴露 `dynamicBoundarySeen/Rejected/Updates/Disabled`；静态成本估计作为可选后续（当前比较开销有界，guard 已兜底） | P9a-5（已完成）/ 可选静态成本 |
+| descriptor 按 materialized 逻辑节点指针索引 | **a6 已实现（#373）**：plan 存 typed `producer` + `sort_node`/`producer_node`；`TopNBoundaryBinding` 带 `producer_kind`，lowering 先校验；单测检查 `sort_node`/`producer_node` 身份；analysis/lowering 共用同一 materialized tree 的不变式写入注释。descriptor 集合变大时再迁 plan-level | P9a-6（已完成） |
 | 只剪第一 key；第一 key 等值时后续 key 未利用 | 在 guard/cost 之后做复合 key 的字典序边界；等值必须保留 | P9a-7 |
 | 依赖同属性 `pushedPredicate`（共享属性读） | 没有静态谓词时先做预算（属性读成本 vs 剪枝收益），再做 dynamic-only；不要默认全开 | P9a-3 |
 | 单协程、共享状态无锁 | 引入 per-query 并行前改成锁/原子或 per-driver 状态，并补并发测试 | 与 P9a-5 一起评审 |
-| 单一 Expand producer | capability 抽象后扩到 scan/IndexScan；通用 dynamic-filter（bloom/range）同机制 | P9a-2b / P9a-8 |
+| 单一 Expand producer | a2b 评估 no-go：raw scan 不暴露 key，共享 producer（PE/Filter）在 key 物化之后，收益上限 3–12%；raw scan 需 storage key（a2b-2，T2）或 a4；capability 保留给 key-exposing producer / 通用 dynamic-filter | P9a-2b（no-go）/ P9a-2b-2（storage key）/ P9a-8 |
+
+> **a2b 评估（2026-12-11，SF1）**：scan 型 TopN 的 key 读取者是
+> `ProjectionExtract`；raw LabelScan/IndexScan 只输出 VertexRef，storage
+> `scanVerticesByIndex*` 只返回 VertexId。PE/Filter 边界在 key 物化之后，最多省
+> TopN/Filter 的 3–12%，不能省 PE 属性读（79–88%）。因此 **a2b v1 不做**；
+> raw scan 需要 storage 暴露 key（a2b-2，T2）或 a4 的有序索引/早停。
+> 详细测量见 [optimizer-next-steps.md](optimizer-next-steps.md) §3.2 的 a2b 记录。
 
 **推荐的长期形态**（不是现在就要做）：
 
