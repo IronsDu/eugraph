@@ -199,6 +199,8 @@ folly::coro::AsyncGenerator<DataChunk> PhysicalOperator::executeChunkTracedImpl(
         start_cpu = threadCpuNs();
     }
     restore();
+    if (trace_record_)
+        trace_record_->name = profileDetails();
 }
 
 } // namespace compute

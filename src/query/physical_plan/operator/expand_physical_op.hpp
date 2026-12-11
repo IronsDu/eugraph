@@ -67,6 +67,7 @@ public:
 
     folly::coro::AsyncGenerator<DataChunk> executeChunk() override;
     std::string toString() const override;
+    std::string profileDetails() const override;
 
     /// optimizer/analysis decided that this Expand may pre-filter its
     /// destination rows by a scalar-property comparison. The operator only

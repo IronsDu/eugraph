@@ -230,11 +230,22 @@ TopN(first key = vertex.prop, limit=n, offset=k)   ← optimizer/analysis 产事
 
 - analysis：`optimizer/analysis/topn_boundary.*` 只产 `TopNBoundaryPlan`（TopN/producer
   指针、dst slot、property、方向、capacity=limit+offset），不选 winner；
-- descriptor：`PlanContext.topn_boundary_by_{sort,expand}`（keyed by materialized
-  logical node），physical lowering 只把共享 `TopNBoundaryState` 接到两个算子；
+- descriptor：`PlanContext.topn_boundary_by_{sort,producer}` 存
+  `TopNBoundaryBinding { state, producer_kind }`（keyed by materialized node）；
+  physical lowering 查到 binding 后**先校验 producer_kind**，再接线共享状态；
+- capability：`TopKBoundaryRequirement`（静态 first key/dir/capacity）→
+  `TopKBoundaryCapabilityResult`（typed producer、dst slot、`PropertyAccess`）→
+  `shouldEnforce` policy（v1 只接受 `SharedWithPushedPredicate`）；capability 纯结构/
+  访问路径，不混成本/policy；
+- producer 身份：`TopKBoundaryProducerRef = std::variant<const BoundExpandOp* /*...*/>`；
+  plan 存 `sort_node`/`producer_node`/`producer`，`producerKind()` 由 variant 派生，
+  不再有 `kind` + 指针两套真相；新增 producer 时 variant 穷尽性会强制补映射；
 - 运行时：TopN 在 heap 满后、每个输入 chunk 结束时发布 `heap.front().keys[0]`；
   Expand 在 `applyPushedPredicate` 的属性读之后，丢弃**严格差于**边界的行
-  （DESC: `key < boundary`；ASC: `key > boundary`）。等值保留；NULL/无效边界不剪。
+  （DESC: `key < boundary`；ASC: `key > boundary`）。等值保留；NULL/无效边界不剪；
+- guard/观测：Expand 侧 `TopNBoundaryState::observe` 统计 seen/rejected；seen≥4096 且
+  rejected<1% 时关闭比较（结果不变）；PROFILE 的 Expand/TopN details 显示
+  `dynamicBoundarySeen/Rejected/Updates/Disabled`。
 
 ### 9.1.1 机制归属：runtime descriptor，不是 Memo rule/cost
 
@@ -270,9 +281,9 @@ v1 是保守的第一个落点；下面的差距不是正确性问题，而是**
 
 | 差距 | 采用的做法 | 落点 |
 |---|---|---|
-| 资格判断是 `TopN → Filter* → Expand` 的具体形状匹配，加 producer 会堆 `get_if` 分支 | 在 Phase 2 之前抽 `TopKBoundary` capability/property：TopN 发 requirement（first key/dir/capacity），沿 row-preserving 算子传播，producer 声明 `canEnforce` 并返回 descriptor；静态配对仍由 analysis 产事实，运行时 state 不变 | P9a-2a（前置），再 P9a-2b scan/IndexScan |
-| 没有成本/收益门槛；边界几乎不剪时仍有每行比较 | 运行时 guard：采样 rejected/seen，低于阈值就关闭比较；把 `TopNBoundaryState` 的 `updates/rejectedRows` 暴露到 PROFILE/debug EXPLAIN；需要时再做静态成本估计 | P9a-5 |
-| descriptor 按 materialized 逻辑节点指针索引 | 与现有 `chosen_*` 一致；补 materialize/clone 顺序变化的身份回归；descriptor 集合变大时迁到 plan-level descriptor | P9a-6 |
+| 资格判断是 `TopN → Filter* → Expand` 的具体形状匹配，加 producer 会堆 `get_if` 分支 | **a2a 已实现（含 A+B）**：`TopKBoundaryRequirement` + `TopKBoundaryCapabilityResult`（typed producer、access）+ `shouldEnforce` policy；analysis 只做 requirement 推导、`Filter*` 传播和 descriptor 构造，producer 检查封装在 capability 里；当前 registry 仅 Expand，a2b 加 scan/IndexScan entry + lowering 查询即可 | P9a-2a（已完成）/ P9a-2b |
+| 没有成本/收益门槛；边界几乎不剪时仍有每行比较 | **a5 已实现**：`observe` 采样 seen/rejected，seen≥4096 且 rejected<1% 关闭比较（结果不变）；PROFILE 暴露 `dynamicBoundarySeen/Rejected/Updates/Disabled`；静态成本估计作为可选后续（当前比较开销有界，guard 已兜底） | P9a-5（已完成）/ 可选静态成本 |
+| descriptor 按 materialized 逻辑节点指针索引 | **a6 已实现**：plan 存 typed `producer` + `sort_node`/`producer_node`；`TopNBoundaryBinding` 带 `producer_kind`，lowering 先校验；单测检查 `sort_node`/`producer_node` 身份；analysis/lowering 共用同一 materialized tree 的不变式写入注释。descriptor 集合变大时再迁 plan-level | P9a-6（已完成） |
 | 只剪第一 key；第一 key 等值时后续 key 未利用 | 在 guard/cost 之后做复合 key 的字典序边界；等值必须保留 | P9a-7 |
 | 依赖同属性 `pushedPredicate`（共享属性读） | 没有静态谓词时先做预算（属性读成本 vs 剪枝收益），再做 dynamic-only；不要默认全开 | P9a-3 |
 | 单协程、共享状态无锁 | 引入 per-query 并行前改成锁/原子或 per-driver 状态，并补并发测试 | 与 P9a-5 一起评审 |
@@ -283,13 +294,22 @@ v1 是保守的第一个落点；下面的差距不是正确性问题，而是**
 ```text
 TopN requirement: {first_key, direction, capacity}
   └─ 沿 row-preserving 算子传播（Filter；Project 若 key 直通）
-       └─ producer.canEnforce(requirement) → descriptor {producer, state}
-            └─ physical lowering: 只接线 runtime state
+       └─ producer.canEnforce(requirement) → {producer, dst_slot, property_access}
+            └─ shouldEnforce(policy/cost) → topn_boundary plan
+                 └─ physical lowering: 校验 producer_kind + 只接线 runtime state
 ```
 
 - 只给现有计划加运行时过滤的 producer：继续 analysis + descriptor；
 - 需要换访问路径/join/早停才能利用边界的：rule + candidate + cost；
 - 两种决策不要混在同一个 analysis 里，否则会重演“在 physical 里做计划选择”的越界。
+
+> **a2a + A+B 落地（2026-12-10，本地 stacked 分支 `perf/topk-boundary-capability`）**：
+> capability/`shouldEnforce` 分离，producer 用 typed variant，`TopNBoundaryBinding` 校验
+> kind；`observe` 加低剪枝率 guard，PROFILE 显示运行时 seen/rejected/updates/disabled。
+> 行为保持：optimizer 230/230、executor 762/762，SF1 c9 仍是 20 行、两个
+> `dynamicBoundary=creationDate DESC` 标记；PROFILE Expand seen=108,948/rejected=108,895/
+> disabled=0，TopN updates=13。c9 ON/OFF 复测 813.4/1083.4ms（−24.9%），c2 27.6/28.2ms
+> （噪声内）。
 
 这些待办已按依赖顺序写入 [optimizer-next-steps.md](optimizer-next-steps.md) §3.2
 （P9a-2a/2b/3/4/5/6/7/8）。v1 的验收不依赖它们：当前 descriptor 不改变计划，
@@ -300,6 +320,8 @@ TopN requirement: {first_key, direction, capacity}
 - 只比较第一 key；严格差于第 k 名第一 key 的行不可能进入 top-N；
 - `capacity = limit + offset`，边界是第 capacity 名；offset 仍由 TopN 丢弃；
 - 单协程执行（TopN 与 Expand 不并行），共享状态无锁；若未来 per-query 并行需重评；
+- 低剪枝率 guard：seen≥4096 且 rejected<1% 时关闭比较；只影响是否继续比较，不改变结果；
+  PROFILE 的 `dynamicBoundaryDisabled=1` 可观测；
 - v1 要求 Expand 已有同属性 `pushedPredicate`（属性读本来就在发生），否则不产候选；
 - 拒绝：无 `top_n` / `input_ordered` / 非 property key / 中间有 Project/Aggregate/Join/
   VLE / `probe_bound_dst` / 无或 property 不匹配的 pushed predicate / producer 多处消费 /
@@ -324,6 +346,13 @@ c2/c9 出现 `dynamicBoundary`，其余计划逐字不变。
 > 该 fast path 是 R1 的 CI 修复：VLE 每边 `co_await hasDstLabels` 在 cache hit 时也会
 > 嵌套 coroutine 帧，2k 边 hub 在 ASan 下栈溢出；改为同步 cache 检查，DFS 的
 > "是否继续下探"语义不变。
+
+
+> A+B（capability/policy 分离 + typed identity + guard/观测）复测：c9 OFF
+> **1083.41/1093.60** → ON **813.36/826.19 ms（min/p50 −24.9%/−24.5%）**；
+> c2 28.17/29.11 → 27.64/28.82 ms（噪声内）；行值仍一致。PROFILE Expand
+> `dynamicBoundarySeen=108,948 / Rejected=108,895 / Disabled=0`，TopN
+> `dynamicBoundaryUpdates=13`，证明计数/guard 可观测且未误触发。
 
 ### 9.4 测试
 

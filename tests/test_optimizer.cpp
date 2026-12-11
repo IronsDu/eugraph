@@ -6564,17 +6564,24 @@ TopNBoundaryFixture makeTopNBoundaryPlan(bool with_filter = true, bool with_proj
                                          const std::string& key_variable = "m",
                                          const std::string& key_property = "creationDate",
                                          const std::string& expand_dst = "m", bool probe_bound_dst = false,
-                                         cypher::OrderBy::Direction direction = cypher::OrderBy::Direction::DESC) {
-    auto expand = std::make_unique<BoundExpandOp>();
-    expand->src_variable = "f";
-    expand->dst_variable = expand_dst;
-    expand->dst_slot_id = SlotId{7};
-    expand->edge_label_ids = {EdgeLabelId{2}};
-    expand->probe_bound_dst = probe_bound_dst;
-    expand->child = makeLabelScanWithLabel("f", 0, LabelId{1});
-    const BoundExpandOp* expand_ptr = expand.get();
-
-    BoundLogicalOperator child = std::move(expand);
+                                         cypher::OrderBy::Direction direction = cypher::OrderBy::Direction::DESC,
+                                         bool with_expand = true) {
+    const BoundExpandOp* expand_ptr = nullptr;
+    BoundLogicalOperator child;
+    if (with_expand) {
+        auto expand = std::make_unique<BoundExpandOp>();
+        expand->src_variable = "f";
+        expand->dst_variable = expand_dst;
+        expand->dst_slot_id = SlotId{7};
+        expand->edge_label_ids = {EdgeLabelId{2}};
+        expand->probe_bound_dst = probe_bound_dst;
+        expand->child = makeLabelScanWithLabel("f", 0, LabelId{1});
+        expand_ptr = expand.get();
+        child = std::move(expand);
+    } else {
+        // Unsupported producer for the capability-dispatch refusal test.
+        child = makeLabelScanWithLabel("m", 0, LabelId{2});
+    }
     if (with_filter) {
         auto filter = std::make_unique<BoundFilterOp>();
         filter->predicate = BoundExpression(BoundLiteral(true));
@@ -6631,13 +6638,18 @@ TEST(TopNBoundaryAnalysisTest, PairsTopNWithExpandAndFirstKey) {
     auto plans =
         analyzeTopNBoundaryPushdown(fixture.root, makeTopNBoundaryPushedMap(fixture.expand), /*read_only=*/true);
     ASSERT_EQ(plans.size(), 1u);
-    EXPECT_EQ(plans[0].producer, fixture.expand);
+    ASSERT_EQ(plans[0].producer.index(), 0u);
+    EXPECT_EQ(std::get<const BoundExpandOp*>(plans[0].producer), fixture.expand);
+    EXPECT_EQ(plans[0].producerKind(), TopKBoundaryProducerKind::Expand);
+    EXPECT_EQ(plans[0].sort_node, &fixture.root);
+    const auto* producer_node = std::get_if<std::unique_ptr<BoundExpandOp>>(plans[0].producer_node);
+    ASSERT_NE(producer_node, nullptr);
+    EXPECT_EQ(producer_node->get(), fixture.expand);
     EXPECT_EQ(plans[0].dst_slot, SlotId{7});
     EXPECT_EQ(plans[0].property_name, "creationDate");
     EXPECT_FALSE(plans[0].ascending);
     EXPECT_EQ(plans[0].capacity, 20u);
     EXPECT_EQ(plans[0].explainLabel(), "creationDate DESC");
-    EXPECT_NE(plans[0].sort, nullptr);
 }
 
 TEST(TopNBoundaryAnalysisTest, AscendingAndOffsetCapacity) {
@@ -6704,6 +6716,12 @@ TEST(TopNBoundaryAnalysisTest, RefusesIneligibleShapes) {
         auto fixture = makeTopNBoundaryPlan();
         auto pushed = makeTopNBoundaryPushedMap(fixture.expand, "creationDate", LabelId{3});
         EXPECT_TRUE(refuses(std::move(fixture), std::move(pushed)));
+    }
+    // Unsupported producer: only registered capabilities may match.
+    {
+        auto fixture = makeTopNBoundaryPlan(true, false, true, 20, false, "m", "creationDate", "m", false,
+                                            cypher::OrderBy::Direction::DESC, /*with_expand=*/false);
+        EXPECT_TRUE(refuses(std::move(fixture), ExpandPushedPredicateMap{}));
     }
     // Write plans never get the descriptor.
     {

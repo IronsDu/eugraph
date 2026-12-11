@@ -400,6 +400,7 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/analysis/varlen_or_conditions.cpp
     src/query/optimizer/analysis/varlen_direction.cpp
     src/query/optimizer/analysis/topn_boundary.cpp
+    src/query/optimizer/analysis/topn_boundary_capability.cpp
     src/query/optimizer/analysis/endpoint_hoist.cpp
     src/query/optimizer/analysis/exists_probe.cpp
     src/query/optimizer/extraction/slot_representation.cpp

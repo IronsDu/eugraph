@@ -34,6 +34,16 @@ std::string TopNPhysicalOp::toString() const {
     return text + ")";
 }
 
+std::string TopNPhysicalOp::profileDetails() const {
+    std::string details = toString();
+    if (!topn_boundary_)
+        return details;
+    details += ", dynamicBoundaryUpdates=" + std::to_string(topn_boundary_->updates());
+    details += ", dynamicBoundaryRejected=" + std::to_string(topn_boundary_->rejectedRows());
+    details += std::string(", dynamicBoundaryDisabled=") + (topn_boundary_->guardDisabled() ? "1" : "0");
+    return details;
+}
+
 void TopNPhysicalOp::explain(ExplainNode& node, const ExplainContext& ctx) const {
     node.operator_name = "TopN";
     std::string keys;
