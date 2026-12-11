@@ -31,6 +31,20 @@ start_detached() {
     fi
 }
 
+# GNU timeout 在 macOS 上未必存在（runner 未装 coreutils）；缺失时直接执行，
+# 外层仍由 ctest 的 TIMEOUT 兜底。
+run_with_timeout() {
+    local limit="$1"
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout -k 5 "$limit" "$@"
+    elif command -v gtimeout >/dev/null 2>&1; then
+        gtimeout -k 5 "$limit" "$@"
+    else
+        "$@"
+    fi
+}
+
 cleanup() {
     local rc=$?
     if [[ -n "${SERVER_PID:-}" ]] && kill -0 "$SERVER_PID" 2>/dev/null; then
@@ -43,7 +57,7 @@ cleanup() {
     if [[ "$rc" -eq 0 ]]; then
         rm -rf "$WORK_DIR"
     else
-        echo "[wrapper] 测试失败（rc=$rc）⇒ 保留诊断目录: ${WORK_DIR}（服务端日志 ${LOG_FILE}）" >&2
+        echo "[wrapper] 测试失败（rc=${rc}）⇒ 保留诊断目录: ${WORK_DIR}（服务端日志 ${LOG_FILE}）" >&2
         if [[ -f "$LOG_FILE" ]]; then echo "----- $LOG_FILE (tail -40) -----" >&2; tail -40 "$LOG_FILE" >&2; fi
     fi
     if [[ -n "${TEST_PID:-}" ]] && kill -0 "-${TEST_PID}" 2>/dev/null; then kill -KILL -- "-${TEST_PID}" 2>/dev/null || true; fi
@@ -78,4 +92,4 @@ export NEO4J_JAVA_DRIVER_LIB_DIR="$DRIVER_LIB_DIR"
 export JAVA_DRIVER_WORKDIR="$WORK_DIR"
 
 # 内层测试硬超时：超时即 TERM→KILL（实测可把"挂起"变成"明确失败"✓，且 ctest 不会等管道 ✗）
-timeout -k 5 "${BOLT_TEST_TIMEOUT:-300}" "$PYTEST" "$TEST_SCRIPT" -v
+run_with_timeout "${BOLT_TEST_TIMEOUT:-300}" "$PYTEST" "$TEST_SCRIPT" -v
