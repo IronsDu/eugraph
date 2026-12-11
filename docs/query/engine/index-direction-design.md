@@ -1,8 +1,9 @@
 # 索引方向（ASC/DESC）设计
 
-> 状态：2026-12-11，**实现完成（L0/L1 绿），L2/数据验证待跑**。目标是在**一个 PR**
-> 内完成索引方向相关能力；优化器/CBO 与 c9/LDBC 优化另开阶段。暂无用户/历史数据，
-> 不做兼容与迁移。实现决策见 §11.1。
+> 状态：2026-12-11，**实现完成，L0/L1/L2 绿（SF0.1+SF1 重导、21 条 LDBC 21/21），
+> L3（ASan/全量 TCK）/CI 待跑**。目标是在**一个 PR** 内完成索引方向相关能力；
+> 优化器/CBO 与 c9/LDBC 优化另开阶段。暂无用户/历史数据，不做兼容与迁移。
+> 实现决策见 §11.1，验证记录见 §11.2。
 >
 > 关联：[c9-order-driven-design.md](c9-order-driven-design.md)、
 > [optimizer-next-steps.md](optimizer-next-steps.md) P8/P9。
@@ -296,6 +297,36 @@ guard 是**有意的正确性边界**，不是永久限制；优化器 PR 必须
   由 loader 用 ASC `CREATE UNIQUE INDEX` 建立，不受影响。
 - **benchmark**：`ldbc-sf01-composite.schema.json` 增加
   `(creationDate DESC, id ASC)` 索引（c9 前置）；重导入后即可用。
+
+## 11.2 验证记录（2026-12-11，L2）
+
+- **构建**：`build/release`，`-j1`/`-j2` 低优先级。本机 14 GB 内存，`-j8` 并行构建期间
+  两次整机假死（内核日志无 OOM/hung-task 记录）；低并行度构建峰值约 5.8 GB，正常。
+- **SF0.1 重导**（新目录 `eugraph-data-direction-sf01`，schema
+  `ldbc-sf01-composite.schema.json`）：**327,588 顶点 / 1,477,965 边 / 286,744 Message**，
+  数据加载 32.8 s；18 个索引全部 PUBLIC（含 `creationDate DESC, id ASC`）。
+  - DESC 复合索引 DROP+CREATE 重建 **2.42 s**；ASC 单列 `creationDate` 参考 1.82 s。
+  - 21 条 LDBC 结果对照 `neo4j-local`（Bolt 8687，327,588/286,744/1,528 计数逐项一致）：
+    **21/21 语义一致**（ORDER-TIE 按同多重集）。
+- **SF1 重导**（新目录 `eugraph-data-direction-sf1`，同一 schema）：
+  **3,181,724 顶点 / 17,256,038 边 / 3,055,774 Message**，数据加载 367.7 s；
+  18 个索引全部 PUBLIC。
+  - DESC 复合索引重建 **27.81 s**；ASC 单列 `creationDate` 参考 21.37 s。
+  - 21 条 LDBC 结果对照 `neo4j-sf1`（Bolt 8688，计数逐项一致）：**21/21 语义一致**。
+- **测试**：`index_codec_tests` 25、`index_e2e_tests` 100 passed/1 skipped（stress 需
+  `EUGRAPH_INDEX_STRESS=1`）、`query_executor_tests` 762、`optimizer_tests` 231、
+  `index_store_tests` 19、`index_write_applier_tests` 14、`index_write_router_tests` 10、
+  `index_build_service_tests` 8、`index_runtime_tests` 25、`database_ddl_tests` 42、
+  `catalog_tests` 25、`eugraph_tests` 114、`loader_integration_tests` 43，全部通过。
+- **TCK 子集**：`string-index-boundaries` 6/6；`show-indexes` 1 scenario 失败
+  （state `BUILDING` vs `PUBLIC`，**main 基线同样失败**，属异步 DDL 状态可见性既有问题）；
+  `property-ownership/03-index` 8 失败，与本仓库文档记录的既有 8 个失败一致
+  （async DDL 返回文案 + 属性所有权断言，均不在本 PR 改动路径）。
+- **ASC 计划回归**：未单独做 plan dump A/B——ASC 分量编码字节不变，optimizer 侧 guard
+  对全 ASC 索引恒为真（等价原行为）；现有 ASC 计划断言（equality/prefix/`IS NOT NULL`
+  全索引扫描）与 TCK 子集全绿。跨构建同数据 A/B 不可行：元数据格式变更后旧数据目录
+  无法被基线 binary 打开。
+- **未跑**：L3 ASan/UBSan、全量 TCK（交 CI 门禁）。
 
 ## 12. 参考实现点
 
