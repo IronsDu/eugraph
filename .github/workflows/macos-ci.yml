@@ -35,10 +35,21 @@ jobs:
     - name: Bootstrap vcpkg
       run: ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
 
-    - name: Cache vcpkg packages
-      uses: actions/cache@v4
+    - name: Install autotools dependencies
+      # libsodium (fizz/fbthrift dependency) builds through autotools and
+      # requires autoconf from the system package manager.
+      run: brew install autoconf automake libtool
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: 1
+        HOMEBREW_NO_INSTALL_CLEANUP: 1
+
+    - name: Restore vcpkg packages
+      id: vcpkg-cache
+      uses: actions/cache/restore@v4
       with:
         # vcpkg 二进制包缓存：命中时依赖直接解包，不再源码构建。
+        # 用 restore/save 分开是为了让中间步骤失败时也能保存已编译的包，
+        # 冷构建期间每轮迭代都能复用上一轮成果。
         path: ~/.cache/vcpkg/archives
         key: ${{ runner.os }}-vcpkg-archives-macos-${{ hashFiles('vcpkg.json', 'ports/**', 'CMakePresets.json') }}
         restore-keys: |
@@ -67,3 +78,11 @@ jobs:
 
     - name: Run tests
       run: ctest --test-dir build/macos-debug --output-on-failure -j 2
+
+    - name: Save vcpkg packages
+      # 即使测试/构建失败也保存已完成编译的依赖包，缩短下一轮冷启动。
+      if: always() && steps.vcpkg-cache.outputs.cache-primary-key != ''
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.cache/vcpkg/archives
+        key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
