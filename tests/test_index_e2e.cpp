@@ -3568,6 +3568,11 @@ TEST_F(IndexE2ETest, DescendingIndexIsNotChosenByOptimizer) {
         ASSERT_TRUE(std::holds_alternative<int64_t>(rows[static_cast<size_t>(i)][0])) << "unexpected age value type";
         EXPECT_EQ(std::get<int64_t>(rows[static_cast<size_t>(i)][0]), i);
     }
+
+    // `IS NOT NULL` 全索引扫描也是索引候选点之一：DESC 索引同样不能被选中。
+    const auto nonnull_plan = explainQuery(
+        executor, "MATCH (n:Person) WHERE n.age IS NOT NULL RETURN n.age AS age ORDER BY n.age ASC LIMIT 5");
+    EXPECT_EQ(nonnull_plan.find("idx_age_desc"), std::string::npos) << nonnull_plan;
 }
 
 TEST_F(IndexE2ETest, DescendingIndexBuildBackfillsDescendingKeysAndKeepsWrites) {
@@ -3605,6 +3610,15 @@ TEST_F(IndexE2ETest, DescendingIndexBuildBackfillsDescendingKeysAndKeepsWrites) 
     EXPECT_GT(after.front(), full.front());
     for (size_t i = 1; i < after.size(); ++i)
         EXPECT_GT(after[i - 1], after[i]);
+
+    // SET 走维护路径：删除旧条目 + 写入新的 DESC 键；若旧键残留，扫描会多出条目。
+    ASSERT_TRUE(execSync(executor, "MATCH (n:Event {seq: 0}) SET n.seq = 99").error.empty());
+    std::vector<VertexId> updated_batch;
+    auto updated = drainVertexIds(env.async_data->scanVerticesByIndexIdRange(info->index_id, std::nullopt, std::nullopt,
+                                                                             updated_batch, false, false, desc));
+    ASSERT_EQ(updated.size(), 6u) << "stale index entry left behind after SET";
+    // seq: 99(vid1), 10(vid6), 4(vid5), 3(vid4), 2(vid3), 1(vid2)；旧 seq=0 条目必须已删除。
+    EXPECT_EQ(updated, (std::vector<VertexId>{1, 6, 5, 4, 3, 2}));
 }
 
 TEST_F(IndexE2ETest, DescendingIndexPhysicalScanAndExplain) {
@@ -3704,4 +3718,57 @@ TEST_F(IndexE2ETest, DescendingEdgeIndexScan) {
                                                                  eq_batch, /*ascending=*/false));
     ASSERT_EQ(eq_edges.size(), 1u);
     EXPECT_EQ(eq_edges[0], desc_edges[2]);
+}
+
+TEST_F(IndexE2ETest, DescendingCompositeMixedDirectionScan) {
+    createLabel(env, "Event",
+                {
+                    {0, "seq", PropertyType::INT64, false, std::nullopt},
+                    {0, "name", PropertyType::STRING, false, std::nullopt},
+                });
+    QueryExecutor executor(*env.async_data, *env.async_meta, *env.session_pool, {});
+    executor.setSchemaGenerationTracker(env.schema_generations);
+
+    // vid 按插入顺序: seq0/a=1, seq0/b=2, seq1/a=3, seq1/b=4, seq2/a=5, seq2/b=6
+    for (int seq = 0; seq < 3; ++seq) {
+        for (const char* name : {"a", "b"}) {
+            auto created =
+                execSync(executor, "CREATE (n:Event {seq: " + std::to_string(seq) + ", name: '" + name + "'})");
+            ASSERT_TRUE(created.error.empty()) << created.error;
+        }
+    }
+
+    auto ddl = execSync(executor, "CREATE INDEX idx_event_seq_desc_name FOR (n:Event) ON (n.seq DESC, n.name ASC)");
+    ASSERT_TRUE(ddl.error.empty()) << ddl.error;
+    auto info = blockingWait(env.async_meta->getIndex("idx_event_seq_desc_name"));
+    ASSERT_TRUE(info.has_value());
+    ASSERT_EQ(info->ascending.size(), 2u);
+    EXPECT_FALSE(info->ascending[0]);
+    EXPECT_TRUE(info->ascending[1]);
+    ASSERT_EQ(info->state, IndexState::PUBLIC);
+
+    const IndexAccessorDirections mixed{false, true};
+
+    // 全量正向扫描顺序 = (seq DESC, name ASC) ⇒ 5,6,3,4,1,2。
+    std::vector<VertexId> full_batch;
+    auto full = drainVertexIds(env.async_data->scanVerticesByIndexIdRange(info->index_id, std::nullopt, std::nullopt,
+                                                                          full_batch, false, false, mixed));
+    ASSERT_EQ(full.size(), 6u);
+    EXPECT_EQ(full, (std::vector<VertexId>{5, 6, 3, 4, 1, 2}));
+
+    // 等值前缀 seq=1 ⇒ (a,b) ⇒ 3,4。
+    std::vector<VertexId> eq_batch;
+    auto eq = drainVertexIds(
+        env.async_data->scanVerticesByIndexId(info->index_id, {PropertyValue{int64_t(1)}}, eq_batch, mixed));
+    ASSERT_EQ(eq.size(), 2u);
+    EXPECT_EQ(eq, (std::vector<VertexId>{3, 4}));
+
+    // 等值前缀 + 第二个分量 range [a,b]（含边界）⇒ 3,4。
+    std::vector<VertexId> range_batch;
+    std::optional<std::vector<PropertyValue>> lower{std::vector<PropertyValue>{int64_t(1), std::string("a")}};
+    std::optional<std::vector<PropertyValue>> upper{std::vector<PropertyValue>{int64_t(1), std::string("b")}};
+    auto range = drainVertexIds(
+        env.async_data->scanVerticesByIndexIdRange(info->index_id, lower, upper, range_batch, true, true, mixed));
+    ASSERT_EQ(range.size(), 2u);
+    EXPECT_EQ(range, (std::vector<VertexId>{3, 4}));
 }
