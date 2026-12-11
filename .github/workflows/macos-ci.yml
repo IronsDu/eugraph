@@ -19,7 +19,7 @@ jobs:
   build-macos:
     name: macOS (arm64)
     runs-on: macos-15
-    timeout-minutes: 240
+    timeout-minutes: 360
     permissions:
       contents: read
     env:
