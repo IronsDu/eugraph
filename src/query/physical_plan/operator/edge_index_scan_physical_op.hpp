@@ -47,6 +47,9 @@ public:
     void explain(ExplainNode& node, const ExplainContext& ctx) const override;
 
 private:
+    /// 从 schema 中的 edge IndexDef 解析键分量方向（index_id_ == 0 = 全 ASC）。
+    void resolveDirections();
+
     std::string src_var_;
     std::string dst_var_;
     std::string edge_var_;
@@ -60,6 +63,8 @@ private:
     IAsyncGraphDataStore& store_;
     std::shared_ptr<const GraphSchema> schema_;
     uint32_t index_id_ = 0;
+    /// 键分量方向（按 prop_ids_ 顺序；空 = 全 ASC）。
+    IndexAccessorDirections directions_;
     std::optional<IndexReadHandle> read_handle_;
 };
 

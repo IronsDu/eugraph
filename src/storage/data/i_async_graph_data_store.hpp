@@ -207,20 +207,26 @@ public:
     virtual folly::coro::Task<bool> createIndex(const std::string& table_name) = 0;
     virtual folly::coro::Task<bool> dropIndex(const std::string& table_name) = 0;
     virtual folly::coro::Task<bool> insertIndexEntry(const std::string& table, const PropertyValue& value,
-                                                     uint64_t entity_id) = 0;
+                                                     uint64_t entity_id, bool ascending = true) = 0;
     virtual folly::coro::Task<bool> insertIndexEntry(const std::string& table, const std::vector<PropertyValue>& values,
-                                                     uint64_t entity_id) = 0;
+                                                     uint64_t entity_id,
+                                                     const IndexAccessorDirections& directions = {}) = 0;
     virtual folly::coro::Task<bool> insertIndexEntry(const std::string& table, const PropertyValue& value,
-                                                     uint64_t entity_id, std::string payload) = 0;
+                                                     uint64_t entity_id, std::string payload,
+                                                     bool ascending = true) = 0;
     virtual folly::coro::Task<bool> insertIndexEntry(const std::string& table, const std::vector<PropertyValue>& values,
-                                                     uint64_t entity_id, std::string payload) = 0;
+                                                     uint64_t entity_id, std::string payload,
+                                                     const IndexAccessorDirections& directions = {}) = 0;
     virtual folly::coro::Task<bool> deleteIndexEntry(const std::string& table, const PropertyValue& value,
-                                                     uint64_t entity_id) = 0;
+                                                     uint64_t entity_id, bool ascending = true) = 0;
     virtual folly::coro::Task<bool> deleteIndexEntry(const std::string& table, const std::vector<PropertyValue>& values,
-                                                     uint64_t entity_id) = 0;
-    virtual folly::coro::Task<bool> checkUniqueConstraint(const std::string& table, const PropertyValue& value) = 0;
+                                                     uint64_t entity_id,
+                                                     const IndexAccessorDirections& directions = {}) = 0;
+    virtual folly::coro::Task<bool> checkUniqueConstraint(const std::string& table, const PropertyValue& value,
+                                                          bool ascending = true) = 0;
     virtual folly::coro::Task<bool> checkUniqueConstraint(const std::string& table,
-                                                          const std::vector<PropertyValue>& values) = 0;
+                                                          const std::vector<PropertyValue>& values,
+                                                          const IndexAccessorDirections& directions = {}) = 0;
 
     // ==================== 在线索引构建：变更表（delta） ====================
 
@@ -232,7 +238,8 @@ public:
     /// 写一条变更（与实体写入同一事务，由调用方保证）。
     virtual folly::coro::Task<bool> putDeltaEntry(const std::string& delta_table,
                                                   const std::vector<PropertyValue>& values, uint64_t entity_id,
-                                                  bool is_delete, std::string_view payload = {}) = 0;
+                                                  bool is_delete, std::string_view payload = {},
+                                                  const IndexAccessorDirections& directions = {}) = 0;
 
     /// 重放一批：按键序应用到索引表、删除已应用的 delta 行；调用方负责事务。
     virtual folly::coro::Task<IndexDeltaReplayResult> replayDeltaBatch(const std::string& index_table,
@@ -244,57 +251,61 @@ public:
 
     // Index Scan
     virtual folly::coro::AsyncGenerator<std::span<const VertexId>>
-    scanVerticesByIndex(LabelId label_id, uint16_t prop_id, const PropertyValue& value, std::vector<VertexId>& out) = 0;
+    scanVerticesByIndex(LabelId label_id, uint16_t prop_id, const PropertyValue& value, std::vector<VertexId>& out,
+                        bool ascending = true) = 0;
     virtual folly::coro::AsyncGenerator<std::span<const VertexId>>
     scanVerticesByIndexPrefix(LabelId label_id, uint16_t prop_id, const PropertyValue& prefix,
-                              std::vector<VertexId>& out) = 0;
+                              std::vector<VertexId>& out, bool ascending = true) = 0;
     virtual folly::coro::AsyncGenerator<std::span<const VertexId>>
     scanVerticesByIndexComposite(LabelId label_id, const std::vector<uint16_t>& prop_ids,
-                                 const std::vector<PropertyValue>& values, std::vector<VertexId>& out) = 0;
+                                 const std::vector<PropertyValue>& values, std::vector<VertexId>& out,
+                                 const IndexAccessorDirections& directions = {}) = 0;
     virtual folly::coro::AsyncGenerator<std::span<const VertexId>>
     scanVerticesByIndexCompositePrefix(LabelId label_id, const std::vector<uint16_t>& prop_ids,
                                        const std::vector<PropertyValue>& values, size_t prefix_col,
-                                       std::vector<VertexId>& out) = 0;
+                                       std::vector<VertexId>& out, const IndexAccessorDirections& directions = {}) = 0;
     virtual folly::coro::AsyncGenerator<std::span<const VertexId>>
     scanVerticesByIndexRange(LabelId label_id, uint16_t prop_id, const std::optional<PropertyValue>& start,
                              const std::optional<PropertyValue>& end, std::vector<VertexId>& out,
-                             bool start_inclusive = false, bool end_inclusive = false) = 0;
+                             bool start_inclusive = false, bool end_inclusive = false, bool ascending = true) = 0;
+    virtual folly::coro::AsyncGenerator<std::span<const VertexId>> scanVerticesByIndexRangeComposite(
+        LabelId label_id, const std::vector<uint16_t>& prop_ids, const std::optional<std::vector<PropertyValue>>& start,
+        const std::optional<std::vector<PropertyValue>>& end, std::vector<VertexId>& out, bool start_inclusive = false,
+        bool end_inclusive = false, const IndexAccessorDirections& directions = {}) = 0;
     virtual folly::coro::AsyncGenerator<std::span<const VertexId>>
-    scanVerticesByIndexRangeComposite(LabelId label_id, const std::vector<uint16_t>& prop_ids,
-                                      const std::optional<std::vector<PropertyValue>>& start,
-                                      const std::optional<std::vector<PropertyValue>>& end, std::vector<VertexId>& out,
-                                      bool start_inclusive = false, bool end_inclusive = false) = 0;
-    virtual folly::coro::AsyncGenerator<std::span<const VertexId>>
-    scanVerticesByIndexId(uint32_t index_id, const std::vector<PropertyValue>& values, std::vector<VertexId>& out) = 0;
+    scanVerticesByIndexId(uint32_t index_id, const std::vector<PropertyValue>& values, std::vector<VertexId>& out,
+                          const IndexAccessorDirections& directions = {}) = 0;
     virtual folly::coro::AsyncGenerator<std::span<const VertexId>>
     scanVerticesByIndexIdPrefix(uint32_t index_id, const std::vector<PropertyValue>& values, size_t prefix_col,
-                                std::vector<VertexId>& out) = 0;
+                                std::vector<VertexId>& out, const IndexAccessorDirections& directions = {}) = 0;
 
     /// 主键点查：在 index_id 指定的唯一索引上按完整元组做等值查找，取 vid 最小者。
     /// 找不到返回 nullopt。取最小者与「重复主键 first-wins」的语义一致
-    /// （并发写入同一主键时索引里可能有多条）。
+    /// （并发写入同一主键时索引里可能有多条）。唯一/PK 索引固定 ASC。
     virtual folly::coro::Task<std::optional<VertexId>>
     lookupVertexByPrimaryKey(uint32_t index_id, const std::vector<PropertyValue>& values) = 0;
     virtual folly::coro::AsyncGenerator<std::span<const VertexId>>
     scanVerticesByIndexIdRange(uint32_t index_id, const std::optional<std::vector<PropertyValue>>& start,
                                const std::optional<std::vector<PropertyValue>>& end, std::vector<VertexId>& out,
-                               bool start_inclusive = false, bool end_inclusive = false) = 0;
+                               bool start_inclusive = false, bool end_inclusive = false,
+                               const IndexAccessorDirections& directions = {}) = 0;
 
     // Edge Index Scan
     virtual folly::coro::AsyncGenerator<std::span<const EdgeIndexScanEntry>>
     scanEdgesByIndex(EdgeLabelId label_id, uint16_t prop_id, const PropertyValue& value,
-                     std::vector<EdgeIndexScanEntry>& out) = 0;
+                     std::vector<EdgeIndexScanEntry>& out, bool ascending = true) = 0;
     virtual folly::coro::AsyncGenerator<std::span<const EdgeIndexScanEntry>>
     scanEdgesByIndexComposite(EdgeLabelId label_id, const std::vector<uint16_t>& prop_ids,
-                              const std::vector<PropertyValue>& values, std::vector<EdgeIndexScanEntry>& out) = 0;
+                              const std::vector<PropertyValue>& values, std::vector<EdgeIndexScanEntry>& out,
+                              const IndexAccessorDirections& directions = {}) = 0;
     virtual folly::coro::AsyncGenerator<std::span<const EdgeIndexScanEntry>>
     scanEdgesByIndexRange(EdgeLabelId label_id, uint16_t prop_id, const std::optional<PropertyValue>& start,
-                          const std::optional<PropertyValue>& end, std::vector<EdgeIndexScanEntry>& out) = 0;
-    virtual folly::coro::AsyncGenerator<std::span<const EdgeIndexScanEntry>>
-    scanEdgesByIndexRangeComposite(EdgeLabelId label_id, const std::vector<uint16_t>& prop_ids,
-                                   const std::optional<std::vector<PropertyValue>>& start,
-                                   const std::optional<std::vector<PropertyValue>>& end,
-                                   std::vector<EdgeIndexScanEntry>& out) = 0;
+                          const std::optional<PropertyValue>& end, std::vector<EdgeIndexScanEntry>& out,
+                          bool ascending = true) = 0;
+    virtual folly::coro::AsyncGenerator<std::span<const EdgeIndexScanEntry>> scanEdgesByIndexRangeComposite(
+        EdgeLabelId label_id, const std::vector<uint16_t>& prop_ids,
+        const std::optional<std::vector<PropertyValue>>& start, const std::optional<std::vector<PropertyValue>>& end,
+        std::vector<EdgeIndexScanEntry>& out, const IndexAccessorDirections& directions = {}) = 0;
 
     // Batch write (single transaction, single dispatch)
     struct BatchVertexEntry {

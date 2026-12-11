@@ -2,6 +2,7 @@
 
 #include "query/catalog/catalog.hpp"
 #include "query/optimizer/analysis/expand_strategy.hpp"
+#include "query/optimizer/analysis/index_condition.hpp"
 #include "query/optimizer/analysis/materialization_req.hpp"
 #include "query/optimizer/analysis/order_analysis.hpp"
 #include "query/optimizer/analysis/physical_properties.hpp"
@@ -6730,4 +6731,27 @@ TEST(TopNBoundaryAnalysisTest, RefusesIneligibleShapes) {
         auto plans = analyzeTopNBoundaryPushdown(fixture.root, pushed, /*read_only=*/false);
         EXPECT_TRUE(plans.empty());
     }
+}
+
+// ==================== Index direction guard ====================
+
+TEST(IndexDirectionGuardTest, OnlyAscendingIndexesAreUsableByTheAscOnlyOptimizer) {
+    LabelDef::IndexDef asc_idx;
+    IndexAccessorDef a;
+    a.property_name = "creationDate";
+    a.ascending = true;
+    IndexAccessorDef b;
+    b.property_name = "id";
+    b.ascending = true;
+    asc_idx.accessors = {a, b};
+    EXPECT_TRUE(indexUsableByAscOptimizer(asc_idx));
+
+    LabelDef::IndexDef desc_idx = asc_idx;
+    desc_idx.accessors[0].ascending = false;
+    EXPECT_FALSE(indexUsableByAscOptimizer(desc_idx));
+
+    // 旧 edge 定义没有 accessors（键格式全 ASC）⇒ 仍可用。
+    LabelDef::IndexDef legacy_edge;
+    legacy_edge.prop_ids = {3};
+    EXPECT_TRUE(indexUsableByAscOptimizer(legacy_edge));
 }

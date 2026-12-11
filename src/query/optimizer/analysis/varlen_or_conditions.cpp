@@ -64,7 +64,8 @@ uint32_t findUsableIndex(const catalog::Catalog& catalog, LabelId label, const s
     if (it == catalog.allLabels().end())
         return 0;
     for (const auto& index : it->second.indexes) {
-        if (index.index_id == 0 || index.state != IndexState::PUBLIC || index.encoding_version != 2)
+        if (index.index_id == 0 || index.state != IndexState::PUBLIC || index.encoding_version != 2 ||
+            !indexUsableByAscOptimizer(index))
             continue;
         for (const auto& accessor : index.accessors) {
             if (accessor.property_name == property_name)

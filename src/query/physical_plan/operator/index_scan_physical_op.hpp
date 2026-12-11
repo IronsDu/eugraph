@@ -56,6 +56,9 @@ public:
     void explain(ExplainNode& node, const ExplainContext& ctx) const override;
 
 private:
+    /// 从 schema 中的 IndexDef 解析键分量方向（index_id_ == 0 的 legacy 表 = 全 ASC）。
+    void resolveDirections();
+
     std::string variable_;
     LabelId label_id_;
     uint32_t index_id_ = 0;
@@ -67,6 +70,8 @@ private:
     std::optional<std::vector<PropertyValue>> range_end_;   // range end (composite or single)
     bool range_start_inclusive_ = false;
     bool range_end_inclusive_ = false;
+    /// 键分量方向（按 prop_ids_ 顺序；空 = 全 ASC）。
+    IndexAccessorDirections directions_;
     std::vector<binder::BoundType> output_types_;
     IAsyncGraphDataStore& store_;
     std::shared_ptr<const GraphSchema> schema_;

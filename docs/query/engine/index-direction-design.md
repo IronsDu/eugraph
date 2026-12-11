@@ -1,7 +1,8 @@
 # 索引方向（ASC/DESC）设计
 
-> 状态：2026-12-11，**设计稿**。目标是在**一个 PR** 内完成索引方向相关能力；
-> 优化器/CBO 与 c9/LDBC 优化另开阶段。暂无用户/历史数据，不做兼容与迁移。
+> 状态：2026-12-11，**实现完成（L0/L1 绿），L2/数据验证待跑**。目标是在**一个 PR**
+> 内完成索引方向相关能力；优化器/CBO 与 c9/LDBC 优化另开阶段。暂无用户/历史数据，
+> 不做兼容与迁移。实现决策见 §11.1。
 >
 > 关联：[c9-order-driven-design.md](c9-order-driven-design.md)、
 > [optimizer-next-steps.md](optimizer-next-steps.md) P8/P9。
@@ -73,6 +74,9 @@ CREATE INDEX idx_edge FOR ()-[r:KNOWS]-() ON (r.creationDate DESC)
 - `IndexPropertyAccessor`（parser）增加 `bool ascending = true;`
 - `IndexAccessorDef`（schema/catalog）增加 `bool ascending = true;`
 - `IndexDef` 通过 `accessors` 携带方向；`prop_ids` 仍按 accessor 顺序；
+  **edge 索引也写 `accessors`**（`is_strong=false`，与 `prop_ids` 同序），
+  方向只有一个来源；`createEdgeIndex` 保留为全 ASC 的兼容入口，内部走
+  `createEdgeIndexWithAccessors`；edge 表名/扫描仍用 `prop_ids`（不变）；
 - schema/meta 的序列化/反序列化包含方向；
 - index id/unique/state/encoding_version 不变逻辑，但 encoding_version 可以提升
   （不做旧版本读取）。
@@ -169,8 +173,13 @@ string: 0x04 + escaped bytes + 0x00 0x00
 也不做方向感知的 `GenerateIndexScan`。为避免 DESC 索引被现有（只理解 ASC 的）
 访问路径错误使用：
 
-- 在 index selection/`GenerateIndexScan`（或索引候选收集处）加一个明确的
-  **guard**：跳过任何含 DESC accessor 的索引；
+- 在 optimizer/analysis 加一个共享判定 `indexUsableByAscOptimizer`
+  （全部 accessor 均 ASC），并在**所有**索引候选收集点使用：`GenerateIndexScan`
+  主循环、`IS NOT NULL` 全索引扫描、`ResolveIndexProbe`、`GenerateIndexJoin`
+  反链、`varlen_or_conditions::findUsableIndex`、`prune_varlen_or_filters::
+  findUsableIndex`。只 guard 一个点不够：`indexProvidedOrder`（order_analysis /
+  memo / task / physical_properties）以 `scan.index_id` 为键**无条件假设 ASC**，
+  任何一处漏选都会产生错误的顺序声明；
 - ASC 索引的现有查询行为/计划/性能必须 0 回归；
 - DESC 索引在索引 PR 里通过**直接 index scan API/物理算子测试**验证，
   不通过 CBO 选路；
@@ -258,6 +267,35 @@ guard 是**有意的正确性边界**，不是永久限制；优化器 PR 必须
   “DESC 索引永远不被选”变成隐性负债。
 - **null 排序**：本 PR 固化 ASC-first/DESC-last；如果未来需要 NULLS FIRST/LAST，
   单独设计。
+
+## 11.1 实现备注（2026-12-11，索引 PR）
+
+- **方向编码**：`IndexKeyCodec` 增加按分量方向的 encode/equality/prefix 重载；
+  DESC = 整段 ASC 编码逐字节取反（含类型 tag、string escape/终止符）。entity_id
+  后缀始终 ASC。
+- **range 映射唯一入口**：`IndexKeyCodec::encodeRangeBounds(equality_prefix,
+  lower, lower_inclusive, upper, upper_inclusive, directions)`，DESC 分量交换
+  value 上/下界；排他下界补 8×0xFF 越过该值全部 entity_id，包含上界补 8×0xFF。
+  `IndexScanCursorImpl::Spec` 无需新增字段（正向扫描 + key-space 比较不变）。
+- **prefix**：`encodePrefix(value, ascending)` 对 DESC 取反后仍是复合 key 的
+  字节前缀；`STARTS WITH` 的 prefix 编码在 async 层完成，cursor 仍收原始字节。
+- **写入**：`VertexIndexEntry`/`EdgeIndexEntry`/`IndexWriteItem`/`IndexBuildSpec`
+  携带方向；DML 维护、批量装载、builder、delta 写（`putDeltaEntry`）共用同一份
+  方向表，避免写/扫不一致。
+- **读取**：物理 `IndexScan`/`EdgeIndexScan` 在构造时用已有的
+  `schema_ + index_id_` 解析 `IndexDef` 方向（physical 只消费 descriptor，
+  不做策略判断）；legacy `index_id == 0` / label+prop 表视为 ASC。
+- **`IndexScanValuesPhysicalOp`**（dynamic-key 探测）仍按 ASC：它的所有 index_id
+  来自被 guard 的规则，PR 内不可能指向 DESC 索引；优化器阶段随 guard 一起解除。
+- **`encoding_version` 保持 2**：本次不改 ASC key 字节；metadata codec 增加
+  accessor 方向字节本身已使旧库不可读（无 magic/版本头，不做旧格式读取），
+  无需再 bump 版本号（bump 还要改 6 处 `== 2` 判定，无安全收益）。
+- **SHOW INDEXES**：`property` 列渲染为 `prop ASC|DESC, ...`（列数不变，
+  loader 只按位置读第 0/4 列）；TCK 自建 feature 已同步。
+- **UNIQUE/PK**：DDL 对 `UNIQUE` 索引出现 DESC accessor 直接报错；PK 唯一索引
+  由 loader 用 ASC `CREATE UNIQUE INDEX` 建立，不受影响。
+- **benchmark**：`ldbc-sf01-composite.schema.json` 增加
+  `(creationDate DESC, id ASC)` 索引（c9 前置）；重导入后即可用。
 
 ## 12. 参考实现点
 

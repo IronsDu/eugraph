@@ -201,6 +201,8 @@ void MetadataCodec::encodeIndexDef(std::string& buf, const LabelDef::IndexDef& i
         encodeU8(buf, acc.is_strong ? 1 : 0);
         encodeU16(buf, acc.source_label_id);
         encodeString(buf, acc.property_name);
+        // 方向是键格式的一部分：DESC 分量按字节取反编码（不做旧格式读取）。
+        encodeU8(buf, acc.ascending ? 1 : 0);
     }
     encodeU16(buf, static_cast<uint16_t>(idx.prop_ids.size()));
     for (auto pid : idx.prop_ids)
@@ -220,6 +222,7 @@ LabelDef::IndexDef MetadataCodec::decodeIndexDef(std::string_view data, size_t& 
         idx.accessors[i].is_strong = decodeU8(data, offset) != 0;
         idx.accessors[i].source_label_id = decodeU16(data, offset);
         idx.accessors[i].property_name = decodeString(data, offset);
+        idx.accessors[i].ascending = decodeU8(data, offset) != 0;
     }
     auto count = decodeU16(data, offset);
     idx.prop_ids.resize(count);

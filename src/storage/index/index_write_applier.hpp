@@ -34,13 +34,14 @@ namespace index_write_detail {
 
 inline folly::coro::Task<IndexWriteStatus> applyLegacy(IAsyncGraphDataStore& store, const IndexWriteItem& item) {
     if (item.is_delete) {
-        co_return (co_await store.deleteIndexEntry(item.legacy_table, item.values, item.entity_id))
+        co_return (co_await store.deleteIndexEntry(item.legacy_table, item.values, item.entity_id, item.directions))
             ? IndexWriteStatus::kApplied
             : IndexWriteStatus::kRetryLater;
     }
-    if (item.unique && !(co_await store.checkUniqueConstraint(item.legacy_table, item.values)))
+    if (item.unique && !(co_await store.checkUniqueConstraint(item.legacy_table, item.values, item.directions)))
         co_return IndexWriteStatus::kUniqueConflict;
-    co_return (co_await store.insertIndexEntry(item.legacy_table, item.values, item.entity_id, item.payload))
+    co_return (
+        co_await store.insertIndexEntry(item.legacy_table, item.values, item.entity_id, item.payload, item.directions))
         ? IndexWriteStatus::kApplied
         : IndexWriteStatus::kRetryLater;
 }
@@ -62,8 +63,8 @@ inline folly::coro::Task<IndexWriteStatus> applyAdmittedDelta(IAsyncGraphDataSto
                                                               const IndexWriteItem& item) {
     if (runtime.phase() == IndexPhase::kError || runtime.lifecycle() != IndexLifecycle::kActive)
         co_return IndexWriteStatus::kSkipped;
-    const bool ok =
-        co_await store.putDeltaEntry(runtime.deltaTable(), item.values, item.entity_id, item.is_delete, item.payload);
+    const bool ok = co_await store.putDeltaEntry(runtime.deltaTable(), item.values, item.entity_id, item.is_delete,
+                                                 item.payload, item.directions);
     if (!ok)
         co_return IndexWriteStatus::kRetryLater;
     runtime.adjustDeltaBacklog(1);
@@ -95,8 +96,8 @@ inline folly::coro::Task<IndexWriteStatus> applyIndexWrite(IAsyncGraphDataStore&
             if (!decision.guard)
                 co_return IndexWriteStatus::kRetryLater; // 不应发生（route 已保证）
             index_write_detail::bindAdmissionToTransaction(store, item.index_id, std::move(*decision.guard));
-            const bool ok =
-                co_await store.putDeltaEntry(decision.table, item.values, item.entity_id, item.is_delete, item.payload);
+            const bool ok = co_await store.putDeltaEntry(decision.table, item.values, item.entity_id, item.is_delete,
+                                                         item.payload, item.directions);
             if (ok) {
                 if (auto runtime = registry->find(item.index_id))
                     runtime->adjustDeltaBacklog(1);
@@ -106,13 +107,16 @@ inline folly::coro::Task<IndexWriteStatus> applyIndexWrite(IAsyncGraphDataStore&
         }
         case IndexWriteDestination::kIndexTable: {
             if (item.is_delete) {
-                co_return (co_await store.deleteIndexEntry(decision.table, item.values, item.entity_id))
+                co_return (
+                    co_await store.deleteIndexEntry(decision.table, item.values, item.entity_id, item.directions))
                     ? IndexWriteStatus::kApplied
                     : IndexWriteStatus::kRetryLater;
             }
-            if (decision.check_unique && !(co_await store.checkUniqueConstraint(decision.table, item.values)))
+            if (decision.check_unique &&
+                !(co_await store.checkUniqueConstraint(decision.table, item.values, item.directions)))
                 co_return IndexWriteStatus::kUniqueConflict;
-            co_return (co_await store.insertIndexEntry(decision.table, item.values, item.entity_id, item.payload))
+            co_return (co_await store.insertIndexEntry(decision.table, item.values, item.entity_id, item.payload,
+                                                       item.directions))
                 ? IndexWriteStatus::kApplied
                 : IndexWriteStatus::kRetryLater;
         }

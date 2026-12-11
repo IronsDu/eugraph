@@ -25,6 +25,7 @@ EdgeIndexScanPhysicalOp::EdgeIndexScanPhysicalOp(std::string src_var, std::strin
         if (range_end.has_value())
             range_end_ = std::vector<PropertyValue>{std::move(*range_end)};
     }
+    resolveDirections();
 }
 
 // Composite constructor
@@ -39,7 +40,26 @@ EdgeIndexScanPhysicalOp::EdgeIndexScanPhysicalOp(std::string src_var, std::strin
     : src_var_(std::move(src_var)), dst_var_(std::move(dst_var)), edge_var_(std::move(edge_var)), label_id_(label_id),
       prop_ids_(std::move(prop_ids)), mode_(mode), eq_values_(std::move(eq_values)),
       range_start_(std::move(range_start)), range_end_(std::move(range_end)), output_types_(std::move(output_types)),
-      store_(store), schema_(std::move(schema)), index_id_(index_id) {}
+      store_(store), schema_(std::move(schema)), index_id_(index_id) {
+    resolveDirections();
+}
+
+void EdgeIndexScanPhysicalOp::resolveDirections() {
+    if (index_id_ == 0 || !schema_)
+        return;
+    for (const auto& [elid, elabel] : schema_->edge_labels) {
+        (void)elid;
+        for (const auto& idx : elabel.indexes) {
+            if (idx.index_id != index_id_)
+                continue;
+            directions_.clear();
+            directions_.reserve(idx.accessors.size());
+            for (const auto& acc : idx.accessors)
+                directions_.push_back(acc.ascending);
+            return;
+        }
+    }
+}
 
 folly::coro::AsyncGenerator<DataChunk> EdgeIndexScanPhysicalOp::executeChunk() {
     if (index_id_ != 0) {
@@ -51,11 +71,14 @@ folly::coro::AsyncGenerator<DataChunk> EdgeIndexScanPhysicalOp::executeChunk() {
     }
     std::vector<EdgeIndexScanEntry> scan_batch;
     folly::coro::AsyncGenerator<std::span<const EdgeIndexScanEntry>> gen;
+    const bool single_ascending = directions_.empty() || directions_.front();
     if (mode_ == ScanMode::EQUALITY) {
         if (prop_ids_.size() == 1) {
-            gen = cancellable(store_.scanEdgesByIndex(label_id_, prop_ids_[0], eq_values_[0], scan_batch));
+            gen = cancellable(
+                store_.scanEdgesByIndex(label_id_, prop_ids_[0], eq_values_[0], scan_batch, single_ascending));
         } else {
-            gen = cancellable(store_.scanEdgesByIndexComposite(label_id_, prop_ids_, eq_values_, scan_batch));
+            gen = cancellable(
+                store_.scanEdgesByIndexComposite(label_id_, prop_ids_, eq_values_, scan_batch, directions_));
         }
     } else {
         if (prop_ids_.size() == 1) {
@@ -65,10 +88,11 @@ folly::coro::AsyncGenerator<DataChunk> EdgeIndexScanPhysicalOp::executeChunk() {
                 start = (*range_start_)[0];
             if (range_end_.has_value())
                 end = (*range_end_)[0];
-            gen = cancellable(store_.scanEdgesByIndexRange(label_id_, prop_ids_[0], start, end, scan_batch));
-        } else {
             gen = cancellable(
-                store_.scanEdgesByIndexRangeComposite(label_id_, prop_ids_, range_start_, range_end_, scan_batch));
+                store_.scanEdgesByIndexRange(label_id_, prop_ids_[0], start, end, scan_batch, single_ascending));
+        } else {
+            gen = cancellable(store_.scanEdgesByIndexRangeComposite(label_id_, prop_ids_, range_start_, range_end_,
+                                                                    scan_batch, directions_));
         }
     }
 

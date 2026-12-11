@@ -301,7 +301,7 @@ CreateNodePhysicalOp::buildLabelProps(ExpressionEvaluator& evaluator, const Data
 
 folly::coro::Task<bool>
 CreateNodePhysicalOp::insertVertex(VertexId vid, const std::vector<std::pair<LabelId, Properties>>& label_props) {
-    auto planned_entries = collectVertexIndexEntriesFromLabelProps(label_defs_, label_props, vid);
+    auto planned_entries = compute::collectVertexIndexEntriesFromLabelProps(label_defs_, label_props, vid);
 
     // unique 的检查交给 applier：BUILDING 期不查（索引未完成），PUBLIC 后由它查重。
     if (!(co_await store_.insertVertex(vid, label_props)))

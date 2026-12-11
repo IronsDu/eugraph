@@ -36,6 +36,8 @@ struct IndexBuildAccessor {
     LabelId source_label_id = INVALID_LABEL_ID;
     uint16_t source_prop_id = UINT16_MAX;
     std::string property_name;
+    /// 该分量在索引键中的排序方向（DESC 分量按字节取反编码）。
+    bool ascending = true;
 };
 
 struct IndexBuildSpec {
@@ -48,6 +50,7 @@ struct IndexBuildSpec {
     std::string delta_table;
     std::vector<IndexBuildAccessor> accessors;    ///< 顶点；按索引键顺序
     std::vector<uint16_t> edge_prop_ids;          ///< 边；按索引键顺序
+    IndexAccessorDirections edge_directions;      ///< 边；与 edge_prop_ids 同序（空 = 全 ASC）
     uint64_t total_entities = 0;                  ///< 已知总数（顶点进度；0=未知）
     std::unordered_map<LabelId, LabelDef> labels; ///< schema 快照（weak 解析/anon 用）
     LabelId anon_label_id = INVALID_LABEL_ID;

@@ -68,6 +68,15 @@ inline bool indexIsLive(const LabelDef::IndexDef& idx) {
     return idx.state == IndexState::WRITE_ONLY || idx.state == IndexState::PUBLIC;
 }
 
+/// 索引键分量方向（顶点/边统一取 accessors；空 accessors 的旧 edge 定义 = 全 ASC）。
+inline IndexAccessorDirections indexDirections(const LabelDef::IndexDef& idx) {
+    IndexAccessorDirections dirs;
+    dirs.reserve(idx.accessors.size());
+    for (const auto& acc : idx.accessors)
+        dirs.push_back(acc.ascending);
+    return dirs;
+}
+
 } // namespace index_maint_detail
 
 /// 依据即将写入的 (标签, 属性) 计算顶点应当写入的索引条目。
@@ -115,8 +124,8 @@ collectVertexIndexEntriesFromLabelProps(const std::unordered_map<LabelId, LabelD
                 }
             }
             if (all_present)
-                entries.push_back(
-                    VertexIndexEntry{vidxTableById(idx.index_id), std::move(values), vid, idx.unique, idx.index_id});
+                entries.push_back(VertexIndexEntry{vidxTableById(idx.index_id), std::move(values), vid, idx.unique,
+                                                   idx.index_id, indexDirections(idx)});
         }
     }
     return entries;
@@ -149,7 +158,8 @@ inline std::vector<EdgeIndexEntry> collectEdgeIndexEntries(const std::unordered_
 
         auto table =
             idx.prop_ids.size() == 1 ? eidxTable(elid, idx.prop_ids[0]) : eidxCompositeTable(elid, idx.prop_ids);
-        entries.push_back(EdgeIndexEntry{std::move(table), std::move(values), eid, idx.unique, idx.index_id});
+        entries.push_back(EdgeIndexEntry{std::move(table), std::move(values), eid, idx.unique, idx.index_id,
+                                         index_maint_detail::indexDirections(idx)});
     }
     return entries;
 }
@@ -166,6 +176,7 @@ inline int insertVertexIndexEntries(ISyncGraphDataStore& store, GraphSession& se
         item.values = entry.values;
         item.entity_id = entry.vid;
         item.unique = entry.unique;
+        item.directions = entry.directions;
         const auto status = applyIndexWriteSync(store, session, store.indexRegistry(), item);
         if (status == IndexWriteStatus::kUniqueConflict) {
             spdlog::warn("Unique index constraint violated while maintaining index entry for vertex {}", entry.vid);
@@ -191,6 +202,7 @@ inline int insertEdgeIndexEntries(ISyncGraphDataStore& store, GraphSession& sess
         item.values = entry.values;
         item.entity_id = entry.eid;
         item.unique = entry.unique;
+        item.directions = entry.directions;
         const auto status = applyIndexWriteSync(store, session, store.indexRegistry(), item);
         if (status == IndexWriteStatus::kUniqueConflict) {
             spdlog::warn("Unique edge index constraint violated while maintaining index entry for edge {}", entry.eid);

@@ -4,6 +4,7 @@
 #include "common/types/graph_types.hpp"
 #include "storage/data/i_async_graph_data_store.hpp"
 #include "storage/index/index_entry.hpp"
+#include "storage/index/index_maintenance.hpp"
 #include "storage/index/index_write_applier.hpp"
 
 #include <folly/coro/Task.h>
@@ -46,7 +47,8 @@ collectEdgeIndexEntries(IAsyncGraphDataStore& store,
             continue;
         auto table =
             idx.prop_ids.size() == 1 ? eidxTable(elid, idx.prop_ids[0]) : eidxCompositeTable(elid, idx.prop_ids);
-        entries.push_back(EdgeIndexEntry{std::move(table), std::move(values), eid, idx.unique, idx.index_id});
+        entries.push_back(EdgeIndexEntry{std::move(table), std::move(values), eid, idx.unique, idx.index_id,
+                                         index_maint_detail::indexDirections(idx)});
     }
     co_return entries;
 }
@@ -59,6 +61,7 @@ inline IndexWriteItem toIndexWriteItem(const EdgeIndexEntry& entry, bool is_dele
     item.entity_id = entry.eid;
     item.unique = entry.unique;
     item.is_delete = is_delete;
+    item.directions = entry.directions;
     return item;
 }
 

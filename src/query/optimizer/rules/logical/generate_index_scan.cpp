@@ -33,7 +33,8 @@ struct IndexScanChoice {
 std::optional<IndexScanChoice> chooseIndexScan(const LabelDef& label, const std::vector<IndexableCondition>& conds,
                                                const std::unordered_set<std::string>& anon_props) {
     for (const auto& idx : label.indexes) {
-        if (idx.index_id == 0 || idx.state != IndexState::PUBLIC || idx.encoding_version != 2 || idx.accessors.empty())
+        if (idx.index_id == 0 || idx.state != IndexState::PUBLIC || idx.encoding_version != 2 ||
+            idx.accessors.empty() || !indexUsableByAscOptimizer(idx))
             continue;
         IndexScanChoice out;
         out.index_id = idx.index_id;
@@ -186,7 +187,7 @@ void applyIndexAccessPaths(binder::BoundLogicalOperator& op, const catalog::Cata
                     const auto& candidate = (*prop)->candidates[0];
                     for (const auto& index : label_it->second.indexes) {
                         if (index.index_id == 0 || index.state != IndexState::PUBLIC || index.encoding_version != 2 ||
-                            index.accessors.size() != 1)
+                            index.accessors.size() != 1 || !indexUsableByAscOptimizer(index))
                             continue;
                         if (index.accessors[0].property_name != (*prop)->property_name)
                             continue;
