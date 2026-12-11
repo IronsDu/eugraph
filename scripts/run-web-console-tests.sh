@@ -19,12 +19,22 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK_DIR="${WORK_DIR:-${ROOT}/build/web-console-test-$$}"
 LOG_FILE="${WORK_DIR}/web-server.log"
 
+# util-linux 的 setsid 在 macOS 上不存在：没有它时直接后台启动，
+# 清理阶段对进程组的 kill 会失败并回退到普通 kill（见 cleanup）。
+start_detached() {
+    if command -v setsid >/dev/null 2>&1; then
+        setsid "$@"
+    else
+        "$@"
+    fi
+}
+
 cleanup() {
     local rc=$?
     if [[ -n "${SERVER_PID:-}" ]] && kill -0 "$SERVER_PID" 2>/dev/null; then
         kill -TERM -- "-$SERVER_PID" 2>/dev/null || kill "$SERVER_PID" 2>/dev/null || true
         sleep 1
-        kill -KILL -- "-$SERVER_PID" 2>/dev/null || true
+        kill -KILL -- "-$SERVER_PID" 2>/dev/null || kill -KILL "$SERVER_PID" 2>/dev/null || true
     fi
     if [[ "$rc" -eq 0 ]]; then
         rm -rf "$WORK_DIR"
@@ -41,7 +51,7 @@ trap cleanup EXIT
 
 mkdir -p "$WORK_DIR"
 
-setsid "$SERVER" \
+start_detached "$SERVER" \
     --thrift-port "$THRIFT_PORT" \
     --bolt-port "$BOLT_PORT" \
     --web-port "$WEB_PORT" \

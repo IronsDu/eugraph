@@ -23,17 +23,20 @@ file(WRITE "${CCR_PATCH_SCRIPT}" "\
 #!/bin/bash
 set -e
 SRC=\"$1\"
-sed -i 's|add_compile_options(-fsanitize=address -fsanitize=undefined)|# PATCHED: sanitizers removed|' \"$SRC/CMakeLists.txt\"
-sed -i 's|add_link_options(-fsanitize=address -fsanitize=undefined)|# PATCHED: sanitizers removed|' \"$SRC/CMakeLists.txt\"
-sed -i 's|add_subdirectory(compatibility)|# PATCHED: skip compatibility tests|' \"$SRC/CMakeLists.txt\"
-sed -i 's|const auto currentTestCaseStartedId = idGenerator->next_id();|&\\n        testCaseContext.InsertAt<std::string>(\"scenario.name\", pickle.name);\\n        testCaseContext.InsertAt<std::string>(\"scenario.uri\", pickle.uri);|' \"$SRC/cucumber_cpp/library/runtime/TestCaseRunner.cpp\"
+sed -i.bak 's|add_compile_options(-fsanitize=address -fsanitize=undefined)|# PATCHED: sanitizers removed|' \"$SRC/CMakeLists.txt\"
+sed -i.bak 's|add_link_options(-fsanitize=address -fsanitize=undefined)|# PATCHED: sanitizers removed|' \"$SRC/CMakeLists.txt\"
+sed -i.bak 's|add_subdirectory(compatibility)|# PATCHED: skip compatibility tests|' \"$SRC/CMakeLists.txt\"
+sed -i.bak 's|const auto currentTestCaseStartedId = idGenerator->next_id();|&\\n        testCaseContext.InsertAt<std::string>(\"scenario.name\", pickle.name);\\n        testCaseContext.InsertAt<std::string>(\"scenario.uri\", pickle.uri);|' \"$SRC/cucumber_cpp/library/runtime/TestCaseRunner.cpp\"
 # Patch Body.cpp: add global flags for step failure/skip detection (idempotent)
 grep -q 'gCcrStepHadFailure' \"$SRC/cucumber_cpp/library/util/Body.cpp\" || \\
-    sed -i 's|^namespace cucumber_cpp::library::util$|bool gCcrStepHadFailure = false;\\nbool gCcrStepWasSkipped = false;\\n\\nnamespace cucumber_cpp::library::util|' \"$SRC/cucumber_cpp/library/util/Body.cpp\"
+    sed -i.bak 's|^namespace cucumber_cpp::library::util$|bool gCcrStepHadFailure = false;\\nbool gCcrStepWasSkipped = false;\\n\\nnamespace cucumber_cpp::library::util|' \"$SRC/cucumber_cpp/library/util/Body.cpp\"
 grep -q 'gCcrStepHadFailure = true' \"$SRC/cucumber_cpp/library/util/Body.cpp\" || \\
-    sed -i 's|testStepResult.status = util::TestStepResultStatus::FAILED;|&\\n                    gCcrStepHadFailure = true;|' \"$SRC/cucumber_cpp/library/util/Body.cpp\"
+    sed -i.bak 's|testStepResult.status = util::TestStepResultStatus::FAILED;|&\\n                    gCcrStepHadFailure = true;|' \"$SRC/cucumber_cpp/library/util/Body.cpp\"
 grep -q 'gCcrStepWasSkipped' \"$SRC/cucumber_cpp/library/util/Body.cpp\" || \\
-    sed -i 's|if (testPartResult.fatally_failed())|if (testPartResult.skipped())\\n                    gCcrStepWasSkipped = true;\\n\\n                &|' \"$SRC/cucumber_cpp/library/util/Body.cpp\"
+    sed -i.bak 's|if (testPartResult.fatally_failed())|if (testPartResult.skipped())\\n                    gCcrStepWasSkipped = true;\\n\\n                &|' \"$SRC/cucumber_cpp/library/util/Body.cpp\"
+# `sed -i.bak` is accepted by both GNU and BSD sed; drop the backups so the
+# ExternalProject source tree stays clean.
+rm -f \"$SRC/CMakeLists.txt.bak\" \"$SRC/cucumber_cpp/library/runtime/TestCaseRunner.cpp.bak\" \"$SRC/cucumber_cpp/library/util/Body.cpp.bak\"
 ")
 
 # PATCH_COMMAND removes sanitizer flags that cause ABI incompatibility with vcpkg
@@ -184,27 +187,50 @@ target_link_libraries(tck_tests PRIVATE
     ccr_runner
 )
 
-# Use --start-group/--end-group to handle circular dependencies between static libs
-target_link_options(tck_tests PRIVATE
-    -Wl,--start-group
-    $<TARGET_FILE:ccr_runner>
-    $<TARGET_FILE:ccr_library>
-    $<TARGET_FILE:ccr_api>
-    $<TARGET_FILE:ccr_engine>
-    $<TARGET_FILE:ccr_formatter>
-    $<TARGET_FILE:ccr_tag_expr>
-    $<TARGET_FILE:ccr_util>
-    $<TARGET_FILE:ccr_support>
-    $<TARGET_FILE:ccr_assemble>
-    $<TARGET_FILE:ccr_cuke_expr>
-    $<TARGET_FILE:ccr_query>
-    $<TARGET_FILE:ccr_runtime>
-    $<TARGET_FILE:ccr_formatter_helper>
-    $<TARGET_FILE:ccr_gherkin>
-    $<TARGET_FILE:ccr_messages>
-    $<TARGET_FILE:ccr_pugixml>
-    -Wl,--end-group
-)
+# Use --start-group/--end-group to handle circular dependencies between static libs.
+# Apple ld64 has no --start-group; -force_load gives the same guarantee (every
+# archive member is available regardless of link order).
+if(APPLE)
+    target_link_options(tck_tests PRIVATE
+        "-Wl,-force_load,$<TARGET_FILE:ccr_runner>"
+        "-Wl,-force_load,$<TARGET_FILE:ccr_library>"
+        "-Wl,-force_load,$<TARGET_FILE:ccr_api>"
+        "-Wl,-force_load,$<TARGET_FILE:ccr_engine>"
+        "-Wl,-force_load,$<TARGET_FILE:ccr_formatter>"
+        "-Wl,-force_load,$<TARGET_FILE:ccr_tag_expr>"
+        "-Wl,-force_load,$<TARGET_FILE:ccr_util>"
+        "-Wl,-force_load,$<TARGET_FILE:ccr_support>"
+        "-Wl,-force_load,$<TARGET_FILE:ccr_assemble>"
+        "-Wl,-force_load,$<TARGET_FILE:ccr_cuke_expr>"
+        "-Wl,-force_load,$<TARGET_FILE:ccr_query>"
+        "-Wl,-force_load,$<TARGET_FILE:ccr_runtime>"
+        "-Wl,-force_load,$<TARGET_FILE:ccr_formatter_helper>"
+        "-Wl,-force_load,$<TARGET_FILE:ccr_gherkin>"
+        "-Wl,-force_load,$<TARGET_FILE:ccr_messages>"
+        "-Wl,-force_load,$<TARGET_FILE:ccr_pugixml>"
+    )
+else()
+    target_link_options(tck_tests PRIVATE
+        -Wl,--start-group
+        $<TARGET_FILE:ccr_runner>
+        $<TARGET_FILE:ccr_library>
+        $<TARGET_FILE:ccr_api>
+        $<TARGET_FILE:ccr_engine>
+        $<TARGET_FILE:ccr_formatter>
+        $<TARGET_FILE:ccr_tag_expr>
+        $<TARGET_FILE:ccr_util>
+        $<TARGET_FILE:ccr_support>
+        $<TARGET_FILE:ccr_assemble>
+        $<TARGET_FILE:ccr_cuke_expr>
+        $<TARGET_FILE:ccr_query>
+        $<TARGET_FILE:ccr_runtime>
+        $<TARGET_FILE:ccr_formatter_helper>
+        $<TARGET_FILE:ccr_gherkin>
+        $<TARGET_FILE:ccr_messages>
+        $<TARGET_FILE:ccr_pugixml>
+        -Wl,--end-group
+    )
+endif()
 
 add_dependencies(tck_tests eugraph-server ccr_ext)
 

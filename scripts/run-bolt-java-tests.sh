@@ -21,12 +21,22 @@ WORK_DIR="${WORK_DIR:-$(mktemp -d -t bolt-java-test-XXXX)}"
 LOG_FILE="${WORK_DIR}/bolt-server.log"
 PROBE="$(dirname "$(readlink -f "$0")")/bolt_ready_probe.py"
 
+# util-linux 的 setsid 在 macOS 上不存在：没有它时直接后台启动，
+# 清理阶段对进程组的 kill 会失败并回退到普通 kill（见 cleanup）。
+start_detached() {
+    if command -v setsid >/dev/null 2>&1; then
+        setsid "$@"
+    else
+        "$@"
+    fi
+}
+
 cleanup() {
     local rc=$?
     if [[ -n "${SERVER_PID:-}" ]] && kill -0 "$SERVER_PID" 2>/dev/null; then
         kill -TERM -- "-$SERVER_PID" 2>/dev/null || kill "$SERVER_PID" 2>/dev/null || true
         sleep 1
-        kill -KILL -- "-$SERVER_PID" 2>/dev/null || true
+        kill -KILL -- "-$SERVER_PID" 2>/dev/null || kill -KILL "$SERVER_PID" 2>/dev/null || true
     fi
     # **失败时保留 WORK_DIR**（内含 bolt-server.log）便于诊断；成功才清理。
     # 并且**必须 `exit $rc`**：否则 trap 里最后一条成功命令会把脚本退出码覆盖成 0 ⇒ 包装脚本谎报成功。
@@ -44,7 +54,7 @@ trap cleanup EXIT
 mkdir -p "$WORK_DIR"
 
 
-setsid "$SERVER" --thrift-port "$THRIFT_PORT" --bolt-port "$BOLT_PORT" --web-port 0 --data-dir "$WORK_DIR/data" \
+start_detached "$SERVER" --thrift-port "$THRIFT_PORT" --bolt-port "$BOLT_PORT" --web-port 0 --data-dir "$WORK_DIR/data" \
     > "$LOG_FILE" 2>&1 &
 SERVER_PID=$!
 
