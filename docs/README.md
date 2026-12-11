@@ -122,6 +122,7 @@ DDL 操作（CREATE GRAPH / DROP LABEL 等）由 `EuGraphHandler` 直接协调�
 | 文档 | 说明 |
 |------|------|
 | [LDBC c5/c9/c14 neo4j 计划对比](query/ldbc-neo4j-plan-comparison.md) | PROFILE 形状/dbHits、eugraph 对应计划与下一步优化方向 |
+| [索引方向（ASC/DESC）设计](query/engine/index-direction-design.md) | 逐 accessor ASC/DESC、混合复合索引、方向感知 key 编码/扫描；单 PR 索引范围；不做兼容/迁移、重导 SF1/SF0.1；CBO/order 与 c9 后续阶段 |
 | [c9 order-driven early stop 设计](query/engine/c9-order-driven-design.md) | c9 的 916k 边扫描替代：有序 Message.creationDate 索引 + friend lookup + streaming TopN/早停；Phase 0 数据（110 条 message 覆盖 top20）、P8 DESC/复合 order 前置、CBO rule+cost、物理 lookup/取消、验收与回退 |
 | [LDBC 计划质量与剩余瓶颈](benchmark/ldbc-plan-quality-analysis.md) | c5/c6/c9/c14 的 EuGraph vs neo4j 逐算子 rows/dbHits 对照：计划形状是否一致、标签扫描/per-edge seek/PC 冗余的实测成本与优先级 |
 | [LDBC SNB SF1 对比测试](benchmark/ldbc-snb-sf1-comparison.md) | EuGraph vs Neo4j SF1 同源数据同机 A/B（3,181,724 顶点，10 轮 + 3 warmup）：21 条读查询与汇总；c6 9.12× 更快；c10 542→269 ms（5.58×→2.47×）、c14 1099→775 ms（3.89×→2.57×）仍为主要缺口；含 c1 SF1 数据差异说明 |

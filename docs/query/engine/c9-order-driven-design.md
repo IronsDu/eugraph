@@ -7,6 +7,13 @@
 > 这是计划级改动：改变访问路径/join/早停，必须走 **Memo rule + candidate + cost**，
 > 不能作为 post-hoc descriptor。
 
+> **2026-12-11 更新**：索引方向（ASC/DESC）设计已确定，见
+> [index-direction-design.md](index-direction-design.md)。a4 采用**正向混合索引**
+> `(creationDate DESC, id ASC)` + full-order streaming TopN；不再需要 reverse cursor
+> 或 partial-order TopN 的 tie 特判。索引能力在一个独立的索引 PR 完成；
+> CBO/order provider 与 a4 的 friend lookup/rule/cost 在后续阶段。本文中 reverse
+> cursor/partial-order 的路径保留为历史备选，不是当前计划。
+
 ## 1. 目标与非目标
 
 **目标**：让 c9 不再扫描 916k 条 `HAS_CREATOR` 边。利用
@@ -105,7 +112,8 @@ TopN(keys=[creationDate DESC, id ASC], limit=20, offset=0, streaming/early stop)
 ```
 
 - friend_set：仍然来自 c9 的 VLE + `collect(DISTINCT friend)`（2,089），构建 hash；
-- 索引扫描按 `(creationDate DESC, id ASC)` 产出 message；
+- 查询侧使用**正向** `(creationDate DESC, id ASC)` 混合方向索引（索引方向设计见
+  [index-direction-design.md](index-direction-design.md)），正向扫描即产出完整顺序；
 - 对每个候选 message，查其 `HAS_CREATOR` creator；若 creator 在 friend_set：
   - 把 message + creator 送入 TopN；creator 即 c9 的 friend；
   - 否则丢弃；
@@ -117,27 +125,26 @@ TopN(keys=[creationDate DESC, id ASC], limit=20, offset=0, streaming/early stop)
 
 ### 4.1 tie / 第二排序键
 
-如果索引只有 `creationDate`：
+采用 `(creationDate DESC, id ASC)` 混合方向索引时，`id ASC` 是索引的显式第二分量，
+正向扫描即完整顺序，streaming TopN 不需要 tie 特判。
 
-- TopN 的 `id ASC` 只在 creationDate 相等时起作用；
-- streaming TopN 不能只取“前 20 条”，因为边界日期的同日期 message 可能改变 id 排名；
-- 正确做法：
-  - **复合索引/order key** `(creationDate DESC, id ASC)`（首选），或
-  - 非 streaming 的 TopN heap + first-key boundary，扫描到 `date < boundary` 才停，
-    保留边界日期的所有 tie；
-- 本 Phase 0 数据在 B 上只有 1 条 message，tie 风险小，但不能依赖数据分布。
+只有 `creationDate` 单 key 索引（或没有混合方向索引）时才是历史备选：TopN 需要
+heap + first-key boundary，扫到 `date < boundary` 并保留边界 tie；该路径不再作为
+a4 的主方案。本 Phase 0 数据在 B 上只有 1 条 message，tie 风险小，但不能依赖数据分布。
 
 ## 5. 前置条件与机制归属
 
-### 5.1 P8：DESC / reverse cursor + 复合 order
+### 5.1 P8：index direction + order provider
 
-P8.1/P8.2 已支持 ASC、索引 key 前缀、等值前缀后排序、`IS NOT NULL` 全索引扫描；
-**DESC/reverse cursor 尚未完成**（见 roadmap P8 行）。a4 需要：
+索引层先支持逐 accessor `ASC/DESC`（[index-direction-design.md](index-direction-design.md)）；
+`(creationDate DESC, id ASC)` 是一个**正向**索引，不需要 reverse cursor。
 
-- 索引 order 能表达 `(creationDate DESC, id ASC)`；
-- `PhysProp.order_keys`/`provided_order` 能在 CBO 里被识别；
+优化器阶段需要：
+
+- `indexProvidedOrder` 读取 accessor 方向，`PhysProp.order_keys`/`provided_order`
+  能表达 `(creationDate DESC, id ASC)`；
 - streaming Sort/TopN 的 `input_ordered` candidate 能在 cost 0 下选中；
-- 如果只能做 date DESC、id 无序，需要显式的 tie 处理，不能直接 streaming 取前 k。
+- 若索引不可用/未选，回退现有 Expand 计划。
 
 ### 5.2 CBO：rule + candidate + cost
 
@@ -180,18 +187,18 @@ P3 统计落地后，friend coverage / 日期直方图可以让 cost 更准；a4
 
 ## 7. 实施阶段
 
-1. **Phase 1：P8 扩展**
-   - DESC/reverse cursor + 复合 order keys；`(creationDate DESC, id ASC)`；
-   - streaming Sort/TopN 的 `input_ordered` 路径在有序索引上工作；
-   - 测试：顺序、tie、range、offset/limit、取消；无 ORDER BY 的回归。
-2. **Phase 2：CBO rule/cost**
+1. **Phase 1：索引方向（独立索引 PR）**
+   - DDL/metadata/编码/builder/scan/physical 的方向支持（单 PR）；
+   - 重建 SF1/SF0.1 索引；测试 equality/range/prefix/composite/mixed；
+   - 该 PR 不接 CBO，DESC 索引由 guard 跳过。
+2. **Phase 2：CBO order/rule/cost**
    - 规则产生候选（有序 message 索引 + friend lookup）；cost 比较；
    - 不按 query 文本；fallback；EXPLAIN 显示候选选择原因；
    - 测试：c9 形状选择候选/不选；低覆盖率回退。
-3. **Phase 3：物理执行**
-   - 有序索引扫描；friend hash/lookup join；creator 输出；
-   - streaming TopN/early stop；取消；profile/explain；
-   - 测试：结果一致、tie、maxDate、limit/offset、提前停。
+3. **Phase 3：a4 物理/规则**
+   - 正向混合索引的 streaming TopN；friend hash/lookup join；creator 输出；
+   - 早停/取消；profile/explain；
+   - 测试：结果一致、maxDate、limit/offset、提前停。
 4. **Phase 4：验证**
    - SF1/SF0.1 c9 21 条语义对照；A/B；
    - fallback 强制（例如 env/保守 cost）；
@@ -203,8 +210,8 @@ P3 统计落地后，friend coverage / 日期直方图可以让 cost 更准；a4
 **风险**：
 
 - 数据相关：110 只对 SF1 person 933；其他 person/日期范围可能退化；
-- P8 DESC/复合 order 是新的索引/排序能力，影响面大；
-- tie/第二 key 的正确性；
+- 索引方向是新的存储/index 能力，影响面大（独立索引 PR）；
+- tie/第二 key 的正确性由显式 `id ASC` 索引分量解决；
 - friend 输出需要 creator lookup，不能只做 semi-join 丢列；
 - 取消/早停与写计划/副作用；
 - cost 依赖统计，P3 之前需要保守回退；
@@ -226,7 +233,7 @@ P3 统计落地后，friend coverage / 日期直方图可以让 cost 更准；a4
 
 ## 9. 未决问题
 
-- 复合索引/ DESC 索引的存储支持与 P8 的 order key 表达；
+- 索引方向 PR 的落地/重新导入排期；
 - c9 的 friend coverage 在其他 person/SF0.1 的分布；
 - lookup join 的物理形态（IndexProbeJoin / SemiJoin+lookup / 新算子）；
 - cost 在 P3 前的最小可行启发式；
@@ -234,7 +241,14 @@ P3 统计落地后，friend coverage / 日期直方图可以让 cost 更准；a4
 - 是否能把 friend set 的构建与 message 索引扫描并行/流水；
 - c9 之外还有哪些 `TopN over Expand + ordered property` 形状可复用。
 
-## 10. 复现命令
+## 10. 混合索引 DDL（索引 PR 合并后）
+
+```sql
+CREATE INDEX idx_Message_creationDate_id FOR (n:Message)
+  ON (n.creationDate DESC, n.id ASC);
+```
+
+## 11. 复现命令
 
 SF1 服务（8 compute / 4 IO / 2048MB WT cache）：
 
@@ -248,7 +262,7 @@ SF1 服务（8 compute / 4 IO / 2048MB WT cache）：
 `ldbc_snb_interactive_v1_impls/cypher/queries/interactive-complex-9.cypher`，
 参数 personId=933、maxDate=1289908800000。
 
-## 11. 结论
+## 12. 结论
 
 Phase 0 数据支持 a4 的可行性：**110 条 message + 110 次 creator probe** 可替代
 **916k 条 HAS_CREATOR 边**。但它是计划级改动，依赖 P8 DESC/复合 order、CBO rule+cost、
