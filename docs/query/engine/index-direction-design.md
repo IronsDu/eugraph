@@ -244,8 +244,9 @@ guard 是**有意的正确性边界**，不是永久限制；优化器 PR 必须
 
 索引 PR 合并后：
 
-1. 重新导入数据，创建
+1. （可选，需 c9 早停时）重新导入数据后显式创建
    `CREATE INDEX idx_Message_creationDate_id FOR (n:Message) ON (n.creationDate DESC, n.id ASC)`；
+   不创建时 c9 仍按旧计划运行；
 2. 优化器阶段把 `(creationDate DESC, id ASC)` 的 provided order 接入
    `findPhysProp`/streaming TopN；
 3. c9 的候选计划变成**正向混合索引 + friend lookup + streaming TopN/早停**，
@@ -295,8 +296,9 @@ guard 是**有意的正确性边界**，不是永久限制；优化器 PR 必须
   loader 只按位置读第 0/4 列）；TCK 自建 feature 已同步。
 - **UNIQUE/PK**：DDL 对 `UNIQUE` 索引出现 DESC accessor 直接报错；PK 唯一索引
   由 loader 用 ASC `CREATE UNIQUE INDEX` 建立，不受影响。
-- **benchmark**：`ldbc-sf01-composite.schema.json` 增加
-  `(creationDate DESC, id ASC)` 索引（c9 前置）；重导入后即可用。
+- **benchmark**：验证期在 `ldbc-sf01-composite.schema.json` 增加过
+  `(creationDate DESC, id ASC)` 索引；现该索引**不随 schema 默认 `pre_statements` 创建**，
+  需要 c9 早停时按需显式 `CREATE INDEX`（性能影响见 benchmark 文档 §2 注）。
 
 ## 11.2 验证记录（2026-12-11，L2）
 
@@ -304,13 +306,14 @@ guard 是**有意的正确性边界**，不是永久限制；优化器 PR 必须
   两次整机假死（内核日志无 OOM/hung-task 记录）；低并行度构建峰值约 5.8 GB，正常。
 - **SF0.1 重导**（新目录 `eugraph-data-direction-sf01`，schema
   `ldbc-sf01-composite.schema.json`）：**327,588 顶点 / 1,477,965 边 / 286,744 Message**，
-  数据加载 32.8 s；18 个索引全部 PUBLIC（含 `creationDate DESC, id ASC`）。
+  数据加载 32.8 s；18 个索引全部 PUBLIC（含验证用的 `creationDate DESC, id ASC`；
+  该索引现已从 schema 默认 `pre_statements` 移除，按需显式创建）。
   - DESC 复合索引 DROP+CREATE 重建 **2.42 s**；ASC 单列 `creationDate` 参考 1.82 s。
   - 21 条 LDBC 结果对照 `neo4j-local`（Bolt 8687，327,588/286,744/1,528 计数逐项一致）：
     **21/21 语义一致**（ORDER-TIE 按同多重集）。
 - **SF1 重导**（新目录 `eugraph-data-direction-sf1`，同一 schema）：
   **3,181,724 顶点 / 17,256,038 边 / 3,055,774 Message**，数据加载 367.7 s；
-  18 个索引全部 PUBLIC。
+  18 个索引全部 PUBLIC（含验证用方向索引；现从 schema 默认 `pre_statements` 移除）。
   - DESC 复合索引重建 **27.81 s**；ASC 单列 `creationDate` 参考 21.37 s。
   - 21 条 LDBC 结果对照 `neo4j-sf1`（Bolt 8688，计数逐项一致）：**21/21 语义一致**。
 - **测试**：`index_codec_tests` 25、`index_e2e_tests` 100 passed/1 skipped（stress 需

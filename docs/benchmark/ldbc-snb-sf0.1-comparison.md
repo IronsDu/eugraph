@@ -3,9 +3,10 @@
 > 最新测量：2026-12-12，本分支 `feature/c9-order-driven-join`（PR #377 方向感知选路 +
 > Phase 3 ordered probe join/流式早停），Release；两引擎同轮交错重测（5 轮全量预热 +
 > warmup 3 + 15 轮取 min），neo4j 列为本轮数据。
-> **本轮数据目录**：`eugraph-data-direction-sf01`（当前 schema 18 个命名索引，含
-> `Message(creationDate DESC, id ASC)`；与旧 `bench-sf01-latest` 的 11 索引口径不同，
-> 绝对值不可与旧表逐项对齐）；neo4j-local 仍为 PK + `Message(id)`（11 个索引含 2 LOOKUP）。
+> **本轮数据目录**：`eugraph-data-direction-sf01`（当前 schema 17 个命名索引，**不含**
+> `Message(creationDate DESC, id ASC)`；该联合索引按需显式创建，见 §2.2 注；与旧
+> `bench-sf01-latest` 的 11 索引口径仍不同，绝对值不可与旧表逐项对齐）；
+> neo4j-local 为 PK + `Message(id)` 最小集（11 个索引含 2 LOOKUP）。
 > 旧目录 `eugraph-data-summary2-sf01` / `eugraph-data-summary-sf01` /
 > `eugraph-data-sf01-composite-20261031` 在当前 build 下启动即失败
 > （`MetadataCodec: unexpected end of data decoding U8`）。
@@ -16,7 +17,7 @@
 
 - 数据：LDBC SNB Interactive **sf0.1**，CsvComposite 副本。eugraph 于 2026-12-12 用当前
   loader/schema 重新导入：数据目录 `eugraph-data-direction-sf01`，schema 为
-  `docs/program/design/ldbc-sf01-composite.schema.json`（18 个命名索引，含 c9 方向索引；
+  `docs/program/design/ldbc-sf01-composite.schema.json`（17 个命名索引，不含 c9 方向联合索引；
   计数与旧目录一致）。旧目录 `eugraph-data-summary2-sf01` / `bench-sf01-latest` 在当前
   build 下启动失败（metadata codec），不作本轮数据；摘要表编码见
   [kv-encoding.md](../storage/kv-encoding.md#顶点摘要vertex_summary)。neo4j 于 2026-11-01 用同一份 CSV
@@ -51,14 +52,17 @@
 - **结果一致性**：`verify_ldbc_results.py` 于 2026-12-12 在本轮数据上重跑 21 条，
   **21/21 语义一致**（c1/c12 的 collect 列表按集合归一；c14 的 `ORDER BY pathWeight desc`
   在并列时输出顺序可能不同，属同多重集）；本轮 bench 的 21 条 rows 两侧也全部相等。
-- **索引集（本轮不再对等）**：eugraph 使用当前 benchmark schema 的 18 个命名索引
+- **索引集（本轮仍不对等）**：eugraph 使用当前 benchmark schema 的 17 个命名索引
   （8 个 unique id + `City.id`/`Country.id`/`Message(id)` 非 unique + `Message(creationDate)`、
-  `Message(creationDate DESC, id ASC)`、`Person.firstName`、`Country.name`、
-  `Post.creationDate`、`Tag.name`、`TagClass.name`）；neo4j-local 仍为 11 个
-  （PK + `Message(id)` + 2 个内部 LOOKUP），没有 `Message.creationDate` /
-  `Person.firstName` / `Country.name` 等二级索引。**因此本轮 c1/c9 等查询不是纯引擎
-  对照**：c9 的 5.56 ms 同时受益于方向索引与 ordered probe join；其余查询按同轮比值
-  解读，跨轮绝对值不可与旧表逐项比。
+  `Person.firstName`、`Country.name`、`Post.creationDate`、`Tag.name`、`TagClass.name`）；
+  neo4j-local 为 11 个（PK + `Message(id)` + 2 个内部 LOOKUP），没有
+  `Message.creationDate` / `Person.firstName` / `Country.name` 等二级索引。**因此本轮
+  c1 等查询不是纯引擎对照**；其余查询按同轮比值解读，跨轮绝对值不可与旧表逐项比。
+- **c9 方向联合索引（可选，不随 schema 创建）**：`Message(creationDate DESC, id ASC)`
+  不在 benchmark schema 的 `pre_statements` 里；如需 c9 的 ordered probe join 早停，
+  显式执行 `CREATE INDEX idx_Message_creationDate_id FOR (n:Message) ON (n.creationDate DESC, n.id ASC)`。
+  创建后同一构建/数据目录实测 c9 **5.56 ms**（对 neo4j 28.13 ms，5.06×），
+  默认（无该索引）为 **47.14 ms**；代价是额外索引的写入/存储开销。
 
 **速度图例**（以同查询 neo4j 为基准，按 eugraph/neo4j 耗时比值）：
 
@@ -83,7 +87,7 @@
 > 21 条读查询，eugraph 侧为 `feature/c9-order-driven-join`（PR #377 方向选路 +
 > Phase 3 ordered probe join/流式早停），Release 8 compute / 4 IO / 1GB WT cache / sync none，
 > 数据 `eugraph-data-direction-sf01`（Person 1,528 / Message 286,744 / KNOWS 14,073，
-> schema 18 索引，含 `Message(creationDate DESC, id ASC)`）；neo4j 为 `neo4j-local`
+> schema 17 索引，不含 c9 方向联合索引；该索引按需显式创建，见 §2.2 注）；neo4j 为 `neo4j-local`
 > （Bolt 8687，auth disabled，1GB heap / 512MB pagecache，11 索引 = PK + `Message(id)` + 2 LOOKUP），
 > 计数逐项一致。**5 轮全量预热 + warmup 3 + 15 轮取 min**，每轮两引擎各执行一次。
 > **口径**：主表为全量预热后的稳态；索引集差异见 §1；绝对值受 CPU 频率/索引集影响，
@@ -93,44 +97,46 @@
 
 | 查询 | eugraph (ms) | neo4j (ms) | 状态 |
 |---|---:|---:|---|
-| short-1 | 0.88 | 1.01 | 🟢 快 1.16× |
-| short-2 | 2.32 | 1.85 | 🟡 慢 1.26× |
-| short-3 | 1.07 | 1.23 | 🟢 快 1.15× |
-| short-4 | 0.69 | 0.97 | 🟢 快 1.42× |
-| short-5 | 0.73 | 1.04 | 🟢 快 1.42× |
-| short-6 | 0.93 | 1.04 | 🟢 快 1.12× |
-| short-7 | 1.19 | 0.96 | 🟡 慢 1.25× |
+| short-1 | 0.82 | 0.97 | 🟢 快 1.17× |
+| short-2 | 2.38 | 1.89 | 🟡 慢 1.26× |
+| short-3 | 0.88 | 1.02 | 🟢 快 1.16× |
+| short-4 | 0.65 | 1.06 | 🟢 快 1.64× |
+| short-5 | 0.65 | 0.88 | 🟢 快 1.36× |
+| short-6 | 0.92 | 0.96 | 🟢 快 1.04× |
+| short-7 | 1.12 | 1.12 | 🟡 慢 1.00× |
 
-> 本轮 short 合计 **7.80 ms vs 8.10 ms（0.96×）**；7 条中 5 条 eugraph 更快，
-> short-2/short-7 在低毫秒噪声内略慢。绝对差 0.01–0.47 ms/条，主要仍是每查约
+> 本轮 short 合计 **7.43 ms vs 7.90 ms（0.94×）**；7 条中 5 条 eugraph 更快，
+> short-2 略慢、short-7 持平。绝对差 0.01–0.45 ms/条，主要仍是每查约
 > 0.3–0.5 ms 的固定开销（Bolt/执行器启动），受亚毫秒噪声与机器状态主导。
 
 ### 2.2 Complex reads
 
 | 查询 | eugraph (ms) | neo4j (ms) | 状态 |
 |---|---:|---:|---|
-| complex-1 | 6.27 | 5.35 | 🟡 慢 1.17× |
-| complex-2 | 3.89 | 3.33 | 🟡 慢 1.17× |
-| complex-3 | 46.99 | 27.32 | 🟡 慢 1.72× |
-| complex-4 | 5.07 | 3.39 | 🟡 慢 1.50× |
-| complex-5 | 150.63 | 88.58 | 🟡 慢 1.70× |
-| complex-6 | 2.65 | 27.64 | 🟢 快 10.44× |
-| complex-7 | 4.85 | 2.69 | 🟡 慢 1.81× |
-| complex-8 | 2.94 | 2.38 | 🟡 慢 1.23× |
-| complex-9 | 5.56 | 28.13 | 🟢 快 5.06× |
-| complex-10 | 13.24 | 8.43 | 🟡 慢 1.57× |
-| complex-11 | 4.34 | 3.26 | 🟡 慢 1.33× |
-| complex-12 | 11.10 | 96.19 | 🟢 快 8.66× |
-| complex-13 | 1.07 | 1.79 | 🟢 快 1.68× |
-| complex-14 | 30.98 | 16.34 | 🟡 慢 1.90× |
+| complex-1 | 6.06 | 5.00 | 🟡 慢 1.21× |
+| complex-2 | 4.02 | 3.30 | 🟡 慢 1.22× |
+| complex-3 | 47.47 | 27.46 | 🟡 慢 1.73× |
+| complex-4 | 5.19 | 3.23 | 🟡 慢 1.60× |
+| complex-5 | 151.13 | 88.95 | 🟡 慢 1.70× |
+| complex-6 | 2.70 | 28.01 | 🟢 快 10.37× |
+| complex-7 | 4.45 | 2.53 | 🟡 慢 1.76× |
+| complex-8 | 2.83 | 2.53 | 🟡 慢 1.12× |
+| complex-9 | 47.14 | 27.86 | 🟡 慢 1.69× |
+| complex-10 | 12.36 | 7.85 | 🟡 慢 1.57× |
+| complex-11 | 4.71 | 3.25 | 🟡 慢 1.45× |
+| complex-12 | 11.31 | 101.00 | 🟢 快 8.93× |
+| complex-13 | 1.13 | 2.14 | 🟢 快 1.89× |
+| complex-14 | 29.68 | 16.57 | 🟡 慢 1.79× |
 
 > 本轮（2026-12-12）两列均为 **同轮交错、5 轮全量预热 + warmup 3 + 15 轮取 min**；
 > eugraph 为 `feature/c9-order-driven-join`（PR #377 方向选路 + ordered probe join），
-> Release 8/4/1GB，18 索引；neo4j-local 11 索引（见 §1）。
-> complex 合计 **289.58 ms vs 314.83 ms（0.92×）**；加 short 后 **297.37 ms vs 322.93 ms（0.92×）**。
-> **c9 5.56 vs 28.13 ms（5.06× 更快）**：新数据目录带 `Message(creationDate DESC, id ASC)`
-> 索引，c9 走有序索引 + ordered probe join 早停；旧表（无该索引）为 52.73 vs 28.70。
-> c6/c12 仍为 eugraph 更快（10.44× / 8.66×）；c3/c4、short-7 两边都是 0 行，耗时只代表
+> Release 8/4/1GB，17 索引；neo4j-local 11 索引（见 §1）。
+> complex 合计 **330.19 ms vs 319.68 ms（1.03×）**；加 short 后 **337.62 ms vs 327.58 ms（1.03×）**。
+> **c9 默认 47.14 vs 27.86 ms（慢 1.69×）**：本轮 benchmark schema **不创建**
+> `Message(creationDate DESC, id ASC)` 联合索引，c9 仍走旧 Expand + TopN。**可选优化**：
+> 显式创建该索引后，同一构建/数据目录 c9 **5.56 ms**（对 neo4j 28.13 ms，5.06× 更快）；
+> 该索引的写入/存储代价见 §1。
+> c6/c12 仍为 eugraph 更快（10.37× / 8.93×）；c3/c4、short-7 两边都是 0 行，耗时只代表
 > 扫描/过滤成本。c14 的 `ORDER BY pathWeight desc` 在并列权重时输出顺序可能不同
 > （同多重集，见 §4）。
 >
