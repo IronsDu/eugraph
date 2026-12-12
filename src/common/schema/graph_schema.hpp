@@ -68,6 +68,25 @@ struct GraphSchema {
         return std::nullopt;
     }
 
+    /// 按 index_id 查索引定义（顶点/边索引都查）。物理算子用它解析键方向。
+    std::optional<LabelDef::IndexDef> findIndexById(uint32_t index_id) const {
+        if (index_id == 0)
+            return std::nullopt;
+        for (const auto& [_, label] : labels) {
+            for (const auto& idx : label.indexes) {
+                if (idx.index_id == index_id)
+                    return idx;
+            }
+        }
+        for (const auto& [_, elabel] : edge_labels) {
+            for (const auto& idx : elabel.indexes) {
+                if (idx.index_id == index_id)
+                    return idx;
+            }
+        }
+        return std::nullopt;
+    }
+
     std::optional<LabelDef::IndexDef> findIndexByName(const std::string& index_name) const {
         for (const auto& [_, label] : labels) {
             for (const auto& idx : label.indexes) {

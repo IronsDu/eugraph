@@ -5,6 +5,7 @@
 #include "query/executor/query_executor.hpp"
 #include "query/physical_plan/explain/explain.hpp"
 #include "query/physical_plan/operator/index_scan_physical_op.hpp"
+#include "query/physical_plan/operator/index_scan_values_physical_op.hpp"
 #include "storage/stats/stats_journal.hpp"
 #include "storage/stats/stats_snapshot.hpp"
 
@@ -3539,7 +3540,7 @@ TEST_F(IndexE2ETest, DescendingIndexScanOrderRangeAndPrefix) {
     EXPECT_EQ(exact[0], 3u);
 }
 
-TEST_F(IndexE2ETest, DescendingIndexIsNotChosenByOptimizer) {
+TEST_F(IndexE2ETest, DescendingIndexIsChosenForMatchingOrder) {
     createLabel(env, "Person", {{0, "age", PropertyType::INT64, false, std::nullopt}});
     QueryExecutor executor(*env.async_data, *env.async_meta, *env.session_pool, {});
     executor.setSchemaGenerationTracker(env.schema_generations);
@@ -3556,23 +3557,31 @@ TEST_F(IndexE2ETest, DescendingIndexIsNotChosenByOptimizer) {
     auto ddl = execSync(executor, "CREATE INDEX idx_age_desc FOR (n:Person) ON (n.age DESC)");
     ASSERT_TRUE(ddl.error.empty()) << ddl.error;
 
-    // 方向 guard：优化器只理解 ASC，DESC 索引完全不可见 ⇒ 计划里不能出现它。
-    const std::string query = "MATCH (n:Person) WHERE n.age >= 0 RETURN n.age AS age ORDER BY n.age ASC LIMIT 5";
-    const auto plan = explainQuery(executor, query);
-    EXPECT_EQ(plan.find("idx_age_desc"), std::string::npos) << plan;
+    // ORDER BY 方向匹配索引方向 ⇒ 索引顺序直接满足，无 Sort / heap TopN。
+    const std::string desc_query = "MATCH (n:Person) WHERE n.age >= 0 RETURN n.age AS age ORDER BY n.age DESC LIMIT 5";
+    const auto desc_plan = explainQuery(executor, desc_query);
+    EXPECT_NE(desc_plan.find("idx_age_desc"), std::string::npos) << desc_plan;
+    EXPECT_EQ(desc_plan.find("Sort"), std::string::npos) << desc_plan;
+    EXPECT_EQ(desc_plan.find("TopN("), std::string::npos) << desc_plan;
+    auto desc_rows = runQuery(executor, desc_query);
+    ASSERT_EQ(desc_rows.size(), 5u);
+    for (int i = 0; i < 5; ++i)
+        EXPECT_EQ(std::get<int64_t>(desc_rows[static_cast<size_t>(i)][0]), 199 - i);
 
-    // 结果顺序仍由显式 Sort 保证（若 guard 失效，索引会错误地宣称 ASC 顺序）。
-    auto rows = runQuery(executor, query);
-    ASSERT_EQ(rows.size(), 5u);
-    for (int i = 0; i < 5; ++i) {
-        ASSERT_TRUE(std::holds_alternative<int64_t>(rows[static_cast<size_t>(i)][0])) << "unexpected age value type";
-        EXPECT_EQ(std::get<int64_t>(rows[static_cast<size_t>(i)][0]), i);
-    }
+    // 反向（ASC）顺序不能由 DESC 索引提供 ⇒ 回退有界排序，结果仍正确。
+    const std::string asc_query = "MATCH (n:Person) WHERE n.age >= 0 RETURN n.age AS age ORDER BY n.age ASC LIMIT 5";
+    const auto asc_plan = explainQuery(executor, asc_query);
+    EXPECT_NE(asc_plan.find("TopN("), std::string::npos) << asc_plan;
+    auto asc_rows = runQuery(executor, asc_query);
+    ASSERT_EQ(asc_rows.size(), 5u);
+    for (int i = 0; i < 5; ++i)
+        EXPECT_EQ(std::get<int64_t>(asc_rows[static_cast<size_t>(i)][0]), i);
 
-    // `IS NOT NULL` 全索引扫描也是索引候选点之一：DESC 索引同样不能被选中。
+    // `IS NOT NULL` 全索引扫描的有序 provider 也按方向声明。
     const auto nonnull_plan = explainQuery(
-        executor, "MATCH (n:Person) WHERE n.age IS NOT NULL RETURN n.age AS age ORDER BY n.age ASC LIMIT 5");
-    EXPECT_EQ(nonnull_plan.find("idx_age_desc"), std::string::npos) << nonnull_plan;
+        executor, "MATCH (n:Person) WHERE n.age IS NOT NULL RETURN n.age AS age ORDER BY n.age DESC LIMIT 5");
+    EXPECT_NE(nonnull_plan.find("idx_age_desc"), std::string::npos) << nonnull_plan;
+    EXPECT_EQ(nonnull_plan.find("Sort"), std::string::npos) << nonnull_plan;
 }
 
 TEST_F(IndexE2ETest, DescendingIndexBuildBackfillsDescendingKeysAndKeepsWrites) {
@@ -3771,4 +3780,157 @@ TEST_F(IndexE2ETest, DescendingCompositeMixedDirectionScan) {
         env.async_data->scanVerticesByIndexIdRange(info->index_id, lower, upper, range_batch, true, true, mixed));
     ASSERT_EQ(range.size(), 2u);
     EXPECT_EQ(range, (std::vector<VertexId>{3, 4}));
+}
+
+TEST_F(IndexE2ETest, DescendingIndexProvidesMixedOrder) {
+    createLabel(env, "Event",
+                {
+                    {0, "seq", PropertyType::INT64, false, std::nullopt},
+                    {0, "name", PropertyType::STRING, false, std::nullopt},
+                });
+    QueryExecutor executor(*env.async_data, *env.async_meta, *env.session_pool, {});
+    executor.setSchemaGenerationTracker(env.schema_generations);
+
+    // 200 行：seq = i/2（0..99），name 交替 a/b。
+    std::string create = "CREATE ";
+    for (int i = 0; i < 200; ++i) {
+        if (i > 0)
+            create += ", ";
+        create += "(e" + std::to_string(i) + ":Event {seq: " + std::to_string(i / 2) + ", name: '" +
+                  ((i % 2 == 0) ? "a" : "b") + "'})";
+    }
+    ASSERT_TRUE(execSync(executor, create).error.empty());
+    auto ddl = execSync(executor, "CREATE INDEX idx_event_seq_desc_name FOR (n:Event) ON (n.seq DESC, n.name ASC)");
+    ASSERT_TRUE(ddl.error.empty()) << ddl.error;
+
+    // 顺序由混合索引提供：无 Sort、无 heap TopN（streaming Skip+Limit）。
+    // c9 形状：第一个分量上的 range + 后续分量只提供顺序。
+    const std::string ordered = "MATCH (n:Event) WHERE n.seq < 100 RETURN n.seq AS seq, n.name AS name "
+                                "ORDER BY n.seq DESC, n.name ASC LIMIT 4";
+    const auto plan = explainQuery(executor, ordered);
+    EXPECT_NE(plan.find("idx_event_seq_desc_name"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Sort"), std::string::npos) << "mixed order must be index-provided\n" << plan;
+    EXPECT_EQ(plan.find("TopN("), std::string::npos) << "streaming window must not materialize a heap\n" << plan;
+
+    auto rows = runQuery(executor, ordered);
+    ASSERT_EQ(rows.size(), 4u);
+    const std::vector<std::pair<int64_t, std::string>> expected{{99, "a"}, {99, "b"}, {98, "a"}, {98, "b"}};
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(std::get<int64_t>(rows[i][0]), expected[i].first) << i;
+        EXPECT_EQ(std::get<std::string>(rows[i][1]), expected[i].second) << i;
+    }
+
+    // 反向混合顺序（seq DESC, name DESC）不能由该索引提供 ⇒ 回退有界排序。
+    const std::string reverse = "MATCH (n:Event) WHERE n.seq < 100 RETURN n.seq AS seq, n.name AS name "
+                                "ORDER BY n.seq DESC, n.name DESC LIMIT 4";
+    const auto reverse_plan = explainQuery(executor, reverse);
+    EXPECT_NE(reverse_plan.find("TopN("), std::string::npos) << reverse_plan;
+    rows = runQuery(executor, reverse);
+    ASSERT_EQ(rows.size(), 4u);
+    const std::vector<std::pair<int64_t, std::string>> reverse_expected{{99, "b"}, {99, "a"}, {98, "b"}, {98, "a"}};
+    for (size_t i = 0; i < reverse_expected.size(); ++i) {
+        EXPECT_EQ(std::get<int64_t>(rows[i][0]), reverse_expected[i].first) << i;
+        EXPECT_EQ(std::get<std::string>(rows[i][1]), reverse_expected[i].second) << i;
+    }
+
+    // 纯 ASC 顺序同样不能被 DESC 分量提供 ⇒ 回退排序，结果正确。
+    const std::string asc = "MATCH (n:Event) WHERE n.seq < 100 RETURN n.seq AS seq, n.name AS name "
+                            "ORDER BY n.seq ASC, n.name ASC LIMIT 4";
+    EXPECT_NE(explainQuery(executor, asc).find("TopN("), std::string::npos) << explainQuery(executor, asc);
+    rows = runQuery(executor, asc);
+    ASSERT_EQ(rows.size(), 4u);
+    const std::vector<std::pair<int64_t, std::string>> asc_expected{{0, "a"}, {0, "b"}, {1, "a"}, {1, "b"}};
+    for (size_t i = 0; i < asc_expected.size(); ++i) {
+        EXPECT_EQ(std::get<int64_t>(rows[i][0]), asc_expected[i].first) << i;
+        EXPECT_EQ(std::get<std::string>(rows[i][1]), asc_expected[i].second) << i;
+    }
+
+    // DESC 索引现在可以参与等值选路（guard 已解除；复合索引需完整等值前缀）。
+    const auto eq_plan = explainQuery(executor, "MATCH (n:Event) WHERE n.seq = 50 AND n.name = 'a' RETURN n.name");
+    EXPECT_NE(eq_plan.find("idx_event_seq_desc_name"), std::string::npos) << eq_plan;
+    EXPECT_EQ(runQuery(executor, "MATCH (n:Event) WHERE n.seq = 50 AND n.name = 'a' RETURN n.name").size(), 1u);
+}
+
+TEST_F(IndexE2ETest, DescendingSingleIndexProvidesIsNotNullOrder) {
+    createLabel(env, "Event", {{0, "seq", PropertyType::INT64, false, std::nullopt}});
+    QueryExecutor executor(*env.async_data, *env.async_meta, *env.session_pool, {});
+    executor.setSchemaGenerationTracker(env.schema_generations);
+
+    std::string create = "CREATE ";
+    for (int i = 0; i < 50; ++i) {
+        if (i > 0)
+            create += ", ";
+        create += "(e" + std::to_string(i) + ":Event {seq: " + std::to_string(i) + "})";
+    }
+    ASSERT_TRUE(execSync(executor, create).error.empty());
+    ASSERT_TRUE(execSync(executor, "CREATE INDEX idx_event_seq_desc FOR (n:Event) ON (n.seq DESC)").error.empty());
+
+    // `IS NOT NULL` 全索引扫描的有序 provider 必须按 accessor 方向声明。
+    const std::string q = "MATCH (n:Event) WHERE n.seq IS NOT NULL RETURN n.seq AS seq ORDER BY n.seq DESC LIMIT 5";
+    const auto plan = explainQuery(executor, q);
+    EXPECT_NE(plan.find("idx_event_seq_desc"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Sort"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("TopN("), std::string::npos) << plan;
+
+    auto rows = runQuery(executor, q);
+    ASSERT_EQ(rows.size(), 5u);
+    for (int i = 0; i < 5; ++i)
+        EXPECT_EQ(std::get<int64_t>(rows[static_cast<size_t>(i)][0]), 49 - i);
+
+    // 单列 DESC 索引的等值选路（guard 解除后）。
+    const auto eq_plan = explainQuery(executor, "MATCH (n:Event) WHERE n.seq = 7 RETURN n.seq");
+    EXPECT_NE(eq_plan.find("idx_event_seq_desc"), std::string::npos) << eq_plan;
+    EXPECT_NE(eq_plan.find("mode=eq"), std::string::npos) << eq_plan;
+    auto eq_rows = runQuery(executor, "MATCH (n:Event) WHERE n.seq = 7 RETURN n.seq");
+    ASSERT_EQ(eq_rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(eq_rows[0][0]), 7);
+}
+
+TEST_F(IndexE2ETest, DescendingIndexDynamicValueScanUsesDirections) {
+    createLabel(env, "Event", {{0, "seq", PropertyType::INT64, false, std::nullopt}});
+    QueryExecutor executor(*env.async_data, *env.async_meta, *env.session_pool, {});
+    executor.setSchemaGenerationTracker(env.schema_generations);
+
+    std::string create = "CREATE ";
+    for (int i = 0; i < 20; ++i) {
+        if (i > 0)
+            create += ", ";
+        create += "(e" + std::to_string(i) + ":Event {seq: " + std::to_string(i) + "})";
+    }
+    ASSERT_TRUE(execSync(executor, create).error.empty());
+    ASSERT_TRUE(execSync(executor, "CREATE INDEX idx_event_seq_desc FOR (n:Event) ON (n.seq DESC)").error.empty());
+
+    auto info = blockingWait(env.async_meta->getIndex("idx_event_seq_desc"));
+    ASSERT_TRUE(info.has_value());
+    auto schema = env.async_meta->schemaPtr();
+
+    // dynamic-key 扫描（IndexProbe/IndexJoin 的物理形态）必须解析方向，
+    // 否则 ASC 前缀匹配不到 DESC 键，结果会静默为空。
+    IndexScanValuesPhysicalOp op("n", info->index_id, *env.async_data,
+                                 std::vector<binder::BoundType>{binder::BoundType::VertexRef()}, Schema{"n"}, schema);
+    auto values = std::make_shared<std::vector<PropertyValue>>();
+    values->push_back(PropertyValue{int64_t(7)});
+    values->push_back(PropertyValue{int64_t(8)});
+    op.setValues(std::move(values));
+
+    std::vector<VertexId> ids;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        auto gen = op.executeChunk();
+        while (auto chunk = co_await gen.next()) {
+            for (auto& row : eugraph::test::chunkToRows(*chunk))
+                ids.push_back(std::get<VertexRef>(row[0]).id);
+        }
+    }));
+    ASSERT_EQ(ids.size(), 2u);
+    EXPECT_EQ(ids[0], 8u); // seq=7 ⇒ vid 8
+    EXPECT_EQ(ids[1], 9u); // seq=8 ⇒ vid 9
+
+    ExplainNode node;
+    ExplainContext ctx;
+    ctx.schema = schema.get();
+    op.explain(node, ctx);
+    std::string details;
+    for (const auto& detail : node.details)
+        details += detail + "\n";
+    EXPECT_NE(details.find("directions=[DESC]"), std::string::npos) << details;
 }

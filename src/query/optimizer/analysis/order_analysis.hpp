@@ -17,8 +17,7 @@ bool orderablePropertyType(PropertyType type);
 
 /// Ordered properties of an index scan (accessor order), skipping the leading
 /// equality components. Empty when the descriptor cannot provide value order.
-std::vector<OrderKey> indexProvidedOrder(const binder::BoundLabelScanOp& scan, const catalog::Catalog* catalog,
-                                         bool descending = false);
+std::vector<OrderKey> indexProvidedOrder(const binder::BoundLabelScanOp& scan, const catalog::Catalog* catalog);
 
 /// Resolve a logical Sort's items to OrderKeys. Property refs use their
 /// property identity; aliases/columns use the slot only. With `child_order`

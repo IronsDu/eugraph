@@ -1,6 +1,5 @@
 #include "query/optimizer/rules/logical/resolve_index_probe.hpp"
 
-#include "query/optimizer/analysis/index_condition.hpp"
 #include "query/optimizer/framework/memo.hpp"
 #include "query/planner/logical_plan/operator/bound_index_probe_op.hpp"
 
@@ -34,7 +33,7 @@ std::vector<std::unique_ptr<GroupExpr>> ResolveIndexProbeRule::substitute(GroupE
 
     for (const auto& index : label_it->second.indexes) {
         if (index.index_id == 0 || index.state != IndexState::PUBLIC || index.encoding_version != 2 ||
-            index.accessors.size() != 1 || !indexUsableByAscOptimizer(index))
+            index.accessors.size() != 1)
             continue;
         const auto& accessor = index.accessors.front();
         if (accessor.property_name != probe.index_property_name)

@@ -1,6 +1,5 @@
 #include "query/optimizer/rules/logical/generate_index_join.hpp"
 
-#include "query/optimizer/analysis/index_condition.hpp"
 #include "query/optimizer/framework/memo.hpp"
 #include "query/planner/bound_logical_plan.hpp"
 
@@ -215,16 +214,13 @@ std::vector<std::unique_ptr<GroupExpr>> GenerateIndexJoinRule::substitute(GroupE
         auto it = memo.getCatalog()->allLabels().find(lid);
         if (it == memo.getCatalog()->allLabels().end())
             return;
-        for (const auto& i : it->second.indexes) {
-            if (!indexUsableByAscOptimizer(i))
-                continue;
+        for (const auto& i : it->second.indexes)
             for (const auto& a : i.accessors)
                 if (a.property_name == prop && i.index_id) {
                     idx = i.index_id;
                     label = lid;
                     return;
                 }
-        }
     };
     find_idx(label);
     if (!idx) {

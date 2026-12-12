@@ -21,51 +21,82 @@ std::optional<PropertyType> labelPropertyType(const LabelDef& label, uint16_t pr
     return std::nullopt;
 }
 
-std::vector<uint16_t> indexOrderProps(const binder::BoundLabelScanOp& scan, const catalog::Catalog* catalog) {
-    if (scan.index_id == 0 || scan.label_ids.size() != 1 || catalog == nullptr)
-        return {};
-    const auto label_it = catalog->allLabels().find(scan.label_ids[0]);
-    if (label_it == catalog->allLabels().end())
-        return {};
-    const LabelDef& label = label_it->second;
-    if (!scan.index_prop_ids.empty()) {
-        std::vector<uint16_t> order;
-        for (uint16_t prop_id : scan.index_prop_ids) {
-            const auto type = labelPropertyType(label, prop_id);
-            if (!type.has_value() || !orderablePropertyType(*type))
-                return {};
-            order.push_back(prop_id);
-        }
-        return order;
-    }
-    for (const auto& index : label.indexes) {
-        if (index.index_id != scan.index_id)
-            continue;
-        std::vector<uint16_t> order;
-        if (index.accessors.empty()) {
-            for (uint16_t prop_id : index.prop_ids) {
-                const auto type = labelPropertyType(label, prop_id);
-                if (!type.has_value() || !orderablePropertyType(*type))
-                    return {};
-                order.push_back(prop_id);
-            }
-            return order;
-        }
-        for (const auto& accessor : index.accessors) {
-            const PropertyDef* found = nullptr;
-            for (const auto& property : label.properties) {
-                if (property.name == accessor.property_name) {
-                    found = &property;
-                    break;
+/// One index key component: resolved prop id when the scanned label declares
+/// the property, otherwise a weak property-name identity (derived labels such
+/// as Message have no properties of their own; their weak accessors resolve the
+/// value from the declaring labels at write time).
+struct IndexOrderComponent {
+    uint16_t prop_id = 0; ///< 0 = unresolved; match by property_name only
+    std::string property_name;
+    bool ascending = true;
+};
+
+struct IndexOrderInfo {
+    std::vector<IndexOrderComponent> components;
+};
+
+std::optional<IndexOrderInfo> indexOrderInfo(const binder::BoundLabelScanOp& scan, const LabelDef& label) {
+    auto orderable = [&](uint16_t prop_id) {
+        const auto type = labelPropertyType(label, prop_id);
+        return type.has_value() && orderablePropertyType(*type);
+    };
+    if (scan.index_id != 0) {
+        for (const auto& index : label.indexes) {
+            if (index.index_id != scan.index_id)
+                continue;
+            IndexOrderInfo info;
+            if (index.accessors.empty()) {
+                for (uint16_t prop_id : index.prop_ids) {
+                    if (!orderable(prop_id))
+                        return std::nullopt;
+                    IndexOrderComponent component;
+                    component.prop_id = prop_id;
+                    info.components.push_back(std::move(component));
                 }
+                return info;
             }
-            if (found == nullptr || !orderablePropertyType(found->type))
-                return {};
-            order.push_back(found->id);
+            for (const auto& accessor : index.accessors) {
+                IndexOrderComponent component;
+                component.ascending = accessor.ascending;
+                const PropertyDef* found = nullptr;
+                for (const auto& property : label.properties) {
+                    if (property.name == accessor.property_name) {
+                        found = &property;
+                        break;
+                    }
+                }
+                if (found != nullptr) {
+                    if (!orderablePropertyType(found->type))
+                        return std::nullopt;
+                    component.prop_id = found->id;
+                    component.property_name = found->name;
+                } else if (!accessor.is_strong) {
+                    // Derived label (e.g. Message): the property is declared on
+                    // the concrete labels; the accessor is weak, so the order
+                    // key is identified by the property name.
+                    component.prop_id = 0;
+                    component.property_name = accessor.property_name;
+                } else {
+                    return std::nullopt;
+                }
+                info.components.push_back(std::move(component));
+            }
+            return info;
         }
-        return order;
     }
-    return {};
+    // Fallback for descriptors that only carry prop ids (hand-built scans).
+    if (!scan.index_prop_ids.empty()) {
+        IndexOrderInfo info;
+        for (uint16_t prop_id : scan.index_prop_ids) {
+            if (!orderable(prop_id))
+                return std::nullopt;
+            IndexOrderComponent component;
+            component.prop_id = prop_id;
+            info.components.push_back(std::move(component));
+        }
+        return info;
+    }
+    return std::nullopt;
 }
 
 } // namespace
@@ -75,30 +106,32 @@ bool orderablePropertyType(PropertyType type) {
            type == PropertyType::STRING;
 }
 
-std::vector<OrderKey> indexProvidedOrder(const binder::BoundLabelScanOp& scan, const catalog::Catalog* catalog,
-                                         bool descending) {
+std::vector<OrderKey> indexProvidedOrder(const binder::BoundLabelScanOp& scan, const catalog::Catalog* catalog) {
     if (!scan.index_scan || scan.index_scan_values || scan.index_prefix || scan.label_ids.size() != 1 ||
-        scan.slot_id == binder::INVALID_SLOT_ID)
+        scan.slot_id == binder::INVALID_SLOT_ID || catalog == nullptr)
         return {};
-    const auto props = indexOrderProps(scan, catalog);
-    const size_t start = std::min<size_t>(scan.index_eq_values.size(), props.size());
-    if (start >= props.size())
+    const auto label_it = catalog->allLabels().find(scan.label_ids[0]);
+    if (label_it == catalog->allLabels().end())
+        return {};
+    const auto info = indexOrderInfo(scan, label_it->second);
+    if (!info.has_value())
+        return {};
+    // Leading equality components are constant for the whole scan; the order
+    // that can satisfy ORDER BY starts at the first non-equality component.
+    const size_t start = std::min<size_t>(scan.index_eq_values.size(), info->components.size());
+    if (start >= info->components.size())
         return {};
     std::vector<OrderKey> order;
-    for (size_t i = start; i < props.size(); ++i) {
-        OrderKey key{scan.slot_id, scan.label_ids[0], props[i], !descending};
-        if (catalog != nullptr) {
-            const auto label_it = catalog->allLabels().find(scan.label_ids[0]);
-            if (label_it != catalog->allLabels().end()) {
-                for (const auto& property : label_it->second.properties) {
-                    if (property.id == props[i]) {
-                        key.property_name = property.name;
-                        break;
-                    }
-                }
-            }
+    order.reserve(info->components.size() - start);
+    for (size_t i = start; i < info->components.size(); ++i) {
+        const auto& component = info->components[i];
+        if (component.prop_id != 0) {
+            OrderKey key{scan.slot_id, scan.label_ids[0], component.prop_id, component.ascending};
+            key.property_name = component.property_name;
+            order.push_back(std::move(key));
+        } else {
+            order.push_back(OrderKey::weakProperty(scan.slot_id, component.property_name, component.ascending));
         }
-        order.push_back(std::move(key));
     }
     return order;
 }

@@ -225,7 +225,7 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                         /*dst_bound=*/false, /*dst_col_idx=*/-1, /*edge_list_bound=*/false,
                         /*edge_list_col_idx=*/-1, std::string{}, /*prev_edge_col_idx=*/-1,
                         /*dst_label_missing=*/false, /*src_filter_index_id=*/0, PropertyValue{},
-                        /*dst_filter_index_id=*/0, PropertyValue{}, /*anchored_output=*/true);
+                        /*dst_filter_index_id=*/0, PropertyValue{}, /*anchored_output=*/true, ctx.schema);
                     result->setEvalContext(ctx.eval_ctx);
                     auto plan_result = PlanOperatorResult{
                         std::move(result), std::move(anchored_schema),
@@ -308,7 +308,7 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                         v.src_variable, v.dst_variable, std::move(label_filters), v.direction, v.min_hops, v.max_hops,
                         store, std::move(child_schema), std::move(child_op), v.path_variable, v.path_slot_id,
                         v.all_shortest_paths, v.dst_label_ids, v.dst_label_missing, v.src_filter_index_id,
-                        v.src_filter_value, v.dst_filter_index_id, v.dst_filter_value, batch_shortest_path);
+                        v.src_filter_value, v.dst_filter_index_id, v.dst_filter_value, batch_shortest_path, ctx.schema);
                     auto plan_result = PlanOperatorResult{std::move(result), std::move(output_schema),
                                                           std::move(output_types), std::move(sp_layout)};
                     plan_result = dispatchProjectionExtract(std::move(plan_result), store, ctx, false, deferred);
@@ -343,7 +343,8 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                     std::unordered_map<LabelId, std::vector<uint16_t>>{}, v.path_variable, v.edge_variable,
                     v.edge_prop_filters, v.edge_prop_filter_exprs, v.dst_label_ids, dst_bound, dst_existing,
                     v.bound_edge_list, edge_list_existing, v.prev_edge_var, prev_edge_existing, v.dst_label_missing,
-                    v.src_filter_index_id, v.src_filter_value, v.dst_filter_index_id, v.dst_filter_value);
+                    v.src_filter_index_id, v.src_filter_value, v.dst_filter_index_id, v.dst_filter_value,
+                    /*anchored_output=*/false, ctx.schema);
                 result->setEvalContext(ctx.eval_ctx);
                 auto plan_result = PlanOperatorResult{std::move(result), std::move(output_schema),
                                                       std::move(output_types), std::move(vle_layout)};

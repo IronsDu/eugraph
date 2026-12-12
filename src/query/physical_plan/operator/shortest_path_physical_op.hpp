@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/schema/graph_schema.hpp"
 #include "common/types/graph_types.hpp"
 #include "query/dataset/data_chunk.hpp"
 #include "query/parser/ast.hpp"
@@ -36,7 +37,7 @@ public:
                            std::vector<LabelId> dst_label_ids = {}, bool dst_label_missing = false,
                            uint32_t src_filter_index_id = 0, PropertyValue src_filter_value = {},
                            uint32_t dst_filter_index_id = 0, PropertyValue dst_filter_value = {},
-                           bool batch_shortest_path = false);
+                           bool batch_shortest_path = false, std::shared_ptr<const GraphSchema> schema = nullptr);
 
     folly::coro::AsyncGenerator<DataChunk> executeChunk() override;
     std::string toString() const override;
@@ -105,6 +106,7 @@ private:
     int64_t min_hops_;
     int64_t max_hops_;
     IAsyncGraphDataStore& store_;
+    std::shared_ptr<const GraphSchema> schema_;
     Schema input_schema_;
     std::unique_ptr<PhysicalOperator> child_;
     std::string path_var_;

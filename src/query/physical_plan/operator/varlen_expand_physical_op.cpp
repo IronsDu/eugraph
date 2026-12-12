@@ -107,22 +107,30 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
 
     std::unordered_set<VertexId> src_allowed;
     std::unordered_set<VertexId> dst_allowed;
-    auto loadAllowed = [&](uint32_t index_id, const PropertyValue& value,
+    auto directionsFor = [&](uint32_t index_id) {
+        IndexAccessorDirections directions;
+        if (index_id != 0 && schema_ != nullptr) {
+            if (auto index = schema_->findIndexById(index_id))
+                directions = indexAccessorDirections(*index);
+        }
+        return directions;
+    };
+    auto loadAllowed = [&](uint32_t index_id, const PropertyValue& value, const IndexAccessorDirections& directions,
                            std::unordered_set<VertexId>& out) -> folly::coro::Task<void> {
         if (index_id == 0)
             co_return;
         std::vector<PropertyValue> one{value};
         std::vector<VertexId> scan_batch;
-        auto gen = cancellable(store_.scanVerticesByIndexId(index_id, one, scan_batch));
+        auto gen = cancellable(store_.scanVerticesByIndexId(index_id, one, scan_batch, directions));
         while (auto batch = co_await gen.next()) {
             for (VertexId vid : *batch)
                 out.insert(vid);
         }
     };
     if (src_filter_index_id_ != 0)
-        co_await loadAllowed(src_filter_index_id_, src_filter_value_, src_allowed);
+        co_await loadAllowed(src_filter_index_id_, src_filter_value_, directionsFor(src_filter_index_id_), src_allowed);
     if (dst_filter_index_id_ != 0)
-        co_await loadAllowed(dst_filter_index_id_, dst_filter_value_, dst_allowed);
+        co_await loadAllowed(dst_filter_index_id_, dst_filter_value_, directionsFor(dst_filter_index_id_), dst_allowed);
 
     std::vector<std::optional<EdgeLabelId>> scan_filters;
     if (!label_filters_.has_value()) {

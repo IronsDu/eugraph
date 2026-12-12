@@ -21,9 +21,12 @@ namespace compute {
 class IndexScanValuesPhysicalOp : public PhysicalOperator {
 public:
     IndexScanValuesPhysicalOp(std::string variable, uint32_t index_id, IAsyncGraphDataStore& store,
-                              std::vector<binder::BoundType> output_types, Schema output_schema)
+                              std::vector<binder::BoundType> output_types, Schema output_schema,
+                              std::shared_ptr<const GraphSchema> schema = nullptr)
         : variable_(std::move(variable)), index_id_(index_id), store_(store), output_types_(std::move(output_types)),
-          output_schema_(std::move(output_schema)) {}
+          output_schema_(std::move(output_schema)), schema_(std::move(schema)) {
+        resolveDirections();
+    }
 
     folly::coro::AsyncGenerator<DataChunk> executeChunk() override;
     std::string toString() const override {
@@ -42,6 +45,15 @@ public:
                         node.details.push_back("index=" + idx.name);
                     if (!idx.prop_ids.empty())
                         node.details.push_back("properties=[" + explainPropertyList(lid, idx.prop_ids, ctx) + "]");
+                    if (!directions_.empty()) {
+                        std::string dirs;
+                        for (size_t i = 0; i < directions_.size(); ++i) {
+                            if (i > 0)
+                                dirs += ", ";
+                            dirs += directions_[i] ? "ASC" : "DESC";
+                        }
+                        node.details.push_back("directions=[" + dirs + "]");
+                    }
                     return;
                 }
             }
@@ -53,12 +65,22 @@ public:
     }
 
 private:
+    /// 从 schema 的 IndexDef 解析键分量方向（index_id 由 optimizer 选定）。
+    void resolveDirections() {
+        if (index_id_ == 0 || !schema_)
+            return;
+        if (auto index = schema_->findIndexById(index_id_))
+            directions_ = indexAccessorDirections(*index);
+    }
+
     std::string variable_;
     uint32_t index_id_;
     IAsyncGraphDataStore& store_;
     std::vector<binder::BoundType> output_types_;
     Schema output_schema_;
     std::shared_ptr<std::vector<PropertyValue>> values_;
+    std::shared_ptr<const GraphSchema> schema_;
+    IndexAccessorDirections directions_;
     std::optional<IndexReadHandle> read_handle_;
 };
 
