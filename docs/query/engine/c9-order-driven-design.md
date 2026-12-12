@@ -1,6 +1,7 @@
 # c9 order-driven early stop（a4）设计（Phase 0）
 
-> 状态：2026-12-11，**只读可行性/设计（Phase 0）完成，未实现**。
+> 状态：2026-12-12，**Phase 0 完成；Phase 1（索引方向）已合并（#375）；
+> Phase 2（方向感知选路/provided order）实现完成；Phase 3（friend lookup/早停）待办**。
 > 关联：[topn-operator.md](topn-operator.md) §9.1.2、
 > [optimizer-next-steps.md](optimizer-next-steps.md) §3.2（P9 a4）、P8 index-ordered scan。
 >
@@ -139,12 +140,23 @@ a4 的主方案。本 Phase 0 数据在 B 上只有 1 条 message，tie 风险�
 索引层先支持逐 accessor `ASC/DESC`（[index-direction-design.md](index-direction-design.md)）；
 `(creationDate DESC, id ASC)` 是一个**正向**索引，不需要 reverse cursor。
 
-优化器阶段需要：
+优化器阶段（**已实现**，见 index-direction-design.md §11.3）：
 
 - `indexProvidedOrder` 读取 accessor 方向，`PhysProp.order_keys`/`provided_order`
-  能表达 `(creationDate DESC, id ASC)`；
-- streaming Sort/TopN 的 `input_ordered` candidate 能在 cost 0 下选中；
-- 若索引不可用/未选，回退现有 Expand 计划。
+  能表达 `(creationDate DESC, id ASC)`（已实现，收敛为 analysis 单实现）；
+- streaming Sort/TopN 的 `input_ordered` candidate 能在 cost 0 下选中（已实现，
+  方向匹配时计划无 Sort/heap TopN）；
+- 复合索引允许“第一个非等值分量 range + 后续分量只提供顺序”（已实现，
+  c9 的 `creationDate < maxDate` + 混合 order 形状可被选中）；
+- 若索引不可用/未选，回退现有 Expand 计划（保留）。
+
+**验证（2026-12-12，SF1）**：c9 的扫描访问形状
+`MATCH (m:Message) WHERE m.creationDate < 1289908800000 RETURN m.creationDate, m.id
+ ORDER BY m.creationDate DESC, m.id ASC LIMIT 20`
+计划为 `Limit → IndexScan(idx_Message_creationDate_id, directions=[DESC, ASC],
+mode=range)`，无 Sort/heap TopN；`EUGRAPH_INDEX_ORDER_OFF=1` 时回退 `TopN`，
+两者 20 行逐行一致。Phase 3 仍需把 friend lookup 接进 candidate/cost 才能减少
+`HAS_CREATOR` 扫描。
 
 ### 5.2 CBO：rule + candidate + cost
 
@@ -192,6 +204,7 @@ P3 统计落地后，friend coverage / 日期直方图可以让 cost 更准；a4
    - 重建 SF1/SF0.1 索引；测试 equality/range/prefix/composite/mixed；
    - 该 PR 不接 CBO，DESC 索引由 guard 跳过。
 2. **Phase 2：CBO order/rule/cost**
+   - ~~方向感知 provided order + 移除 guard~~（已完成，索引方向后续 PR）；
    - 规则产生候选（有序 message 索引 + friend lookup）；cost 比较；
    - 不按 query 文本；fallback；EXPLAIN 显示候选选择原因；
    - 测试：c9 形状选择候选/不选；低覆盖率回退。
