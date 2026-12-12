@@ -1344,6 +1344,7 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
                 auto c = std::make_unique<binder::BoundIndexProbeOp>();
                 c->source_variable = val->source_variable;
                 c->target_variable = val->target_variable;
+                c->target_slot_id = val->target_slot_id;
                 c->edge_variable = val->edge_variable;
                 c->edge_label_ids = val->edge_label_ids;
                 c->direction = val->direction;

@@ -320,6 +320,7 @@ namespace {
 uint64_t hashIndexProbe(uint64_t seed, const binder::BoundIndexProbeOp& p) {
     seed = hashBytes(seed, p.source_variable);
     seed = hashBytes(seed, p.target_variable);
+    seed = combine(seed, static_cast<uint64_t>(p.target_slot_id));
     seed = hashBytes(seed, p.edge_variable);
     seed = hashBytes(seed, p.index_property_name);
     for (auto l : p.edge_label_ids)

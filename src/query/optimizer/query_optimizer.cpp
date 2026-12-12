@@ -10,6 +10,7 @@
 #include "query/optimizer/rules/logical/generate_index_join.hpp"
 #include "query/optimizer/rules/logical/generate_index_probe.hpp"
 #include "query/optimizer/rules/logical/generate_index_scan.hpp"
+#include "query/optimizer/rules/logical/generate_ordered_probe.hpp"
 #include "query/optimizer/rules/logical/generate_reverse_varlen.hpp"
 #include "query/optimizer/rules/logical/join_associate.hpp"
 #include "query/optimizer/rules/logical/join_commute.hpp"
@@ -133,6 +134,10 @@ void QueryOptimizer::initRules() {
         // R2: refine the probe group's descriptor to a catalog index (shape-only
         // rules never choose indexes; the probe group is optimized independently).
         rules_.addRule(std::make_unique<ResolveIndexProbeRule>());
+        // Order-driven candidate for `limit + order by` over Expand: index-ordered
+        // probe stream + streaming TopN (c9/a4 shape). Own kill switch; only
+        // fires when an index order covers the required keys.
+        rules_.addRule(std::make_unique<GenerateOrderedProbeJoinRule>());
         // Edge-only semantic pruning: edges are strong-only, so `r.p IS NOT NULL`
         // may narrow the Expand's edge labels (vertex pruning would be unsound:
         // weak-space values exist outside the declaring label).

@@ -15,6 +15,8 @@ inline constexpr const char* kEnvPredDebug = "EUGRAPH_PRED_DEBUG";
 inline constexpr const char* kEnvDplDebug = "EUGRAPH_DPL_DEBUG";
 inline constexpr const char* kEnvOptimizerForceRbo = "EUGRAPH_OPTIMIZER_FORCE_RBO";
 inline constexpr const char* kEnvDisableProbeRules = "EUGRAPH_DISABLE_PROBE_RULES";
+/// Kill switch for the order-driven probe-join candidate (c9/a4 shape).
+inline constexpr const char* kEnvOrderedProbeOff = "EUGRAPH_ORDERED_PROBE_OFF";
 /// A/B diagnostic: disable the shared-prefix pattern-comprehension fork
 /// candidate so the same binary can serve both plans in an interleaved run.
 inline constexpr const char* kEnvSharedPrefixOff = "EUGRAPH_SHARED_PREFIX_OFF";
