@@ -40,7 +40,7 @@
 | `EUGRAPH_CACHE_MAX_EDGES_PER_SOURCE` | 16384 | Expand 执行 | 单个 source 的邻接缓存上限；超过则绕过 | 0 或非法值回退默认 |
 | `EUGRAPH_PROBE_MAX_EDGES_PER_SOURCE` | 16384 | Expand 集合探针 | 单个目的端可物化的邻接边上限；超过则回退批量精确 seek | 0 或非法值回退默认；结果不变 |
 | `EUGRAPH_PROBE_MAX_CACHED_EDGES` | 262144 | Expand 集合探针 | 探针缓存的总边预算；超过后未缓存目的端回退批量精确 seek | 0 或非法值回退默认；结果不变 |
-| `EUGRAPH_EXPAND_INPUT_ROWS` | 128 | Expand 执行 | 一次 Expand 调用的最大输入行数；上限 4096 | 控制单次展开的 chunk 大小 |
+| `EUGRAPH_EXPAND_INPUT_ROWS` | 128 | Expand 执行 | 一次 Expand 调用的最大输入行数；上限 4096；输出侧行预算见 [expand-output-budget.md](../query/engine/expand-output-budget.md)（#354） | 控制单次展开的 chunk 大小 |
 | `EUGRAPH_LABEL_MEMO_MAX_VIDS` | 65536 | Expand 目的端标签过滤 | 扫描路径按算子 memo 的 vid 总预算；超过后该标签不缓存、逐 chunk 重扫 | 0 或非法值回退默认；只影响缓存，结果不变 |
 | `EUGRAPH_INDEX_BACKFILL_BATCH` | 20000 | 索引回填 | 索引回填事务的行数；上限 1,000,000 | 0 或非法值回退默认 |
 | `EUGRAPH_INDEX_PIN_WAIT_TIMEOUT_MS` | 0 | 索引构建 | SCAN 前等待旧 schema pin 的上限；0=无限等待 | 超时索引置 ERROR，不扫描数据 |

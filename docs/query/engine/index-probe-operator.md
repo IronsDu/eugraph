@@ -111,6 +111,13 @@ R2 目前只解析「目标变量有显式 label」的 probe（`(message:Message
 
 在此之前，c3 保持 forward `Filter(Expand)` 计划（结果正确，1 行）。
 
+> 对应 issue [#355](https://github.com/IronsDu/eugraph/issues/355)。派生 label probe 的原型见
+> PR [#356](https://github.com/IronsDu/eugraph/pull/356)（closed，分支
+> `perf/c3-derived-label-index-probe`，**未合入 main**）；main 上没有
+> `EUGRAPH_DERIVED_LABEL_PROBE` flag，c3 仍走 forward 计划。原型分支上开启后 SF1 c3
+> **1475 → 144.5 ms**（同二进制 A/B，1 行值一致）；正式启用前需完成 `SET/REMOVE`
+> 派生闭包与 dirty 兜底，见 #355。
+
 ## 7. 回退开关
 
 `EUGRAPH_DISABLE_PROBE_RULES=1` 关闭 R1/R2/R3 的注册，把搜索空间恢复到
