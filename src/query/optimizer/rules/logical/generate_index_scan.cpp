@@ -33,8 +33,7 @@ struct IndexScanChoice {
 std::optional<IndexScanChoice> chooseIndexScan(const LabelDef& label, const std::vector<IndexableCondition>& conds,
                                                const std::unordered_set<std::string>& anon_props) {
     for (const auto& idx : label.indexes) {
-        if (idx.index_id == 0 || idx.state != IndexState::PUBLIC || idx.encoding_version != 2 ||
-            idx.accessors.empty() || !indexUsableByAscOptimizer(idx))
+        if (idx.index_id == 0 || idx.state != IndexState::PUBLIC || idx.encoding_version != 2 || idx.accessors.empty())
             continue;
         IndexScanChoice out;
         out.index_id = idx.index_id;
@@ -42,6 +41,10 @@ std::optional<IndexScanChoice> chooseIndexScan(const LabelDef& label, const std:
         std::vector<bool> used(conds.size(), false);
         size_t match_count = 0;
         bool prefix = false;
+        /// True when the constrained accessor prefix ends at a range on the
+        /// first non-equality component; later components cannot constrain the
+        /// scan and only contribute provided order.
+        bool range_terminated = false;
         bool ok = true;
 
         auto first_unused = [&](const std::string& property) -> int {
@@ -49,6 +52,29 @@ std::optional<IndexScanChoice> chooseIndexScan(const LabelDef& label, const std:
                 if (!used[c] && conds[c].property_name == property)
                     return static_cast<int>(c);
             return -1;
+        };
+        auto consume_property = [&](const std::string& property, IndexRange& range, bool& has_eq, bool& has_prefix) {
+            for (size_t c = 0; c < conds.size(); ++c) {
+                if (used[c] || conds[c].property_name != property)
+                    continue;
+                const auto& cc = conds[c];
+                used[c] = true;
+                if (cc.op == cypher::BinaryOperator::EQ) {
+                    has_eq = true;
+                    range.lower.reset();
+                    range.upper.reset();
+                } else if (cc.op == cypher::BinaryOperator::STARTS_WITH &&
+                           std::holds_alternative<std::string>(cc.value)) {
+                    has_prefix = true;
+                } else if (cc.op == cypher::BinaryOperator::GT || cc.op == cypher::BinaryOperator::GTE) {
+                    mergeIndexLower(range, cc.value, cc.op == cypher::BinaryOperator::GTE);
+                } else if (cc.op == cypher::BinaryOperator::LT || cc.op == cypher::BinaryOperator::LTE) {
+                    mergeIndexUpper(range, cc.value, cc.op == cypher::BinaryOperator::LTE);
+                } else {
+                    ok = false;
+                    return;
+                }
+            }
         };
 
         for (size_t i = 0; i < idx.accessors.size(); ++i) {
@@ -74,8 +100,11 @@ std::optional<IndexScanChoice> chooseIndexScan(const LabelDef& label, const std:
             }
 
             if (i + 1 < idx.accessors.size()) {
-                // Non-last component: only exact equality (or a prefix that
-                // ends the usable accessor path) can constrain the next one.
+                // Non-last component: equality (or a prefix that ends the usable
+                // accessor path) can constrain the next component. A range on
+                // the *first* non-equality component is also usable: later
+                // components cannot narrow the scan, they only provide order
+                // (e.g. `(creationDate DESC, id ASC)` with `creationDate < X`).
                 if (cond.op == cypher::BinaryOperator::EQ) {
                     out.eq.push_back(cond.value);
                     used[static_cast<size_t>(ci)] = true;
@@ -86,6 +115,28 @@ std::optional<IndexScanChoice> chooseIndexScan(const LabelDef& label, const std:
                     used[static_cast<size_t>(ci)] = true;
                     ++match_count;
                     prefix = true;
+                    break;
+                } else if (!prefix &&
+                           (cond.op == cypher::BinaryOperator::GT || cond.op == cypher::BinaryOperator::GTE ||
+                            cond.op == cypher::BinaryOperator::LT || cond.op == cypher::BinaryOperator::LTE)) {
+                    IndexRange range;
+                    bool has_eq = false;
+                    bool has_prefix = false;
+                    consume_property(acc.property_name, range, has_eq, has_prefix);
+                    if (!ok || has_eq || has_prefix || (!range.lower && !range.upper)) {
+                        ok = false;
+                        break;
+                    }
+                    if (range.lower) {
+                        out.lower = range.lower->value;
+                        out.lower_inclusive = range.lower->inclusive;
+                    }
+                    if (range.upper) {
+                        out.upper = range.upper->value;
+                        out.upper_inclusive = range.upper->inclusive;
+                    }
+                    ++match_count;
+                    range_terminated = true;
                     break;
                 } else {
                     ok = false;
@@ -160,6 +211,12 @@ std::optional<IndexScanChoice> chooseIndexScan(const LabelDef& label, const std:
             // no later component is constrained.
             if (!all_consumed)
                 continue;
+        } else if (range_terminated) {
+            // Range on the first non-equality component: the remaining
+            // accessors are unconstrained (they only provide order). The
+            // Filter may be dropped only when every predicate was consumed.
+            if (!all_consumed)
+                continue;
         } else if (match_count != idx.accessors.size() || !all_consumed) {
             continue;
         }
@@ -187,7 +244,7 @@ void applyIndexAccessPaths(binder::BoundLogicalOperator& op, const catalog::Cata
                     const auto& candidate = (*prop)->candidates[0];
                     for (const auto& index : label_it->second.indexes) {
                         if (index.index_id == 0 || index.state != IndexState::PUBLIC || index.encoding_version != 2 ||
-                            index.accessors.size() != 1 || !indexUsableByAscOptimizer(index))
+                            index.accessors.size() != 1)
                             continue;
                         if (index.accessors[0].property_name != (*prop)->property_name)
                             continue;

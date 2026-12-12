@@ -47,18 +47,8 @@ EdgeIndexScanPhysicalOp::EdgeIndexScanPhysicalOp(std::string src_var, std::strin
 void EdgeIndexScanPhysicalOp::resolveDirections() {
     if (index_id_ == 0 || !schema_)
         return;
-    for (const auto& [elid, elabel] : schema_->edge_labels) {
-        (void)elid;
-        for (const auto& idx : elabel.indexes) {
-            if (idx.index_id != index_id_)
-                continue;
-            directions_.clear();
-            directions_.reserve(idx.accessors.size());
-            for (const auto& acc : idx.accessors)
-                directions_.push_back(acc.ascending);
-            return;
-        }
-    }
+    if (auto index = schema_->findIndexById(index_id_))
+        directions_ = indexAccessorDirections(*index);
 }
 
 folly::coro::AsyncGenerator<DataChunk> EdgeIndexScanPhysicalOp::executeChunk() {

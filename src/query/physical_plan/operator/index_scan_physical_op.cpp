@@ -60,18 +60,8 @@ IndexScanPhysicalOp::IndexScanPhysicalOp(std::string variable, uint32_t index_id
 void IndexScanPhysicalOp::resolveDirections() {
     if (index_id_ == 0 || !schema_)
         return;
-    for (const auto& [label_id, label] : schema_->labels) {
-        (void)label_id;
-        for (const auto& idx : label.indexes) {
-            if (idx.index_id != index_id_)
-                continue;
-            directions_.clear();
-            directions_.reserve(idx.accessors.size());
-            for (const auto& acc : idx.accessors)
-                directions_.push_back(acc.ascending);
-            return;
-        }
-    }
+    if (auto index = schema_->findIndexById(index_id_))
+        directions_ = indexAccessorDirections(*index);
 }
 
 folly::coro::AsyncGenerator<DataChunk> IndexScanPhysicalOp::executeChunk() {

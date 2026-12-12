@@ -72,7 +72,7 @@ ShortestPathPhysicalOp::ShortestPathPhysicalOp(
     Schema input_schema, std::unique_ptr<PhysicalOperator> child, std::string path_var, binder::SlotId path_slot,
     bool all_shortest_paths, std::vector<LabelId> dst_label_ids, bool dst_label_missing, uint32_t src_filter_index_id,
     PropertyValue src_filter_value, uint32_t dst_filter_index_id, PropertyValue dst_filter_value,
-    bool batch_shortest_path)
+    bool batch_shortest_path, std::shared_ptr<const GraphSchema> schema)
     : src_var_(std::move(src_var)), dst_var_(std::move(dst_var)), label_filters_(std::move(label_filters)),
       direction_(direction), forward_dir_(scanDirection(direction)), backward_dir_(oppositeDirection(forward_dir_)),
       min_hops_(min_hops), max_hops_(max_hops), store_(store), input_schema_(std::move(input_schema)),
@@ -80,7 +80,8 @@ ShortestPathPhysicalOp::ShortestPathPhysicalOp(
       all_shortest_paths_(all_shortest_paths), batch_shortest_path_(batch_shortest_path),
       dst_label_ids_(std::move(dst_label_ids)), dst_label_missing_(dst_label_missing),
       src_filter_index_id_(src_filter_index_id), src_filter_value_(std::move(src_filter_value)),
-      dst_filter_index_id_(dst_filter_index_id), dst_filter_value_(std::move(dst_filter_value)) {
+      dst_filter_index_id_(dst_filter_index_id), dst_filter_value_(std::move(dst_filter_value)),
+      schema_(std::move(schema)) {
     if (!label_filters_.has_value()) {
         scan_filters_.push_back(std::nullopt);
     } else {
@@ -578,22 +579,30 @@ folly::coro::AsyncGenerator<DataChunk> ShortestPathPhysicalOp::executeChunk() {
 
     std::unordered_set<VertexId> src_allowed;
     std::unordered_set<VertexId> dst_allowed;
-    auto loadAllowed = [&](uint32_t index_id, const PropertyValue& value,
+    auto directionsFor = [&](uint32_t index_id) {
+        IndexAccessorDirections directions;
+        if (index_id != 0 && schema_ != nullptr) {
+            if (auto index = schema_->findIndexById(index_id))
+                directions = indexAccessorDirections(*index);
+        }
+        return directions;
+    };
+    auto loadAllowed = [&](uint32_t index_id, const PropertyValue& value, const IndexAccessorDirections& directions,
                            std::unordered_set<VertexId>& out) -> folly::coro::Task<void> {
         if (index_id == 0)
             co_return;
         std::vector<PropertyValue> one{value};
         std::vector<VertexId> scan_batch;
-        auto gen = cancellable(store_.scanVerticesByIndexId(index_id, one, scan_batch));
+        auto gen = cancellable(store_.scanVerticesByIndexId(index_id, one, scan_batch, directions));
         while (auto batch = co_await gen.next()) {
             for (VertexId vid : *batch)
                 out.insert(vid);
         }
     };
     if (src_filter_index_id_ != 0)
-        co_await loadAllowed(src_filter_index_id_, src_filter_value_, src_allowed);
+        co_await loadAllowed(src_filter_index_id_, src_filter_value_, directionsFor(src_filter_index_id_), src_allowed);
     if (dst_filter_index_id_ != 0)
-        co_await loadAllowed(dst_filter_index_id_, dst_filter_value_, dst_allowed);
+        co_await loadAllowed(dst_filter_index_id_, dst_filter_value_, directionsFor(dst_filter_index_id_), dst_allowed);
 
     auto child_gen = cancellable(child_->executeChunkTraced());
     while (auto chunk = co_await child_gen.next()) {

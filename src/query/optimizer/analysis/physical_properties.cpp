@@ -20,10 +20,9 @@ std::vector<OrderKey> sortKeysOfSource(const binder::BoundLogicalOperator& sourc
     return sortKeysOf(**sort, nullptr, memo.getSlotSemantics());
 }
 
-std::vector<OrderKey> indexOrderOfSource(const binder::BoundLogicalOperator& source, const Memo& memo,
-                                         bool descending) {
+std::vector<OrderKey> indexOrderOfSource(const binder::BoundLogicalOperator& source, const Memo& memo) {
     const auto* scan = std::get_if<binder::BoundLabelScanOp>(&source);
-    return scan != nullptr ? indexProvidedOrder(*scan, memo.getCatalog(), descending) : std::vector<OrderKey>{};
+    return scan != nullptr ? indexProvidedOrder(*scan, memo.getCatalog()) : std::vector<OrderKey>{};
 }
 
 std::optional<OrderKey> directKeyOf(const binder::BoundExpression& expr, const Memo& memo, bool ascending) {
@@ -202,7 +201,7 @@ PhysProp PhysicalProperties::findPhysProp(const PhysicalExpr& phys, const std::v
     std::vector<OrderKey> order;
     switch (phys.tag) {
     case PhysicalOpTag::IndexScan:
-        order = indexOrderOfSource(phys.source, memo, false);
+        order = indexOrderOfSource(phys.source, memo);
         break;
     case PhysicalOpTag::Sort:
         order = sortKeysOfSource(phys.source, memo);

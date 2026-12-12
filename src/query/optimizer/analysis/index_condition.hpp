@@ -26,17 +26,6 @@ struct IndexRange {
     std::optional<IndexBound> upper;
 };
 
-/// 现有优化器只理解 ASC 索引（indexProvidedOrder / 选路都假设 ASC 顺序）。
-/// 索引方向 PR 内，含 DESC accessor 的索引**不得**参与 candidate 收集；方向感知
-/// 选路在优化器阶段实现时删除该 guard 并补方向选路测试。
-inline bool indexUsableByAscOptimizer(const LabelDef::IndexDef& idx) {
-    for (const auto& acc : idx.accessors) {
-        if (!acc.ascending)
-            return false;
-    }
-    return true;
-}
-
 /// Total-order comparison for the scalar property kinds accepted by indexes.
 /// Returns 0 for unsupported cross-kind pairs; callers only merge same-kind
 /// predicates.

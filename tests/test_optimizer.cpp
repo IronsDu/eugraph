@@ -6733,25 +6733,154 @@ TEST(TopNBoundaryAnalysisTest, RefusesIneligibleShapes) {
     }
 }
 
-// ==================== Index direction guard ====================
+// ==================== Index-provided order directions ====================
 
-TEST(IndexDirectionGuardTest, OnlyAscendingIndexesAreUsableByTheAscOnlyOptimizer) {
-    LabelDef::IndexDef asc_idx;
-    IndexAccessorDef a;
-    a.property_name = "creationDate";
-    a.ascending = true;
-    IndexAccessorDef b;
-    b.property_name = "id";
-    b.ascending = true;
-    asc_idx.accessors = {a, b};
-    EXPECT_TRUE(indexUsableByAscOptimizer(asc_idx));
+static std::shared_ptr<GraphSchema> makeIndexDirectionCatalogSchema() {
+    auto schema = std::make_shared<GraphSchema>();
+    LabelDef event;
+    event.id = LabelId{10};
+    event.name = "Event";
+    PropertyDef seq;
+    seq.id = 1;
+    seq.name = "seq";
+    seq.type = PropertyType::INT64;
+    PropertyDef name;
+    name.id = 2;
+    name.name = "name";
+    name.type = PropertyType::STRING;
+    event.properties = {seq, name};
 
-    LabelDef::IndexDef desc_idx = asc_idx;
-    desc_idx.accessors[0].ascending = false;
-    EXPECT_FALSE(indexUsableByAscOptimizer(desc_idx));
+    LabelDef::IndexDef mixed;
+    mixed.index_id = 41;
+    mixed.name = "idx_seq_desc_name_asc";
+    IndexAccessorDef seq_desc;
+    seq_desc.property_name = "seq";
+    seq_desc.ascending = false;
+    IndexAccessorDef name_asc;
+    name_asc.property_name = "name";
+    name_asc.ascending = true;
+    mixed.accessors = {seq_desc, name_asc};
+    mixed.state = IndexState::PUBLIC;
+    mixed.encoding_version = 2;
+    event.indexes.push_back(mixed);
 
-    // 旧 edge 定义没有 accessors（键格式全 ASC）⇒ 仍可用。
-    LabelDef::IndexDef legacy_edge;
-    legacy_edge.prop_ids = {3};
-    EXPECT_TRUE(indexUsableByAscOptimizer(legacy_edge));
+    LabelDef::IndexDef desc_single;
+    desc_single.index_id = 42;
+    desc_single.name = "idx_seq_desc";
+    desc_single.accessors = {seq_desc};
+    desc_single.state = IndexState::PUBLIC;
+    desc_single.encoding_version = 2;
+    event.indexes.push_back(desc_single);
+
+    schema->labels[LabelId{10}] = event;
+    schema->label_name_to_id["Event"] = LabelId{10};
+    return schema;
+}
+
+static binder::BoundLabelScanOp makeIndexedScan(uint32_t index_id, std::vector<PropertyValue> eq_values = {},
+                                                std::vector<uint16_t> prop_ids = {}) {
+    binder::BoundLabelScanOp scan;
+    scan.variable = "n";
+    scan.column_index = 0;
+    scan.slot_id = binder::SlotId{1};
+    scan.label_ids = {LabelId{10}};
+    scan.index_scan = true;
+    scan.index_id = index_id;
+    scan.index_eq_values = std::move(eq_values);
+    scan.index_prop_ids = std::move(prop_ids);
+    return scan;
+}
+
+TEST(IndexProvidedOrderTest, ReadsPerAccessorDirections) {
+    auto schema = makeIndexDirectionCatalogSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    // (seq DESC, name ASC) ⇒ two keys with the declared directions.
+    auto mixed = indexProvidedOrder(makeIndexedScan(41), &catalog);
+    ASSERT_EQ(mixed.size(), 2u);
+    EXPECT_FALSE(mixed[0].ascending);
+    EXPECT_EQ(mixed[0].property_name, "seq");
+    EXPECT_TRUE(mixed[1].ascending);
+    EXPECT_EQ(mixed[1].property_name, "name");
+
+    // Single DESC accessor.
+    auto desc_single = indexProvidedOrder(makeIndexedScan(42), &catalog);
+    ASSERT_EQ(desc_single.size(), 1u);
+    EXPECT_FALSE(desc_single[0].ascending);
+    EXPECT_EQ(desc_single[0].prop_id, 1);
+
+    // A required ASC order must NOT be covered by a DESC index.
+    const std::vector<OrderKey> required_asc{OrderKey{binder::SlotId{1}, LabelId{10}, 1, true}};
+    EXPECT_FALSE(orderCovers(desc_single, required_asc));
+    const std::vector<OrderKey> required_desc{OrderKey{binder::SlotId{1}, LabelId{10}, 1, false}};
+    EXPECT_TRUE(orderCovers(desc_single, required_desc));
+}
+
+TEST(IndexProvidedOrderTest, EqualityPrefixSkipsConstantComponents) {
+    auto schema = makeIndexDirectionCatalogSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    // seq is pinned by equality ⇒ the provided order starts at name (ASC).
+    auto order = indexProvidedOrder(makeIndexedScan(41, {PropertyValue{int64_t(7)}}), &catalog);
+    ASSERT_EQ(order.size(), 1u);
+    EXPECT_TRUE(order[0].ascending);
+    EXPECT_EQ(order[0].property_name, "name");
+
+    // All components pinned ⇒ no order left to provide.
+    auto none =
+        indexProvidedOrder(makeIndexedScan(41, {PropertyValue{int64_t(7)}, PropertyValue{std::string("a")}}), &catalog);
+    EXPECT_TRUE(none.empty());
+}
+
+TEST(IndexProvidedOrderTest, HandBuiltDescriptorFallsBackToAscending) {
+    auto schema = makeIndexDirectionCatalogSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    // index_id not present in the catalog: use index_prop_ids and assume ASC
+    // (hand-built descriptors in tests / legacy paths).
+    auto order = indexProvidedOrder(makeIndexedScan(/*index_id=*/77, {}, /*prop_ids=*/{1}), &catalog);
+    ASSERT_EQ(order.size(), 1u);
+    EXPECT_TRUE(order[0].ascending);
+    EXPECT_EQ(order[0].prop_id, 1);
+}
+
+TEST(IndexProvidedOrderTest, WeakAccessorOnDerivedLabelYieldsWeakKeys) {
+    // 派生标签（Message）自身没有 properties；弱 accessor 只能按属性名表达顺序。
+    auto schema = std::make_shared<GraphSchema>();
+    LabelDef message;
+    message.id = LabelId{10};
+    message.name = "Message";
+    LabelDef::IndexDef index;
+    index.index_id = 51;
+    index.name = "idx_msg_date_id";
+    IndexAccessorDef date;
+    date.property_name = "creationDate";
+    date.ascending = false;
+    IndexAccessorDef id;
+    id.property_name = "id";
+    id.ascending = true;
+    index.accessors = {date, id};
+    index.state = IndexState::PUBLIC;
+    index.encoding_version = 2;
+    message.indexes.push_back(index);
+    schema->labels[LabelId{10}] = message;
+    schema->label_name_to_id["Message"] = LabelId{10};
+
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    auto order = indexProvidedOrder(makeIndexedScan(51), &catalog);
+    ASSERT_EQ(order.size(), 2u);
+    EXPECT_EQ(order[0].property_name, "creationDate");
+    EXPECT_FALSE(order[0].ascending);
+    EXPECT_EQ(order[0].prop_id, 0u); // unresolved: matched by name
+    EXPECT_EQ(order[1].property_name, "id");
+    EXPECT_TRUE(order[1].ascending);
+
+    const std::vector<OrderKey> required{OrderKey::weakProperty(binder::SlotId{1}, "creationDate", false),
+                                         OrderKey::weakProperty(binder::SlotId{1}, "id", true)};
+    EXPECT_TRUE(orderCovers(order, required));
 }

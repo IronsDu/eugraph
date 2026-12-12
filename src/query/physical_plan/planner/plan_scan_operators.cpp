@@ -95,7 +95,7 @@ FamilyResult PhysicalPlanner::planScanOperator(binder::BoundLogicalOperator& op,
                         val.index_lower_inclusive, val.index_upper_inclusive);
                 } else if (val.index_scan_values && val.index_id != 0) {
                     result = std::make_unique<IndexScanValuesPhysicalOp>(val.variable, val.index_id, store,
-                                                                         output_types, output_schema);
+                                                                         output_types, output_schema, ctx.schema);
                 } else {
                     result = std::make_unique<LabelScanPhysicalOp>(
                         val.variable, val.label_ids, std::vector<binder::BoundType>(output_types), store, ctx.schema,

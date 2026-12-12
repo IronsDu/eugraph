@@ -199,6 +199,15 @@ struct LabelDef {
     std::vector<IndexDef> indexes;
 };
 
+/// 索引键每个分量的方向（空 accessors 的旧定义 = 全部 ASC）。
+inline IndexAccessorDirections indexAccessorDirections(const LabelDef::IndexDef& idx) {
+    IndexAccessorDirections directions;
+    directions.reserve(idx.accessors.size());
+    for (const auto& accessor : idx.accessors)
+        directions.push_back(accessor.ascending);
+    return directions;
+}
+
 // ==================== Edge Label Definition ====================
 struct EdgeLabelDef {
     EdgeLabelId id = INVALID_EDGE_LABEL_ID;

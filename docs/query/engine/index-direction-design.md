@@ -191,7 +191,7 @@ string: 0x04 + escaped bytes + 0x00 0x00
   - c9 的 friend lookup + rule/cost + 早停；LDBC 验证。
 
 guard 是**有意的正确性边界**，不是永久限制；优化器 PR 必须同一提交移除并加
-方向索引的选路测试。
+方向索引的选路测试（见 §11.3：已在方向感知优化器阶段移除）。
 
 ## 8. 单 PR 工作清单
 
@@ -327,6 +327,36 @@ guard 是**有意的正确性边界**，不是永久限制；优化器 PR 必须
   全索引扫描）与 TCK 子集全绿。跨构建同数据 A/B 不可行：元数据格式变更后旧数据目录
   无法被基线 binary 打开。
 - **未跑**：L3 ASan/UBSan、全量 TCK（交 CI 门禁）。
+
+## 11.3 优化器阶段（方向感知选路，本 PR）
+
+- `optimizer/analysis` 成为 **index provided order 的唯一实现**：
+  `indexProvidedOrder` 读 `IndexDef.accessors[].ascending`，按分量方向产出
+  `OrderKey{..., ascending}`；等值前缀仍被跳过（常量分量不参与顺序）。
+  原先 `framework/memo.cpp` / `framework/task.cpp` 的两份重复实现已删除，
+  `physical_properties` 不再传递未使用的 `descending` 参数。
+- **移除 6 处 ASC-only guard**（`indexUsableByAscOptimizer`）：`GenerateIndexScan`
+  （主循环 + `IS NOT NULL` 全扫描）、`ResolveIndexProbe`、`GenerateIndexJoin`、
+  `varlen_or_conditions` / `prune_varlen_or_filters` 的 `findUsableIndex`。
+- **复合索引前缀 range**：允许 range 落在**第一个非等值分量**上、后续分量不约束
+  （只提供顺序），条件全部被消费时才丢弃 Filter。这是 c9 `(creationDate DESC, id ASC)`
+  + `creationDate < maxDate` 形状能被选中的前提。
+- **方向解析下沉到物理层**：`IndexScan`/`EdgeIndexScan`/`IndexScanValues`（dynamic-key）
+  以及 VarLenExpand/ShortestPath 的 OR-filter probe 均用
+  `GraphSchema::findIndexById` + `indexAccessorDirections` 解析方向后传给 storage；
+  physical 只消费 `IndexDef`，不重新判断选路。
+- **派生标签的弱 accessor**：`Message` 这类派生标签自身没有 properties，弱 accessor
+  解析不到 prop id 时，provided order 产出 **weak property key**（按属性名+slot 匹配），
+  否则 SF1 上 c9 形状的流式顺序永远不会命中（会静默回退 heap TopN）。
+- 测试：provided order 方向单测（DESC / 混合 / 等值前缀 / hand-built fallback /
+  派生标签 weak key）、`ORDER BY` 方向匹配时无 Sort/heap TopN、方向不匹配时回退有界排序、
+  DESC 等值选路、`IS NOT NULL` 全扫描方向、dynamic-key 扫描方向与 EXPLAIN `directions`。
+- 验证（2026-12-12）：
+  - `optimizer_tests` 234、`query_executor_tests` 762、`index_e2e_tests` 104+1skipped；
+  - SF0.1 21 条 LDBC 对 `neo4j-local`：**21/21**；SF1 对 `neo4j-sf1`：**21/21**；
+  - SF1 c9 访问形状 `creationDate < maxDate ORDER BY creationDate DESC, id ASC LIMIT 20`：
+    计划为 `Limit → IndexScan(directions=[DESC, ASC], mode=range)`（无 Sort/heap TopN）；
+    `EUGRAPH_INDEX_ORDER_OFF=1` 回退 `TopN`，两者结果逐行一致。
 
 ## 12. 参考实现点
 

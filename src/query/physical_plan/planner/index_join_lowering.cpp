@@ -43,7 +43,7 @@ PhysicalPlanner::planIndexJoin(binder::BoundIndexJoinOp& ij, IAsyncGraphDataStor
 
         auto scan = std::make_unique<IndexScanValuesPhysicalOp>(
             ij.target_variable, ij.index_id, store, std::vector<binder::BoundType>{binder::BoundType::VertexRef()},
-            Schema{ij.target_variable});
+            Schema{ij.target_variable}, ctx.schema);
         scan->setOutputSchema(Schema{ij.target_variable},
                               std::vector<binder::BoundType>{binder::BoundType::VertexRef()});
         dynamic_scan = scan.get();
