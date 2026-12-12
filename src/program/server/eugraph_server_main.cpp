@@ -1,3 +1,4 @@
+#include "common/thread/numa_thread_factory.hpp"
 #include "graph/graph_manager.hpp"
 #include "service/bolt/bolt_server.hpp"
 #include "service/bolt/ws_origin.hpp"
@@ -265,8 +266,14 @@ int main(int argc, char* argv[]) {
     server->setThreadManagerType(apache::thrift::ThriftServer::ThreadManagerType::SIMPLE);
     server->setMaxFinishedDebugPayloadsPerWorker(0);
 
+#if defined(__APPLE__)
+    // macOS needs the large-stack factory; Linux keeps the previous factory.
+    auto ioPool =
+        std::make_shared<folly::IOThreadPoolExecutor>(config.thrift_io_threads, common::makeThreadFactory("ThriftIO"));
+#else
     auto ioPool = std::make_shared<folly::IOThreadPoolExecutor>(
         config.thrift_io_threads, std::make_shared<folly::NamedThreadFactory>("ThriftIO"));
+#endif
     server->setIOThreadPool(ioPool);
     server->setThreadManagerFromExecutor(ioPool.get());
     spdlog::info("  Thrift handler/stream on IO pool ({} threads); query execution on compute pool ({} threads)",

@@ -8,6 +8,7 @@
 #include <folly/io/async/EventBaseManager.h>
 #include <spdlog/spdlog.h>
 
+#include <chrono>
 #include <cstring>
 
 namespace eugraph {
@@ -652,9 +653,13 @@ void BoltServer::stop() {
         if (!state->evb || !state->socket)
             continue;
         state->evb->runInEventBaseThreadAndWait([&state]() { state->socket->stopAccepting(); });
-        // RemoteAcceptor::stop queues callback->acceptStopped() + delete this.
-        // Let that callback run before destroying the callback/socket, otherwise
-        // it dereferences freed memory.
+        // folly queues `callback->acceptStopped()` from the EventBase thread and
+        // does not guarantee ordering against work posted from another thread,
+        // so a second AndWait that frees the callback can race with (and run
+        // before) that call. Wait for acceptStopped() before destroying anything.
+        if (state->accept_callback && !state->accept_callback->stopped().try_wait_for(std::chrono::seconds(5))) {
+            spdlog::error("[bolt] acceptStopped() did not fire within 5s for listener");
+        }
         state->evb->runInEventBaseThreadAndWait([&state]() {
             state->socket.reset();
             state->accept_callback.reset();

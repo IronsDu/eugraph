@@ -1,5 +1,6 @@
 #include "graph/graph_manager.hpp"
 
+#include "common/thread/numa_thread_factory.hpp"
 #include "storage/index/index_runtime_factory.hpp"
 
 #include <folly/coro/BlockingWait.h>
@@ -43,8 +44,14 @@ bool GraphManager::init(const std::string& data_dir, int io_threads, int compute
     }
 
     io_scheduler_ = std::make_shared<IoScheduler>(io_threads_);
+#if defined(__APPLE__)
+    // macOS needs the large-stack factory; Linux keeps the previous factory.
+    compute_pool_ = std::make_shared<folly::CPUThreadPoolExecutor>(static_cast<size_t>(compute_threads_),
+                                                                   common::makeThreadFactory("eugraph-compute"));
+#else
     compute_pool_ = std::make_shared<folly::CPUThreadPoolExecutor>(
         static_cast<size_t>(compute_threads_), std::make_shared<folly::NamedThreadFactory>("eugraph-compute"));
+#endif
     {
         const char* mode_name = "same";
         switch (io_scheduler_->mode()) {

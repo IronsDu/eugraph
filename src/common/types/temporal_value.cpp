@@ -6,6 +6,13 @@
 #include <cmath>
 #include <sstream>
 
+#if defined(__APPLE__)
+// Apple's libc++ does not implement the C++20 time zone database
+// (__cpp_lib_chrono is 201611 and std::chrono::locate_zone is missing), so
+// named-zone offsets come from CoreFoundation's copy of the system tzdata.
+#include <CoreFoundation/CoreFoundation.h>
+#endif
+
 namespace eugraph {
 
 // ==================== Field name lookup ====================
@@ -851,9 +858,41 @@ DateTimeValue datetimeFromEpoch(int64_t seconds, int64_t nanos) {
 
 // ==================== Named timezone offset lookup ====================
 
+#if defined(__APPLE__)
+namespace {
+
+CFTimeZoneRef createCfTimeZone(const std::string& tz_name) {
+    CFStringRef name = CFStringCreateWithCString(kCFAllocatorDefault, tz_name.c_str(), kCFStringEncodingUTF8);
+    if (name == nullptr)
+        return nullptr;
+    CFTimeZoneRef tz = CFTimeZoneCreateWithName(kCFAllocatorDefault, name, /*tryAbbrev=*/false);
+    CFRelease(name);
+    return tz;
+}
+
+/// Offset of `tz` at the given Unix instant. CFAbsoluteTime counts seconds
+/// since 2001-01-01 00:00:00 UTC.
+int32_t cfOffsetAt(CFTimeZoneRef tz, int64_t unix_seconds) {
+    constexpr int64_t kCfEpochOffsetSeconds = 978307200;
+    const double absolute_time = static_cast<double>(unix_seconds - kCfEpochOffsetSeconds);
+    return static_cast<int32_t>(CFTimeZoneGetSecondsFromGMT(tz, absolute_time));
+}
+
+} // namespace
+#endif
+
 int32_t lookupNamedTimezoneOffset(int64_t year, int64_t month, int64_t day, const std::string& tz_name) {
     if (tz_name.find('/') == std::string::npos)
         return 0;
+#if defined(__APPLE__)
+    CFTimeZoneRef tz = createCfTimeZone(tz_name);
+    if (tz == nullptr)
+        return 0;
+    // Same instant as std::chrono::sys_days{year/month/day}: UTC midnight.
+    const int32_t offset = cfOffsetAt(tz, daysFromCivil(year, month, day) * 86400);
+    CFRelease(tz);
+    return offset;
+#else
     try {
         auto tz = std::chrono::locate_zone(tz_name);
         auto days = std::chrono::year{static_cast<int>(year)} / std::chrono::month{static_cast<unsigned>(month)} /
@@ -864,12 +903,25 @@ int32_t lookupNamedTimezoneOffset(int64_t year, int64_t month, int64_t day, cons
     } catch (const std::exception&) {
         return 0;
     }
+#endif
 }
 
 int32_t lookupNamedTimezoneOffset(int64_t year, int64_t month, int64_t day, int64_t hour, int64_t minute,
                                   int64_t second, const std::string& tz_name) {
     if (tz_name.find('/') == std::string::npos)
         return 0;
+#if defined(__APPLE__)
+    CFTimeZoneRef tz = createCfTimeZone(tz_name);
+    if (tz == nullptr)
+        return 0;
+    // The offset depends on the instant, not on the wall clock: read the wall
+    // time as UTC, then refine once at the candidate instant (handles DST).
+    const int64_t wall_seconds = daysFromCivil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second;
+    const int32_t first = cfOffsetAt(tz, wall_seconds);
+    const int32_t offset = cfOffsetAt(tz, wall_seconds - first);
+    CFRelease(tz);
+    return offset;
+#else
     try {
         auto tz = std::chrono::locate_zone(tz_name);
         namespace chr = std::chrono;
@@ -883,6 +935,7 @@ int32_t lookupNamedTimezoneOffset(int64_t year, int64_t month, int64_t day, int6
     } catch (const std::exception&) {
         return 0;
     }
+#endif
 }
 
 // ==================== String formatting ====================

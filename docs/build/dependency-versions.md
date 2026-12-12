@@ -57,6 +57,20 @@ https://github.com/libunwind/libunwind/releases/download/v1.8.3/libunwind-1.8.3.
 
 这是**源地址**的固定，不改变版本号（仍是 1.8.3）。
 
+### macOS overlay（ports/macos）
+
+macOS 的端口差异放在 [ports/macos](../../ports/macos)，**只由 `macos-*` preset 引用**；Linux 的
+`VCPKG_OVERLAY_PORTS` 仍是 `ports/`，不受影响。vcpkg 对同名 overlay 端口取**先列出的目录**，因此
+preset 里 `ports/macos` 排在 `ports` 之前。
+
+| 端口 | 差异 |
+|------|------|
+| `fbthrift` | 去掉 `supports: x64 & static` 的架构限制（arm64 可构建，仍要求静态库） |
+| `folly` | Apple libc++ 不提供 `__sanitizer_annotate_contiguous_container`，补丁跳过该 ASan 提示调用 |
+| `folly` / `fbthrift` / `fizz` / `wangle` / `mvfst` | 显式 `-DCMAKE_CXX_STANDARD=20`：端口默认 C++17 会把 folly/fbthrift 的协程实现编掉（`FOLLY_HAS_COROUTINES=0`），eugraph 以 C++20 使用时链接不到 coro 符号 |
+
+端口版本与 baseline 一致，差异只在平台补丁与构建选项，不改变版本解析。
+
 ## 二、直接依赖版本
 
 以下版本由当前 baseline 解析得到，并与本地 `build/release/vcpkg_installed` 的实际安装一致

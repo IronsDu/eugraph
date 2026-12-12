@@ -266,7 +266,7 @@ public:
 private:
     // ==================== vertex_data adjacency helpers ====================
     struct AdjState {
-        KeyCodec::AdjacencyCacheState state = KeyCodec::AdjacencyCacheState::OVERFLOW;
+        KeyCodec::AdjacencyCacheState state = KeyCodec::AdjacencyCacheState::OVERFLOWED;
         uint32_t count = 0;
     };
 

@@ -5,6 +5,7 @@
 #include "storage/index/index_runtime_factory.hpp"
 #include "storage/index/index_test_hooks.hpp"
 
+#include "common/thread/numa_thread_factory.hpp"
 #include "common/types/constants.hpp"
 #include "query/catalog/catalog.hpp"
 #include "query/function/function_registry.hpp"
@@ -45,11 +46,26 @@ uint32_t indexPinWaitTimeoutMs() {
 /// split into independent commit batches.
 } // namespace
 
+namespace {
+
+/// Default compute pool when the caller does not supply one. On macOS the
+/// worker threads need a larger stack for deep binder/plan recursion (see
+/// LargeStackThreadFactory); other platforms keep folly's default factory.
+std::shared_ptr<folly::CPUThreadPoolExecutor> makeDefaultComputePool(size_t threads) {
+#if defined(__APPLE__)
+    return std::make_shared<folly::CPUThreadPoolExecutor>(threads, common::makeThreadFactory("eugraph-compute"));
+#else
+    return std::make_shared<folly::CPUThreadPoolExecutor>(threads);
+#endif
+}
+
+} // namespace
+
 QueryExecutor::QueryExecutor(AsyncGraphDataStore& async_data, IAsyncGraphMetaStore& async_meta,
                              SessionPool& session_pool, Config config)
     : async_data_(async_data), async_meta_(async_meta), config_(config),
       compute_pool_(config.compute_pool ? std::move(config.compute_pool)
-                                        : std::make_shared<folly::CPUThreadPoolExecutor>(config.compute_threads)),
+                                        : makeDefaultComputePool(config.compute_threads)),
       session_pool_(session_pool) {}
 
 QueryExecutor::~QueryExecutor() = default;

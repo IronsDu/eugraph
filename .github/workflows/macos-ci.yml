@@ -1,0 +1,88 @@
+name: macOS CI
+
+# macOS arm64 是增量路径：ports/macos overlay + arm64-osx triplet，
+# Linux 继续走 ci.yml 的原有 job，两者互不影响。
+#
+# 先只在当前开发分支验证（首次冷构建需要源码编译 folly/fbthrift 全家桶，
+# runner 成本较高）。稳定后再把 branches 扩展到 develop / main / PR。
+on:
+  push:
+    branches:
+      - feature/macos-arm64-native
+  workflow_dispatch:
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-macos:
+    name: macOS (arm64)
+    runs-on: macos-15
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    env:
+      # 3 核 runner：依赖与工程编译都按一半并发跑。
+      VCPKG_MAX_CONCURRENCY: 2
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    - name: Bootstrap vcpkg
+      run: ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
+
+    - name: Install autotools dependencies
+      # libsodium (fizz/fbthrift dependency) builds through autotools and
+      # requires autoconf from the system package manager.
+      run: brew install autoconf automake libtool
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: 1
+        HOMEBREW_NO_INSTALL_CLEANUP: 1
+
+    - name: Restore vcpkg packages
+      id: vcpkg-cache
+      uses: actions/cache/restore@v4
+      with:
+        # vcpkg 二进制包缓存：命中时依赖直接解包，不再源码构建。
+        # 用 restore/save 分开是为了让中间步骤失败时也能保存已编译的包，
+        # 冷构建期间每轮迭代都能复用上一轮成果。
+        path: ~/.cache/vcpkg/archives
+        key: ${{ runner.os }}-vcpkg-archives-macos-${{ hashFiles('vcpkg.json', 'ports/**', 'CMakePresets.json') }}
+        restore-keys: |
+          ${{ runner.os }}-vcpkg-archives-macos-
+
+    - name: Install Python test dependencies
+      run: |
+        python3 -m venv "$RUNNER_TEMP/venv"
+        "$RUNNER_TEMP/venv/bin/pip" install --quiet neo4j pytest
+        echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+        echo "EUGRAPH_DRIVER_NODE_CACHE=$RUNNER_TEMP/driver_node_modules" >> "$GITHUB_ENV"
+
+    - name: Cache node driver packages
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/driver_node_modules
+        key: ${{ runner.os }}-node-drivers-${{ hashFiles('tests/bolt/test_js_driver_matrix.py') }}
+        restore-keys: |
+          ${{ runner.os }}-node-drivers-
+
+    - name: Configure
+      run: cmake --preset=macos-debug -G Ninja
+
+    - name: Build
+      run: cmake --build --preset=macos-debug -j 2
+
+    - name: Run tests
+      run: ctest --test-dir build/macos-debug --output-on-failure -j 2
+
+    - name: Save vcpkg packages
+      # 即使测试/构建失败也保存已完成编译的依赖包，缩短下一轮冷启动。
+      if: always() && steps.vcpkg-cache.outputs.cache-primary-key != ''
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.cache/vcpkg/archives
+        key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}

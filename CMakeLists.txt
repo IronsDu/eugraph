@@ -48,7 +48,9 @@ endif()
 # 库顺序一旦被改变，GNU ld 的单遍扫描就会漏掉后置库引用的符号（实测会把 libfolly.a 排到
 # eugraph_* 之前，于是 EuGraphService/bolt_server/eugraph_handler 里的 folly/thrift
 # 协程符号 undefined）。
-if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+# macOS 除外：libSystem 已提供需要的原子操作，且不存在 libatomic 这个库
+# （`clang++ -latomic` 会直接 ld: library 'atomic' not found）。
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE)
     set(CMAKE_CXX_STANDARD_LIBRARIES "${CMAKE_CXX_STANDARD_LIBRARIES} -latomic")
 endif()
 
@@ -132,27 +134,12 @@ set(WT_LIB "${WT_INSTALL_DIR}/${CMAKE_INSTALL_LIBDIR}/libwiredtiger.a")
 ExternalProject_Add(wiredtiger_ext
     SOURCE_DIR "${PROJECT_SOURCE_DIR}/third_party/wiredtiger"
     INSTALL_DIR "${WT_INSTALL_DIR}"
-    PATCH_COMMAND sed -i
-        "/^[^#]/ { /add_subdirectory(bench\\/wtperf)/s/^/# PATCHED: / }"
-        <SOURCE_DIR>/CMakeLists.txt &&
-        sed -i
-        "/^[^#]/ { /add_subdirectory(bench\\/tiered)/s/^/# PATCHED: / }"
-        <SOURCE_DIR>/CMakeLists.txt &&
-        sed -i
-        "/^[^#]/ { /add_subdirectory(bench\\/wt2853_perf)/s/^/# PATCHED: / }"
-        <SOURCE_DIR>/CMakeLists.txt &&
-        sed -i
-        "/^[^#]/ { /add_subdirectory(examples)/s/^/# PATCHED: / }"
-        <SOURCE_DIR>/CMakeLists.txt &&
-        sed -i
-        "/^[^#]/ { /^add_subdirectory(test)/s/^/# PATCHED: / }"
-        <SOURCE_DIR>/CMakeLists.txt &&
-        sed -i
-        "/^[^#]/ { /add_subdirectory(tools\\/checksum_bitflip)/s/^/# PATCHED: / }"
-        <SOURCE_DIR>/CMakeLists.txt &&
-        sed -i
-        "/^[^#]/ { /add_subdirectory(test\\/fail_fs)/s/^/# PATCHED: / }"
-        <SOURCE_DIR>/ext/CMakeLists.txt
+    # Comment out benchmark/example/test subdirectories before configure.
+    # Done in a CMake script (not sed): GNU/BSD sed disagree on `-i` and block
+    # syntax, and `;` inside an ExternalProject argument is a CMake list separator.
+    PATCH_COMMAND ${CMAKE_COMMAND}
+        -DWT_SOURCE_DIR=<SOURCE_DIR>
+        -P "${PROJECT_SOURCE_DIR}/scripts/patch-wiredtiger.cmake"
     CMAKE_ARGS
         -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
         -DCMAKE_INSTALL_LIBDIR=${CMAKE_INSTALL_LIBDIR}
@@ -163,6 +150,10 @@ ExternalProject_Add(wiredtiger_ext
         -DCMAKE_CXX_COMPILER_LAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER}
         -DCMAKE_C_FLAGS=-Wno-error
         -DCMAKE_CXX_FLAGS=-Wno-error
+        # Python bindings need SWIG and are not used here; on hosts where a
+        # Python3 development install is detected WiredTiger would otherwise
+        # require SWIG during configure (macOS Homebrew Python does).
+        -DENABLE_PYTHON=OFF
         -DENABLE_STATIC=ON
         -DENABLE_SHARED=OFF
         -DENABLE_STRICT=OFF
@@ -209,6 +200,14 @@ target_link_libraries(eugraph_lib PUBLIC
 )
 
 add_dependencies(eugraph_lib wiredtiger_ext)
+
+# Apple's libc++ does not implement the C++20 time zone database, so
+# temporal_value.cpp falls back to CoreFoundation's system tzdata for named
+# timezones. Public: consumers of the static library need the framework too.
+if(APPLE)
+    find_library(COREFOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
+    target_link_libraries(eugraph_lib PUBLIC "${COREFOUNDATION_FRAMEWORK}")
+endif()
 
 # Index builder needs folly coro + eugraph_lib; keep it in a storage-level target
 # so storage code does not get compiled as part of the query engine.

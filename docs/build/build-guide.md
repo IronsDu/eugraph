@@ -95,6 +95,45 @@ Release/Debug 构建默认链接 **tcmalloc（gperftools）** 作为进程分配
 4 线程下收益随并发升高（与分配器竞争一致），但远小于“去掉 compute→IO hop”的收益
 （并发扩展的完整分析见 `perf/concurrency-diagnostics` 分支的 benchmark 文档）。
 
+### 3.5 macOS（arm64）
+
+macOS 支持是**增量路径**：Linux 继续使用原有 `ports/` overlay 与默认 triplet，行为不变；
+macOS 使用 `macos-debug` / `macos-release` preset，额外叠加 `ports/macos/` overlay 与
+`arm64-osx` triplet。
+
+前置条件：Apple Silicon（arm64）+ Xcode Command Line Tools、CMake 3.25+、Python 3。
+不需要 Rosetta；不支持在 Intel Mac 上构建。
+
+```bash
+cmake --preset=macos-debug
+cmake --build --preset=macos-debug -j 4
+ctest --preset=macos-debug --output-on-failure
+```
+
+`ports/macos/` 只包含 macOS 需要的端口差异（vcpkg 同名覆盖层**先列出的目录优先**，因此 preset 里
+`ports/macos` 排在 `ports` 之前）：
+
+- `fbthrift`：去掉 baseline 端口的 `supports: x64 & static` 架构限制（arm64 可正常构建，仍要求静态库）。
+- `folly`：Apple libc++ 不声明 `__sanitizer_annotate_contiguous_container`（即使 ASan 构建也没有），
+  而 folly 用 `#ifndef _LIBCPP_HAS_NO_ASAN` 守卫该 ASan 提示调用；补丁在 Apple 上跳过它。
+- `folly` / `fbthrift` / `fizz` / `wangle` / `mvfst`：用 `-DCMAKE_CXX_STANDARD=20` 构建。
+  vcpkg 端口默认用 C++17，会把 folly/fbthrift 的协程实现编掉（`FOLLY_HAS_COROUTINES=0`），
+  而 eugraph 以 C++20 使用 `folly::coro`，会链接不到 `folly::coro::Baton` / `Mutex` 等符号。
+
+平台差异（只在新平台生效，Linux 路径逐字保留）：
+
+- NUMA 绑定是 Linux 专用（sysfs + `pthread_setaffinity_np`）；macOS 上 `bindCurrentThreadToNode`
+  返回 false，按未绑定运行。
+- macOS 的 pthread 默认线程栈只有 512 KiB（且没有 glibc 的 `pthread_setattr_default_np`）；
+  查询/IO 线程池改用 `LargeStackThreadFactory` 以 32 MiB 栈创建线程，与 Linux 上
+  `raiseThreadStackLimit` 的目标一致，避免深计划（如 TCK 大 CREATE）栈溢出。
+- 命名时区偏移改用 CoreFoundation 的系统 tzdata：Apple libc++ 没有 C++20
+  `std::chrono::locate_zone`（`__cpp_lib_chrono` 为 201611）。
+- WiredTiger 显式 `-DENABLE_PYTHON=OFF`（只用其 C 静态库；Homebrew Python 带 dev 组件时
+  WT 会默认启用 Python 绑定并要求 SWIG）。
+- 测试启动脚本在缺少 util-linux `setsid` 时回退普通后台启动；TCK 链接用 `-force_load`
+  代替 GNU ld 的 `--start-group`；构建补丁脚本用 CMake 而非 GNU/BSD 方言不同的 `sed`。
+
 ## 4. Sanitizer 构建
 
 ### 4.1 AddressSanitizer (ASan)

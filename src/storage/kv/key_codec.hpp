@@ -24,7 +24,9 @@ public:
 
     enum class AdjacencyCacheState : uint8_t {
         COMPLETE = 0,
-        OVERFLOW = 1,
+        // Not `OVERFLOW`: <math.h> defines an OVERFLOW macro on some platforms
+        // (e.g. the macOS SDK), which would expand the enumerator name.
+        OVERFLOWED = 1,
     };
 
     // ==================== vertex_data (table:vertex_data) ====================
