@@ -53,7 +53,26 @@ IndexScanPhysicalOp::IndexScanPhysicalOp(std::string variable, uint32_t index_id
       mode_(mode), eq_values_(std::move(eq_values)), prefix_col_(prefix_col), range_start_(std::move(range_start)),
       range_end_(std::move(range_end)), range_start_inclusive_(range_start_inclusive),
       range_end_inclusive_(range_end_inclusive), output_types_(std::move(output_types)), store_(store),
-      schema_(std::move(schema)) {}
+      schema_(std::move(schema)) {
+    resolveDirections();
+}
+
+void IndexScanPhysicalOp::resolveDirections() {
+    if (index_id_ == 0 || !schema_)
+        return;
+    for (const auto& [label_id, label] : schema_->labels) {
+        (void)label_id;
+        for (const auto& idx : label.indexes) {
+            if (idx.index_id != index_id_)
+                continue;
+            directions_.clear();
+            directions_.reserve(idx.accessors.size());
+            for (const auto& acc : idx.accessors)
+                directions_.push_back(acc.ascending);
+            return;
+        }
+    }
+}
 
 folly::coro::AsyncGenerator<DataChunk> IndexScanPhysicalOp::executeChunk() {
     // 读准入：DROP 会等 readers 归零后才删表（设计 §9.3）。
@@ -68,12 +87,14 @@ folly::coro::AsyncGenerator<DataChunk> IndexScanPhysicalOp::executeChunk() {
     folly::coro::AsyncGenerator<std::span<const VertexId>> gen;
     if (index_id_ != 0) {
         if (mode_ == ScanMode::EQUALITY) {
-            gen = cancellable(store_.scanVerticesByIndexId(index_id_, eq_values_, scan_batch));
+            gen = cancellable(store_.scanVerticesByIndexId(index_id_, eq_values_, scan_batch, directions_));
         } else if (mode_ == ScanMode::PREFIX) {
-            gen = cancellable(store_.scanVerticesByIndexIdPrefix(index_id_, eq_values_, prefix_col_, scan_batch));
+            gen = cancellable(
+                store_.scanVerticesByIndexIdPrefix(index_id_, eq_values_, prefix_col_, scan_batch, directions_));
         } else {
             gen = cancellable(store_.scanVerticesByIndexIdRange(index_id_, range_start_, range_end_, scan_batch,
-                                                                range_start_inclusive_, range_end_inclusive_));
+                                                                range_start_inclusive_, range_end_inclusive_,
+                                                                directions_));
         }
     } else if (mode_ == ScanMode::EQUALITY) {
         if (prop_ids_.size() == 1) {
@@ -146,6 +167,8 @@ std::string IndexScanPhysicalOp::toString() const {
         } else {
             prop_list += std::to_string(prop_ids_[i]);
         }
+        if (i < directions_.size() && !directions_[i])
+            prop_list += " DESC";
     }
     std::string modestr = (mode_ == ScanMode::EQUALITY) ? "eq" : (mode_ == ScanMode::PREFIX ? "prefix" : "range");
     return "IndexScan(variable=" + variable_ + ", label=" + label_name + ", props=[" + prop_list +
@@ -217,6 +240,15 @@ void IndexScanPhysicalOp::explain(ExplainNode& node, const ExplainContext& ctx) 
             props += accessor_names[i];
         }
         node.details.push_back("properties=[" + props + "]");
+    }
+    if (!directions_.empty()) {
+        std::string dirs;
+        for (size_t i = 0; i < directions_.size(); ++i) {
+            if (i > 0)
+                dirs += ", ";
+            dirs += directions_[i] ? "ASC" : "DESC";
+        }
+        node.details.push_back("directions=[" + dirs + "]");
     }
     node.details.push_back(std::string("mode=") + (mode_ == ScanMode::EQUALITY ? "eq"
                                                    : mode_ == ScanMode::PREFIX ? "prefix"

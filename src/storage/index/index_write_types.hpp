@@ -20,6 +20,8 @@ struct IndexWriteItem {
     bool unique = false;
     bool is_delete = false;
     std::string payload; ///< 边索引邻接值（顶点为空）
+    /// 键分量方向（按 values 顺序）；空 = 全部 ASC（legacy/唯一索引）。
+    IndexAccessorDirections directions;
 };
 
 enum class IndexWriteStatus : uint8_t {

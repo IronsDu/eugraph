@@ -599,6 +599,10 @@ folly::coro::Task<void> QueryExecutor::handleIndexDdl(const IndexDdlStatement& s
         result.error = "Index DDL requires a SchemaGenerationTracker; graph assembly is incomplete";
         co_return;
     }
+    if (!stmt.syntax_error.empty()) {
+        result.error = stmt.syntax_error;
+        co_return;
+    }
     if (stmt.type == IndexDdlStatement::CREATE_VERTEX_INDEX) {
         auto label_def = co_await async_meta_.getLabelDef(stmt.label_name);
         if (!label_def.has_value()) {
@@ -606,11 +610,20 @@ folly::coro::Task<void> QueryExecutor::handleIndexDdl(const IndexDdlStatement& s
             co_return;
         }
 
+        if (stmt.unique) {
+            for (const auto& src : stmt.accessors) {
+                if (!src.ascending) {
+                    result.error = "UNIQUE index does not support DESC accessors: " + src.property_name;
+                    co_return;
+                }
+            }
+        }
         std::vector<IndexAccessorDef> accessors;
         for (const auto& src : stmt.accessors) {
             IndexAccessorDef acc;
             acc.is_strong = src.is_strong;
             acc.property_name = src.property_name;
+            acc.ascending = src.ascending;
             if (src.is_strong) {
                 // Strong accessor: the indexed value comes ONLY from the source
                 // label's declared column. It must exist before the index is
@@ -700,6 +713,7 @@ folly::coro::Task<void> QueryExecutor::handleIndexDdl(const IndexDdlStatement& s
             accessor.is_strong = acc.is_strong;
             accessor.property_name = acc.property_name;
             accessor.source_label_id = acc.source_label_id;
+            accessor.ascending = acc.ascending;
             if (acc.is_strong) {
                 auto src = schema.getLabel(acc.source_label_id);
                 if (!src) {
@@ -800,27 +814,39 @@ folly::coro::Task<void> QueryExecutor::handleIndexDdl(const IndexDdlStatement& s
             result.error = "Edge label not found: " + stmt.label_name;
             co_return;
         }
-        // Resolve all property names to property IDs
+        // Resolve accessors (direction included) and their property ids (table naming).
         std::vector<uint16_t> prop_ids;
-        std::vector<std::string> prop_names;
-        for (const auto& acc : stmt.accessors) {
-            const auto& pn = acc.property_name;
+        std::vector<IndexAccessorDef> accessors;
+        for (const auto& src : stmt.accessors) {
+            if (src.is_strong) {
+                result.error = "Strong accessors are not supported for edge indexes: " + src.source_label +
+                               "::" + src.property_name;
+                co_return;
+            }
+            if (stmt.unique && !src.ascending) {
+                result.error = "UNIQUE index does not support DESC accessors: " + src.property_name;
+                co_return;
+            }
             bool found = false;
             for (const auto& p : edge_label_def->properties) {
-                if (p.name == pn) {
+                if (p.name == src.property_name) {
                     prop_ids.push_back(p.id);
                     found = true;
                     break;
                 }
             }
             if (!found) {
-                result.error = "Property not found: " + pn;
+                result.error = "Property not found: " + src.property_name;
                 co_return;
             }
-            prop_names.push_back(pn);
+            IndexAccessorDef acc;
+            acc.property_name = src.property_name;
+            acc.ascending = src.ascending;
+            accessors.push_back(std::move(acc));
         }
 
-        bool ok = co_await async_meta_.createEdgeIndex(stmt.index_name, stmt.label_name, prop_names, stmt.unique);
+        bool ok =
+            co_await async_meta_.createEdgeIndexWithAccessors(stmt.index_name, stmt.label_name, accessors, stmt.unique);
         if (!ok) {
             result.error = "Failed to create edge index (duplicate name?)";
             co_return;
@@ -855,6 +881,9 @@ folly::coro::Task<void> QueryExecutor::handleIndexDdl(const IndexDdlStatement& s
         spec.index_table = table;
         spec.delta_table = indexDeltaTable(edge_idx_def->index_id);
         spec.edge_prop_ids = edge_idx_def->prop_ids;
+        spec.edge_directions.reserve(edge_idx_def->accessors.size());
+        for (const auto& acc : edge_idx_def->accessors)
+            spec.edge_directions.push_back(acc.ascending);
 
         const auto make_context = [&]() {
             return IndexBuildContext{async_data_, session_pool_, index_registry_, [this, name = stmt.index_name]() {
@@ -1005,6 +1034,8 @@ folly::coro::Task<void> QueryExecutor::handleIndexDdl(const IndexDdlStatement& s
                 if (i > 0)
                     prop_names_joined += ", ";
                 prop_names_joined += idx.property_names[i];
+                const bool ascending = i >= idx.ascending.size() || idx.ascending[i];
+                prop_names_joined += ascending ? " ASC" : " DESC";
             }
             Row row;
             row.push_back(std::string(idx.name));

@@ -313,7 +313,7 @@ AsyncGraphMetaStore::createVertexIndexWithAccessors(const std::string& name, con
             return false;
         for (size_t i = 0; i < a.size(); ++i) {
             if (a[i].is_strong != b[i].is_strong || a[i].source_label_id != b[i].source_label_id ||
-                a[i].property_name != b[i].property_name)
+                a[i].property_name != b[i].property_name || a[i].ascending != b[i].ascending)
                 return false;
         }
         return true;
@@ -368,6 +368,8 @@ AsyncGraphMetaStore::createVertexIndexWithAccessors(const std::string& name, con
         if (i > 0)
             prop_list += ", ";
         prop_list += idx_def.accessors[i].property_name;
+        if (!idx_def.accessors[i].ascending)
+            prop_list += " DESC";
     }
     spdlog::info("Created vertex index '{}' (id={}) on {}.({})", name, idx_def.index_id, label_name, prop_list);
     co_return true;
@@ -376,6 +378,19 @@ AsyncGraphMetaStore::createVertexIndexWithAccessors(const std::string& name, con
 folly::coro::Task<bool> AsyncGraphMetaStore::createEdgeIndex(const std::string& name,
                                                              const std::string& edge_label_name,
                                                              const std::vector<std::string>& prop_names, bool unique) {
+    std::vector<IndexAccessorDef> accessors;
+    accessors.reserve(prop_names.size());
+    for (const auto& pn : prop_names) {
+        IndexAccessorDef acc;
+        acc.property_name = pn;
+        accessors.push_back(std::move(acc));
+    }
+    co_return co_await createEdgeIndexWithAccessors(name, edge_label_name, accessors, unique);
+}
+
+folly::coro::Task<bool>
+AsyncGraphMetaStore::createEdgeIndexWithAccessors(const std::string& name, const std::string& edge_label_name,
+                                                  const std::vector<IndexAccessorDef>& accessors, bool unique) {
     auto schema_write_lock = co_await schema_write_mu_.co_scoped_lock();
     if (schema_.findIndexByName(name).has_value()) {
         spdlog::error("Index '{}' already exists", name);
@@ -387,12 +402,30 @@ folly::coro::Task<bool> AsyncGraphMetaStore::createEdgeIndex(const std::string& 
         spdlog::error("EdgeLabel '{}' not found", edge_label_name);
         co_return false;
     }
+    if (accessors.empty()) {
+        spdlog::error("Index '{}' has no property accessors", name);
+        co_return false;
+    }
+    if (unique) {
+        for (const auto& acc : accessors) {
+            if (!acc.ascending) {
+                spdlog::error("UNIQUE edge index '{}' does not support DESC accessor '{}'", name, acc.property_name);
+                co_return false;
+            }
+        }
+    }
 
+    // 边索引的 accessor 与 prop_ids 同序；strong accessor 无意义（边只有自身标签）。
+    std::vector<IndexAccessorDef> resolved = accessors;
     std::vector<uint16_t> new_prop_ids;
-    for (const auto& pn : prop_names) {
-        auto prop_id = findPropId(elabel_opt->properties, pn);
+    for (auto& acc : resolved) {
+        if (acc.is_strong) {
+            spdlog::error("Strong accessor '{}' is not supported for edge index '{}'", acc.property_name, name);
+            co_return false;
+        }
+        auto prop_id = findPropId(elabel_opt->properties, acc.property_name);
         if (!prop_id) {
-            spdlog::error("Property '{}' not found in edge_label '{}'", pn, edge_label_name);
+            spdlog::error("Property '{}' not found in edge_label '{}'", acc.property_name, edge_label_name);
             co_return false;
         }
         new_prop_ids.push_back(*prop_id);
@@ -412,6 +445,7 @@ folly::coro::Task<bool> AsyncGraphMetaStore::createEdgeIndex(const std::string& 
         idx_def.index_id = schema_.next_index_id++;
     }
     idx_def.name = name;
+    idx_def.accessors = resolved;
     idx_def.prop_ids = new_prop_ids;
     idx_def.unique = unique;
     idx_def.state = IndexState::WRITE_ONLY;
@@ -451,10 +485,12 @@ folly::coro::Task<bool> AsyncGraphMetaStore::createEdgeIndex(const std::string& 
     bumpSchemaGeneration();
     publishSchemaVersion();
     std::string edge_prop_list;
-    for (size_t i = 0; i < prop_names.size(); ++i) {
+    for (size_t i = 0; i < resolved.size(); ++i) {
         if (i > 0)
             edge_prop_list += ", ";
-        edge_prop_list += prop_names[i];
+        edge_prop_list += resolved[i].property_name;
+        if (!resolved[i].ascending)
+            edge_prop_list += " DESC";
     }
     spdlog::info("Created edge index '{}' on {}.({})", name, edge_label_name, edge_prop_list);
     co_return true;
@@ -579,10 +615,13 @@ folly::coro::Task<std::vector<IAsyncGraphMetaStore::IndexInfo>> AsyncGraphMetaSt
             info.is_edge = false;
             info.state = idx.state;
             if (!idx.accessors.empty()) {
-                for (const auto& acc : idx.accessors)
+                for (const auto& acc : idx.accessors) {
                     info.property_names.push_back(acc.property_name);
+                    info.ascending.push_back(acc.ascending);
+                }
             } else {
                 for (auto pid : idx.prop_ids) {
+                    info.ascending.push_back(true);
                     for (const auto& p : label.properties) {
                         if (p.id == pid) {
                             info.property_names.push_back(p.name);
@@ -603,11 +642,20 @@ folly::coro::Task<std::vector<IAsyncGraphMetaStore::IndexInfo>> AsyncGraphMetaSt
             info.unique = idx.unique;
             info.is_edge = true;
             info.state = idx.state;
-            for (auto pid : idx.prop_ids) {
-                for (const auto& p : elabel.properties) {
-                    if (p.id == pid) {
-                        info.property_names.push_back(p.name);
-                        break;
+            if (!idx.accessors.empty()) {
+                for (const auto& acc : idx.accessors) {
+                    info.property_names.push_back(acc.property_name);
+                    info.ascending.push_back(acc.ascending);
+                }
+            } else {
+                // 旧 edge 定义只有 prop_ids：键格式为全 ASC。
+                for (auto pid : idx.prop_ids) {
+                    info.ascending.push_back(true);
+                    for (const auto& p : elabel.properties) {
+                        if (p.id == pid) {
+                            info.property_names.push_back(p.name);
+                            break;
+                        }
                     }
                 }
             }

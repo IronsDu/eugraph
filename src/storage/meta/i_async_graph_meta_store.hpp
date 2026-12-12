@@ -77,6 +77,8 @@ public:
         std::string name;
         std::string label_name;
         std::vector<std::string> property_names;
+        /// 与 property_names 同序的方向（true = ASC）；空 = 全部 ASC。
+        IndexAccessorDirections ascending;
         bool unique;
         bool is_edge;
         IndexState state;
@@ -90,6 +92,10 @@ public:
                                                                    bool unique) = 0;
     virtual folly::coro::Task<bool> createEdgeIndex(const std::string& name, const std::string& edge_label_name,
                                                     const std::vector<std::string>& prop_names, bool unique) = 0;
+    virtual folly::coro::Task<bool> createEdgeIndexWithAccessors(const std::string& name,
+                                                                 const std::string& edge_label_name,
+                                                                 const std::vector<IndexAccessorDef>& accessors,
+                                                                 bool unique) = 0;
     virtual folly::coro::Task<bool> updateIndexState(const std::string& name, IndexState new_state) = 0;
     virtual folly::coro::Task<bool> dropIndex(const std::string& name) = 0;
     virtual folly::coro::Task<std::vector<IndexInfo>> listIndexes() = 0;

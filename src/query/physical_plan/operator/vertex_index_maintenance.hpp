@@ -4,6 +4,7 @@
 #include "common/types/graph_types.hpp"
 #include "storage/data/i_async_graph_data_store.hpp"
 #include "storage/index/index_entry.hpp"
+#include "storage/index/index_maintenance.hpp"
 #include "storage/index/index_write_applier.hpp"
 
 #include <folly/coro/Task.h>
@@ -139,7 +140,8 @@ collectVertexIndexEntries(IAsyncGraphDataStore& store, const std::unordered_map<
                 continue;
 
             if (idx.index_id != 0)
-                entries.push_back(VertexIndexEntry{vidxTableById(idx.index_id), values, vid, idx.unique, idx.index_id});
+                entries.push_back(VertexIndexEntry{vidxTableById(idx.index_id), values, vid, idx.unique, idx.index_id,
+                                                   index_maint_detail::indexDirections(idx)});
         }
     }
 
@@ -235,8 +237,8 @@ collectVertexIndexEntriesFromLabelProps(const std::unordered_map<LabelId, LabelD
                 }
             }
             if (all_present)
-                entries.push_back(
-                    VertexIndexEntry{vidxTableById(idx.index_id), std::move(values), vid, idx.unique, idx.index_id});
+                entries.push_back(VertexIndexEntry{vidxTableById(idx.index_id), std::move(values), vid, idx.unique,
+                                                   idx.index_id, index_maint_detail::indexDirections(idx)});
         }
     }
     return entries;
@@ -250,6 +252,7 @@ inline IndexWriteItem toIndexWriteItem(const VertexIndexEntry& entry, bool is_de
     item.entity_id = entry.vid;
     item.unique = entry.unique;
     item.is_delete = is_delete;
+    item.directions = entry.directions;
     return item;
 }
 

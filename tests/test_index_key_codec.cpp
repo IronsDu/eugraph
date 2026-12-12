@@ -231,6 +231,167 @@ TEST(MetadataCodec, EdgeLabelDefWithIndexes) {
     EXPECT_EQ(decoded.indexes[0].state, IndexState::PUBLIC);
 }
 
+// ==================== Index directions (ASC/DESC) ====================
+
+TEST(IndexKeyCodec, DescendingReversesInt64Order) {
+    const std::vector<int64_t> values{-100, -1, 0, 1, 100};
+    for (size_t i = 1; i < values.size(); ++i) {
+        EXPECT_LT(IndexKeyCodec::encodeSortableValue(values[i - 1], true),
+                  IndexKeyCodec::encodeSortableValue(values[i], true));
+        EXPECT_GT(IndexKeyCodec::encodeSortableValue(values[i - 1], false),
+                  IndexKeyCodec::encodeSortableValue(values[i], false));
+    }
+}
+
+TEST(IndexKeyCodec, DescendingReversesOtherScalarTypes) {
+    // double：-1 < 0 < 0.5（ASC），DESC 取反后相反。
+    EXPECT_GT(IndexKeyCodec::encodeSortableValue(-1.0, false), IndexKeyCodec::encodeSortableValue(0.0, false));
+    EXPECT_GT(IndexKeyCodec::encodeSortableValue(0.0, false), IndexKeyCodec::encodeSortableValue(0.5, false));
+
+    // bool：false < true（ASC）→ DESC 相反。
+    EXPECT_LT(IndexKeyCodec::encodeSortableValue(false), IndexKeyCodec::encodeSortableValue(true));
+    EXPECT_GT(IndexKeyCodec::encodeSortableValue(false, false), IndexKeyCodec::encodeSortableValue(true, false));
+
+    // string：a < b → DESC 相反（a 的 key 大于 b 的 key）。
+    EXPECT_GT(IndexKeyCodec::encodeSortableValue(std::string("a"), false),
+              IndexKeyCodec::encodeSortableValue(std::string("b"), false));
+}
+
+TEST(IndexKeyCodec, DescendingNullSortsLast) {
+    PropertyValue null_value;
+    auto asc_null = IndexKeyCodec::encodeSortableValue(null_value, true);
+    auto desc_null = IndexKeyCodec::encodeSortableValue(null_value, false);
+    auto asc_int = IndexKeyCodec::encodeSortableValue(int64_t(0), true);
+    auto desc_int = IndexKeyCodec::encodeSortableValue(int64_t(0), false);
+
+    EXPECT_LT(asc_null, asc_int);   // ASC: null first
+    EXPECT_GT(desc_null, desc_int); // DESC: null last
+}
+
+TEST(IndexKeyCodec, DescendingEntityIdStaysAscending) {
+    auto same_value_id1 = IndexKeyCodec::encodeIndexKey(int64_t(10), 1, false);
+    auto same_value_id2 = IndexKeyCodec::encodeIndexKey(int64_t(10), 2, false);
+    EXPECT_LT(same_value_id1, same_value_id2);
+}
+
+TEST(IndexKeyCodec, DescendingStringEqualityAndPrefix) {
+    auto prefix = IndexKeyCodec::encodePrefix(std::string("Jose"), false);
+    auto exact = IndexKeyCodec::encodeEqualityPrefix(std::string("Jose"), false);
+    auto jose = IndexKeyCodec::encodeIndexKey(std::string("Jose"), 7, false);
+    auto joseph = IndexKeyCodec::encodeIndexKey(std::string("Joseph"), 7, false);
+
+    // 取反后的 prefix 仍是复合 key 的字节前缀；exact 只匹配同值。
+    EXPECT_EQ(jose.rfind(prefix, 0), 0u);
+    EXPECT_EQ(joseph.rfind(prefix, 0), 0u);
+    EXPECT_EQ(jose.rfind(exact, 0), 0u);
+    EXPECT_NE(joseph.rfind(exact, 0), 0u);
+}
+
+TEST(IndexKeyCodec, DescendingStringEmbeddedNulPrefix) {
+    // 含 0x00 escape 的字符串在 DESC 下仍是连续 prefix。
+    auto prefix = IndexKeyCodec::encodePrefix(std::string("a"), false);
+    auto a_nul = IndexKeyCodec::encodeIndexKey(std::string("a\0", 2), 1, false);
+    auto a = IndexKeyCodec::encodeIndexKey(std::string("a"), 1, false);
+    EXPECT_EQ(a_nul.rfind(prefix, 0), 0u);
+    EXPECT_EQ(a.rfind(prefix, 0), 0u);
+
+    // DESC 排序与 ASC 相反：a < "a\0" < aa（ASC）→ DESC 逆序。
+    auto desc_a = IndexKeyCodec::encodeIndexKey(std::string("a"), 1, false);
+    auto desc_a_nul = IndexKeyCodec::encodeIndexKey(std::string("a\0", 2), 1, false);
+    auto desc_aa = IndexKeyCodec::encodeIndexKey(std::string("aa"), 1, false);
+    EXPECT_GT(desc_a, desc_a_nul);
+    EXPECT_GT(desc_a_nul, desc_aa);
+}
+
+TEST(IndexKeyCodec, CompositeMixedDirectionsOrdering) {
+    const IndexAccessorDirections asc_then_desc{true, false};
+    auto a1_b2 = IndexKeyCodec::encodeIndexKey(std::vector<PropertyValue>{int64_t(1), int64_t(2)}, 1, asc_then_desc);
+    auto a1_b1 = IndexKeyCodec::encodeIndexKey(std::vector<PropertyValue>{int64_t(1), int64_t(1)}, 1, asc_then_desc);
+    auto a2_b9 = IndexKeyCodec::encodeIndexKey(std::vector<PropertyValue>{int64_t(2), int64_t(9)}, 1, asc_then_desc);
+
+    // 第一列 ASC：a=1 全部在 a=2 前；第二列 DESC：同 a 时 b=2 在 b=1 前。
+    EXPECT_LT(a1_b2, a1_b1);
+    EXPECT_LT(a1_b1, a2_b9);
+}
+
+TEST(IndexKeyCodec, RangeBoundsMatchValueSpacePredicate) {
+    const std::vector<int64_t> values{0, 1, 2, 3, 4, 5};
+    const std::vector<std::optional<int64_t>> bounds{std::nullopt, 0, 1, 2, 3, 4, 5};
+
+    for (bool ascending : {true, false}) {
+        const IndexAccessorDirections directions{ascending};
+        for (const auto& lower : bounds) {
+            for (const auto& upper : bounds) {
+                for (bool lower_inclusive : {true, false}) {
+                    for (bool upper_inclusive : {true, false}) {
+                        if (!lower.has_value() && !lower_inclusive)
+                            continue; // 无下界时 inclusivity 无意义
+                        if (!upper.has_value() && !upper_inclusive)
+                            continue;
+                        std::optional<PropertyValue> lower_value;
+                        std::optional<PropertyValue> upper_value;
+                        if (lower.has_value())
+                            lower_value = PropertyValue{*lower};
+                        if (upper.has_value())
+                            upper_value = PropertyValue{*upper};
+                        const auto range = IndexKeyCodec::encodeRangeBounds({}, lower_value, lower_inclusive,
+                                                                            upper_value, upper_inclusive, directions);
+
+                        for (int64_t value : values) {
+                            bool expected = true;
+                            if (lower.has_value())
+                                expected = expected && (value > *lower || (value == *lower && lower_inclusive));
+                            if (upper.has_value())
+                                expected = expected && (value < *upper || (value == *upper && upper_inclusive));
+
+                            const auto key = IndexKeyCodec::encodeIndexKey(value, 1, ascending);
+                            bool actual = true;
+                            if (!range.start.empty()) {
+                                const int cmp = key.compare(range.start);
+                                actual = actual && (range.start_exclusive ? cmp > 0 : cmp >= 0);
+                            }
+                            if (!range.end.empty()) {
+                                const std::string_view sortable(key.data(), key.size() - 8);
+                                actual = actual && sortable.compare(range.end) < 0;
+                            }
+                            EXPECT_EQ(actual, expected)
+                                << "asc=" << ascending << " lower=" << (lower ? std::to_string(*lower) : "-inf")
+                                << " lower_incl=" << lower_inclusive
+                                << " upper=" << (upper ? std::to_string(*upper) : "+inf")
+                                << " upper_incl=" << upper_inclusive << " value=" << value;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(MetadataCodec, IndexAccessorDirectionsRoundTrip) {
+    LabelDef::IndexDef idx;
+    idx.index_id = 7;
+    idx.name = "idx_msg_date_id";
+    idx.prop_ids = {3, 5};
+    IndexAccessorDef date_acc;
+    date_acc.property_name = "creationDate";
+    date_acc.ascending = false;
+    IndexAccessorDef id_acc;
+    id_acc.property_name = "id";
+    id_acc.ascending = true;
+    idx.accessors = {date_acc, id_acc};
+
+    std::string buf;
+    MetadataCodec::encodeIndexDef(buf, idx);
+    size_t offset = 0;
+    auto decoded = MetadataCodec::decodeIndexDef(buf, offset);
+
+    ASSERT_EQ(decoded.accessors.size(), 2u);
+    EXPECT_EQ(decoded.accessors[0].property_name, "creationDate");
+    EXPECT_FALSE(decoded.accessors[0].ascending);
+    EXPECT_EQ(decoded.accessors[1].property_name, "id");
+    EXPECT_TRUE(decoded.accessors[1].ascending);
+}
+
 // ==================== Edge Adjacency Value Codec ====================
 
 TEST(EdgeAdjacencyCodec, RoundTrip) {

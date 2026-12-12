@@ -499,77 +499,87 @@ public:
         co_return ok;
     }
 
-    folly::coro::Task<bool> insertIndexEntry(const std::string& table, const PropertyValue& value,
-                                             uint64_t entity_id) override {
+    folly::coro::Task<bool> insertIndexEntry(const std::string& table, const PropertyValue& value, uint64_t entity_id,
+                                             bool ascending = true) override {
         auto t = table;
         auto val = value;
-        auto ok = co_await dispatch([this, t = std::move(t), val = std::move(val), entity_id]() {
-            return store_.insertIndexEntry(session_, t, val, entity_id);
+        auto ok = co_await dispatch([this, t = std::move(t), val = std::move(val), entity_id, ascending]() {
+            return store_.insertIndexEntry(session_, t, val, entity_id, ascending);
         });
         co_return ok;
     }
 
     folly::coro::Task<bool> insertIndexEntry(const std::string& table, const std::vector<PropertyValue>& values,
-                                             uint64_t entity_id) override {
+                                             uint64_t entity_id,
+                                             const IndexAccessorDirections& directions = {}) override {
         auto t = table;
         auto vals = values;
-        auto ok = co_await dispatch([this, t = std::move(t), vals = std::move(vals), entity_id]() {
-            return store_.insertIndexEntry(session_, t, vals, entity_id);
-        });
+        auto dirs = directions;
+        auto ok =
+            co_await dispatch([this, t = std::move(t), vals = std::move(vals), entity_id, dirs = std::move(dirs)]() {
+                return store_.insertIndexEntry(session_, t, vals, entity_id, dirs);
+            });
         co_return ok;
     }
 
     folly::coro::Task<bool> insertIndexEntry(const std::string& table, const PropertyValue& value, uint64_t entity_id,
-                                             std::string payload) override {
+                                             std::string payload, bool ascending = true) override {
         auto t = table;
         auto val = value;
         auto ok = co_await dispatch(
-            [this, t = std::move(t), val = std::move(val), entity_id, payload = std::move(payload)]() {
-                return store_.insertIndexEntry(session_, t, val, entity_id, payload);
+            [this, t = std::move(t), val = std::move(val), entity_id, payload = std::move(payload), ascending]() {
+                return store_.insertIndexEntry(session_, t, val, entity_id, payload, ascending);
             });
         co_return ok;
     }
 
     folly::coro::Task<bool> insertIndexEntry(const std::string& table, const std::vector<PropertyValue>& values,
-                                             uint64_t entity_id, std::string payload) override {
+                                             uint64_t entity_id, std::string payload,
+                                             const IndexAccessorDirections& directions = {}) override {
         auto t = table;
         auto vals = values;
-        auto ok = co_await dispatch(
-            [this, t = std::move(t), vals = std::move(vals), entity_id, payload = std::move(payload)]() {
-                return store_.insertIndexEntry(session_, t, vals, entity_id, payload);
-            });
+        auto dirs = directions;
+        auto ok = co_await dispatch([this, t = std::move(t), vals = std::move(vals), entity_id,
+                                     payload = std::move(payload), dirs = std::move(dirs)]() {
+            return store_.insertIndexEntry(session_, t, vals, entity_id, payload, dirs);
+        });
         co_return ok;
     }
 
-    folly::coro::Task<bool> deleteIndexEntry(const std::string& table, const PropertyValue& value,
-                                             uint64_t entity_id) override {
+    folly::coro::Task<bool> deleteIndexEntry(const std::string& table, const PropertyValue& value, uint64_t entity_id,
+                                             bool ascending = true) override {
         auto t = table;
         auto val = value;
-        auto ok = co_await dispatch([this, t = std::move(t), val = std::move(val), entity_id]() {
-            return store_.deleteIndexEntry(session_, t, val, entity_id);
+        auto ok = co_await dispatch([this, t = std::move(t), val = std::move(val), entity_id, ascending]() {
+            return store_.deleteIndexEntry(session_, t, val, entity_id, ascending);
         });
         co_return ok;
     }
 
     folly::coro::Task<bool> deleteIndexEntry(const std::string& table, const std::vector<PropertyValue>& values,
-                                             uint64_t entity_id) override {
+                                             uint64_t entity_id,
+                                             const IndexAccessorDirections& directions = {}) override {
         auto t = table;
         auto vals = values;
-        auto ok = co_await dispatch([this, t = std::move(t), vals = std::move(vals), entity_id]() {
-            return store_.deleteIndexEntry(session_, t, vals, entity_id);
-        });
+        auto dirs = directions;
+        auto ok =
+            co_await dispatch([this, t = std::move(t), vals = std::move(vals), entity_id, dirs = std::move(dirs)]() {
+                return store_.deleteIndexEntry(session_, t, vals, entity_id, dirs);
+            });
         co_return ok;
     }
 
     folly::coro::Task<bool> putDeltaEntry(const std::string& delta_table, const std::vector<PropertyValue>& values,
-                                          uint64_t entity_id, bool is_delete, std::string_view payload = {}) override {
+                                          uint64_t entity_id, bool is_delete, std::string_view payload = {},
+                                          const IndexAccessorDirections& directions = {}) override {
         auto table = delta_table;
         auto vals = values;
         auto bytes = std::string(payload);
-        auto ok = co_await dispatch(
-            [this, table = std::move(table), vals = std::move(vals), entity_id, is_delete, bytes = std::move(bytes)]() {
-                return store_.putDeltaEntry(session_, table, vals, entity_id, is_delete, bytes);
-            });
+        auto dirs = directions;
+        auto ok = co_await dispatch([this, table = std::move(table), vals = std::move(vals), entity_id, is_delete,
+                                     bytes = std::move(bytes), dirs = std::move(dirs)]() {
+            return store_.putDeltaEntry(session_, table, vals, entity_id, is_delete, bytes, dirs);
+        });
         co_return ok;
     }
 
@@ -594,21 +604,23 @@ public:
             [this, name = std::move(name)]() { return store_.indexHasDuplicateKeys(session_, name); });
     }
 
-    folly::coro::Task<bool> checkUniqueConstraint(const std::string& table, const PropertyValue& value) override {
+    folly::coro::Task<bool> checkUniqueConstraint(const std::string& table, const PropertyValue& value,
+                                                  bool ascending = true) override {
         auto t = table;
         auto val = value;
-        auto ok = co_await dispatch([this, t = std::move(t), val = std::move(val)]() {
-            return store_.checkUniqueConstraint(session_, t, val);
+        auto ok = co_await dispatch([this, t = std::move(t), val = std::move(val), ascending]() {
+            return store_.checkUniqueConstraint(session_, t, val, ascending);
         });
         co_return ok;
     }
 
-    folly::coro::Task<bool> checkUniqueConstraint(const std::string& table,
-                                                  const std::vector<PropertyValue>& values) override {
+    folly::coro::Task<bool> checkUniqueConstraint(const std::string& table, const std::vector<PropertyValue>& values,
+                                                  const IndexAccessorDirections& directions = {}) override {
         auto t = table;
         auto vals = values;
-        auto ok = co_await dispatch([this, t = std::move(t), vals = std::move(vals)]() {
-            return store_.checkUniqueConstraint(session_, t, vals);
+        auto dirs = directions;
+        auto ok = co_await dispatch([this, t = std::move(t), vals = std::move(vals), dirs = std::move(dirs)]() {
+            return store_.checkUniqueConstraint(session_, t, vals, dirs);
         });
         co_return ok;
     }
@@ -617,29 +629,39 @@ public:
 
     folly::coro::AsyncGenerator<std::span<const VertexId>> scanVerticesByIndex(LabelId label_id, uint16_t prop_id,
                                                                                const PropertyValue& value,
-                                                                               std::vector<VertexId>& out) override {
+                                                                               std::vector<VertexId>& out,
+                                                                               bool ascending = true) override {
         std::string table = vidxTable(label_id, prop_id);
         auto val = value;
         return scanIndexCursor<VertexId>(
-            out, [this, table, val]() { return store_.createIndexEqualityCursor(session_, table, val); },
+            out,
+            [this, table, val, ascending]() {
+                return store_.createIndexEqualityCursor(session_, table, val, ascending);
+            },
             [](const ISyncGraphDataStore::IIndexScanCursor& c) { return static_cast<VertexId>(c.entityId()); });
     }
 
     folly::coro::AsyncGenerator<std::span<const VertexId>>
     scanVerticesByIndexComposite(LabelId label_id, const std::vector<uint16_t>& prop_ids,
-                                 const std::vector<PropertyValue>& values, std::vector<VertexId>& out) override {
+                                 const std::vector<PropertyValue>& values, std::vector<VertexId>& out,
+                                 const IndexAccessorDirections& directions = {}) override {
         std::string table = vidxCompositeTable(label_id, prop_ids);
         auto vals = values;
+        auto dirs = directions;
         return scanIndexCursor<VertexId>(
-            out, [this, table, vals]() { return store_.createIndexEqualityCursor(session_, table, vals); },
+            out,
+            [this, table, vals, dirs = std::move(dirs)]() {
+                return store_.createIndexEqualityCursor(session_, table, vals, dirs);
+            },
             [](const ISyncGraphDataStore::IIndexScanCursor& c) { return static_cast<VertexId>(c.entityId()); });
     }
 
-    folly::coro::AsyncGenerator<std::span<const VertexId>>
-    scanVerticesByIndexPrefix(LabelId label_id, uint16_t prop_id, const PropertyValue& prefix,
-                              std::vector<VertexId>& out) override {
+    folly::coro::AsyncGenerator<std::span<const VertexId>> scanVerticesByIndexPrefix(LabelId label_id, uint16_t prop_id,
+                                                                                     const PropertyValue& prefix,
+                                                                                     std::vector<VertexId>& out,
+                                                                                     bool ascending = true) override {
         std::string table = vidxTable(label_id, prop_id);
-        auto encoded = IndexKeyCodec::encodePrefix(prefix);
+        auto encoded = IndexKeyCodec::encodePrefix(prefix, ascending);
         return scanIndexCursor<VertexId>(
             out,
             [this, table, encoded = std::move(encoded)]() {
@@ -651,40 +673,39 @@ public:
     folly::coro::AsyncGenerator<std::span<const VertexId>>
     scanVerticesByIndexRange(LabelId label_id, uint16_t prop_id, const std::optional<PropertyValue>& start,
                              const std::optional<PropertyValue>& end, std::vector<VertexId>& out,
-                             bool start_inclusive = false, bool end_inclusive = false) override {
+                             bool start_inclusive = false, bool end_inclusive = false, bool ascending = true) override {
         std::string table = vidxTable(label_id, prop_id);
         auto s = start;
         auto e = end;
         return scanIndexCursor<VertexId>(
             out,
-            [this, table, s, e, start_inclusive, end_inclusive]() {
-                return store_.createIndexRangeCursor(session_, table, s, e, start_inclusive, end_inclusive);
+            [this, table, s, e, start_inclusive, end_inclusive, ascending]() {
+                return store_.createIndexRangeCursor(session_, table, s, e, start_inclusive, end_inclusive, ascending);
             },
             [](const ISyncGraphDataStore::IIndexScanCursor& c) { return static_cast<VertexId>(c.entityId()); });
     }
 
-    folly::coro::AsyncGenerator<std::span<const VertexId>>
-    scanVerticesByIndexRangeComposite(LabelId label_id, const std::vector<uint16_t>& prop_ids,
-                                      const std::optional<std::vector<PropertyValue>>& start,
-                                      const std::optional<std::vector<PropertyValue>>& end, std::vector<VertexId>& out,
-                                      bool start_inclusive = false, bool end_inclusive = false) override {
+    folly::coro::AsyncGenerator<std::span<const VertexId>> scanVerticesByIndexRangeComposite(
+        LabelId label_id, const std::vector<uint16_t>& prop_ids, const std::optional<std::vector<PropertyValue>>& start,
+        const std::optional<std::vector<PropertyValue>>& end, std::vector<VertexId>& out, bool start_inclusive = false,
+        bool end_inclusive = false, const IndexAccessorDirections& directions = {}) override {
         std::string table = vidxCompositeTable(label_id, prop_ids);
         auto s = start;
         auto e = end;
+        auto dirs = directions;
         return scanIndexCursor<VertexId>(
             out,
-            [this, table, s, e, start_inclusive, end_inclusive]() {
-                return store_.createIndexRangeCursor(session_, table, s, e, start_inclusive, end_inclusive);
+            [this, table, s, e, start_inclusive, end_inclusive, dirs = std::move(dirs)]() {
+                return store_.createIndexRangeCursor(session_, table, s, e, start_inclusive, end_inclusive, dirs);
             },
             [](const ISyncGraphDataStore::IIndexScanCursor& c) { return static_cast<VertexId>(c.entityId()); });
     }
 
-    folly::coro::AsyncGenerator<std::span<const VertexId>>
-    scanVerticesByIndexCompositePrefix(LabelId label_id, const std::vector<uint16_t>& prop_ids,
-                                       const std::vector<PropertyValue>& values, size_t prefix_col,
-                                       std::vector<VertexId>& out) override {
+    folly::coro::AsyncGenerator<std::span<const VertexId>> scanVerticesByIndexCompositePrefix(
+        LabelId label_id, const std::vector<uint16_t>& prop_ids, const std::vector<PropertyValue>& values,
+        size_t prefix_col, std::vector<VertexId>& out, const IndexAccessorDirections& directions = {}) override {
         std::string table = vidxCompositeTable(label_id, prop_ids);
-        auto encoded = IndexKeyCodec::encodePrefix(values, prefix_col);
+        auto encoded = IndexKeyCodec::encodePrefix(values, prefix_col, directions);
         return scanIndexCursor<VertexId>(
             out,
             [this, table, encoded = std::move(encoded)]() {
@@ -694,20 +715,24 @@ public:
     }
 
     folly::coro::AsyncGenerator<std::span<const VertexId>>
-    scanVerticesByIndexId(uint32_t index_id, const std::vector<PropertyValue>& values,
-                          std::vector<VertexId>& out) override {
+    scanVerticesByIndexId(uint32_t index_id, const std::vector<PropertyValue>& values, std::vector<VertexId>& out,
+                          const IndexAccessorDirections& directions = {}) override {
         std::string table = vidxTableById(index_id);
         auto vals = values;
+        auto dirs = directions;
         return scanIndexCursor<VertexId>(
-            out, [this, table, vals]() { return store_.createIndexEqualityCursor(session_, table, vals); },
+            out,
+            [this, table, vals, dirs = std::move(dirs)]() {
+                return store_.createIndexEqualityCursor(session_, table, vals, dirs);
+            },
             [](const ISyncGraphDataStore::IIndexScanCursor& c) { return static_cast<VertexId>(c.entityId()); });
     }
 
     folly::coro::AsyncGenerator<std::span<const VertexId>>
     scanVerticesByIndexIdPrefix(uint32_t index_id, const std::vector<PropertyValue>& values, size_t prefix_col,
-                                std::vector<VertexId>& out) override {
+                                std::vector<VertexId>& out, const IndexAccessorDirections& directions = {}) override {
         std::string table = vidxTableById(index_id);
-        auto encoded = IndexKeyCodec::encodePrefix(values, prefix_col);
+        auto encoded = IndexKeyCodec::encodePrefix(values, prefix_col, directions);
         return scanIndexCursor<VertexId>(
             out,
             [this, table, encoded = std::move(encoded)]() {
@@ -721,7 +746,7 @@ public:
         std::string table = vidxTableById(index_id);
         auto vals = values;
         // 同一 sortable value 下 index key 按 entity_id 大端排序 ⇒ 第一条就是最小 vid ✓
-        // （与「重复主键 first-wins」语义一致；不必扫完全部重复项）
+        // （与「重复主键 first-wins」语义一致；不必扫完全部重复项）。唯一/PK 索引固定 ASC。
         auto best = co_await dispatch([this, &table, &vals]() -> std::optional<VertexId> {
             auto cursor = store_.createIndexEqualityCursor(session_, table, vals);
             if (!cursor || !cursor->valid())
@@ -734,14 +759,16 @@ public:
     folly::coro::AsyncGenerator<std::span<const VertexId>>
     scanVerticesByIndexIdRange(uint32_t index_id, const std::optional<std::vector<PropertyValue>>& start,
                                const std::optional<std::vector<PropertyValue>>& end, std::vector<VertexId>& out,
-                               bool start_inclusive, bool end_inclusive) override {
+                               bool start_inclusive = false, bool end_inclusive = false,
+                               const IndexAccessorDirections& directions = {}) override {
         std::string table = vidxTableById(index_id);
         auto s = start;
         auto e = end;
+        auto dirs = directions;
         return scanIndexCursor<VertexId>(
             out,
-            [this, table, s, e, start_inclusive, end_inclusive]() {
-                return store_.createIndexRangeCursor(session_, table, s, e, start_inclusive, end_inclusive);
+            [this, table, s, e, start_inclusive, end_inclusive, dirs = std::move(dirs)]() {
+                return store_.createIndexRangeCursor(session_, table, s, e, start_inclusive, end_inclusive, dirs);
             },
             [](const ISyncGraphDataStore::IIndexScanCursor& c) { return static_cast<VertexId>(c.entityId()); });
     }
@@ -750,11 +777,14 @@ public:
 
     folly::coro::AsyncGenerator<std::span<const EdgeIndexScanEntry>>
     scanEdgesByIndex(EdgeLabelId label_id, uint16_t prop_id, const PropertyValue& value,
-                     std::vector<EdgeIndexScanEntry>& out) override {
+                     std::vector<EdgeIndexScanEntry>& out, bool ascending = true) override {
         std::string table = eidxTable(label_id, prop_id);
         auto val = value;
         return scanIndexCursor<EdgeIndexScanEntry>(
-            out, [this, table, val]() { return store_.createIndexEqualityCursor(session_, table, val); },
+            out,
+            [this, table, val, ascending]() {
+                return store_.createIndexEqualityCursor(session_, table, val, ascending);
+            },
             [](const ISyncGraphDataStore::IIndexScanCursor& c) {
                 EdgeIndexScanEntry entry;
                 entry.edge_id = c.entityId();
@@ -765,11 +795,16 @@ public:
 
     folly::coro::AsyncGenerator<std::span<const EdgeIndexScanEntry>>
     scanEdgesByIndexComposite(EdgeLabelId label_id, const std::vector<uint16_t>& prop_ids,
-                              const std::vector<PropertyValue>& values, std::vector<EdgeIndexScanEntry>& out) override {
+                              const std::vector<PropertyValue>& values, std::vector<EdgeIndexScanEntry>& out,
+                              const IndexAccessorDirections& directions = {}) override {
         std::string table = eidxCompositeTable(label_id, prop_ids);
         auto vals = values;
+        auto dirs = directions;
         return scanIndexCursor<EdgeIndexScanEntry>(
-            out, [this, table, vals]() { return store_.createIndexEqualityCursor(session_, table, vals); },
+            out,
+            [this, table, vals, dirs = std::move(dirs)]() {
+                return store_.createIndexEqualityCursor(session_, table, vals, dirs);
+            },
             [](const ISyncGraphDataStore::IIndexScanCursor& c) {
                 EdgeIndexScanEntry entry;
                 entry.edge_id = c.entityId();
@@ -780,12 +815,16 @@ public:
 
     folly::coro::AsyncGenerator<std::span<const EdgeIndexScanEntry>>
     scanEdgesByIndexRange(EdgeLabelId label_id, uint16_t prop_id, const std::optional<PropertyValue>& start,
-                          const std::optional<PropertyValue>& end, std::vector<EdgeIndexScanEntry>& out) override {
+                          const std::optional<PropertyValue>& end, std::vector<EdgeIndexScanEntry>& out,
+                          bool ascending = true) override {
         std::string table = eidxTable(label_id, prop_id);
         auto s = start;
         auto e = end;
         return scanIndexCursor<EdgeIndexScanEntry>(
-            out, [this, table, s, e]() { return store_.createIndexRangeCursor(session_, table, s, e); },
+            out,
+            [this, table, s, e, ascending]() {
+                return store_.createIndexRangeCursor(session_, table, s, e, false, false, ascending);
+            },
             [](const ISyncGraphDataStore::IIndexScanCursor& c) {
                 EdgeIndexScanEntry entry;
                 entry.edge_id = c.entityId();
@@ -794,16 +833,19 @@ public:
             });
     }
 
-    folly::coro::AsyncGenerator<std::span<const EdgeIndexScanEntry>>
-    scanEdgesByIndexRangeComposite(EdgeLabelId label_id, const std::vector<uint16_t>& prop_ids,
-                                   const std::optional<std::vector<PropertyValue>>& start,
-                                   const std::optional<std::vector<PropertyValue>>& end,
-                                   std::vector<EdgeIndexScanEntry>& out) override {
+    folly::coro::AsyncGenerator<std::span<const EdgeIndexScanEntry>> scanEdgesByIndexRangeComposite(
+        EdgeLabelId label_id, const std::vector<uint16_t>& prop_ids,
+        const std::optional<std::vector<PropertyValue>>& start, const std::optional<std::vector<PropertyValue>>& end,
+        std::vector<EdgeIndexScanEntry>& out, const IndexAccessorDirections& directions = {}) override {
         std::string table = eidxCompositeTable(label_id, prop_ids);
         auto s = start;
         auto e = end;
+        auto dirs = directions;
         return scanIndexCursor<EdgeIndexScanEntry>(
-            out, [this, table, s, e]() { return store_.createIndexRangeCursor(session_, table, s, e); },
+            out,
+            [this, table, s, e, dirs = std::move(dirs)]() {
+                return store_.createIndexRangeCursor(session_, table, s, e, false, false, dirs);
+            },
             [](const ISyncGraphDataStore::IIndexScanCursor& c) {
                 EdgeIndexScanEntry entry;
                 entry.edge_id = c.entityId();

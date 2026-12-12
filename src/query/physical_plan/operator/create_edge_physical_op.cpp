@@ -4,6 +4,7 @@
 #include "query/dataset/row.hpp"
 #include "query/evaluator/expression_evaluator.hpp"
 #include "query/physical_plan/operator/property_value_convert.hpp"
+#include "storage/index/index_maintenance.hpp"
 #include "storage/index/index_write_applier.hpp"
 #include "storage/kv/value_codec.hpp"
 
@@ -116,6 +117,7 @@ folly::coro::AsyncGenerator<DataChunk> CreateEdgePhysicalOp::executeChunk() {
                 item.values = std::move(values);
                 item.entity_id = eid;
                 item.unique = idx.unique;
+                item.directions = index_maint_detail::indexDirections(idx);
                 item.payload = ValueCodec::encodeEdgeAdjacency(src, dst, effective_label_id);
 
                 const auto status = co_await applyIndexWrite(store_, item);

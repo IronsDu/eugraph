@@ -3,6 +3,8 @@
 #include "common/config/env_vars.hpp"
 #include "common/types/constants.hpp"
 #include "query/executor/query_executor.hpp"
+#include "query/physical_plan/explain/explain.hpp"
+#include "query/physical_plan/operator/index_scan_physical_op.hpp"
 #include "storage/stats/stats_journal.hpp"
 #include "storage/stats/stats_snapshot.hpp"
 
@@ -171,8 +173,13 @@ static void insertVertexWithIndex(TestEnv& env, LabelId label_id, VertexId vid, 
             }
             values.push_back(props[pid].value());
         }
-        if (all_present)
-            env.data_store->insertIndexEntry(txn, vidxTableById(idx.index_id), values, vid);
+        if (all_present) {
+            IndexAccessorDirections directions;
+            directions.reserve(idx.accessors.size());
+            for (const auto& acc : idx.accessors)
+                directions.push_back(acc.ascending);
+            env.data_store->insertIndexEntry(txn, vidxTableById(idx.index_id), values, vid, directions);
+        }
     }
     env.data_store->commitTransaction(txn);
 }
@@ -632,7 +639,7 @@ TEST_F(IndexE2ETest, DdlShowIndexesViaExecutor) {
     ASSERT_EQ(result.rows.size(), 1u);
     EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "idx_age");
     EXPECT_EQ(std::get<std::string>(result.rows[0][1]), "Person");
-    EXPECT_EQ(std::get<std::string>(result.rows[0][2]), "age");
+    EXPECT_EQ(std::get<std::string>(result.rows[0][2]), "age ASC");
     EXPECT_EQ(std::get<std::string>(result.rows[0][4]), "PUBLIC");
 }
 
@@ -1372,7 +1379,7 @@ TEST_F(IndexE2ETest, ShowCompositeIndex) {
     EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "idx_age_name");
     EXPECT_EQ(std::get<std::string>(result.rows[0][1]), "Person");
     // property column should show comma-separated list
-    EXPECT_EQ(std::get<std::string>(result.rows[0][2]), "age, name");
+    EXPECT_EQ(std::get<std::string>(result.rows[0][2]), "age ASC, name ASC");
     EXPECT_EQ(std::get<std::string>(result.rows[0][4]), "PUBLIC");
 }
 
@@ -1500,7 +1507,7 @@ TEST_F(IndexE2ETest, ShowEdgeIndexes) {
     ASSERT_EQ(result.rows.size(), 1u);
     EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "idx_knows_since");
     EXPECT_EQ(std::get<std::string>(result.rows[0][1]), "KNOWS");
-    EXPECT_EQ(std::get<std::string>(result.rows[0][2]), "since");
+    EXPECT_EQ(std::get<std::string>(result.rows[0][2]), "since ASC");
     EXPECT_EQ(std::get<std::string>(result.rows[0][3]), "false");
     EXPECT_EQ(std::get<std::string>(result.rows[0][4]), "PUBLIC");
 }
@@ -1550,7 +1557,7 @@ TEST_F(IndexE2ETest, DdlCreateCompositeEdgeIndex) {
 
     auto show = execSync(executor, "SHOW INDEXES");
     ASSERT_EQ(show.rows.size(), 1u);
-    EXPECT_EQ(std::get<std::string>(show.rows[0][2]), "since, weight");
+    EXPECT_EQ(std::get<std::string>(show.rows[0][2]), "since ASC, weight ASC");
 }
 
 TEST_F(IndexE2ETest, DdlCreateCompositeUniqueEdgeIndex) {
@@ -3346,4 +3353,422 @@ TEST_F(IndexE2ETest, StatsCheckpointCompactsJournalAndKeepsBaseline) {
         return true;
     });
     EXPECT_EQ(journal_rows, 0u);
+}
+
+// ==================== Index directions (ASC/DESC) ====================
+
+namespace {
+
+std::vector<VertexId> drainVertexIds(folly::coro::AsyncGenerator<std::span<const VertexId>> gen) {
+    std::vector<VertexId> ids;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto batch = co_await gen.next()) {
+            for (VertexId vid : *batch)
+                ids.push_back(vid);
+        }
+    }));
+    return ids;
+}
+
+} // namespace
+
+TEST_F(IndexE2ETest, DdlParserDescendingAndDefault) {
+    auto stmt =
+        IndexDdlParser::tryParse("CREATE INDEX idx_msg_date FOR (n:Message) ON (n.creationDate DESC, n.id ASC)");
+    ASSERT_TRUE(stmt.has_value());
+    ASSERT_TRUE(stmt->syntax_error.empty()) << stmt->syntax_error;
+    ASSERT_EQ(stmt->accessors.size(), 2u);
+    EXPECT_FALSE(stmt->accessors[0].ascending);
+    EXPECT_TRUE(stmt->accessors[1].ascending);
+
+    auto default_stmt = IndexDdlParser::tryParse("CREATE INDEX idx_age FOR (n:Person) ON (n.age)");
+    ASSERT_TRUE(default_stmt.has_value());
+    ASSERT_TRUE(default_stmt->syntax_error.empty()) << default_stmt->syntax_error;
+    ASSERT_EQ(default_stmt->accessors.size(), 1u);
+    EXPECT_TRUE(default_stmt->accessors[0].ascending);
+
+    auto edge_stmt = IndexDdlParser::tryParse("CREATE INDEX idx_w FOR ()-[r:KNOWS]-() ON (r.weight DESC)");
+    ASSERT_TRUE(edge_stmt.has_value());
+    ASSERT_TRUE(edge_stmt->syntax_error.empty()) << edge_stmt->syntax_error;
+    EXPECT_EQ(edge_stmt->type, IndexDdlStatement::CREATE_EDGE_INDEX);
+    ASSERT_EQ(edge_stmt->accessors.size(), 1u);
+    EXPECT_FALSE(edge_stmt->accessors[0].ascending);
+}
+
+TEST_F(IndexE2ETest, DdlParserRejectsInvalidDirections) {
+    auto bad_direction = IndexDdlParser::tryParse("CREATE INDEX idx FOR (n:Person) ON (n.age SIDEWAYS)");
+    ASSERT_TRUE(bad_direction.has_value());
+    EXPECT_NE(bad_direction->syntax_error.find("direction"), std::string::npos) << bad_direction->syntax_error;
+
+    auto extra_token = IndexDdlParser::tryParse("CREATE INDEX idx FOR (n:Person) ON (n.age DESC ASC)");
+    ASSERT_TRUE(extra_token.has_value());
+    EXPECT_NE(extra_token->syntax_error.find("unexpected token"), std::string::npos) << extra_token->syntax_error;
+
+    auto empty_accessor = IndexDdlParser::tryParse("CREATE INDEX idx FOR (n:Person) ON (n.age,)");
+    ASSERT_TRUE(empty_accessor.has_value());
+    EXPECT_NE(empty_accessor->syntax_error.find("empty index accessor"), std::string::npos)
+        << empty_accessor->syntax_error;
+
+    auto missing_on = IndexDdlParser::tryParse("CREATE INDEX idx FOR (n:Person)");
+    ASSERT_TRUE(missing_on.has_value());
+    EXPECT_FALSE(missing_on->syntax_error.empty());
+}
+
+TEST_F(IndexE2ETest, DdlRejectsDescendingUniqueAndSurfacesSyntaxError) {
+    createLabel(env, "Person", {{0, "age", PropertyType::INT64, false, std::nullopt}});
+    QueryExecutor executor(*env.async_data, *env.async_meta, *env.session_pool, {});
+    executor.setSchemaGenerationTracker(env.schema_generations);
+
+    auto unique_desc = execSync(executor, "CREATE UNIQUE INDEX idx_age_u FOR (n:Person) ON (n.age DESC)");
+    EXPECT_NE(unique_desc.error.find("UNIQUE"), std::string::npos) << unique_desc.error;
+
+    auto bad_escape = execSync(executor, "CREATE INDEX idx_age FOR (n:Person) ON (n.age SIDEWAYS)");
+    EXPECT_NE(bad_escape.error.find("direction"), std::string::npos) << bad_escape.error;
+
+    // 拒绝的语句不能留下半成品定义。
+    auto info = blockingWait(env.async_meta->getIndex("idx_age_u"));
+    EXPECT_FALSE(info.has_value());
+}
+
+TEST_F(IndexE2ETest, DescendingIndexScanOrderRangeAndPrefix) {
+    createLabel(env, "Event",
+                {
+                    {0, "seq", PropertyType::INT64, false, std::nullopt},
+                    {0, "name", PropertyType::STRING, false, std::nullopt},
+                });
+    auto label_def = blockingWait(env.async_meta->getLabelDef("Event"));
+    ASSERT_TRUE(label_def.has_value());
+    LabelId label_id = label_def->id;
+    auto seq_id = label_def->properties[0].id;
+    auto name_id = label_def->properties[1].id;
+
+    ASSERT_TRUE(blockingWait(env.async_meta->createVertexIndexWithAccessors(
+        "idx_event_seq_desc", "Event",
+        std::vector<IndexAccessorDef>{IndexAccessorDef{false, INVALID_LABEL_ID, "seq", false}},
+        /*unique=*/false)));
+    ASSERT_TRUE(blockingWait(env.async_meta->createVertexIndexWithAccessors(
+        "idx_event_name_desc", "Event",
+        std::vector<IndexAccessorDef>{IndexAccessorDef{false, INVALID_LABEL_ID, "name", false}},
+        /*unique=*/false)));
+    ASSERT_TRUE(blockingWait(env.async_meta->updateIndexState("idx_event_seq_desc", IndexState::PUBLIC)));
+    ASSERT_TRUE(blockingWait(env.async_meta->updateIndexState("idx_event_name_desc", IndexState::PUBLIC)));
+
+    auto updated_def = blockingWait(env.async_meta->getLabelDef("Event"));
+    ASSERT_TRUE(updated_def.has_value());
+    for (const auto& idx : updated_def->indexes) {
+        ASSERT_EQ(idx.accessors.size(), 1u);
+        EXPECT_FALSE(idx.accessors[0].ascending);
+    }
+
+    // 值随 vid 单调递增：vid = i+1 对应 seq = i。
+    for (int i = 0; i < 5; ++i) {
+        Properties props(2);
+        props[seq_id] = int64_t(i);
+        props[name_id] = std::string("n") + std::to_string(i);
+        insertVertexWithIndex(env, label_id, static_cast<VertexId>(i + 1), props, *updated_def);
+    }
+
+    uint32_t seq_index_id = 0;
+    uint32_t name_index_id = 0;
+    for (const auto& idx : updated_def->indexes) {
+        if (idx.name == "idx_event_seq_desc")
+            seq_index_id = idx.index_id;
+        if (idx.name == "idx_event_name_desc")
+            name_index_id = idx.index_id;
+    }
+    ASSERT_NE(seq_index_id, 0u);
+    ASSERT_NE(name_index_id, 0u);
+
+    // SHOW INDEXES 必须显示每个 accessor 的方向。
+    {
+        QueryExecutor show_executor(*env.async_data, *env.async_meta, *env.session_pool, {});
+        show_executor.setSchemaGenerationTracker(env.schema_generations);
+        auto show = execSync(show_executor, "SHOW INDEXES");
+        ASSERT_EQ(show.rows.size(), 2u) << show.error;
+        std::set<std::string> properties;
+        for (const auto& row : show.rows)
+            properties.insert(std::get<std::string>(row[2]));
+        EXPECT_EQ(properties.count("seq DESC"), 1u);
+        EXPECT_EQ(properties.count("name DESC"), 1u);
+    }
+
+    const IndexAccessorDirections desc{false};
+
+    // 全量正向扫描 = DESC 值序 ⇒ vid 递减（vid 与 seq 同序）。
+    std::vector<VertexId> full_batch;
+    auto full = drainVertexIds(env.async_data->scanVerticesByIndexIdRange(seq_index_id, std::nullopt, std::nullopt,
+                                                                          full_batch, false, false, desc));
+    ASSERT_EQ(full.size(), 5u);
+    for (size_t i = 1; i < full.size(); ++i)
+        EXPECT_GT(full[i - 1], full[i]) << "DESC index must scan in descending value order";
+
+    // equality：seq = 2 → vid 3。
+    std::vector<VertexId> eq_batch;
+    auto eq = drainVertexIds(
+        env.async_data->scanVerticesByIndexId(seq_index_id, {PropertyValue{int64_t(2)}}, eq_batch, desc));
+    ASSERT_EQ(eq.size(), 1u);
+    EXPECT_EQ(eq[0], 3u);
+
+    // range [1, 3] inclusive：seq 3,2,1 → vid 4,3,2。
+    std::vector<VertexId> range_batch;
+    std::optional<std::vector<PropertyValue>> lower{std::vector<PropertyValue>{int64_t(1)}};
+    std::optional<std::vector<PropertyValue>> upper{std::vector<PropertyValue>{int64_t(3)}};
+    auto range = drainVertexIds(
+        env.async_data->scanVerticesByIndexIdRange(seq_index_id, lower, upper, range_batch, true, true, desc));
+    ASSERT_EQ(range.size(), 3u);
+    EXPECT_EQ(range[0], 4u);
+    EXPECT_EQ(range[1], 3u);
+    EXPECT_EQ(range[2], 2u);
+
+    // 排他边界 (1, 3)：只剩 seq = 2。
+    auto exclusive = drainVertexIds(
+        env.async_data->scanVerticesByIndexIdRange(seq_index_id, lower, upper, range_batch, false, false, desc));
+    ASSERT_EQ(exclusive.size(), 1u);
+    EXPECT_EQ(exclusive[0], 3u);
+
+    // DESC string prefix：'n' 命中全部 5 条，且是复合 key 的字节前缀。
+    std::vector<VertexId> prefix_batch;
+    auto prefix = drainVertexIds(env.async_data->scanVerticesByIndexIdPrefix(
+        name_index_id, {PropertyValue{std::string("n")}}, 0, prefix_batch, desc));
+    EXPECT_EQ(prefix.size(), 5u);
+
+    std::vector<VertexId> exact_batch;
+    auto exact = drainVertexIds(
+        env.async_data->scanVerticesByIndexId(name_index_id, {PropertyValue{std::string("n2")}}, exact_batch, desc));
+    ASSERT_EQ(exact.size(), 1u);
+    EXPECT_EQ(exact[0], 3u);
+}
+
+TEST_F(IndexE2ETest, DescendingIndexIsNotChosenByOptimizer) {
+    createLabel(env, "Person", {{0, "age", PropertyType::INT64, false, std::nullopt}});
+    QueryExecutor executor(*env.async_data, *env.async_meta, *env.session_pool, {});
+    executor.setSchemaGenerationTracker(env.schema_generations);
+
+    std::string create = "CREATE ";
+    for (int i = 0; i < 200; ++i) {
+        if (i > 0)
+            create += ", ";
+        create += "(n" + std::to_string(i) + ":Person {age: " + std::to_string(i) + "})";
+    }
+    auto created = execSync(executor, create);
+    ASSERT_TRUE(created.error.empty()) << created.error;
+
+    auto ddl = execSync(executor, "CREATE INDEX idx_age_desc FOR (n:Person) ON (n.age DESC)");
+    ASSERT_TRUE(ddl.error.empty()) << ddl.error;
+
+    // 方向 guard：优化器只理解 ASC，DESC 索引完全不可见 ⇒ 计划里不能出现它。
+    const std::string query = "MATCH (n:Person) WHERE n.age >= 0 RETURN n.age AS age ORDER BY n.age ASC LIMIT 5";
+    const auto plan = explainQuery(executor, query);
+    EXPECT_EQ(plan.find("idx_age_desc"), std::string::npos) << plan;
+
+    // 结果顺序仍由显式 Sort 保证（若 guard 失效，索引会错误地宣称 ASC 顺序）。
+    auto rows = runQuery(executor, query);
+    ASSERT_EQ(rows.size(), 5u);
+    for (int i = 0; i < 5; ++i) {
+        ASSERT_TRUE(std::holds_alternative<int64_t>(rows[static_cast<size_t>(i)][0])) << "unexpected age value type";
+        EXPECT_EQ(std::get<int64_t>(rows[static_cast<size_t>(i)][0]), i);
+    }
+
+    // `IS NOT NULL` 全索引扫描也是索引候选点之一：DESC 索引同样不能被选中。
+    const auto nonnull_plan = explainQuery(
+        executor, "MATCH (n:Person) WHERE n.age IS NOT NULL RETURN n.age AS age ORDER BY n.age ASC LIMIT 5");
+    EXPECT_EQ(nonnull_plan.find("idx_age_desc"), std::string::npos) << nonnull_plan;
+}
+
+TEST_F(IndexE2ETest, DescendingIndexBuildBackfillsDescendingKeysAndKeepsWrites) {
+    createLabel(env, "Event", {{0, "seq", PropertyType::INT64, false, std::nullopt}});
+    QueryExecutor executor(*env.async_data, *env.async_meta, *env.session_pool, {});
+    executor.setSchemaGenerationTracker(env.schema_generations);
+
+    for (int i = 0; i < 5; ++i)
+        ASSERT_TRUE(execSync(executor, "CREATE (n:Event {seq: " + std::to_string(i) + "})").error.empty());
+
+    // 测试装配没有异步 build service ⇒ DDL 内同步走 builder（回填）+ PUBLIC。
+    auto ddl = execSync(executor, "CREATE INDEX idx_event_seq_desc FOR (n:Event) ON (n.seq DESC)");
+    ASSERT_TRUE(ddl.error.empty()) << ddl.error;
+    auto info = blockingWait(env.async_meta->getIndex("idx_event_seq_desc"));
+    ASSERT_TRUE(info.has_value());
+    ASSERT_EQ(info->ascending.size(), 1u);
+    EXPECT_FALSE(info->ascending[0]);
+    EXPECT_EQ(info->state, IndexState::PUBLIC);
+
+    const IndexAccessorDirections desc{false};
+
+    std::vector<VertexId> full_batch;
+    auto full = drainVertexIds(env.async_data->scanVerticesByIndexIdRange(info->index_id, std::nullopt, std::nullopt,
+                                                                          full_batch, false, false, desc));
+    ASSERT_EQ(full.size(), 5u);
+    for (size_t i = 1; i < full.size(); ++i)
+        EXPECT_GT(full[i - 1], full[i]);
+
+    // 索引 PUBLIC 后继续写入：维护路径必须写 DESC 键（新值排在最前）。
+    ASSERT_TRUE(execSync(executor, "CREATE (n:Event {seq: 10})").error.empty());
+    std::vector<VertexId> after_batch;
+    auto after = drainVertexIds(env.async_data->scanVerticesByIndexIdRange(info->index_id, std::nullopt, std::nullopt,
+                                                                           after_batch, false, false, desc));
+    ASSERT_EQ(after.size(), 6u);
+    EXPECT_GT(after.front(), full.front());
+    for (size_t i = 1; i < after.size(); ++i)
+        EXPECT_GT(after[i - 1], after[i]);
+
+    // SET 走维护路径：删除旧条目 + 写入新的 DESC 键；若旧键残留，扫描会多出条目。
+    ASSERT_TRUE(execSync(executor, "MATCH (n:Event {seq: 0}) SET n.seq = 99").error.empty());
+    std::vector<VertexId> updated_batch;
+    auto updated = drainVertexIds(env.async_data->scanVerticesByIndexIdRange(info->index_id, std::nullopt, std::nullopt,
+                                                                             updated_batch, false, false, desc));
+    ASSERT_EQ(updated.size(), 6u) << "stale index entry left behind after SET";
+    // seq: 99(vid1), 10(vid6), 4(vid5), 3(vid4), 2(vid3), 1(vid2)；旧 seq=0 条目必须已删除。
+    EXPECT_EQ(updated, (std::vector<VertexId>{1, 6, 5, 4, 3, 2}));
+}
+
+TEST_F(IndexE2ETest, DescendingIndexPhysicalScanAndExplain) {
+    createLabel(env, "Event", {{0, "seq", PropertyType::INT64, false, std::nullopt}});
+    auto label_def = blockingWait(env.async_meta->getLabelDef("Event"));
+    ASSERT_TRUE(label_def.has_value());
+    const uint16_t seq_prop_id = label_def->properties[0].id;
+
+    QueryExecutor executor(*env.async_data, *env.async_meta, *env.session_pool, {});
+    executor.setSchemaGenerationTracker(env.schema_generations);
+    for (int i = 0; i < 5; ++i)
+        ASSERT_TRUE(execSync(executor, "CREATE (n:Event {seq: " + std::to_string(i) + "})").error.empty());
+    ASSERT_TRUE(execSync(executor, "CREATE INDEX idx_event_seq_desc FOR (n:Event) ON (n.seq DESC)").error.empty());
+
+    auto info = blockingWait(env.async_meta->getIndex("idx_event_seq_desc"));
+    ASSERT_TRUE(info.has_value());
+    auto schema = env.async_meta->schemaPtr();
+
+    // 物理算子只从 index 定义解析方向（index_id + schema），不重新判断策略。
+    IndexScanPhysicalOp op("n", info->index_id, std::vector<uint16_t>{seq_prop_id},
+                           IndexScanPhysicalOp::ScanMode::RANGE, {}, std::nullopt, std::nullopt,
+                           std::vector<binder::BoundType>{binder::BoundType::VertexRef()}, *env.async_data, schema);
+    std::vector<VertexId> ids;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        auto gen = op.executeChunk();
+        while (auto chunk = co_await gen.next()) {
+            for (auto& row : eugraph::test::chunkToRows(*chunk))
+                ids.push_back(std::get<VertexRef>(row[0]).id);
+        }
+    }));
+    ASSERT_EQ(ids.size(), 5u);
+    for (size_t i = 1; i < ids.size(); ++i)
+        EXPECT_GT(ids[i - 1], ids[i]) << "physical scan must follow the DESC index order";
+
+    ExplainNode node;
+    ExplainContext ctx;
+    ctx.schema = schema.get();
+    op.explain(node, ctx);
+    std::string details;
+    for (const auto& detail : node.details)
+        details += detail + "\n";
+    EXPECT_NE(details.find("directions=[DESC]"), std::string::npos) << details;
+}
+
+TEST_F(IndexE2ETest, DescendingEdgeIndexScan) {
+    createLabel(env, "Person", {{0, "id", PropertyType::INT64, false, std::nullopt}});
+    QueryExecutor executor(*env.async_data, *env.async_meta, *env.session_pool, {});
+    executor.setSchemaGenerationTracker(env.schema_generations);
+
+    std::string create_persons = "CREATE ";
+    for (int i = 0; i < 6; ++i) {
+        if (i > 0)
+            create_persons += ", ";
+        create_persons += "(p" + std::to_string(i) + ":Person {id: " + std::to_string(i) + "})";
+    }
+    ASSERT_TRUE(execSync(executor, create_persons).error.empty());
+    for (int i = 0; i < 5; ++i) {
+        auto created = execSync(executor, "MATCH (a:Person {id: " + std::to_string(i) +
+                                              "}), (b:Person {id: " + std::to_string(i + 1) +
+                                              "}) CREATE (a)-[:KNOWS {since: " + std::to_string(i) + "}]->(b)");
+        ASSERT_TRUE(created.error.empty()) << created.error;
+    }
+
+    auto ddl = execSync(executor, "CREATE INDEX idx_knows_since_desc FOR ()-[r:KNOWS]-() ON (r.since DESC)");
+    ASSERT_TRUE(ddl.error.empty()) << ddl.error;
+
+    auto info = blockingWait(env.async_meta->getIndex("idx_knows_since_desc"));
+    ASSERT_TRUE(info.has_value());
+    ASSERT_EQ(info->ascending.size(), 1u);
+    EXPECT_FALSE(info->ascending[0]);
+    EXPECT_EQ(info->state, IndexState::PUBLIC);
+
+    auto elabel = blockingWait(env.async_meta->getEdgeLabelDef("KNOWS"));
+    ASSERT_TRUE(elabel.has_value());
+    const uint16_t since_prop_id = elabel->properties[0].id;
+
+    auto drain_edges = [](folly::coro::AsyncGenerator<std::span<const EdgeIndexScanEntry>> gen) {
+        std::vector<EdgeId> ids;
+        blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+            while (auto batch = co_await gen.next()) {
+                for (const auto& entry : *batch)
+                    ids.push_back(entry.edge_id);
+            }
+        }));
+        return ids;
+    };
+
+    std::vector<EdgeIndexScanEntry> range_batch;
+    auto desc_edges = drain_edges(env.async_data->scanEdgesByIndexRange(
+        elabel->id, since_prop_id, std::nullopt, std::nullopt, range_batch, /*ascending=*/false));
+    ASSERT_EQ(desc_edges.size(), 5u);
+    for (size_t i = 1; i < desc_edges.size(); ++i)
+        EXPECT_GT(desc_edges[i - 1], desc_edges[i]) << "DESC edge index must scan in descending value order";
+
+    std::vector<EdgeIndexScanEntry> eq_batch;
+    auto eq_edges = drain_edges(env.async_data->scanEdgesByIndex(elabel->id, since_prop_id, PropertyValue{int64_t(2)},
+                                                                 eq_batch, /*ascending=*/false));
+    ASSERT_EQ(eq_edges.size(), 1u);
+    EXPECT_EQ(eq_edges[0], desc_edges[2]);
+}
+
+TEST_F(IndexE2ETest, DescendingCompositeMixedDirectionScan) {
+    createLabel(env, "Event",
+                {
+                    {0, "seq", PropertyType::INT64, false, std::nullopt},
+                    {0, "name", PropertyType::STRING, false, std::nullopt},
+                });
+    QueryExecutor executor(*env.async_data, *env.async_meta, *env.session_pool, {});
+    executor.setSchemaGenerationTracker(env.schema_generations);
+
+    // vid 按插入顺序: seq0/a=1, seq0/b=2, seq1/a=3, seq1/b=4, seq2/a=5, seq2/b=6
+    for (int seq = 0; seq < 3; ++seq) {
+        for (const char* name : {"a", "b"}) {
+            auto created =
+                execSync(executor, "CREATE (n:Event {seq: " + std::to_string(seq) + ", name: '" + name + "'})");
+            ASSERT_TRUE(created.error.empty()) << created.error;
+        }
+    }
+
+    auto ddl = execSync(executor, "CREATE INDEX idx_event_seq_desc_name FOR (n:Event) ON (n.seq DESC, n.name ASC)");
+    ASSERT_TRUE(ddl.error.empty()) << ddl.error;
+    auto info = blockingWait(env.async_meta->getIndex("idx_event_seq_desc_name"));
+    ASSERT_TRUE(info.has_value());
+    ASSERT_EQ(info->ascending.size(), 2u);
+    EXPECT_FALSE(info->ascending[0]);
+    EXPECT_TRUE(info->ascending[1]);
+    ASSERT_EQ(info->state, IndexState::PUBLIC);
+
+    const IndexAccessorDirections mixed{false, true};
+
+    // 全量正向扫描顺序 = (seq DESC, name ASC) ⇒ 5,6,3,4,1,2。
+    std::vector<VertexId> full_batch;
+    auto full = drainVertexIds(env.async_data->scanVerticesByIndexIdRange(info->index_id, std::nullopt, std::nullopt,
+                                                                          full_batch, false, false, mixed));
+    ASSERT_EQ(full.size(), 6u);
+    EXPECT_EQ(full, (std::vector<VertexId>{5, 6, 3, 4, 1, 2}));
+
+    // 等值前缀 seq=1 ⇒ (a,b) ⇒ 3,4。
+    std::vector<VertexId> eq_batch;
+    auto eq = drainVertexIds(
+        env.async_data->scanVerticesByIndexId(info->index_id, {PropertyValue{int64_t(1)}}, eq_batch, mixed));
+    ASSERT_EQ(eq.size(), 2u);
+    EXPECT_EQ(eq, (std::vector<VertexId>{3, 4}));
+
+    // 等值前缀 + 第二个分量 range [a,b]（含边界）⇒ 3,4。
+    std::vector<VertexId> range_batch;
+    std::optional<std::vector<PropertyValue>> lower{std::vector<PropertyValue>{int64_t(1), std::string("a")}};
+    std::optional<std::vector<PropertyValue>> upper{std::vector<PropertyValue>{int64_t(1), std::string("b")}};
+    auto range = drainVertexIds(
+        env.async_data->scanVerticesByIndexIdRange(info->index_id, lower, upper, range_batch, true, true, mixed));
+    ASSERT_EQ(range.size(), 2u);
+    EXPECT_EQ(range, (std::vector<VertexId>{3, 4}));
 }

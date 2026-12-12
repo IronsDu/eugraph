@@ -14,5 +14,5 @@ Feature: SHOW INDEXES
       """
     Then the result should include columns:
       | name            | label    | property | unique | state    |
-      | 'idx_person_name' | 'Person' | 'name'   | 'false' | 'PUBLIC' |
+      | 'idx_person_name' | 'Person' | 'name ASC' | 'false' | 'PUBLIC' |
     And no side effects

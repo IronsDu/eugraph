@@ -25,6 +25,8 @@ struct VertexIndexEntry {
     VertexId vid = INVALID_VERTEX_ID;
     bool unique = false;
     uint32_t index_id = 0;
+    /// 键分量方向（按 values 顺序）；空 = 全部 ASC（legacy/唯一索引）。
+    IndexAccessorDirections directions;
 };
 
 struct EdgeIndexEntry {
@@ -33,6 +35,8 @@ struct EdgeIndexEntry {
     EdgeId eid = INVALID_EDGE_ID;
     bool unique = false;
     uint32_t index_id = 0;
+    /// 键分量方向（按 values 顺序）；空 = 全部 ASC。
+    IndexAccessorDirections directions;
 };
 
 } // namespace eugraph

@@ -161,10 +161,17 @@ enum class IndexState : uint8_t {
 };
 
 // ==================== Index Accessor ====================
+
+/// 索引键每个分量的方向（true = ASC，false = DESC），按 accessor / prop_ids 顺序。
+/// 空表示全部 ASC（唯一/PK 索引与历史定义）。
+using IndexAccessorDirections = std::vector<bool>;
+
 struct IndexAccessorDef {
     bool is_strong = false;
     LabelId source_label_id = INVALID_LABEL_ID;
     std::string property_name;
+    /// 该分量在索引键中的排序方向；DESC 分量按字节取反编码（见 index_key_codec）。
+    bool ascending = true;
 };
 
 // ==================== Label Definition ====================

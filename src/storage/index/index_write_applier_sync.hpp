@@ -23,13 +23,14 @@ inline IndexWriteStatus applyIndexWriteSync(ISyncGraphDataStore& store, GraphSes
                                             IndexRuntimeRegistry* registry, const IndexWriteItem& item) {
     const auto legacy = [&]() -> IndexWriteStatus {
         if (item.is_delete) {
-            return store.deleteIndexEntry(session, item.legacy_table, item.values, item.entity_id)
+            return store.deleteIndexEntry(session, item.legacy_table, item.values, item.entity_id, item.directions)
                        ? IndexWriteStatus::kApplied
                        : IndexWriteStatus::kRetryLater;
         }
-        if (item.unique && !store.checkUniqueConstraint(session, item.legacy_table, item.values))
+        if (item.unique && !store.checkUniqueConstraint(session, item.legacy_table, item.values, item.directions))
             return IndexWriteStatus::kUniqueConflict;
-        return store.insertIndexEntry(session, item.legacy_table, item.values, item.entity_id, item.payload)
+        return store.insertIndexEntry(session, item.legacy_table, item.values, item.entity_id, item.payload,
+                                      item.directions)
                    ? IndexWriteStatus::kApplied
                    : IndexWriteStatus::kRetryLater;
     };
@@ -43,7 +44,7 @@ inline IndexWriteStatus applyIndexWriteSync(ISyncGraphDataStore& store, GraphSes
         if (!runtime || runtime->phase() == IndexPhase::kError || runtime->lifecycle() != IndexLifecycle::kActive)
             return IndexWriteStatus::kSkipped;
         if (!store.putDeltaEntry(session, runtime->deltaTable(), item.values, item.entity_id, item.is_delete,
-                                 item.payload))
+                                 item.payload, item.directions))
             return IndexWriteStatus::kRetryLater;
         runtime->adjustDeltaBacklog(1);
         return IndexWriteStatus::kApplied;
@@ -56,8 +57,8 @@ inline IndexWriteStatus applyIndexWriteSync(ISyncGraphDataStore& store, GraphSes
         if (!decision.guard)
             return IndexWriteStatus::kRetryLater;
         session.bindIndexAdmission(item.index_id, std::move(*decision.guard)); // 覆盖整个批量事务（I6）
-        const bool ok =
-            store.putDeltaEntry(session, decision.table, item.values, item.entity_id, item.is_delete, item.payload);
+        const bool ok = store.putDeltaEntry(session, decision.table, item.values, item.entity_id, item.is_delete,
+                                            item.payload, item.directions);
         if (ok) {
             if (auto runtime = registry->find(item.index_id))
                 runtime->adjustDeltaBacklog(1);
@@ -67,13 +68,15 @@ inline IndexWriteStatus applyIndexWriteSync(ISyncGraphDataStore& store, GraphSes
     }
     case IndexWriteDestination::kIndexTable: {
         if (item.is_delete) {
-            return store.deleteIndexEntry(session, decision.table, item.values, item.entity_id)
+            return store.deleteIndexEntry(session, decision.table, item.values, item.entity_id, item.directions)
                        ? IndexWriteStatus::kApplied
                        : IndexWriteStatus::kRetryLater;
         }
-        if (decision.check_unique && !store.checkUniqueConstraint(session, decision.table, item.values))
+        if (decision.check_unique &&
+            !store.checkUniqueConstraint(session, decision.table, item.values, item.directions))
             return IndexWriteStatus::kUniqueConflict;
-        return store.insertIndexEntry(session, decision.table, item.values, item.entity_id, item.payload)
+        return store.insertIndexEntry(session, decision.table, item.values, item.entity_id, item.payload,
+                                      item.directions)
                    ? IndexWriteStatus::kApplied
                    : IndexWriteStatus::kRetryLater;
     }

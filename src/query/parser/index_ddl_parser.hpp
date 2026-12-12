@@ -12,6 +12,8 @@ struct IndexPropertyAccessor {
     bool is_strong = false;
     std::string source_label;
     std::string property_name;
+    /// 该分量在索引键中的排序方向；缺省 ASC，DESC 分量按字节取反编码。
+    bool ascending = true;
 };
 
 struct IndexDdlStatement {
@@ -22,11 +24,14 @@ struct IndexDdlStatement {
         SHOW_INDEXES,
         SHOW_INDEX
     };
-    Type type;
+    Type type = CREATE_VERTEX_INDEX;
     bool unique = false;
     std::string index_name;
     std::string label_name;
     std::vector<IndexPropertyAccessor> accessors;
+    /// 非空 ⇒ 看起来是索引 DDL，但语法非法；执行器直接把它作为错误返回
+    /// （而不是退回通用 Cypher 解析，避免误导性报错）。
+    std::string syntax_error;
 };
 
 class IndexDdlParser {

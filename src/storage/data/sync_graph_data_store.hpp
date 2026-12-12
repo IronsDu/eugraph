@@ -186,69 +186,82 @@ public:
 
     // Index Entry Operations
     bool insertIndexEntry(GraphSession& session, const std::string& table, const PropertyValue& value,
-                          uint64_t entity_id) override;
+                          uint64_t entity_id, bool ascending = true) override;
     bool insertIndexEntry(GraphSession& session, const std::string& table, const std::vector<PropertyValue>& values,
-                          uint64_t entity_id) override;
+                          uint64_t entity_id, const IndexAccessorDirections& directions = {}) override;
     bool insertIndexEntry(GraphSession& session, const std::string& table, const PropertyValue& value,
-                          uint64_t entity_id, std::string_view payload) override;
+                          uint64_t entity_id, std::string_view payload, bool ascending = true) override;
     bool insertIndexEntry(GraphSession& session, const std::string& table, const std::vector<PropertyValue>& values,
-                          uint64_t entity_id, std::string_view payload) override;
+                          uint64_t entity_id, std::string_view payload,
+                          const IndexAccessorDirections& directions = {}) override;
     bool deleteIndexEntry(GraphSession& session, const std::string& table, const PropertyValue& value,
-                          uint64_t entity_id) override;
+                          uint64_t entity_id, bool ascending = true) override;
     bool deleteIndexEntry(GraphSession& session, const std::string& table, const std::vector<PropertyValue>& values,
-                          uint64_t entity_id) override;
-    bool checkUniqueConstraint(GraphSession& session, const std::string& table, const PropertyValue& value) override;
+                          uint64_t entity_id, const IndexAccessorDirections& directions = {}) override;
+    bool checkUniqueConstraint(GraphSession& session, const std::string& table, const PropertyValue& value,
+                               bool ascending = true) override;
     bool checkUniqueConstraint(GraphSession& session, const std::string& table,
-                               const std::vector<PropertyValue>& values) override;
+                               const std::vector<PropertyValue>& values,
+                               const IndexAccessorDirections& directions = {}) override;
 
     // 在线索引构建：变更表
     bool putDeltaEntry(GraphSession& session, const std::string& delta_table, const std::vector<PropertyValue>& values,
-                       uint64_t entity_id, bool is_delete, std::string_view payload = {}) override;
+                       uint64_t entity_id, bool is_delete, std::string_view payload = {},
+                       const IndexAccessorDirections& directions = {}) override;
     size_t replayDeltaBatch(GraphSession& session, const std::string& index_table, const std::string& delta_table,
                             size_t max_rows, std::string_view start_after, std::string& last_key_out) override;
     std::optional<bool> indexHasDuplicateKeys(GraphSession& session, const std::string& table) override;
 
     // Index Scan
     void scanIndexEquality(GraphSession& session, const std::string& table, const PropertyValue& value,
-                           folly::FunctionRef<bool(uint64_t)> callback) override;
+                           folly::FunctionRef<bool(uint64_t)> callback, bool ascending = true) override;
     void scanIndexEquality(GraphSession& session, const std::string& table, const std::vector<PropertyValue>& values,
-                           folly::FunctionRef<bool(uint64_t)> callback) override;
+                           folly::FunctionRef<bool(uint64_t)> callback,
+                           const IndexAccessorDirections& directions = {}) override;
     void scanIndexRange(GraphSession& session, const std::string& table, const std::optional<PropertyValue>& start,
-                        const std::optional<PropertyValue>& end, folly::FunctionRef<bool(uint64_t)> callback) override;
+                        const std::optional<PropertyValue>& end, folly::FunctionRef<bool(uint64_t)> callback,
+                        bool ascending = true) override;
     void scanIndexRange(GraphSession& session, const std::string& table,
                         const std::optional<std::vector<PropertyValue>>& start,
                         const std::optional<std::vector<PropertyValue>>& end,
-                        folly::FunctionRef<bool(uint64_t)> callback) override;
+                        folly::FunctionRef<bool(uint64_t)> callback,
+                        const IndexAccessorDirections& directions = {}) override;
     void scanIndexEqualityWithValue(GraphSession& session, const std::string& table, const PropertyValue& value,
-                                    folly::FunctionRef<bool(uint64_t, std::string_view)> callback) override;
+                                    folly::FunctionRef<bool(uint64_t, std::string_view)> callback,
+                                    bool ascending = true) override;
     void scanIndexEqualityWithValue(GraphSession& session, const std::string& table,
                                     const std::vector<PropertyValue>& values,
-                                    folly::FunctionRef<bool(uint64_t, std::string_view)> callback) override;
+                                    folly::FunctionRef<bool(uint64_t, std::string_view)> callback,
+                                    const IndexAccessorDirections& directions = {}) override;
     void scanIndexRangeWithValue(GraphSession& session, const std::string& table,
                                  const std::optional<PropertyValue>& start, const std::optional<PropertyValue>& end,
-                                 folly::FunctionRef<bool(uint64_t, std::string_view)> callback) override;
+                                 folly::FunctionRef<bool(uint64_t, std::string_view)> callback,
+                                 bool ascending = true) override;
     void scanIndexRangeWithValue(GraphSession& session, const std::string& table,
                                  const std::optional<std::vector<PropertyValue>>& start,
                                  const std::optional<std::vector<PropertyValue>>& end,
-                                 folly::FunctionRef<bool(uint64_t, std::string_view)> callback) override;
+                                 folly::FunctionRef<bool(uint64_t, std::string_view)> callback,
+                                 const IndexAccessorDirections& directions = {}) override;
 
     // 可恢复的索引扫描 cursor（async 层流式消费 ✓）
     std::unique_ptr<IIndexScanCursor> createIndexEqualityCursor(GraphSession& session, const std::string& table,
-                                                                const PropertyValue& value) override;
-    std::unique_ptr<IIndexScanCursor> createIndexEqualityCursor(GraphSession& session, const std::string& table,
-                                                                const std::vector<PropertyValue>& values) override;
+                                                                const PropertyValue& value,
+                                                                bool ascending = true) override;
+    std::unique_ptr<IIndexScanCursor>
+    createIndexEqualityCursor(GraphSession& session, const std::string& table, const std::vector<PropertyValue>& values,
+                              const IndexAccessorDirections& directions = {}) override;
     std::unique_ptr<IIndexScanCursor> createIndexPrefixCursor(GraphSession& session, const std::string& table,
                                                               const std::string& prefix) override;
     std::unique_ptr<IIndexScanCursor> createIndexRangeCursor(GraphSession& session, const std::string& table,
                                                              const std::optional<PropertyValue>& start,
                                                              const std::optional<PropertyValue>& end,
-                                                             bool start_inclusive = false,
-                                                             bool end_inclusive = false) override;
+                                                             bool start_inclusive = false, bool end_inclusive = false,
+                                                             bool ascending = true) override;
     std::unique_ptr<IIndexScanCursor> createIndexRangeCursor(GraphSession& session, const std::string& table,
                                                              const std::optional<std::vector<PropertyValue>>& start,
                                                              const std::optional<std::vector<PropertyValue>>& end,
-                                                             bool start_inclusive = false,
-                                                             bool end_inclusive = false) override;
+                                                             bool start_inclusive = false, bool end_inclusive = false,
+                                                             const IndexAccessorDirections& directions = {}) override;
 
 private:
     // ==================== vertex_data adjacency helpers ====================

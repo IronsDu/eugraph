@@ -248,13 +248,13 @@ TEST_F(RpcIntegrationTest, CreateAndShowIndexes) {
     // Verify idx_name (non-unique)
     EXPECT_EQ(r3.rows[0].values()->at(0).get_string_val(), "idx_name");
     EXPECT_EQ(r3.rows[0].values()->at(1).get_string_val(), "Person");
-    EXPECT_EQ(r3.rows[0].values()->at(2).get_string_val(), "name");
+    EXPECT_EQ(r3.rows[0].values()->at(2).get_string_val(), "name ASC");
     EXPECT_EQ(r3.rows[0].values()->at(3).get_string_val(), "false");
     EXPECT_EQ(r3.rows[0].values()->at(4).get_string_val(), "PUBLIC");
     // Verify idx_city (unique)
     EXPECT_EQ(r3.rows[1].values()->at(0).get_string_val(), "idx_city");
     EXPECT_EQ(r3.rows[1].values()->at(1).get_string_val(), "Person");
-    EXPECT_EQ(r3.rows[1].values()->at(2).get_string_val(), "city");
+    EXPECT_EQ(r3.rows[1].values()->at(2).get_string_val(), "city ASC");
     EXPECT_EQ(r3.rows[1].values()->at(3).get_string_val(), "true");
     EXPECT_EQ(r3.rows[1].values()->at(4).get_string_val(), "PUBLIC");
 }
