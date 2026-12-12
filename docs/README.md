@@ -65,6 +65,7 @@ DDL 操作（CREATE GRAPH / DROP LABEL 等）由 `EuGraphHandler` 直接协调�
 |---------|---------|---------|
 | 添加/修改 Cypher 语法 | [query/syntax/cypher-syntax.md], [query/syntax/cypher-parser-design.md], [query/engine/query-engine-design.md] | `src/query/parser/`, `planner/` |
 | 添加查询算子 | [query/engine/query-engine-design.md] | `src/query/physical_plan/`, `executor/` |
+| Expand 输出行预算 / 执行层 chunk 预算（#354） | [query/engine/expand-output-budget.md](query/engine/expand-output-budget.md) | `src/query/physical_plan/operator/expand_physical_op.*`, `src/common/config/env_vars.hpp` |
 | ORDER BY + LIMIT / Top-N 算子 / 排序物化边界 | [query/engine/topn-operator.md](query/engine/topn-operator.md) | `src/query/optimizer/extraction/materialization_boundary.cpp`, `src/query/physical_plan/operator/topn_physical_op.*`, `src/query/physical_plan/planner/plan_projection_operators.cpp` |
 | Physical properties / order propagation（P8.3/P16，Cascades winner/InputReqdProp） | [query/engine/physical-properties.md](query/engine/physical-properties.md) | `src/query/optimizer/framework/{cbo,memo,task,physical_expr}.hpp`, `src/query/optimizer/analysis/order_analysis.*` |
 | Index-ordered scan / 流式有序扫描（索引顺序满足 ORDER BY） | [query/engine/index-ordered-scan.md](query/engine/index-ordered-scan.md) | `src/query/optimizer/framework/memo.cpp`, `src/query/optimizer/framework/chosen_plan.hpp`, `src/query/physical_plan/planner/plan_projection_operators.cpp` |
