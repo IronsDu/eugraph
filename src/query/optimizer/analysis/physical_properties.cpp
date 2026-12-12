@@ -4,6 +4,7 @@
 #include "query/optimizer/framework/memo.hpp"
 #include "query/planner/bound_expression/bound_column_ref.hpp"
 #include "query/planner/bound_expression/bound_property_ref.hpp"
+#include "query/planner/logical_plan/operator/bound_index_probe_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_label_scan_op.hpp"
 #include "query/planner/logical_plan/operator/bound_project_op.hpp"
 #include "query/planner/logical_plan/operator/bound_sort_op.hpp"
@@ -203,6 +204,33 @@ PhysProp PhysicalProperties::findPhysProp(const PhysicalExpr& phys, const std::v
     case PhysicalOpTag::IndexScan:
         order = indexOrderOfSource(phys.source, memo);
         break;
+    case PhysicalOpTag::IndexProbeJoin: {
+        // The join streams the probe side, so its provided order is the probe
+        // index scan's order. The descriptor pins the leading component with an
+        // equality/range; later components are the order it provides.
+        const auto* probe_join = std::get_if<std::unique_ptr<binder::BoundIndexProbeJoinOp>>(&phys.source);
+        if (probe_join != nullptr && *probe_join && memo.getCatalog() != nullptr) {
+            const auto& probe = (*probe_join)->probe;
+            if (probe.index_id != 0 && probe.target_slot_id != binder::INVALID_SLOT_ID &&
+                probe.target_label_ids.size() == 1 && !probe.index_property_name.empty()) {
+                const auto label_it = memo.getCatalog()->allLabels().find(probe.target_label_ids.front());
+                if (label_it != memo.getCatalog()->allLabels().end()) {
+                    for (const auto& index : label_it->second.indexes) {
+                        if (index.index_id != probe.index_id || index.accessors.empty())
+                            continue;
+                        // A single-property probe can only pin the leading
+                        // component; anything else does not provide the suffix.
+                        if (index.accessors.front().property_name != probe.index_property_name)
+                            continue;
+                        const size_t start = probe.equality.has_value() ? 1 : 0;
+                        order = indexAccessorOrder(label_it->second, index, probe.target_slot_id, start);
+                        break;
+                    }
+                }
+            }
+        }
+        break;
+    }
     case PhysicalOpTag::Sort:
         order = sortKeysOfSource(phys.source, memo);
         break;

@@ -2,6 +2,7 @@
 
 #include "common/types/graph_types.hpp"
 #include "query/parser/ast.hpp"
+#include "query/planner/slot_id.hpp"
 
 #include <optional>
 #include <string>
@@ -16,6 +17,9 @@ namespace binder {
 struct BoundIndexProbeOp {
     std::string source_variable;
     std::string target_variable;
+    /// Binder slot of the scanned target variable; carried so provided order
+    /// (`ORDER BY` on the scan) can be claimed by the probe-join candidate.
+    SlotId target_slot_id = INVALID_SLOT_ID;
     std::string edge_variable;
     std::vector<EdgeLabelId> edge_label_ids;
     cypher::RelationshipDirection direction = cypher::RelationshipDirection::UNDIRECTED;

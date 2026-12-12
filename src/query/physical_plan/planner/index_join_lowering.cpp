@@ -198,6 +198,7 @@ PhysicalPlanner::planIndexProbeJoin(binder::BoundIndexProbeJoinOp& probe_join, I
     binder::BoundLabelScanOp index_scan;
     index_scan.variable = probe.target_variable;
     index_scan.column_index = 0;
+    index_scan.slot_id = probe.target_slot_id;
     index_scan.label_ids = {probe.target_label_ids.front()};
     index_scan.index_scan = true;
     index_scan.index_id = probe.index_id;

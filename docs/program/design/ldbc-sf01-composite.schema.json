@@ -29,7 +29,6 @@
     { "statement": "CREATE INDEX idx_Country_id FOR (n:Country) ON (n.id)", "on_error": "ignore" },
     { "statement": "CREATE INDEX idx_Country_name FOR (n:Country) ON (n.name)", "on_error": "ignore" },
     { "statement": "CREATE INDEX idx_Message_creationDate FOR (n:Message) ON (n.creationDate)", "on_error": "ignore" },
-    { "statement": "CREATE INDEX idx_Message_creationDate_id FOR (n:Message) ON (n.creationDate DESC, n.id ASC)", "on_error": "ignore" },
     { "statement": "CREATE INDEX idx_Person_firstName FOR (n:Person) ON (n.firstName)", "on_error": "ignore" },
     { "statement": "CREATE INDEX idx_Post_creationDate FOR (n:Post) ON (n.creationDate)", "on_error": "ignore" },
     { "statement": "CREATE INDEX idx_Tag_name FOR (n:Tag) ON (n.name)", "on_error": "ignore" },

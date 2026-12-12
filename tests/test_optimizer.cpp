@@ -31,6 +31,7 @@
 #include "query/optimizer/rules/logical/filter_pushdown.hpp"
 #include "query/optimizer/rules/logical/generate_index_join.hpp"
 #include "query/optimizer/rules/logical/generate_index_probe.hpp"
+#include "query/optimizer/rules/logical/generate_ordered_probe.hpp"
 #include "query/optimizer/rules/logical/generate_reverse_varlen.hpp"
 #include "query/optimizer/rules/logical/join_associate.hpp"
 #include "query/optimizer/rules/logical/join_commute.hpp"
@@ -44,6 +45,7 @@
 #include "query/planner/bound_logical_plan.hpp"
 #include "query/planner/logical_plan/operator/bound_correlated_source_op.hpp"
 #include "query/planner/logical_plan/operator/bound_create_node_op.hpp"
+#include "query/planner/logical_plan/operator/bound_index_probe_op.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -6883,4 +6885,183 @@ TEST(IndexProvidedOrderTest, WeakAccessorOnDerivedLabelYieldsWeakKeys) {
     const std::vector<OrderKey> required{OrderKey::weakProperty(binder::SlotId{1}, "creationDate", false),
                                          OrderKey::weakProperty(binder::SlotId{1}, "id", true)};
     EXPECT_TRUE(orderCovers(order, required));
+}
+
+TEST(BoundIndexProbeIdentityTest, TargetSlotParticipatesInMemoIdentityAndClone) {
+    binder::BoundIndexProbeOp probe;
+    probe.source_variable = "friend";
+    probe.target_variable = "message";
+    probe.target_slot_id = binder::SlotId{7};
+    probe.edge_label_ids = {EdgeLabelId{3}};
+    probe.direction = cypher::RelationshipDirection::RIGHT_TO_LEFT;
+    probe.target_label_ids = {LabelId{10}};
+    probe.index_id = 41;
+    probe.index_property_name = "creationDate";
+    probe.upper = PropertyValue{int64_t(100)};
+
+    binder::BoundIndexProbeOp other = probe;
+    other.target_slot_id = binder::SlotId{8};
+
+    binder::BoundLogicalOperator op = std::make_unique<binder::BoundIndexProbeOp>(probe);
+    binder::BoundLogicalOperator other_op = std::make_unique<binder::BoundIndexProbeOp>(other);
+    EXPECT_FALSE(equalBoundLogicalOperator(op, other_op));
+    EXPECT_NE(hashBoundLogicalOperator(op), hashBoundLogicalOperator(other_op));
+
+    auto cloned = cloneBoundLogicalOperator(op);
+    const auto* cloned_probe = std::get_if<std::unique_ptr<binder::BoundIndexProbeOp>>(&cloned);
+    ASSERT_TRUE(cloned_probe != nullptr && *cloned_probe != nullptr);
+    EXPECT_EQ((*cloned_probe)->target_slot_id, binder::SlotId{7});
+    EXPECT_TRUE(equalBoundLogicalOperator(op, cloned));
+}
+
+namespace {
+
+std::shared_ptr<GraphSchema> makeOrderedProbeCatalogSchema() {
+    auto schema = std::make_shared<GraphSchema>();
+
+    LabelDef message;
+    message.id = LabelId{10};
+    message.name = "Message";
+    PropertyDef id;
+    id.id = 1;
+    id.name = "id";
+    id.type = PropertyType::INT64;
+    PropertyDef date;
+    date.id = 2;
+    date.name = "creationDate";
+    date.type = PropertyType::INT64;
+    message.properties = {id, date};
+
+    LabelDef::IndexDef index;
+    index.index_id = 41;
+    index.name = "idx_msg_date_id";
+    IndexAccessorDef date_accessor;
+    date_accessor.property_name = "creationDate";
+    date_accessor.ascending = false;
+    IndexAccessorDef id_accessor;
+    id_accessor.property_name = "id";
+    id_accessor.ascending = true;
+    index.accessors = {date_accessor, id_accessor};
+    index.state = IndexState::PUBLIC;
+    index.encoding_version = 2;
+    message.indexes.push_back(index);
+
+    schema->labels[LabelId{10}] = message;
+    schema->label_name_to_id["Message"] = LabelId{10};
+
+    LabelDef person;
+    person.id = LabelId{5};
+    person.name = "Person";
+    schema->labels[LabelId{5}] = person;
+    schema->label_name_to_id["Person"] = LabelId{5};
+    return schema;
+}
+
+BoundExpression messageProperty(const std::string& name, uint16_t prop_id) {
+    auto ref = std::make_unique<BoundPropertyRef>();
+    ref->property_name = name;
+    ref->object = BoundExpression(BoundColumnRef(2, BoundType::Any(), "message", 2));
+    BoundPropertyRef::ResolvedProperty candidate;
+    candidate.label_id = LabelId{10};
+    candidate.prop_id = prop_id;
+    ref->candidates.push_back(candidate);
+    return BoundExpression(std::move(ref));
+}
+
+BoundExpression messageDateLessThan(int64_t bound) {
+    auto bin = std::make_unique<BoundBinaryOp>();
+    bin->op = cypher::BinaryOperator::LT;
+    bin->left = messageProperty("creationDate", 2);
+    bin->right = BoundLiteral(int64_t{bound});
+    return BoundExpression(std::move(bin));
+}
+
+BoundLogicalOperator makeOrderedProbePlan(bool with_limit, bool sort_ascending) {
+    BoundLabelScanOp scan;
+    scan.variable = "friend";
+    scan.column_index = 0;
+    scan.slot_id = binder::SlotId{1};
+    scan.label_ids = {LabelId{5}};
+
+    auto expand = std::make_unique<BoundExpandOp>();
+    expand->src_variable = "friend";
+    expand->src_column_index = 0;
+    expand->src_slot_id = binder::SlotId{1};
+    expand->dst_variable = "message";
+    expand->dst_column_index = 1;
+    expand->dst_slot_id = binder::SlotId{2};
+    expand->edge_variable = "created";
+    expand->edge_column_index = 2;
+    expand->edge_label_ids = {EdgeLabelId{3}};
+    expand->direction = cypher::RelationshipDirection::RIGHT_TO_LEFT;
+    expand->dst_label_ids = {LabelId{10}};
+    expand->child = BoundLogicalOperator(scan);
+
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = messageDateLessThan(25);
+    filter->child = BoundLogicalOperator(std::move(expand));
+
+    auto sort = std::make_unique<BoundSortOp>();
+    sort->items.push_back(
+        BoundSortOp::SortItem{messageProperty("creationDate", 2),
+                              sort_ascending ? cypher::OrderBy::Direction::ASC : cypher::OrderBy::Direction::DESC});
+    sort->items.push_back(BoundSortOp::SortItem{messageProperty("id", 1), cypher::OrderBy::Direction::ASC});
+    if (with_limit)
+        sort->top_n = BoundSortOp::TopNWindow{3, 0};
+    sort->child = BoundLogicalOperator(std::move(filter));
+    return BoundLogicalOperator(std::move(sort));
+}
+
+} // namespace
+
+TEST(GenerateOrderedProbeJoinTest, ProducesDirectionAwareProbeCandidate) {
+    auto schema = makeOrderedProbeCatalogSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    BoundLogicalOperator root = makeOrderedProbePlan(/*with_limit=*/true, /*sort_ascending=*/false);
+    Memo memo;
+    memo.setCommuteSafe(true);
+    memo.setCatalog(&catalog);
+    GroupId root_gid = memo.copyIn(root);
+    GroupExpr& sort_expr = memo.getExpr(memo.getGroup(root_gid).logical_exprs.at(0));
+
+    GenerateOrderedProbeJoinRule rule;
+    auto produced = rule.substitute(sort_expr, memo);
+    ASSERT_EQ(produced.size(), 1u);
+    ASSERT_EQ(produced[0]->child_groups.size(), 1u);
+
+    const GroupId join_gid = produced[0]->child_groups[0];
+    const GroupExpr& join_expr = memo.getExpr(memo.getGroup(join_gid).logical_exprs.at(0));
+    const auto* probe_join = std::get_if<std::unique_ptr<binder::BoundIndexProbeJoinOp>>(&join_expr.op);
+    ASSERT_TRUE(probe_join != nullptr && *probe_join != nullptr);
+    EXPECT_EQ((*probe_join)->probe.index_id, 41u);
+    EXPECT_EQ((*probe_join)->probe.target_slot_id, binder::SlotId{2});
+    EXPECT_EQ((*probe_join)->probe.source_variable, "friend");
+    EXPECT_EQ((*probe_join)->probe.target_variable, "message");
+    EXPECT_EQ((*probe_join)->probe.direction, cypher::RelationshipDirection::RIGHT_TO_LEFT);
+    EXPECT_TRUE((*probe_join)->probe.upper.has_value());
+    EXPECT_FALSE((*probe_join)->probe.lower.has_value());
+    ASSERT_EQ(join_expr.child_groups.size(), 2u);
+    const GroupExpr& anchor_expr = memo.getExpr(memo.getGroup(join_expr.child_groups[0]).logical_exprs.at(0));
+    EXPECT_TRUE(std::holds_alternative<binder::BoundLabelScanOp>(anchor_expr.op));
+}
+
+TEST(GenerateOrderedProbeJoinTest, RefusesWhenOrderOrWindowDoesNotMatch) {
+    auto schema = makeOrderedProbeCatalogSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    auto run = [&](bool with_limit, bool sort_ascending) {
+        BoundLogicalOperator root = makeOrderedProbePlan(with_limit, sort_ascending);
+        Memo memo;
+        memo.setCommuteSafe(true);
+        memo.setCatalog(&catalog);
+        GroupId root_gid = memo.copyIn(root);
+        GroupExpr& sort_expr = memo.getExpr(memo.getGroup(root_gid).logical_exprs.at(0));
+        GenerateOrderedProbeJoinRule rule;
+        return rule.substitute(sort_expr, memo).size();
+    };
+    EXPECT_EQ(run(/*with_limit=*/true, /*sort_ascending=*/true), 0u) << "DESC index cannot provide ASC order";
+    EXPECT_EQ(run(/*with_limit=*/false, /*sort_ascending=*/false), 0u) << "candidate is for limit windows";
 }

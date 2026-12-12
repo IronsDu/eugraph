@@ -19,6 +19,14 @@ bool orderablePropertyType(PropertyType type);
 /// equality components. Empty when the descriptor cannot provide value order.
 std::vector<OrderKey> indexProvidedOrder(const binder::BoundLabelScanOp& scan, const catalog::Catalog* catalog);
 
+/// Provided order of a specific index definition for `slot`, starting at key
+/// component `start` (the first component not pinned by equality). Weak
+/// accessors on labels that do not declare the property yield weak keys so
+/// derived labels (Message) keep working. Empty when a component is not
+/// orderable / not resolvable.
+std::vector<OrderKey> indexAccessorOrder(const LabelDef& label, const LabelDef::IndexDef& index, binder::SlotId slot,
+                                         size_t start = 0);
+
 /// Resolve a logical Sort's items to OrderKeys. Property refs use their
 /// property identity; aliases/columns use the slot only. With `child_order`
 /// supplied, ambiguous weak property refs pick the candidate matching the

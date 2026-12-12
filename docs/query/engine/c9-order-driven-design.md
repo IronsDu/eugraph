@@ -1,7 +1,12 @@
 # c9 order-driven early stop（a4）设计（Phase 0）
 
 > 状态：2026-12-12，**Phase 0 完成；Phase 1（索引方向）已合并（#375）；
-> Phase 2（方向感知选路/provided order）实现完成；Phase 3（friend lookup/早停）待办**。
+> Phase 2（方向感知选路/provided order）已合并（#377）；Phase 3（ordered probe
+> join + friend hash + streaming 早停）实现完成（PR #378，review 中）；Phase 4
+> 全量验证/合并待办。**默认 benchmark schema 不创建** `(creationDate DESC, id ASC)`
+> 联合索引：c9 默认仍走旧计划（SF1 825.68ms）；显式创建后同一构建为 17.23ms
+>（对 neo4j 30.12×；同二进制 A/B 826.29 → 17.50ms，约 47×），SF0.1 47.14 → 5.56ms
+>（5.06×）。该索引是可选优化，见 §13。
 > 关联：[topn-operator.md](topn-operator.md) §9.1.2、
 > [optimizer-next-steps.md](optimizer-next-steps.md) §3.2（P9 a4）、P8 index-ordered scan。
 >
@@ -274,6 +279,48 @@ SF1 服务（8 compute / 4 IO / 2048MB WT cache）：
 关键查询见 §3；c9 本体见
 `ldbc_snb_interactive_v1_impls/cypher/queries/interactive-complex-9.cypher`，
 参数 personId=933、maxDate=1289908800000。
+
+## 13. Phase 3 实现记录（2026-12-12）
+
+**规则**：`optimizer/rules/logical/generate_ordered_probe.cpp`
+（`GenerateOrderedProbeJoinRule`，pattern = Sort）。
+
+- 匹配形状：`Sort(top_n, limit) ← Filter(range/equality on expand.dst.prop) ← Expand(src,dst)`；
+  要求所有谓词都落在同一个属性上、可被单个探针表达，且无未消费谓词；
+- 按**方向**选索引：在目标 label 上找第一个 accessor 与谓词属性相同的索引，并检查
+  `indexAccessorOrder`（等值前缀之后）是否覆盖 `ORDER BY` 的全部 key——因此
+  若存在 `(creationDate DESC, id ASC)` 会被选中，单纯 ASC 索引不会；
+- 产出 `BoundIndexProbeJoinOp`：anchor = Expand 的完整左子树（friend 集合，来自
+  `collect(DISTINCT friend)`/`UNWIND`），probe = 目标 label 的有序索引 + 反向边一步；
+  物理 lowering 复用 `IndexProbeJoin` → `HashJoin(build=friend, probe=有序扫描 + creator 探测)`，
+  `Limit` 直接取消上游扫描（早停），不需要新物理算子；
+- 探针 descriptor 新增 `target_slot_id`，`findPhysProp` 据此声明 probe 侧 provided order，
+  流式 Sort 候选才能命中；
+- 语义：原 `Expand(friend→message)` 与其反向“扫 message、探 creator、与 friend 集合 join”
+  产生相同的 `(message, friend)` 多重集；HAS_CREATOR 多重性由探针枚举全部 creator 保证，
+  不依赖唯一性元数据。`id ASC` 是索引显式第二分量，tie 不需要特判。
+- 成本：沿用 `IndexProbeJoin` 成本（build×1.1 + probe 基数；probe 基数 = 目标 label 数量 ×
+  范围选择性 × 边平均度）。**尚未实现 friend-coverage/日期直方图启发式**：低覆盖率实例
+  可能因估计偏高而回退到旧 Expand 计划（保守但正确）；该启发式留在 Phase 4/P3 统计阶段。
+- 回退开关：`EUGRAPH_ORDERED_PROBE_OFF=1` 关闭该候选（与旧计划同结果）。
+- 联合索引的可选性：`Message(creationDate DESC, id ASC)` **不随 benchmark schema
+  `pre_statements` 创建**（已从 `ldbc-sf01-composite.schema.json` 移除）；需要 c9 早停时
+  显式执行 `CREATE INDEX idx_Message_creationDate_id FOR (n:Message) ON (n.creationDate DESC, n.id ASC)`。
+  默认 benchmark c9 仍走旧 Expand/TopN：SF1 825.68 vs neo4j 530.68ms、SF0.1 47.14 vs
+  27.86ms；创建该索引后同一构建/数据目录为 SF1 17.23ms（30.12×）、SF0.1 5.56ms（5.06×）。
+- 验证（本机 Release，SF1 重导数据）：
+  - c9 20 行与旧计划逐行一致；同机同二进制交错 A/B（15 轮 min，关/开 `EUGRAPH_ORDERED_PROBE_OFF`，
+    索引存在）：**SF1 826.29ms → 17.50ms（约 47x）**，**SF0.1 48.58ms → 5.52ms（约 8.8x）**；
+    同轮其余 20 条查询比值 0.86–1.13、绝对差均在亚毫秒/1ms 量级（噪声内），行数全部一致；
+  - 默认 benchmark（不建该索引）SF1 21 条 4500.69 vs 3175.51ms（1.42×），SF0.1 21 条
+    337.62 vs 327.58ms（1.03×）；c9 分别 825.68/530.68ms（慢 1.56×）与
+    47.14/27.86ms（慢 1.69×）；
+  - SF1 21/21、SF0.1 21/21 语义一致（neo4j-sf1 / neo4j-local）；
+  - `optimizer_tests` 237、`index_e2e_tests` 104（+1 opt-in skip）、`query_executor_tests` 762；
+  - 规则单测覆盖：方向匹配时产出候选、反向/无 limit 窗口时拒绝；probe descriptor 的
+    `target_slot_id` 参与 memo 身份与 clone。
+- 未做/后续：P3 统计后的成本精化与显式 profile 标记；Phase 4 的全量 TCK/ASan 与
+  SF1/SF0.1 双规模 A/B 报告（本记录已有 c9 单查询证据）。
 
 ## 12. 结论
 
