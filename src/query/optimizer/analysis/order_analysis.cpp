@@ -26,7 +26,11 @@ std::optional<PropertyType> labelPropertyType(const LabelDef& label, uint16_t pr
 /// as Message have no properties of their own; their weak accessors resolve the
 /// value from the declaring labels at write time).
 struct IndexOrderComponent {
-    uint16_t prop_id = 0; ///< 0 = unresolved; match by property_name only
+    /// True when the property is declared on the scanned label and prop_id is
+    /// a real id. Property id 0 is valid (binder/meta stores may assign it), so
+    /// it must never be used as an "unresolved" sentinel.
+    bool resolved = false;
+    uint16_t prop_id = 0;
     std::string property_name;
     bool ascending = true;
 };
@@ -50,6 +54,7 @@ std::optional<IndexOrderInfo> indexOrderInfo(const binder::BoundLabelScanOp& sca
                     if (!orderable(prop_id))
                         return std::nullopt;
                     IndexOrderComponent component;
+                    component.resolved = true;
                     component.prop_id = prop_id;
                     info.components.push_back(std::move(component));
                 }
@@ -68,12 +73,14 @@ std::optional<IndexOrderInfo> indexOrderInfo(const binder::BoundLabelScanOp& sca
                 if (found != nullptr) {
                     if (!orderablePropertyType(found->type))
                         return std::nullopt;
+                    component.resolved = true;
                     component.prop_id = found->id;
                     component.property_name = found->name;
                 } else if (!accessor.is_strong) {
                     // Derived label (e.g. Message): the property is declared on
                     // the concrete labels; the accessor is weak, so the order
                     // key is identified by the property name.
+                    component.resolved = false;
                     component.prop_id = 0;
                     component.property_name = accessor.property_name;
                 } else {
@@ -91,6 +98,7 @@ std::optional<IndexOrderInfo> indexOrderInfo(const binder::BoundLabelScanOp& sca
             if (!orderable(prop_id))
                 return std::nullopt;
             IndexOrderComponent component;
+            component.resolved = true;
             component.prop_id = prop_id;
             info.components.push_back(std::move(component));
         }
@@ -125,7 +133,7 @@ std::vector<OrderKey> indexProvidedOrder(const binder::BoundLabelScanOp& scan, c
     order.reserve(info->components.size() - start);
     for (size_t i = start; i < info->components.size(); ++i) {
         const auto& component = info->components[i];
-        if (component.prop_id != 0) {
+        if (component.resolved) {
             OrderKey key{scan.slot_id, scan.label_ids[0], component.prop_id, component.ascending};
             key.property_name = component.property_name;
             order.push_back(std::move(key));
