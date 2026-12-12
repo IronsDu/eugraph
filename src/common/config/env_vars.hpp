@@ -48,6 +48,14 @@ inline constexpr const char* kEnvCacheMaxEdgesPerSource = "EUGRAPH_CACHE_MAX_EDG
 inline constexpr const char* kEnvProbeMaxEdgesPerSource = "EUGRAPH_PROBE_MAX_EDGES_PER_SOURCE";
 inline constexpr const char* kEnvProbeMaxCachedEdges = "EUGRAPH_PROBE_MAX_CACHED_EDGES";
 inline constexpr const char* kEnvExpandInputRows = "EUGRAPH_EXPAND_INPUT_ROWS";
+/// Per-Expand output-row budget. 0 disables the budget and restores the
+/// pre-#354 behaviour (one output chunk per 128-row input slice). Design:
+/// docs/query/engine/expand-output-budget.md.
+inline constexpr const char* kEnvExpandOutputBudget = "EUGRAPH_EXPAND_OUTPUT_BUDGET";
+/// How many buffered input rows one Expand scan batch processes. The input
+/// slice cap (EUGRAPH_EXPAND_INPUT_ROWS) still bounds staging; this knob
+/// amortises per-batch scan/filter work up to 4096 rows.
+inline constexpr const char* kEnvExpandBatchRows = "EUGRAPH_EXPAND_BATCH_ROWS";
 /// A/B diagnostic kill switch for destination-property predicate pushdown into
 /// Expand. `1`/`true` disables it; the default (unset) is enabled.
 inline constexpr const char* kEnvExpandPredicatePushdownOff = "EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF";
