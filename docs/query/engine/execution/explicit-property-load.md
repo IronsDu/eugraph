@@ -658,6 +658,14 @@ PathTopology 升级为 semantic PathValue；随后仍用 `endpointRef(rels[i])`�
 `relationships(p)[i]` 的 generic subscript 求值不返回边元素，即使 path 已语义化。
 shortestPath 必须走专用 PathElement/synthesized 算子，不能依赖通用 subscript。
 
+### endpoint wrapper 的 subscript 不是列映射问题
+
+对 wrapper 里 clone 的 subscript 按输入 `TupleSlotLayout` 显式重映射后，endpointRef
+仍收到 `ListValuePtr`（idx=14）。`ExpressionCompiler` 本身对 `BoundSubscript`
+有正确的 list/index 递归，`evalSubscript` 也按 list element 取值。下一步应检查
+**function-call 实参求值**（或 wrapper 生成的 function arg 列）本身是否被替换成
+list 列，而不是继续改 column_index 或 path 语义。
+
 ## 12. 相关文档
 
 - [evaluator.md](evaluator.md)：现有 prefetch 机制、目标不变量和迁移计划。
