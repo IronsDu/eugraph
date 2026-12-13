@@ -583,6 +583,9 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
 - 单测：`EndpointRef`/`EndpointId` 拓扑读取，Filter/Project 的 EXPLAIN 形状与结果，
   multi-label coalesce，`startNode(r).id` 用户属性语义；
 - Phase 3 已接入 Aggregate/Sort/TopN/Unwind/Foreach 消费者与 VLE inline 表达式，并在同一 edge 的多个消费者间共享 endpoint 列；
+- endpoint pass 现在自己分配 endpoint 属性列 slot，并直接构造
+  `Project(EndpointRef)` + `ProjectionExtract`，不再依赖通用 PE builder 为 endpoint
+  ref slot 生成属性计划；为后续 synthesized entity 路径打基础。
 - 新增 `EUGRAPH_PREFETCH_ENFORCE=1` opt-in coverage 门禁：仍需要 prefetch 兜底的表达式直接报 `PrefetchCoverage`；
 - VLE inline 表达式的**外层变量属性需求**已加入 requirement collection / lowering（不再只处理 endpoint 属性）；
 - 全量 `optimizer_tests` 238、`query_executor_tests` 772 通过；受影响 TCK 子集
