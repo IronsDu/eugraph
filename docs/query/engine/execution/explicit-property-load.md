@@ -561,7 +561,9 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
 - 已覆盖 Filter 和 Project 消费者，以及 late-materialization 的 `Project(Limit(...))`
   路径；
 - 单测：`EndpointRef`/`EndpointId` 拓扑读取，Filter/Project 的 EXPLAIN 形状与结果；
-- 全量 `optimizer_tests` 238、`query_executor_tests` 767 通过。
+- 全量 `optimizer_tests` 238、`query_executor_tests` 767 通过；受影响 TCK 子集
+  76/76 scenarios、342/342 steps；SF0.1 21 条与 baseline 21/21 行值一致。
+- 实现 PR：[#384](https://github.com/IronsDu/eugraph/pull/384)。
 
 当前限制（有意保留 correctness）：
 
