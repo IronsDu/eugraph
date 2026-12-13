@@ -379,7 +379,7 @@ folly::coro::Task<void> ExpressionEvaluator::prefetch(const std::vector<const bi
                     if (!vertex || (is_nullable && col.isNull(r)))
                         continue;
                     note_labels(*vertex);
-                    if (vertex->properties.empty() && seen.insert(vertex->id).second)
+                    if (!vertex->labels.has_value() && vertex->properties.empty() && seen.insert(vertex->id).second)
                         ids.push_back(vertex->id);
                 }
                 continue;
