@@ -442,7 +442,7 @@ Set(items=[n.count = n.count + 1])
 同一 edge 的多个消费者共享 endpoint 列，顶层 Project 复用下层 PE，不再重复加载。
 测试：Aggregate/Sort/TopN/Unwind 的 EXPLAIN、结果、`missingPrefetchCount==0`。
 
-**Phase 3b（部分实现）**：
+**Phase 3b（部分实现，coverage 门禁已可强制）**：
 - 已接入 VLE inline `edge_prop_filter_exprs` 和 Foreach `list_expr` 的 endpoint 属性；
 - 待办：pattern comprehension/correlated subplan、path elements、动态属性；
 - 在 coverage 完整后删除 Filter/Project/Aggregate/Sort/TopN/Unwind/VLE/Expand 的
@@ -457,8 +457,12 @@ Set(items=[n.count = n.count + 1])
 
 ### Phase 5：删除机制 + 强制不变量
 
-- 删除 `prefetch()`、`prefetched_vertex_data_`、`dry pass`、
-  `EvalContext.store/meta`、`missingPrefetchCount`。
+- **已实现 opt-in 门禁**：`EUGRAPH_PREFETCH_ENFORCE=1` 时，`prefetch()` 在发现
+  表达式仍需 prefetch 兜底时直接抛 `PrefetchCoverage`；测试覆盖“endpoint 显式
+  加载通过 / 动态属性被拦截”。
+- 待办：在 CI/测试矩阵中启用该门禁，补完剩余 coverage 后删除 `prefetch()`、
+  `prefetched_vertex_data_`、`dry pass`、`EvalContext.store/meta`、
+  `missingPrefetchCount`。
 - `EUGRAPH_PROPERTY_COVERAGE` 默认 enforce（测试/debug），CI 全量。
 - 不变量测试：
   - 任意查询执行后，非 IO 算子 `wtSearchNear==0` / `ioDispatches==0`；
@@ -577,7 +581,8 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
 - 单测：`EndpointRef`/`EndpointId` 拓扑读取，Filter/Project 的 EXPLAIN 形状与结果，
   multi-label coalesce，`startNode(r).id` 用户属性语义；
 - Phase 3 已接入 Aggregate/Sort/TopN/Unwind/Foreach 消费者与 VLE inline 表达式，并在同一 edge 的多个消费者间共享 endpoint 列；
-- 全量 `optimizer_tests` 238、`query_executor_tests` 770 通过；受影响 TCK 子集
+- 新增 `EUGRAPH_PREFETCH_ENFORCE=1` opt-in coverage 门禁：仍需要 prefetch 兜底的表达式直接报 `PrefetchCoverage`；
+- 全量 `optimizer_tests` 238、`query_executor_tests` 771 通过；受影响 TCK 子集
   76/76 scenarios、342/342 steps；SF0.1 21 条与 baseline 21/21 行值一致。
 - 实现 PR：[#384](https://github.com/IronsDu/eugraph/pull/384)。
 
