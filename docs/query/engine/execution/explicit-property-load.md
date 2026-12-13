@@ -244,9 +244,14 @@ PathElementPropertyDemand
 约束：
 
 - `EndpointRef(r, START/END)` 是**纯结构表达式**：只读 `EdgeKey/EdgeValue` 的
-  `src_id`/`dst_id`，返回 `VertexRef{id}`；不得调用 `startNode(r).id`/`.p` 的
-  旧求值路径（那会触发 prefetch）。`.id` 对 `VertexRef` 是结构字段，零 IO；
-  `.p` 交给下游 `ProjectionExtract`。
+  `src_id`/`dst_id`，返回 id-only `VertexRef`；不得调用 `startNode(r).p` 的旧求值
+  路径（那会触发 prefetch）。`.p` 交给下游 `ProjectionExtract`。
+- **`startNode(r).id` 不是结构字段**，而是普通的属性访问（`Person.id` 在 LDBC 里
+  是用户属性；结构 id 是 `id(startNode(r))` 函数）。因此 Phase 1 **不**把
+  `startNode(r).id` 重写成 edge 的 `src_id`/`dst_id`，否则 933 会变成内部顶点 id。
+  它继续走普通 strong/weak 属性解析；需要显式化时由 Phase 2 的
+  `LoadDynamicProperty`/已知属性 PE 承担。`endpointId` 纯函数只保留给内部结构化
+  身份用途，不用于用户 `.id` 语义。
 - `Project` 只做行保持的列计算；它不读属性、不做过滤/join。
 - `ProjectionExtract` 只加载；它可以消费 `VertexRef` 列（端点或普通顶点），
   按 `LoadVertexProp` / `LoadVertexPropCoalesce` 批量、按 VertexId 去重。
@@ -321,7 +326,7 @@ Set(items=[n.count = n.count + 1])
 2. 如果解析不到，说明 extraction 漏了 demand：lowering 必须 fail-fast，而不是留到运行时
    prefetch。错误信息包含 `operator / variable / property / slot`。
 3. `startNode(r).p` 走 `Project(EndpointRef(r, START))` + `ProjectionExtract(load=[start.p])`；
-   `startNode(r).id` 在 `EndpointRef` 返回的 `VertexRef` 上是结构字段，零 IO；
+   `startNode(r).id` 仍是普通属性访问，不按结构 id 重写（见 §5.2 的语义说明）；
    只有 `RETURN startNode(r)`（整个对象）才走 `ConstructVertex`。三者可以同时存在
    （不同 consumer 不同需求）。
 4. 动态属性 `n[$key]` 走 `LoadDynamicProperty`；key 本身是标量列，不触发额外 IO。
@@ -382,7 +387,7 @@ Set(items=[n.count = n.count + 1])
 - `EndpointRef` 只返回 id-only `VertexRef`，不读属性；`Project` 行保持、无 IO。
 - `ProjectionExtract` 已经能消费 `VertexRef` 并按 `VertexId` 批量/去重；不需要新的
   属性读取实现。
-- 端点列可以被 `startNode(r).id`、`startNode(r).p`、`endNode(r).p` 共享；专用
+- 端点列可以被 `startNode(r).p`、`endNode(r).p` 共享；专用
   `LoadEndpointProperty` 反而要为每种属性访问重复处理端点身份。
 - 代价是多一个轻量 Project 节点；它只做 id 投影，不改变行数，成本可忽略。
 - 如果未来 profiling 显示 Project 节点在高频小查询上有明显开销，再把
@@ -413,7 +418,8 @@ Set(items=[n.count = n.count + 1])
   分配端点列/属性列的 internal slot；lowering 在消费者下插入
   `Project(EndpointRef)` + `ProjectionExtract(load=...)`，并把原属性访问改写为
   PE 输出列。
-- 覆盖 start/end、匿名端点、`startNode(r).id` 结构读取、`startNode(r).p` 属性读取。
+- 覆盖 start/end、匿名端点、`startNode(r).p` 属性读取；不改变 `startNode(r).id`
+  的用户属性语义。
 - 测试：`Filter`/`Project` 的 `wtSearchNear==0`；端点属性值/Null/strong-weak；
   多行批量/去重；EXPLAIN 出现 `Project(start=EndpointRef(...))` 和
   `ProjectionExtract(load=[...])`。
@@ -459,7 +465,7 @@ Set(items=[n.count = n.count + 1])
 
 - `EndpointRef` + `Project` + `ProjectionExtract`：
   - start/end、匿名端点、单值/多值、NULL 属性、缺失 label；
-  - `startNode(r).id` 不产生 IO；`startNode(r).p` 的 IO 只在 PE；
+  - `startNode(r).p` 的 IO 只在 PE；`startNode(r).id` 的属性解析语义不变；
   - 一个 chunk 多行、重复边、空 chunk；
   - `ioDispatches`/`wtSearchNear` 计数符合批量+去重；
   - strong/weak 语义与现有属性读取一致。
@@ -542,6 +548,28 @@ Set(items=[n.count = n.count + 1])
 5. load 成本的统计口径；P3 统计接入前使用 rule-owned descriptor。
 
 ---
+
+## 11.1 实现进展（2026-12-13）
+
+Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-projection`）：
+
+- 新增纯结构 `EndpointRef` / `EndpointId` 函数（只读 `EdgeKey/EdgeValue` 的
+  `src_id`/`dst_id`，不访问存储）；
+- analysis 收集 Filter/Project 消费者上的 `startNode(r).p` / `endNode(r).p` 事实；
+- extraction 分配 endpoint 内部 slot；lowering 在消费者下插入
+  `Project(EndpointRef)` + `ProjectionExtract(load=[...])`，并改写原属性访问；
+- 已覆盖 Filter 和 Project 消费者，以及 late-materialization 的 `Project(Limit(...))`
+  路径；
+- 单测：`EndpointRef`/`EndpointId` 拓扑读取，Filter/Project 的 EXPLAIN 形状与结果；
+- 全量 `optimizer_tests` 238、`query_executor_tests` 767 通过。
+
+当前限制（有意保留 correctness）：
+
+- 只对**唯一声明 label** 的属性启用（如 `Person.firstName`）；多 label weak 属性
+  （如 Person/City 都有 `name`）仍走旧 prefetch，直到 Phase 2 的 coalesce/dynamic
+  路径；
+- `startNode(r).id` 仍按用户属性语义解析，不会被改写成结构 id；
+- Aggregate/Sort/TopN/Unwind 等其它消费者尚未接入，Phase 2/3 覆盖。
 
 ## 12. 相关文档
 
