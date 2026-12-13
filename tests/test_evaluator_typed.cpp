@@ -8,6 +8,7 @@
 #include "query/dataset/data_chunk.hpp"
 #include "query/evaluator/expression_evaluator.hpp"
 #include "query/function/function_registry.hpp"
+#include "query/function/scalar/endpoint_ref_function.hpp"
 #include "query/function/scalar/start_end_node_function.hpp"
 #include "query/parser/ast.hpp"
 #include "query/planner/binder/bind_binary_op.hpp"
@@ -664,6 +665,66 @@ TEST(EvaluatorTypedKernelTest, StartEndNodeFlatEdgeColumnPerRow) {
     function::scalar::endNodeBatchFn(args, out, n, ctx);
     for (size_t i = 0; i < n; ++i)
         EXPECT_EQ(std::get<VertexValuePtr>(out.getValue(i))->id, 2000u + i) << i;
+}
+
+// EndpointRef/EndpointId are pure structural reads over EdgeKey/EdgeValue:
+// they must return the stored src/dst id without constructing properties or
+// touching the store (EvalContext here has no store/meta).
+TEST(EvaluatorTypedKernelTest, EndpointRefAndIdReadEdgeTopology) {
+    constexpr size_t n = 4;
+    Column edge_keys = Column::flat(BoundTypeKind::EDGE_KEY, n);
+    Column edge_values = Column::flat(BoundTypeKind::EDGE, n);
+    for (size_t i = 0; i < n; ++i) {
+        edge_keys.setEdgeKey(i, EdgeKey{100 + i, 1000 + i, 2000 + i, EdgeLabelId{3}});
+        auto edge = mk<EdgeValue>();
+        edge->id = 100 + i;
+        edge->src_id = 1000 + i;
+        edge->dst_id = 2000 + i;
+        edge_values.setValue(i, Value(edge));
+    }
+
+    ExpressionEvaluator evaluator;
+    auto make_call = [](const function::FunctionDef* def) {
+        auto call = std::make_unique<BoundFunctionCall>();
+        call->func_def = def;
+        call->return_type = def->return_type;
+        call->args.push_back(BoundExpression(BoundColumnRef(0, BoundType::Edge(), "r")));
+        return BoundExpression(std::move(call));
+    };
+
+    for (int kind = 0; kind < 2; ++kind) {
+        const Column& arg = kind == 0 ? edge_keys : edge_values;
+        DataChunk input;
+        input.count = n;
+        input.columns.push_back(arg);
+
+        Column refs = Column::flat(BoundTypeKind::VERTEX_REF, n);
+        evaluator.evaluate(make_call(function::scalar::endpointRefDef(true)), input, refs);
+        for (size_t i = 0; i < n; ++i)
+            EXPECT_EQ(std::get<VertexRef>(refs.getValue(i)).id, 1000u + i) << i;
+
+        evaluator.evaluate(make_call(function::scalar::endpointRefDef(false)), input, refs);
+        for (size_t i = 0; i < n; ++i)
+            EXPECT_EQ(std::get<VertexRef>(refs.getValue(i)).id, 2000u + i) << i;
+
+        Column ids = Column::flat(BoundTypeKind::INT64, n);
+        evaluator.evaluate(make_call(function::scalar::endpointIdDef(true)), input, ids);
+        for (size_t i = 0; i < n; ++i)
+            EXPECT_EQ(std::get<int64_t>(ids.getValue(i)), static_cast<int64_t>(1000 + i)) << i;
+
+        evaluator.evaluate(make_call(function::scalar::endpointIdDef(false)), input, ids);
+        for (size_t i = 0; i < n; ++i)
+            EXPECT_EQ(std::get<int64_t>(ids.getValue(i)), static_cast<int64_t>(2000 + i)) << i;
+    }
+
+    // NULL edge -> NULL endpoint, not a crash or an invented id.
+    DataChunk null_input;
+    null_input.count = 1;
+    null_input.addColumn(BoundTypeKind::EDGE_KEY);
+    null_input.columns[0].setValue(0, Value{});
+    Column null_refs = Column::flat(BoundTypeKind::VERTEX_REF, 1);
+    evaluator.evaluate(make_call(function::scalar::endpointRefDef(true)), null_input, null_refs);
+    EXPECT_TRUE(isNull(null_refs.getValue(0)));
 }
 
 // ==================== dynamic property evaluation ====================

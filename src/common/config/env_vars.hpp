@@ -37,6 +37,10 @@ inline constexpr const char* kEnvSharedPrefixDebug = "EUGRAPH_SHARED_PREFIX_DEBU
 /// A/B diagnostic: disable the post-CBO endpoint-id hoisting
 /// (`startNode(r).id` / `endNode(r).id` computed once per r).
 inline constexpr const char* kEnvEndpointHoistOff = "EUGRAPH_ENDPOINT_HOIST_OFF";
+/// A/B diagnostic: disable the explicit Project(EndpointRef) +
+/// ProjectionExtract path for `startNode(r).p` / `endNode(r).p`; falls back to
+/// the old prefetch path. Results must be identical.
+inline constexpr const char* kEnvEndpointRefOff = "EUGRAPH_ENDPOINT_REF_OFF";
 /// Per-batch row budget for the shared-prefix fork's anchor spool. Exceeding it
 /// fails the query fast instead of silently materialising an unbounded batch.
 inline constexpr const char* kEnvForkSpoolMaxRows = "EUGRAPH_FORK_SPOOL_MAX_ROWS";

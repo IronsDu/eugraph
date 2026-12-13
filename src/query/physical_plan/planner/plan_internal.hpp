@@ -86,6 +86,8 @@ PlanOperatorResult materializeDeferredAfterLimit(PlanOperatorResult&& limit_resu
 
 binder::SlotId directRefSlot(const binder::BoundExpression& expr, const PlanContext& ctx);
 PlanOperatorResult planProjectOperator(binder::BoundProjectOp& v, PlanOperatorResult&& child_result, PlanContext& ctx);
+PlanOperatorResult wrapEndpointRefPlan(PlanOperatorResult&& child_result, const optimizer::EndpointRefPlan& plan,
+                                       IAsyncGraphDataStore& store, PlanContext& ctx);
 PlanOperatorResult wrapPathElementPropertyRead(PlanOperatorResult&& child_result, const std::string& path_variable,
                                                IAsyncGraphDataStore& store);
 

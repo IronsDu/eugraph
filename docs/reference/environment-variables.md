@@ -29,6 +29,7 @@
 | `EUGRAPH_SHARED_PREFIX_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 pattern-comprehension shared-prefix fork 候选 | 同二进制交错 A/B 用；结果不变，只影响计划选择 |
 | `EUGRAPH_SHARED_PREFIX_DEBUG` | 关闭 | 优化器 | 值为任意非空时输出 shared-prefix 规则的候选/放弃原因 | 诊断用；只影响日志 |
 | `EUGRAPH_ENDPOINT_HOIST_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 `startNode(r).id`/`endNode(r).id` 的 post-CBO 提升 | A/B 诊断；结果不变 |
+| `EUGRAPH_ENDPOINT_REF_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 `startNode(r).p`/`endNode(r).p` 的 `Project(EndpointRef)` + `ProjectionExtract` 显式加载路径，回退旧 prefetch | A/B 诊断；结果不变 |
 | `EUGRAPH_VLE_OR_SPLIT_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 index-anchored VLE OR split 候选（`SplitVarlenOrByIndex`） | 同二进制交错 A/B 用；结果不变，只影响计划选择 |
 | `EUGRAPH_TOPN_BOUNDARY_OFF` | 关闭 | 优化器/执行 | 值为 `1` 时禁用 TopN 动态边界下推（P9a，Expand producer） | 同二进制交错 A/B 用；结果不变，只影响执行路径；设计见 [order-topn.md](../query/engine/operators/order-topn.md) §9 |
 | `EUGRAPH_VLE_REVERSE_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 VLE 目的端反向候选（`GenerateVarLenDestinationAnchor` / `GenerateVarLenDestinationProbe`） | 同二进制交错 A/B 用；结果不变，只影响计划选择；设计见 [vle.md](../query/engine/operators/vle.md) |

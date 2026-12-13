@@ -1,0 +1,166 @@
+#include "query/physical_plan/planner/plan_internal.hpp"
+
+#include "query/function/scalar/endpoint_ref_function.hpp"
+#include "query/physical_plan/operator/project_physical_op.hpp"
+#include "query/planner/bound_expression/bound_column_ref.hpp"
+#include "query/planner/bound_expression/bound_function_call.hpp"
+
+namespace eugraph {
+namespace compute {
+
+namespace {
+
+struct EndpointColumn {
+    binder::SlotId slot = binder::INVALID_SLOT_ID;
+    std::string name;
+    size_t project_col = 0;
+};
+
+/// Append one Project item plus its output slot/layout entry.
+size_t appendProjectItem(std::vector<ProjectPhysicalOp::ProjectItem>& items, Schema& schema,
+                         std::vector<binder::BoundType>& types, TupleSlotLayout& layout, binder::BoundExpression expr,
+                         std::string name, binder::BoundType type, binder::SlotId slot) {
+    ProjectPhysicalOp::ProjectItem item;
+    item.expr = std::move(expr);
+    item.name = name;
+    items.push_back(std::move(item));
+    const size_t column = schema.size();
+    schema.push_back(std::move(name));
+    types.push_back(std::move(type));
+    layout.append(slot);
+    return column;
+}
+
+} // namespace
+
+PlanOperatorResult wrapEndpointRefPlan(PlanOperatorResult&& child, const optimizer::EndpointRefPlan& plan,
+                                       IAsyncGraphDataStore& store, PlanContext& ctx) {
+    // The endpoint projection needs the edge column from the child. The binder
+    // slot is authoritative; the name is only a legacy fallback.
+    int edge_col = -1;
+    if (plan.edge_slot != binder::INVALID_SLOT_ID)
+        edge_col = child.slot_layout.getColumnIndex(plan.edge_slot);
+    if (edge_col < 0)
+        edge_col = findColumn(child.output_schema, plan.edge_variable);
+    if (edge_col < 0)
+        return std::move(child);
+
+    const Schema input_schema = child.output_schema;
+    const std::vector<binder::BoundType> input_types = child.output_types;
+    const TupleSlotLayout input_layout = child.slot_layout;
+
+    std::vector<ProjectPhysicalOp::ProjectItem> project_items;
+    Schema project_schema;
+    std::vector<binder::BoundType> project_types;
+    TupleSlotLayout project_layout;
+    project_items.reserve(input_schema.size() + 4);
+    project_schema.reserve(input_schema.size() + 4);
+    project_types.reserve(input_types.size() + 4);
+
+    for (size_t i = 0; i < input_schema.size(); ++i) {
+        binder::SlotId slot = input_layout.slotAt(i);
+        auto expr = binder::BoundExpression(binder::BoundColumnRef(
+            static_cast<uint32_t>(i), binder::BoundType::clone(input_types[i]), input_schema[i], slot));
+        appendProjectItem(project_items, project_schema, project_types, project_layout, std::move(expr),
+                          input_schema[i], binder::BoundType::clone(input_types[i]), slot);
+    }
+
+    auto add_endpoint_column = [&](bool start) -> EndpointColumn {
+        binder::SlotId slot = start ? plan.start_ref_slot : plan.end_ref_slot;
+        const std::string& name = start ? plan.start_ref_name : plan.end_ref_name;
+        if (slot == binder::INVALID_SLOT_ID)
+            return {};
+
+        auto call = std::make_unique<binder::BoundFunctionCall>();
+        call->func_def = function::scalar::endpointRefDef(start);
+        call->return_type = binder::BoundType::VertexRef();
+        call->args.push_back(binder::BoundExpression(binder::BoundColumnRef(static_cast<uint32_t>(edge_col),
+                                                                            binder::BoundType::clone(plan.edge_type),
+                                                                            plan.edge_variable, plan.edge_slot)));
+        binder::BoundType type = call->return_type;
+        const size_t col = appendProjectItem(project_items, project_schema, project_types, project_layout,
+                                             binder::BoundExpression(std::move(call)), name, std::move(type), slot);
+        return EndpointColumn{slot, name, col};
+    };
+
+    EndpointColumn start_ref = add_endpoint_column(true);
+    EndpointColumn end_ref = add_endpoint_column(false);
+
+    auto project = std::make_unique<ProjectPhysicalOp>(std::move(project_items), input_schema, std::move(child.op));
+    project->setEvalContext(ctx.eval_ctx);
+    project->setOutputSchema(project_schema, project_types);
+    project->setSlotLayout(project_layout);
+    project->compileExpressions(input_layout);
+
+    // PE loads every endpoint property from the projected VertexRef column.
+    // It also passes through every projected column, including endpoint ids.
+    std::vector<ColumnSpec> specs;
+    Schema pe_schema = project_schema;
+    std::vector<binder::BoundType> pe_types = project_types;
+    TupleSlotLayout pe_layout = project_layout;
+    specs.reserve(project_schema.size() + plan.properties.size());
+    for (size_t i = 0; i < project_schema.size(); ++i) {
+        ColumnSpec spec;
+        spec.kind = ColumnSpec::Kind::Passthrough;
+        spec.source_col = i;
+        spec.output_name = project_schema[i];
+        spec.output_type = binder::BoundType::clone(project_types[i]);
+        spec.slot_id = project_layout.slotAt(i);
+        specs.push_back(std::move(spec));
+    }
+
+    for (const auto& property : plan.properties) {
+        const EndpointColumn& endpoint = property.start ? start_ref : end_ref;
+        if (endpoint.slot == binder::INVALID_SLOT_ID)
+            continue;
+        auto plan_it = ctx.extraction_info.find(endpoint.slot);
+        if (plan_it == ctx.extraction_info.end())
+            continue;
+        const optimizer::PEPlan& pi = plan_it->second;
+        binder::SlotId prop_slot = binder::INVALID_SLOT_ID;
+        for (size_t i = 0; i < pi.prop_order.size() && i < pi.prop_slot_ids.size(); ++i) {
+            if (pi.prop_order[i].first == property.label_id && pi.prop_order[i].second == property.prop_id) {
+                prop_slot = pi.prop_slot_ids[i];
+                break;
+            }
+        }
+        if (prop_slot == binder::INVALID_SLOT_ID)
+            continue;
+
+        ColumnSpec spec;
+        spec.kind = ColumnSpec::Kind::LoadVertexProp;
+        spec.source_col = endpoint.project_col;
+        spec.output_name = "__pe_" + std::to_string(prop_slot);
+        spec.output_type = binder::BoundType::clone(property.type);
+        spec.slot_id = prop_slot;
+        spec.label_id = property.label_id;
+        spec.prop_id = property.prop_id;
+        pe_schema.push_back(spec.output_name);
+        pe_types.push_back(binder::BoundType::clone(property.type));
+        pe_layout.append(prop_slot);
+        specs.push_back(std::move(spec));
+    }
+
+    std::unordered_map<LabelId, std::string> vertex_label_names;
+    LabelId anon_label_id = resolveAnonLabelId(ctx);
+    for (const auto& [lid, ldef] : ctx.label_defs) {
+        if (ldef.name == kAnonLabelName)
+            continue;
+        vertex_label_names[lid] = ldef.name;
+    }
+    std::unordered_map<EdgeLabelId, std::string> edge_label_names;
+    for (const auto& [elid, eldef] : ctx.edge_label_defs)
+        edge_label_names[elid] = eldef.name;
+
+    auto pe = std::make_unique<ProjectionExtractPhysicalOp>(
+        std::move(specs), store, std::move(vertex_label_names), std::move(edge_label_names), project_schema, pe_types,
+        std::move(project), anon_label_id, std::unordered_map<EdgeLabelId, std::size_t>{});
+    pe->setEvalContext(ctx.eval_ctx);
+    pe->setReadOnly(ctx.read_only);
+    pe->setOutputSchema(pe_schema, pe_types);
+    pe->setSlotLayout(pe_layout);
+    return PlanOperatorResult{std::move(pe), std::move(pe_schema), std::move(pe_types), std::move(pe_layout)};
+}
+
+} // namespace compute
+} // namespace eugraph

@@ -12838,6 +12838,37 @@ TEST_F(QueryExecutorTest, StartNodePropertyWithoutEndpointColumnPrefetches) {
         << "startNode/endNode property access was not covered by the prefetch dry pass";
 }
 
+TEST_F(QueryExecutorTest, EndpointPropertyUsesProjectPlusProjectionExtract) {
+    // A property declared on exactly one label: Phase 1 resolves it at plan
+    // time. Multi-label weak properties (e.g. Person/City.name) stay on the old
+    // prefetch path until Phase 2's dynamic load operator.
+    blockingWait(async_meta_->addVertexLabelProperties("Person", {{"epName", PropertyType::STRING}}));
+    ASSERT_TRUE(
+        execSync(*executor_, "CREATE (a:Person {epName: 'ep1'})-[:KNOWS]->(b:Person {epName: 'ep2'})").error.empty());
+
+    const std::string query =
+        "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE startNode(r).epName = 'ep1' RETURN count(*) AS c";
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 1);
+
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("endpointRefStart(r)"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("ProjectionExtract(load=["), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Filter(predicate=(startNode(r).epName"), std::string::npos)
+        << "the endpoint property must be rewritten to the projected endpoint column:\n"
+        << plan;
+
+    ExpressionEvaluator::resetMissingPrefetchCount();
+    result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    EXPECT_EQ(ExpressionEvaluator::missingPrefetchCount(), 0u)
+        << "endpoint property evaluation must be served by the explicit PE column";
+}
+
 TEST_F(QueryExecutorTest, ShortestPathEndpointDynamicPropertyTriggersPrefetch) {
     ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name: 'dp1'})-[:KNOWS]->"
                                      "(b:Person {name: 'dp2'})-[:KNOWS]->(c:Person {name: 'dp3'})")

@@ -4,6 +4,7 @@
 #include "query/optimizer/analysis/exists_probe.hpp"
 #include "query/optimizer/analysis/expand_strategy.hpp"
 #include "query/optimizer/analysis/topn_boundary.hpp"
+#include "query/optimizer/extraction/endpoint_ref_plan.hpp"
 #include "query/optimizer/extraction/plan_data.hpp"
 #include "query/optimizer/extraction/slot_representation.hpp"
 #include "query/optimizer/extraction/slot_resolution.hpp"
@@ -74,6 +75,9 @@ struct PlanContext {
     /// so all PE-related decisions — slot allocation, Construct emit, prop
     /// loads — live in one place.
     optimizer::PEPlans extraction_info;
+    /// EndpointRef plans: pure Project(EndpointRef) + PE property loads for
+    /// `startNode(r).p` / `endNode(r).p`, keyed by the Filter/Project consumer.
+    optimizer::EndpointRefPlans endpoint_ref_plans;
     /// Extraction-owned split of PE columns into pre-LIMIT and deferred sets.
     optimizer::SplitPEPlans split_pe_plans;
     /// Per-Project output carrier slot (Q2), parallel to `items`, produced by

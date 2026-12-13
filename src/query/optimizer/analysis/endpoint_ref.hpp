@@ -1,0 +1,56 @@
+#pragma once
+
+#include "common/types/graph_types.hpp"
+#include "query/catalog/catalog.hpp"
+#include "query/planner/bound_logical_plan_fwd.hpp"
+#include "query/planner/bound_type.hpp"
+#include "query/planner/slot_id.hpp"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace eugraph {
+namespace optimizer {
+
+struct EndpointCallInfo {
+    bool start = true;
+    std::string edge_variable;
+    binder::SlotId edge_slot = binder::INVALID_SLOT_ID;
+    binder::BoundType edge_type;
+};
+
+/// Match `startNode(r)` / `endNode(r)` and extract the edge argument.
+bool endpointCallInfo(const binder::BoundExpression& expr, EndpointCallInfo& out);
+
+/// One endpoint vertex property referenced as `startNode(r).p` /
+/// `endNode(r).p`. Pure analysis fact: no slot is allocated here.
+struct EndpointRefPropertyFact {
+    bool start = true;
+    bool dynamic = false;
+    std::string property_name;
+    LabelId label_id = INVALID_LABEL_ID;
+    uint16_t prop_id = 0;
+    binder::BoundType type;
+};
+
+/// Endpoint references in one consumer's expressions.
+///
+/// Phase 1 covers Filter and Project consumers. A consumer may use one edge
+/// variable; mixed edge variables fall back to the old prefetch path (the fact
+/// is marked invalid) until a later phase adds per-edge grouping.
+struct EndpointRefFact {
+    const binder::BoundLogicalOperator* consumer = nullptr;
+    std::string edge_variable;
+    binder::SlotId edge_slot = binder::INVALID_SLOT_ID;
+    binder::BoundType edge_type;
+    std::vector<EndpointRefPropertyFact> properties;
+    bool valid = true;
+};
+
+/// Collect pure endpoint-ref facts from Filter/Project expressions.
+std::vector<EndpointRefFact> collectEndpointRefFacts(const binder::BoundLogicalOperator& root,
+                                                     const catalog::Catalog* catalog);
+
+} // namespace optimizer
+} // namespace eugraph

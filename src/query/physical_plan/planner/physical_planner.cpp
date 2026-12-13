@@ -2,7 +2,9 @@
 
 #include "query/lowering/endpoint_hoist_lowering.hpp"
 #include "query/optimizer/analysis/endpoint_hoist.hpp"
+#include "query/optimizer/analysis/endpoint_ref.hpp"
 #include "query/optimizer/extraction/endpoint_hoist_plan.hpp"
+#include "query/optimizer/extraction/endpoint_ref_plan.hpp"
 
 #include "common/config/env_vars.hpp"
 #include "common/types/graph_types.hpp"
@@ -134,6 +136,37 @@ namespace {
 /// P9a: create the shared runtime boundary states from the optimizer analysis.
 /// Called after `analyzeExpandStrategy` on the same materialized tree, so the
 /// TopN/Expand pointers the lowering sees are the keys used here.
+bool endpointRefEnabled() {
+    static const bool disabled = std::getenv(config::kEnvEndpointRefOff) != nullptr;
+    return !disabled;
+}
+
+/// Every endpoint property rewritten by the endpoint-ref pass must have a PE
+/// plan for its endpoint column. Missing here means extraction lost the demand;
+/// fail fast instead of letting the consumer read a NULL column.
+std::string validateEndpointRefPlans(const PlanContext& ctx) {
+    for (const auto& [consumer, plan] : ctx.endpoint_ref_plans) {
+        (void)consumer;
+        for (const auto& property : plan.properties) {
+            const binder::SlotId ref_slot = property.start ? plan.start_ref_slot : plan.end_ref_slot;
+            auto it = ctx.extraction_info.find(ref_slot);
+            if (it == ctx.extraction_info.end())
+                return "internal error: endpoint ref PE plan missing for slot " + std::to_string(ref_slot);
+            const optimizer::PEPlan& pi = it->second;
+            bool found = false;
+            for (size_t i = 0; i < pi.prop_order.size() && i < pi.prop_slot_ids.size(); ++i) {
+                if (pi.prop_order[i].first == property.label_id && pi.prop_order[i].second == property.prop_id) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found)
+                return "internal error: endpoint ref property slot missing for " + property.property_name;
+        }
+    }
+    return {};
+}
+
 void setupTopNBoundaries(const binder::BoundLogicalOperator& root, PlanContext& ctx) {
     if (!ctx.read_only)
         return;
@@ -181,6 +214,19 @@ PhysicalPlanner::planBound(binder::BoundLogicalPlan& bound_plan, IAsyncGraphData
         lowering::lowerEndpointHoists(bound_plan.root, std::move(plans), ctx.var_slots);
     }
 
+    // Endpoint references: `startNode(r).p` / `endNode(r).p`.
+    // analysis finds the facts; extraction allocates internal columns; lowering
+    // inserts Project(EndpointRef) + ProjectionExtract and rewrites the
+    // original property access. Runs before requirement collection so the
+    // endpoint property becomes a normal PE demand.
+    if (endpointRefEnabled()) {
+        if (auto facts = optimizer::collectEndpointRefFacts(bound_plan.root, ctx.eval_ctx.catalog); !facts.empty()) {
+            auto plans = optimizer::buildEndpointRefPlans(std::move(facts), ctx.slot_allocator);
+            optimizer::rewriteEndpointRefs(bound_plan.root, plans);
+            ctx.endpoint_ref_plans = std::move(plans);
+        }
+    }
+
     // Phase 1: Scan the bound plan once to collect per-slot requirements
     // from every downstream consumer (Project / Filter / Sort / Aggregate /
     // Set / Remove / Delete / Merge). Variable references are canonicalized
@@ -199,6 +245,8 @@ PhysicalPlanner::planBound(binder::BoundLogicalPlan& bound_plan, IAsyncGraphData
     ctx.split_pe_plans = optimizer::buildExtractionPlans(
         ctx.requirements, source_types, optimizer::analyzePlan(bound_plan.root).property, ctx.slot_allocator);
     ctx.extraction_info = ctx.split_pe_plans.all;
+    if (auto error = validateEndpointRefPlans(ctx); !error.empty())
+        return error;
 
     // Phase 3 (Alias passthrough): For each Project item of the form
     // `BoundVariableRef(X) AS Y`, propagate X's derived PE columns through Y
@@ -267,6 +315,13 @@ PhysicalPlanner::planChosen(const optimizer::ChosenPlan& chosen, IAsyncGraphData
         auto plans = optimizer::buildEndpointHoistPlans(std::move(facts), ctx.slot_allocator);
         lowering::lowerEndpointHoists(materialized, std::move(plans), ctx.var_slots);
     }
+    if (endpointRefEnabled()) {
+        if (auto facts = optimizer::collectEndpointRefFacts(materialized, ctx.eval_ctx.catalog); !facts.empty()) {
+            auto plans = optimizer::buildEndpointRefPlans(std::move(facts), ctx.slot_allocator);
+            optimizer::rewriteEndpointRefs(materialized, plans);
+            ctx.endpoint_ref_plans = std::move(plans);
+        }
+    }
     ctx.requirements = optimizer::collectPlanRequirements(materialized, ctx.resolver(), &ctx.label_defs);
     // Same representation demand as the RBO path: the collected-list element
     // guard must not depend on which extraction path produced the plan.
@@ -275,6 +330,8 @@ PhysicalPlanner::planChosen(const optimizer::ChosenPlan& chosen, IAsyncGraphData
     ctx.split_pe_plans = optimizer::buildExtractionPlans(
         ctx.requirements, source_types, optimizer::analyzePlan(materialized).property, ctx.slot_allocator);
     ctx.extraction_info = ctx.split_pe_plans.all;
+    if (auto error = validateEndpointRefPlans(ctx); !error.empty())
+        return error;
     lowering::lowerAliasPassthrough(materialized, ctx.extraction_info, ctx.var_slots, ctx.alias_map,
                                     ctx.projection_carriers);
     ctx.slot_representations = optimizer::analyzeSlotRepresentations(materialized, ctx.split_pe_plans.all, source_types,
