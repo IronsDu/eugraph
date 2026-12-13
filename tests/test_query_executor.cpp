@@ -12912,6 +12912,26 @@ TEST_F(QueryExecutorTest, EndpointPropertiesInAggregateSortTopNAndUnwind) {
         << "aggregate endpoint property evaluation must be served by the explicit PE column";
 }
 
+TEST_F(QueryExecutorTest, EndpointPropertyInForeachList) {
+    blockingWait(async_meta_->addVertexLabelProperties("Person", {{"epName", PropertyType::STRING}}));
+    ASSERT_TRUE(
+        execSync(*executor_, "CREATE (a:Person {epName: 'fe1'})-[:KNOWS]->(b:Person {epName: 'fe2'})").error.empty());
+
+    const std::string query = "MATCH (a:Person)-[r:KNOWS]->(b:Person) "
+                              "FOREACH (x IN [startNode(r).epName] | CREATE (:FE_T {v: x}))";
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+
+    result = execSync(*executor_, "MATCH (n:FE_T) RETURN n.v AS v");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "fe1");
+
+    const std::string plan = getExplainPlanText(*executor_, query);
+    EXPECT_NE(plan.find("endpointRefStart(r)"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("ProjectionExtract(load=["), std::string::npos) << plan;
+}
+
 TEST_F(QueryExecutorTest, EndpointPropertyCoalesceAndUserIdSharePath) {
     // Person/City both declare `name` -> endpoint property uses the same
     // coalesced PE column as ordinary weak properties. Person declares `id`

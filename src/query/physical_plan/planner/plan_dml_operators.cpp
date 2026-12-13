@@ -396,6 +396,7 @@ FamilyResult PhysicalPlanner::planDmlOperator(binder::BoundLogicalOperator& op, 
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
+                cr = maybeWrapEndpointRef(std::move(cr), op, store, ctx);
 
                 // The body is a correlated sub-plan: its only input is the
                 // CorrelatedSource leaf, so it is planned against an empty input

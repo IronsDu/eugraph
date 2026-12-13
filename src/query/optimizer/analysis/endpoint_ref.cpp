@@ -10,11 +10,13 @@
 #include "query/planner/bound_expression/bound_variable_ref.hpp"
 #include "query/planner/logical_plan/operator/bound_aggregate_op.hpp"
 #include "query/planner/logical_plan/operator/bound_filter_op.hpp"
+#include "query/planner/logical_plan/operator/bound_foreach_op.hpp"
 #include "query/planner/logical_plan/operator/bound_pattern_comprehension_apply_op.hpp"
 #include "query/planner/logical_plan/operator/bound_pattern_comprehension_fork_op.hpp"
 #include "query/planner/logical_plan/operator/bound_project_op.hpp"
 #include "query/planner/logical_plan/operator/bound_sort_op.hpp"
 #include "query/planner/logical_plan/operator/bound_unwind_op.hpp"
+#include "query/planner/logical_plan/operator/bound_varlen_expand_op.hpp"
 
 #include <functional>
 #include <unordered_map>
@@ -160,6 +162,21 @@ void visit(const binder::BoundLogicalOperator& op,
         auto& fact = facts[&op];
         fact.consumer = &op;
         scanExpression((*unwind)->list_expr, fact, catalog);
+    } else if (const auto* vle = std::get_if<std::unique_ptr<binder::BoundVarLenExpandOp>>(&op);
+               vle != nullptr && *vle && !(*vle)->anchor_at_destination) {
+        auto& fact = facts[&op];
+        fact.consumer = &op;
+        for (const auto& [_, exprs] : (*vle)->edge_prop_filter_exprs) {
+            for (const auto& entry : exprs) {
+                if (entry.second)
+                    scanExpression(*entry.second, fact, catalog);
+            }
+        }
+    } else if (const auto* foreach = std::get_if<std::unique_ptr<binder::BoundForeachOp>>(&op);
+               foreach != nullptr && *foreach) {
+        auto& fact = facts[&op];
+        fact.consumer = &op;
+        scanExpression((*foreach)->list_expr, fact, catalog);
     }
     forEachLogicalChild(op, [&](const binder::BoundLogicalOperator& child) { visit(child, facts, catalog); });
 }

@@ -7,9 +7,11 @@
 #include "query/planner/bound_expression/bound_property_ref.hpp"
 #include "query/planner/logical_plan/operator/bound_aggregate_op.hpp"
 #include "query/planner/logical_plan/operator/bound_filter_op.hpp"
+#include "query/planner/logical_plan/operator/bound_foreach_op.hpp"
 #include "query/planner/logical_plan/operator/bound_project_op.hpp"
 #include "query/planner/logical_plan/operator/bound_sort_op.hpp"
 #include "query/planner/logical_plan/operator/bound_unwind_op.hpp"
+#include "query/planner/logical_plan/operator/bound_varlen_expand_op.hpp"
 
 #include <map>
 #include <utility>
@@ -115,6 +117,17 @@ void visit(binder::BoundLogicalOperator& op, const EndpointRefPlans& plans) {
         } else if (auto* unwind = std::get_if<std::unique_ptr<binder::BoundUnwindOp>>(&op);
                    unwind != nullptr && *unwind) {
             rewriteExpression((*unwind)->list_expr, plan);
+        } else if (auto* vle = std::get_if<std::unique_ptr<binder::BoundVarLenExpandOp>>(&op);
+                   vle != nullptr && *vle && !(*vle)->anchor_at_destination) {
+            for (auto& [_, exprs] : (*vle)->edge_prop_filter_exprs) {
+                for (auto& entry : exprs) {
+                    if (entry.second)
+                        rewriteExpression(*entry.second, plan);
+                }
+            }
+        } else if (auto* foreach = std::get_if<std::unique_ptr<binder::BoundForeachOp>>(&op);
+                   foreach != nullptr && *foreach) {
+            rewriteExpression((*foreach)->list_expr, plan);
         }
     }
     forEachLogicalChild(op, [&](binder::BoundLogicalOperator& child) { visit(child, plans); });
