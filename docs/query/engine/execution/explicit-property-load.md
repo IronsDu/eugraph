@@ -619,9 +619,10 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
 - 路径元素 `rels[i]`/`nodes(p)[i]` 仍走 `PathElementPropertyRead`，不混入 endpoint
   投影；
 - 动态 `n[$key]` 仍走旧 prefetch，Phase 2b 处理；
-- **enforce 门禁已全绿（scoped）且默认用于测试**：`query_executor_tests` 二进制
-  默认设置 `EUGRAPH_PREFETCH_ENFORCE=1`（不覆盖外部显式值），**773/773** 通过；
-  production 默认仍关闭。所有 static bare-vertex 路径都被显式列覆盖；
+- **enforce 门禁为 opt-in**：全量 `query_executor_tests` 在显式
+  `EUGRAPH_PREFETCH_ENFORCE=1` 下 773/773 通过，但测试二进制**不默认开启**。
+  LabelCast / weak-only 属性在隔离 enforce 下仍会暴露 static 缺口（且存在测试
+  顺序依赖），因此不能把默认 enforce 作为 CI 门禁。所有 static bare-vertex 路径都被显式列覆盖；
   仅 `startNode/endNode` synthesized entity（pattern comprehension/reduce、shortestPath）
   保留为显式、文档化的 scoped fallback，直到专用 PathElement/synthesized 算子落地。
 - 已修复：With7 的 david.name（ConstructVertex 空属性不再当裸顶点）；
