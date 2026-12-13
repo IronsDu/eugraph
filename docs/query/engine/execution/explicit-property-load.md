@@ -247,11 +247,11 @@ PathElementPropertyDemand
   `src_id`/`dst_id`，返回 id-only `VertexRef`；不得调用 `startNode(r).p` 的旧求值
   路径（那会触发 prefetch）。`.p` 交给下游 `ProjectionExtract`。
 - **`startNode(r).id` 不是结构字段**，而是普通的属性访问（`Person.id` 在 LDBC 里
-  是用户属性；结构 id 是 `id(startNode(r))` 函数）。因此 Phase 1 **不**把
-  `startNode(r).id` 重写成 edge 的 `src_id`/`dst_id`，否则 933 会变成内部顶点 id。
-  它继续走普通 strong/weak 属性解析；需要显式化时由 Phase 2 的
-  `LoadDynamicProperty`/已知属性 PE 承担。`endpointId` 纯函数只保留给内部结构化
-  身份用途，不用于用户 `.id` 语义。
+  是用户属性；结构 id 是 `id(startNode(r))` 函数）。因此 endpoint 路径把它和 `.p`
+  统一处理：按 catalog candidates 选择 `LoadVertexProp`（单 label）或
+  `LoadVertexPropCoalesce`（多 label），**不会**重写成 edge 的 `src_id`/`dst_id`
+  （否则 933 会变成内部顶点 id）。`endpointId` 纯函数只保留给内部结构化身份用途，
+  不用于用户 `.id` 语义。
 - `Project` 只做行保持的列计算；它不读属性、不做过滤/join。
 - `ProjectionExtract` 只加载；它可以消费 `VertexRef` 列（端点或普通顶点），
   按 `LoadVertexProp` / `LoadVertexPropCoalesce` 批量、按 VertexId 去重。
@@ -325,10 +325,10 @@ Set(items=[n.count = n.count + 1])
    **输入列引用**（`BoundColumnRef`）。
 2. 如果解析不到，说明 extraction 漏了 demand：lowering 必须 fail-fast，而不是留到运行时
    prefetch。错误信息包含 `operator / variable / property / slot`。
-3. `startNode(r).p` 走 `Project(EndpointRef(r, START))` + `ProjectionExtract(load=[start.p])`；
-   `startNode(r).id` 仍是普通属性访问，不按结构 id 重写（见 §5.2 的语义说明）；
-   只有 `RETURN startNode(r)`（整个对象）才走 `ConstructVertex`。三者可以同时存在
-   （不同 consumer 不同需求）。
+3. `startNode(r).p` 和 `startNode(r).id` 都走
+   `Project(EndpointRef(r, START))` + `ProjectionExtract(load=[start.p])`；`.id` 是
+   用户属性，不按结构 id 重写（见 §5.2 的语义说明）；只有 `RETURN startNode(r)`
+   （整个对象）才走 `ConstructVertex`。三者可以同时存在（不同 consumer 不同需求）。
 4. 动态属性 `n[$key]` 走 `LoadDynamicProperty`；key 本身是标量列，不触发额外 IO。
 5. 表达式中不允许出现“运行期猜属性”的 fallback；唯一例外是显式的动态属性算子。
 
@@ -426,12 +426,15 @@ Set(items=[n.count = n.count + 1])
 - 开关：`EUGRAPH_ENDPOINT_REF_OFF=1` 回退旧 prefetch。
 - 验收：21 条 LDBC/c9/c12/c14 行值一致；性能不回退。
 
-### Phase 2：`LoadDynamicProperty`
+### Phase 2：多 label endpoint 属性 + 动态属性
 
-- 动态 key 读取显式化；输出 ANY 列。
-- 覆盖 `n[$key]`、`r[$key]`、路径元素动态属性。
-- 测试：NULL key、不同 label 的属性歧义、多候选 weak 解析、批量去重。
-- 开关：`EUGRAPH_DYNAMIC_PROPERTY_LOAD_OFF=1`。
+**Phase 2a（已实现）**：`startNode(r).p` / `endNode(r).p` / `.id` 统一走 endpoint
+属性 demand；单 label 用 `LoadVertexProp`，多 label 用 `LoadVertexPropCoalesce`；
+`.id` 保持用户属性语义。
+
+**Phase 2b（待办）**：真正运行期 key 的 `n[$key]` 用 `LoadDynamicProperty` 显式化；
+输出 ANY 列；覆盖路径元素动态属性。测试：NULL key、属性歧义、批量去重；
+开关 `EUGRAPH_DYNAMIC_PROPERTY_LOAD_OFF=1`。
 
 ### Phase 3：清理读路径 prefetch
 
@@ -561,17 +564,25 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
 - 已覆盖 Filter 和 Project 消费者，以及 late-materialization 的 `Project(Limit(...))`
   路径；
 - 单测：`EndpointRef`/`EndpointId` 拓扑读取，Filter/Project 的 EXPLAIN 形状与结果；
-- 全量 `optimizer_tests` 238、`query_executor_tests` 767 通过；受影响 TCK 子集
+- Phase 2 已接入：多 label weak 属性走 `LoadVertexPropCoalesce`；
+  `startNode(r).id` 与 `.p` 共用同一条 endpoint 属性路径（`.id` 作为用户属性，
+  不按结构 id 重写）；
+- 已覆盖 Filter/Project、late-materialization Project、匿名端点；
+- 单测：`EndpointRef`/`EndpointId` 拓扑读取，Filter/Project 的 EXPLAIN 形状与结果，
+  multi-label coalesce，`startNode(r).id` 用户属性语义；
+- 全量 `optimizer_tests` 238、`query_executor_tests` 768 通过；受影响 TCK 子集
   76/76 scenarios、342/342 steps；SF0.1 21 条与 baseline 21/21 行值一致。
 - 实现 PR：[#384](https://github.com/IronsDu/eugraph/pull/384)。
 
 当前限制（有意保留 correctness）：
 
-- 只对**唯一声明 label** 的属性启用（如 `Person.firstName`）；多 label weak 属性
-  （如 Person/City 都有 `name`）仍走旧 prefetch，直到 Phase 2 的 coalesce/dynamic
-  路径；
-- `startNode(r).id` 仍按用户属性语义解析，不会被改写成结构 id；
-- Aggregate/Sort/TopN/Unwind 等其它消费者尚未接入，Phase 2/3 覆盖。
+- 属性名在 catalog 中不存在（运行期才创建的 label/property）时仍回退旧 prefetch；
+- pattern comprehension / correlated subplan 内部仍走既有 endpoint hoist/prefetch；
+  这些子计划的 correlation 列与 PE 布局尚未统一，Phase 3 处理；
+- Aggregate/Sort/TopN/Unwind 等其它消费者尚未接入，Phase 3 覆盖；
+- 路径元素 `rels[i]`/`nodes(p)[i]` 仍走 `PathElementPropertyRead`，不混入 endpoint
+  投影；
+- DML 写前读仍是算子内部 prefetch，Phase 4 处理。
 
 ## 12. 相关文档
 
