@@ -637,6 +637,12 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
   外还包括 `LabelCast` 与 undeclared weak property 两类 static 读取。因此这两个调用点
   保留，直到 weak/label-cast 的 PE 覆盖完成、并落地专用 synthesized 算子。
 
+### weak-only 属性的修复
+
+仅存在于 `__anon__` 的 weak 属性（如 undeclared `nickname`）现在在 requirement
+阶段标记 `need_whole_vertex`，由 home 解析取值；隔离 enforce 下
+`CreateUndeclaredPropertyGoesToWeakSpace` 已通过。
+
 ### LabelCast 的已知缺口
 
 `MATCH (n:Person) RETURN n.firstName, n::Person.firstName` 的计划只有：
