@@ -5771,11 +5771,31 @@ static std::shared_ptr<GraphSchema> makeIndexJoinCatalogSchema(bool message_name
 // Filter(dst.name = key) over Expand(src -> dst:Message), the dynamic-key shape
 // GenerateIndexJoinRule matches. `key` is a column ref (as in the LDBC c6 WITH
 // alias), which is what makes the candidate dynamic-key rather than static.
-static BoundLogicalOperator makeDynamicKeyIndexJoinPlan() {
+static BoundLogicalOperator makeDynamicKeyIndexJoinPlan(bool key_in_source = true) {
     BoundLabelScanOp scan;
     scan.variable = "src";
     scan.column_index = 0;
     scan.label_ids = {LabelId{5}};
+
+    BoundLogicalOperator source = BoundLogicalOperator(scan);
+    if (key_in_source) {
+        // `MATCH (src) WITH src, <expr> AS key MATCH (src)-[...]->(...)`:
+        // the key is computed by the Project directly below the Expand, so it
+        // must stay inside the IndexJoin's source subtree.
+        auto project = std::make_unique<BoundProjectOp>();
+        BoundProjectOp::ProjectItem src_item;
+        src_item.expr = BoundVariableRef("src", BoundType::Vertex());
+        src_item.alias = "src";
+        src_item.result_type = BoundType::Vertex();
+        project->items.push_back(std::move(src_item));
+        BoundProjectOp::ProjectItem key_item;
+        key_item.expr = BoundExpression(BoundLiteral(std::string("key")));
+        key_item.alias = "key";
+        key_item.result_type = BoundType::String();
+        project->items.push_back(std::move(key_item));
+        project->child = BoundLogicalOperator(scan);
+        source = BoundLogicalOperator(std::move(project));
+    }
 
     auto expand = std::make_unique<BoundExpandOp>();
     expand->src_variable = "src";
@@ -5787,7 +5807,7 @@ static BoundLogicalOperator makeDynamicKeyIndexJoinPlan() {
     expand->edge_label_ids = {EdgeLabelId{2}};
     expand->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
     expand->dst_label_ids = {LabelId{10}};
-    expand->child = BoundLogicalOperator(scan);
+    expand->child = std::move(source);
 
     auto prop = std::make_unique<BoundPropertyRef>();
     prop->property_name = "name";
@@ -5815,7 +5835,7 @@ TEST(GenerateIndexJoinRuleTest, RejectsIndexBorrowedFromUnrelatedLabel) {
     catalog::Catalog catalog;
     catalog.load(schema);
 
-    auto root = makeDynamicKeyIndexJoinPlan();
+    auto root = makeDynamicKeyIndexJoinPlan(/*key_in_source=*/true);
     Memo memo;
     memo.setCommuteSafe(true);
     memo.setCatalog(&catalog);
@@ -5833,7 +5853,7 @@ TEST(GenerateIndexJoinRuleTest, UsesIndexOnDestinationLabel) {
     catalog::Catalog catalog;
     catalog.load(schema);
 
-    auto root = makeDynamicKeyIndexJoinPlan();
+    auto root = makeDynamicKeyIndexJoinPlan(/*key_in_source=*/true);
     Memo memo;
     memo.setCommuteSafe(true);
     memo.setCatalog(&catalog);
@@ -5848,6 +5868,27 @@ TEST(GenerateIndexJoinRuleTest, UsesIndexOnDestinationLabel) {
     EXPECT_TRUE((*index_join)->dynamic_key);
     EXPECT_EQ((*index_join)->target_label, LabelId{10});
     EXPECT_EQ((*index_join)->index_id, 31u);
+}
+
+TEST(GenerateIndexJoinRuleTest, RejectsDynamicKeyMissingFromSourceSchema) {
+    // #345: the key column was introduced above the chain source; the rule used
+    // to select the base scan as the source subtree, and planIndexJoin failed
+    // with "IndexJoin: key missing". The candidate must now be rejected and the
+    // generic forward plan remains available.
+    auto schema = makeIndexJoinCatalogSchema(/*message_name_index=*/true);
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    auto root = makeDynamicKeyIndexJoinPlan(/*key_in_source=*/false);
+    Memo memo;
+    memo.setCommuteSafe(true);
+    memo.setCatalog(&catalog);
+    GroupId root_gid = memo.copyIn(root);
+    GroupExpr& filter_expr = memo.getExpr(memo.getGroup(root_gid).logical_exprs.at(0));
+
+    GenerateIndexJoinRule rule;
+    EXPECT_TRUE(rule.substitute(filter_expr, memo).empty())
+        << "a dynamic key that the source subtree does not output must not become an IndexJoin candidate";
 }
 
 // ==================== ExplainSymbols: derived-label property names ====================
