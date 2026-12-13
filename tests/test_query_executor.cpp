@@ -12923,6 +12923,26 @@ TEST_F(QueryExecutorTest, PrefetchEnforceAllowsExplicitEndpointLoads) {
     EXPECT_TRUE(result.error.empty()) << "explicit endpoint load must not need the prefetch fallback: " << result.error;
 }
 
+TEST_F(QueryExecutorTest, PrefetchEnforceAllowsSynthesizedEndpoints) {
+    ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name: 'se1'})-[:KNOWS]->"
+                                     "(b:Person {name: 'se2'})-[:KNOWS]->(c:Person {name: 'se3'})")
+                    .error.empty());
+
+    ScopedEnvVar enforce("EUGRAPH_PREFETCH_ENFORCE", "1");
+    // startNode/endNode on a path relationship list is the documented scoped
+    // fallback until a dedicated PathElement operator lands; it must still
+    // produce correct values with the gate enabled.
+    auto result = execSync(*executor_, "MATCH p = shortestPath((a:Person {name: 'se1'})-[:KNOWS*1..3]-"
+                                       "(c:Person {name: 'se3'})) "
+                                       "WITH p, relationships(p) AS rels "
+                                       "RETURN startNode(rels[0]).name AS s, "
+                                       "       endNode(rels[size(rels) - 1]).name AS e");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "se1");
+    EXPECT_EQ(std::get<std::string>(result.rows[0][1]), "se3");
+}
+
 TEST_F(QueryExecutorTest, PrefetchSkipsBareAggregateArguments) {
     blockingWait(async_meta_->addVertexLabelProperties("Person", {{"epName", PropertyType::STRING}}));
     ASSERT_TRUE(

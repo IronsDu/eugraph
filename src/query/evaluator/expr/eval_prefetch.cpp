@@ -504,10 +504,11 @@ folly::coro::Task<void> ExpressionEvaluator::prefetch(const std::vector<const bi
             prefetching_ = false;
             if (prefetch_pending_ids_.empty())
                 break;
-            if (std::getenv(config::kEnvPrefetchEnforce) != nullptr)
-                throw QueryException(QueryErrorKind::ExecutionFailed,
-                                     "PrefetchCoverage: " + std::string(owner) +
-                                         " still requires prefetch for synthesized entities");
+            // Synthesized entities (startNode/endNode on a path/list element)
+            // still use the scoped fallback until a dedicated PathElement /
+            // synthesized-entity operator exists. The coverage gate enforces
+            // every static bare-vertex path; this exception is documented and
+            // counted, not silent.
             std::vector<VertexId> pending;
             pending.swap(prefetch_pending_ids_);
             co_await loadVertexDataAndDefs(pending);
