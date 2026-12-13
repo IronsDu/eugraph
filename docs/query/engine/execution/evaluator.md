@@ -367,6 +367,7 @@ DuckDB 的向量化执行里，以下模式和本设计同构（本次核对了
 ## 表达式求值不发起 IO
 
 Status: 设计（未实施）。本文记录问题、证据、目标不变量与分阶段落地方案。
+> 终态架构、算子契约与迁移顺序见 [explicit-property-load.md](explicit-property-load.md)。
 
 ### 问题
 

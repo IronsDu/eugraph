@@ -1,0 +1,522 @@
+# 表达式求值零 IO：显式属性加载设计（Issue #275）
+
+> 状态：设计（未实现）。
+> 关联：[Issue #275](https://github.com/IronsDu/eugraph/issues/275)、
+> [evaluator.md](evaluator.md#表达式求值不发起-io)、
+> [projection.md](../operators/projection.md)、
+> [slots.md](../optimizer/slots.md)、
+> [explain.md](../explain/explain.md)。
+
+## 1. 问题
+
+### 1.1 现象
+
+当前查询执行中，“取属性”可以发生在**表达式求值之前的隐式 prefetch** 里：
+
+- `ExpressionEvaluator::evaluate/evaluatePredicate` 本身不访问存储，只读
+  `prefetched_vertex_data_`；未命中时 `missingPrefetchCount++` 并返回 NULL。
+- 但每个带表达式的算子在求值前调用 `ExpressionEvaluator::prefetch(exprs, chunk)`；
+  该协程会执行 `batchGetVertexData()`、dry pass 和 label 定义读取——**这是真实 IO**。
+- `prefetch()` 不是物理算子：EXPLAIN 只显示 `Filter` / `Project` / `Expand`，
+  看不到“这个算子要加载哪些属性”；PROFILE 把 IO 计入消费者算子，
+  容易让人误判“Filter 自己做了存储读”。
+
+代码位置：
+
+| 位置 | 作用 |
+|---|---|
+| [filter_physical_op.cpp](../../../../src/query/physical_plan/operator/filter_physical_op.cpp#L262) | Filter 求值前 `prefetch(predicate)` |
+| [project_physical_op.cpp](../../../../src/query/physical_plan/operator/project_physical_op.cpp#L38) | Project 求值前 `prefetch(items)` |
+| [aggregate_physical_op.cpp](../../../../src/query/physical_plan/operator/aggregate_physical_op.cpp#L228) | Aggregate 求值前 `prefetch(keys+args)` |
+| [sort_physical_op.cpp](../../../../src/query/physical_plan/operator/sort_physical_op.cpp#L62) | Sort key prefetch |
+| [topn_physical_op.cpp](../../../../src/query/physical_plan/operator/topn_physical_op.cpp#L115) | TopN key prefetch |
+| [unwind_physical_op.cpp](../../../../src/query/physical_plan/operator/unwind_physical_op.cpp#L102) | Unwind 表达式 prefetch |
+| [varlen_expand_physical_op.cpp](../../../../src/query/physical_plan/operator/varlen_expand_physical_op.cpp#L353) | VLE inline edge-filter 表达式 prefetch |
+| [merge_physical_op.cpp](../../../../src/query/physical_plan/operator/merge_physical_op.cpp#L884) | Merge 求值前 prefetch（写路径） |
+| [set_physical_op.cpp](../../../../src/query/physical_plan/operator/set_physical_op.cpp#L61) | Set 求值前 prefetch（写路径） |
+| [delete_physical_op.cpp](../../../../src/query/physical_plan/operator/delete_physical_op.cpp#L112) | Delete 求值前 prefetch（写路径） |
+
+`ExpressionEvaluator` 侧：
+
+| 位置 | 作用 |
+|---|---|
+| [eval_property.cpp](../../../../src/query/evaluator/expr/eval_property.cpp#L168) | 声明“求值不得访问存储”，未命中只记账 |
+| [eval_prefetch.cpp](../../../../src/query/evaluator/expr/eval_prefetch.cpp#L380) | dry pass：先试算一次，记录合成顶点 id，再批量加载 |
+| [expression_evaluator.hpp](../../../../src/query/evaluator/expression_evaluator.hpp#L62) | `prefetch()` 接口与 `EvalContext.store/meta` |
+
+### 1.2 实测：EXPLAIN 看不到的端点属性读取
+
+查询：
+
+```cypher
+MATCH (a:Person)-[r:KNOWS]->(b:Person)
+WHERE startNode(r).firstName STARTS WITH 'A'
+RETURN count(*) AS c
+```
+
+EXPLAIN：
+
+```text
+Filter(predicate=(startNode(r).firstName STARTS WITH 'A'))
+└─ ProjectionExtract(materialize=[r])
+   └─ Expand(src=a, dst=b, edge=r, labels=[KNOWS], direction=OUT)
+      └─ NodeByLabelScan(variable=a, labels=Person)
+```
+
+`ProjectionExtract(materialize=[r])` 只物化了边 `r`；**没有“加载 startNode(r) 的 firstName”节点**。
+
+PROFILE：
+
+```text
+Filter rows=3010 self=12.629 io=1 near=1199
+  ProjectionExtract(materialize=[r]) rows=14073 self=39.510 io=14073 near=14073
+    Expand rows=14073 ...
+```
+
+Filter 名下的 `near=1199` 就是端点顶点属性的隐藏读取，来自 `prefetch()` 的 dry pass，
+而不是 Filter 的谓词逻辑。EXPLAIN-only 的计划分析无法看到这笔 IO；PROFILE 虽然能看计数，
+但归属在 Filter 上，不能直观回答“这是哪一次属性加载”。
+
+### 1.3 对照：已经显式化的普通属性
+
+```cypher
+MATCH (n:Person) WHERE n.lastName STARTS WITH 'A' RETURN count(*) AS c
+```
+
+```text
+Filter(predicate=(n.lastName STARTS WITH 'A'))
+└─ ProjectionExtract(load=[n.lastName])
+   └─ NodeByLabelScan(variable=n, labels=Person)
+```
+
+普通属性需求已经由 PE 显式物化，所以**不是所有查询都有隐藏 IO**；
+缺口集中在 PE 需求覆盖不到的形状：
+
+| 缺口 | 现状 | 代码位置 |
+|---|---|---|
+| `startNode(r).p` / `endNode(r).p` | 需求只标 `need_whole_edge`，端点属性由 prefetch dry pass 读 | [requirement_collection.cpp](../../../../src/query/optimizer/extraction/requirement_collection.cpp#L195)、[slot_lowering.cpp](../../../../src/query/lowering/slot_lowering.cpp#L118) |
+| 动态属性 `n[$key]` | 计划期无法拍平成扁平列 | [evaluator.md](evaluator.md#表达式求值不发起-io) |
+| VLE/Expand inline edge-filter 表达式 | 外层变量属性在 VLE/Expand 内 prefetch | [varlen_expand_physical_op.cpp](../../../../src/query/physical_plan/operator/varlen_expand_physical_op.cpp#L353) |
+| `SET` / `MERGE` / `DELETE` / `CREATE` | 写前读旧属性/标签由算子内部 prefetch | 各 DML 算子 |
+
+### 1.4 为什么必须修
+
+1. **计划不可解释**：EXPLAIN 的节点不能代表实际执行；回答“这 1199 次读是谁发的”只能靠插桩。
+2. **成本不可比较**：CBO 看不到 prefetch 的 IO，物化边界/访问路径的成本被低估。
+3. **可能过读**：prefetch 扫描 chunk 的所有图列（除非表达式只引用部分列），把谓词不用的
+   顶点也读出来；历史 c14 evidence 见 [evaluator.md](evaluator.md#本轮的三条实证都是隐藏-io-的直接后果)。
+4. **失败静默**：prefetch 漏覆盖时求值器返回 NULL，而不是报错；结果错得很安静。
+5. **职责混乱**：Filter/Project 同时做“表达式求值”和“数据加载”，违反单一职责，
+   也让算子级 profile 的 self time 混入 IO 等待。
+
+### 1.5 已有设计
+
+[evaluator.md](evaluator.md#表达式求值不发起-io) 已记录目标不变量和五步落地计划，
+但状态是“设计（未实施）”。本文把它具体化为可执行的终态架构、算子契约和迁移顺序。
+
+---
+
+## 2. 目标与非目标
+
+### 目标
+
+1. **表达式求值零 IO**：`ExpressionEvaluator` 不持有 `store/meta`，只读 `DataChunk`
+   列与常量；没有 `prefetch()`、dry pass、`missingPrefetchCount`。
+2. **每次数据读取都有一个物理算子**：EXPLAIN 的节点与执行一一对应；每个 IO 都能
+   在 PROFILE 中归属到显式 load 算子。
+3. **每个算子职责单一**：
+   - Filter 只做谓词；Project 只做投影；Aggregate 只做聚合；
+   - 属性/标签/类型的读取由专门的 load 算子完成；
+   - load 算子只加载，不做过滤、join、投影决策。
+4. **需求和计划分层**：
+   - binder 只产身份；
+   - optimizer/analysis 产需求事实；
+   - optimizer/extraction 决定在哪里物化、输出哪个 slot；
+   - physical/lowering 只实例化；
+   - explain 只读展示。
+5. **计划与执行一致**：EXPLAIN 的结构、details、PROFILE 的 IO 归属都可直接对应到
+   “哪个算子读了什么”。
+
+### 非目标
+
+- 不改 Bolt/KV/Thrift/grammar/公共 API/TCK 基线。
+- 不改变 Cypher 语义、三值逻辑、strong/weak 属性解析规则。
+- 不引入缓存/预计算（沿用现有 PE 查询级缓存只允许在 load 算子内部）。
+- 不在本设计里重做 CBO 统计/直方图；load 成本先用规则描述符，后续接 P3。
+- 不一次性重写整个 extraction；按阶段迁移，每阶段可独立回滚。
+
+---
+
+## 3. 不变量
+
+| ID | 不变量 | 验证方式 |
+|---|---|---|
+| I1 | `ExpressionEvaluator` 不访问 `IAsyncGraphDataStore` / `IAsyncGraphMetaStore` | 代码审查 + 删除 `EvalContext.store/meta` 后编译失败 |
+| I2 | 每个属性/标签/类型读取都由一个物理 load 算子执行 | lowering 后 `validatePropertyCoverage`；EXPLAIN 节点 |
+| I3 | load 算子只加载，不改变行数、不做过滤/join/投影决策 | 单测：输入 N 行 → 输出 N 行（除 NULL 语义） |
+| I4 | load 算子 append-only：保留所有输入列，新增列有明确 slot/layout | layout 单测、EXPLAIN identifiers |
+| I5 | 每批按 chunk 批量、按 entity id 去重；不得逐行发起 IO | 单测计数器、`ioDispatches` |
+| I6 | 非 IO 算子的 `wtSearchNear` / `ioDispatches` 为 0 | PROFILE 不变量测试 |
+| I7 | 计划里每个 IO 都进入 CBO 成本（或有显式 rule-owned cost descriptor） | 成本 trace/单测 |
+| I8 | 写算子（SET/MERGE/DELETE）的读旧值也是显式 load，或在文档中声明的 DML 例外 | 写路径测试/例外清单 |
+
+---
+
+## 4. 职责边界
+
+| 层 | 唯一职责 | 不做什么 |
+|---|---|---|
+| binder | 名称/类型解析、SlotId 身份、作用域 | 不做数据访问/物化决策 |
+| optimizer/analysis | 从表达式/计划推导 `PropertyDemand`、端点/动态需求、selectivity | 不选 winner、不插算子 |
+| optimizer/extraction | 把 demand 变成 `PEPlan`/load 计划；决定物化位置、输出 slot、边界 | 不做 lowering、不读数据 |
+| optimizer/rules | 计划候选/成本/物化边界（如 early/late materialization） | 不在 physical 里特判 |
+| physical_plan/operator | 执行 load：批量读、去重、布局、计数 | 不做访问路径/物化边界决策 |
+| physical_plan/lowering | 把 descriptor 实例化为算子；把表达式改写成列引用 | 不重新推导需求/表示类型 |
+| explain | 只读展示算子、details、slot 名 | 不改计划 |
+| evaluator | 纯函数：只读 chunk 列/常量 | 不访问存储、不 prefetch |
+| storage | KV/index 编码与 cursor | 不做 Cypher 语义 |
+
+---
+
+## 5. 终态架构
+
+### 5.0 数据流总览
+
+```text
+Bound expression
+  │  analysis：收集 PropertyDemand / EndpointPropertyDemand / DynamicPropertyDemand
+  ▼
+PlanRequirements / LoadDemand
+  │  extraction：决定物化位置、输出 slot、materialization boundary
+  ▼
+PEPlan / LoadPlan（descriptor）
+  │  lowering：实例化 load 算子；把表达式改写为列引用
+  ▼
+Physical plan: LoadOperator → Consumer(Filter/Project/Aggregate/...)
+  │  evaluator：只读 DataChunk
+  ▼
+结果
+```
+
+每一层只回答一个问题：需要什么（analysis）→ 在哪加载（extraction）→ 谁加载（physical
+operator）→ 怎么求值（evaluator）。计划树里的每个 load 节点就是一次实际数据访问。
+
+### 5.1 Demand：需求事实
+
+在 `optimizer/analysis` 中把“表达式需要什么数据”变成纯事实，按 consumer/slot 聚合：
+
+```text
+SlotPropertyDemand
+  entity_slot, entity_kind(vertex/edge), label_id, prop_id,
+  strong/weak, output_slot, consumer
+
+EndpointPropertyDemand
+  edge_slot, endpoint(START/END), label_id, prop_id,
+  output_slot, consumer
+
+DynamicPropertyDemand
+  entity_slot, key_expr/key_slot, output_slot, consumer
+
+WholeEntityDemand
+  entity_slot, vertex/edge, output_slot
+
+LabelsDemand / TypeDemand
+  entity_slot, output_slot
+
+PathElementPropertyDemand
+  path_slot, element_index/expression, prop, output_slot
+```
+
+`PlanRequirements`/`VariableRequirement` 继续作为 per-slot 聚合容器；新增
+`endpoint_props`、`dynamic_props`、`path_element_props` 等字段，或拆出独立的
+`LoadDemand` 结构。原则：**analysis 只产事实，不决定插在哪个算子下面**。
+
+### 5.2 Load 算子族
+
+| 算子 | 职责 | 输入 → 输出 | 替代的隐藏路径 |
+|---|---|---|---|
+| `ProjectionExtract`（现有） | 为已绑定 slot 物化点/边属性、标签、类型、整对象、coalesce | 拓扑列 → 追加列 | 普通 `n.p` / `labels(n)` / `RETURN n` |
+| **`LoadEndpointProperty`（新增）** | 从边列取 start/end 端点，加载端点顶点的单个属性 | 边列 → 追加属性列 | `startNode(r).p` / `endNode(r).p` |
+| **`LoadDynamicProperty`（新增）** | 用运行期 key 列加载实体属性 | 实体列 + key 列 → 追加 ANY 列 | `n[$key]` / `r[$key]` |
+| `PathElementPropertyRead`（现有，可改名/归位） | 路径元素属性批量读取 | path 列 → 追加列 | `nodes(p)[i].p` |
+| **`ReadEntityForWrite`（新增，Phase 4）** | 写前读旧 labels/props，交给 SET/MERGE/DELETE | 实体列 → 追加旧值列 | DML 内部 prefetch |
+
+约束：
+
+- 每个算子只认一种输入形态（slot / edge / entity+key / path / write-target），
+  不把多种语义塞进一个 `ColumnSpec` 分支。
+- load 算子 append-only；输出 schema/layout 必须发布 binder slot 或内部 slot。
+- 所有 load 算子批量执行；`LoadEndpointProperty` / `LoadDynamicProperty` 按
+  `EdgeId`/`VertexId` 去重，禁止逐行读。
+- load 算子的 `explain()` 必须打印：
+  `source=..., endpoint=start|end, label=..., property=..., output=...`；
+  动态属性打印 `entity=..., key=..., output=...`。
+
+### 5.3 计划形状（终态）
+
+普通属性：
+
+```text
+Filter(predicate=(lastName = 'A'))
+└─ ProjectionExtract(load=[n.lastName])
+   └─ NodeByLabelScan(n:Person)
+```
+
+端点属性：
+
+```text
+Filter(predicate=(firstName = 'A'))
+└─ LoadEndpointProperty(edge=r, endpoint=start, label=Person, property=firstName, output=f)
+   └─ Expand(src=a, dst=b, edge=r, labels=[KNOWS], direction=OUT)
+      └─ NodeByLabelScan(a:Person)
+```
+
+动态属性：
+
+```text
+Project(mapping=[v AS v])
+└─ LoadDynamicProperty(entity=n, key=$key, output=v)
+   └─ NodeByLabelScan(n:Person)
+```
+
+inline VLE edge-filter（外层变量属性）：
+
+```text
+VarLenExpand(... edgeFilter={score: f})
+└─ ProjectionExtract(load=[a.name AS f])
+   └─ NodeByLabelScan(a:Person)
+```
+
+写前读：
+
+```text
+Set(items=[n.count = n.count + 1])
+└─ ReadEntityForWrite(entity=n, labels+props)
+   └─ NodeByLabelScan(n:Person)
+```
+
+计划的父子关系就是实际执行顺序；没有“算子内部悄悄加载”的边。
+
+### 5.4 表达式 lowering 契约
+
+1. `rewriteExpr` / slot lowering 把每个 `BoundPropertyRef` /
+   `BoundDynamicPropertyRef` / `startNode/endNode` 属性访问解析为
+   **输入列引用**（`BoundColumnRef`）。
+2. 如果解析不到，说明 extraction 漏了 demand：lowering 必须 fail-fast，而不是留到运行时
+   prefetch。错误信息包含 `operator / variable / property / slot`。
+3. `startNode(r).p` 优先走 `LoadEndpointProperty`；只有 `RETURN startNode(r)`（整个对象）
+   才走 `ConstructVertex`。两者可以同时存在（不同 consumer 不同需求）。
+4. 动态属性 `n[$key]` 走 `LoadDynamicProperty`；key 本身是标量列，不触发额外 IO。
+5. 表达式中不允许出现“运行期猜属性”的 fallback；唯一例外是显式的动态属性算子。
+
+### 5.5 EXPLAIN / PROFILE 契约
+
+- EXPLAIN 节点 = 物理算子；load 节点必须出现，且 details 可读（无 `__pe_*` 泄漏，
+  用 SlotSemantics 显示变量/属性）。
+- PROFILE 的 `ioDispatches` / `wtSearchNear` / `scanRows` 归属发起该存储调用的算子；
+  Filter/Project/Aggregate/Sort/Unwind/TopN 的对应计数应为 0。
+- `prefetchHits/prefetchMisses` 字段在迁移完成后删除；迁移期只允许作为诊断字段。
+- 新增 explain 测试矩阵：普通属性、端点、动态、labels/type、整对象、inline VLE、DML。
+
+### 5.6 CBO 成本
+
+- load 算子有独立的 local cost（行数 × 属性读成本；批量/去重后的估计）。
+- “属性在 Filter 前物化还是 Filter 后物化”是 optimizer 的物化边界决策
+  （P2/PE enforcer），不是 physical 的临时判断。
+- Phase 1–3 可以先用 rule-owned cost descriptor（与 #351 的
+  `cost_cardinality_hint` 同一模式），等 P3 统计后替换为统一 selectivity。
+
+---
+
+## 6. 为什么是这些设计选择
+
+### 6.1 为什么不保留 prefetch、只加 EXPLAIN 注解
+
+注解只能让隐藏 IO “看得见”，不能消除：
+- Filter/Project 仍然同时做求值和加载；
+- prefetch 仍是投机性的，可能过读；
+- miss 仍会静默 NULL；
+- CBO 仍看不到 IO 成本。
+
+注解可以作为 Phase 0 的迁移观测，但不能作为终态。
+
+### 6.2 为什么不做一个通用 `PrefetchOperator`
+
+通用算子看起来省事，但：
+- 它仍要“猜”表达式需要哪些属性，和当前 prefetch 同源，容易过读；
+- 与 PE 重复所有权：谁负责物化、谁负责消费不清晰；
+- 成本模型无法区分“加载了什么”，只是把隐藏点换了个位置；
+- 动态 key / 端点 / 写前读的语义差异被塞进一个算子，违反单一职责。
+
+因此选择**按输入形态拆分的 load 算子族**，共享批量/去重/布局工具，但不共享语义分支。
+
+### 6.3 为什么不在 physical 里判断
+
+“这里要不要物化、物化哪个变量、输出哪个 slot”会改变计划形状/成本/物化边界，
+属于 optimizer/analysis + extraction + rules；physical 只实例化 descriptor。
+这与 [AGENTS.md](../../../../AGENTS.md) §0.2.1/§5.1.2 的归属判定一致；#336 已经
+把访问路径决策从 physical 移走，本设计不回退。
+
+### 6.4 为什么端点单独一个算子，而不是扩展 PE 的 ColumnSpec
+
+- PE 的输入是“已绑定 slot 的实体列”；端点的输入是“边列 + endpoint 方向”；
+- 动态属性的输入是“实体列 + key 列”；
+- 三者的 explain、成本、批量策略、NULL 语义不同；
+- 单独算子让 EXPLAIN 一眼能看懂“这笔 IO 是端点属性”，也避免 PE 继续膨胀成
+  god operator。
+- 共享的是执行工具（批量读、去重、slot/layout 发布），不是算子语义。
+
+---
+
+## 7. 迁移计划
+
+每个 Phase 独立 PR；Phase 1 之后涉及计划形状的都要按 T2 评审 + 同机 A/B。
+
+### Phase 0：让隐藏 IO 变响（无计划形状变化）
+
+- `ExpressionEvaluator` 增加 `unplanned_io` 计数；debug 构建 miss 时 assert/ERROR。
+- lowering 后新增 `validatePropertyCoverage`：遍历物理树，检查每个算子表达式的
+  `PropertyRef`/`DynamicPropertyRef` 是否被输入列覆盖；warn 模式打印
+  `operator / variable / property`，enforce 模式报错。
+- EXPLAIN 临时显示 `prefetch=[...]`（迁移观测，Phase 5 删除）。
+- 测试：`startNode` 形状的 fail-before；现有查询 warn 清单。
+- 开关：`EUGRAPH_PROPERTY_COVERAGE=warn|enforce`。
+
+### Phase 1：`LoadEndpointProperty`
+
+- 新增算子 + demand + extraction 插入 + lowering 重写 + explain。
+- 覆盖 `startNode(r).p` / `endNode(r).p`，包括匿名端点。
+- 测试：`Filter`/`Project` 的 `wtSearchNear==0`；端点属性值/Null/strong-weak；
+  多行批量/去重；EXPLAIN 出现 `LoadEndpointProperty`。
+- 开关：`EUGRAPH_ENDPOINT_LOAD_OFF=1` 回退 prefetch。
+- 验收：21 条 LDBC/c9/c12/c14 行值一致；性能不回退。
+
+### Phase 2：`LoadDynamicProperty`
+
+- 动态 key 读取显式化；输出 ANY 列。
+- 覆盖 `n[$key]`、`r[$key]`、路径元素动态属性。
+- 测试：NULL key、不同 label 的属性歧义、多候选 weak 解析、批量去重。
+- 开关：`EUGRAPH_DYNAMIC_PROPERTY_LOAD_OFF=1`。
+
+### Phase 3：清理读路径 prefetch
+
+- 把 VLE/Expand inline 表达式的外层变量需求加入 demand，由 PE 提前物化。
+- 删除 Filter/Project/Aggregate/Sort/TopN/Unwind/VLE/Expand 的 `prefetch()` 调用。
+- 测试：这些算子的 `wtSearchNear==0`；EXPLAIN 中所有属性读取都有 load 节点。
+- 这一步之后，只读查询不再依赖 prefetch。
+
+### Phase 4：写路径
+
+- SET/MERGE/DELETE/CREATE 的写前读改为 `ReadEntityForWrite`，或形成明确的
+  “DML 内部读”例外清单并写入 explain/PROFILE。
+- 测试：写语义、并发/事务边界、TCK。
+
+### Phase 5：删除机制 + 强制不变量
+
+- 删除 `prefetch()`、`prefetched_vertex_data_`、`dry pass`、
+  `EvalContext.store/meta`、`missingPrefetchCount`。
+- `EUGRAPH_PROPERTY_COVERAGE` 默认 enforce（测试/debug），CI 全量。
+- 不变量测试：
+  - 任意查询执行后，非 IO 算子 `wtSearchNear==0` / `ioDispatches==0`；
+  - 不存在未覆盖的 property demand；
+  - EXPLAIN 节点数与物理算子数一致。
+- 文档同步：删除 evaluator.md 的旧 prefetch 设计，改为“当前实现”。
+
+---
+
+## 8. 测试计划
+
+### 8.1 单测
+
+- `LoadEndpointProperty`：
+  - start/end、匿名端点、单值/多值、NULL 属性、缺失 label；
+  - 一个 chunk 多行、重复边、空 chunk；
+  - `ioDispatches`/`wtSearchNear` 计数符合批量+去重；
+  - strong/weak 语义与现有属性读取一致。
+- `LoadDynamicProperty`：
+  - key 为字符串/参数、key 为 NULL、不同 label 属性歧义；
+  - 输出类型 ANY、NULL 语义；
+  - 批量去重。
+- `ProjectionExtract` 现有用例回归（普通属性/整对象/coalesce/labels/type）。
+- `ReadEntityForWrite`：写前旧值、无旧值、并发边界。
+
+### 8.2 计划/EXPLAIN
+
+- 每个形状的 EXPLAIN 含对应 load 节点和 details；
+- 没有 `prefetch`/隐藏 child；
+- lowering validator fail-before：构造未覆盖 demand，应报错；
+- `PROFILE` 非 IO 算子计数为 0。
+
+### 8.3 语义/性能
+
+- 21 条 LDBC 逐值；c9/c12/c14 行值 + A/B；
+- 受影响 TCK 子集 → 全量 TCK（CI）；
+- ASan/UBSan（CI 或本地 L3）；
+- 同二进制交错 A/B：端点/动态/普通属性查询；
+- 重点回归：Filter/Project `wtSearchNear` 从隐藏计数变为 0，load 算子承担同等或更少
+  的总 IO（批量+去重不得变差）。
+
+---
+
+## 9. 兼容性、风险、回滚
+
+### 兼容性
+
+- 不改 Bolt/KV/Thrift/grammar/公共 API/TCK 基线。
+- EXPLAIN 文本会增加 load 节点（预期变化）；相关快照测试同 PR 更新。
+- 语义不变：属性/标签/类型读取结果、NULL/三值逻辑、strong/weak 规则保持一致。
+
+### 风险
+
+| 风险 | 缓解 |
+|---|---|
+| 计划形状/成本变化导致性能回退 | 每 Phase 同机 A/B；开关回退；21 条比对 |
+| 多一个算子的调度开销 | load 算子批量执行；小查询 A/B；必要时把多个 demand 合并到一个 load 算子 |
+| 端点/动态属性语义复杂 | 先做单测矩阵；strong/weak/multi-label/NULL 与现有 PE 对齐 |
+| DML 读旧值边界 | Phase 4 单独评审；事务/并发/TCK |
+| 迁移期覆盖不全导致 NULL | validator warn→enforce；fail-before；`unplanned_io` 断言 |
+| explain 快照大量变化 | 分批更新；只改受影响的形状 |
+
+### 回滚
+
+- 每个 Phase 独立 commit；可用 `EUGRAPH_PROPERTY_COVERAGE` /
+  `EUGRAPH_ENDPOINT_LOAD_OFF` / `EUGRAPH_DYNAMIC_PROPERTY_LOAD_OFF` 回退到旧 prefetch。
+- Phase 5 删除机制前，保留一个发布周期的开关；确认无回退后再删。
+- 不涉及数据格式，回滚不需要重导数据。
+
+---
+
+## 10. 验收判据
+
+1. `ExpressionEvaluator` 不再持有 `store/meta`，`evaluate` 无 IO/无协程。
+2. 任意只读查询的 PROFILE：Filter/Project/Aggregate/Sort/Unwind/TopN 的
+   `wtSearchNear==0`、`ioDispatches==0`。
+3. EXPLAIN 中每个属性读取都能追到 `ProjectionExtract` / `LoadEndpointProperty` /
+   `LoadDynamicProperty` / `PathElementPropertyRead` 节点。
+4. `startNode(r).p` / `n[$key]` 的计划形状符合 §5.3；没有 hidden prefetch。
+5. 21 条 LDBC 逐值一致；c9/c12/c14 A/B 不回退；TCK/单测全绿。
+6. validator 在 enforce 模式下无未覆盖 demand；fail-before 测试能失败。
+7. load 算子批量/去重计数符合预期；总 IO 不高于迁移前（同数据/同查询）。
+
+---
+
+## 11. 未决问题
+
+1. `PathElementPropertyRead` 是否并入统一的 `LoadProperty` 家族，还是保留独立算子
+   （取决于路径元素 demand 的形态）。
+2. DML 写前读是新增 `ReadEntityForWrite` 还是保留“写算子内部读”的例外；需要
+   事务/并发评审。
+3. 动态属性的 key 是否允许非字符串/运行期函数；若允许，key 求值本身必须已是列。
+4. 多个 endpoint/dynamic demand 是否合并成一个 load 算子（减少节点）还是保持
+   一算子一职责（更直观）；Phase 1 先按“一种输入形态一个算子”，后续用 A/B 决定合并。
+5. load 成本的统计口径；P3 统计接入前使用 rule-owned descriptor。
+
+---
+
+## 12. 相关文档
+
+- [evaluator.md](evaluator.md)：现有 prefetch 机制、目标不变量和迁移计划。
+- [projection.md](../operators/projection.md)：PE / ColumnSpec / 延迟物化。
+- [slots.md](../optimizer/slots.md)：slot 身份、PE 布局、startNode 处理。
+- [explain.md](../explain/explain.md)：EXPLAIN 树和已知缺口。
+- [execution-model.md](execution-model.md)：算子边界、IO/Compute 分离。

@@ -2,6 +2,7 @@
 
 > 状态：当前设计。
 > 本文内容：ProjectionExtract 按需属性物化、Late Materialization、延迟目标标签过滤。
+> 表达式零 IO 的终态与迁移见 [explicit-property-load.md](../execution/explicit-property-load.md)。
 
 ## ProjectionExtract 按需属性物化
 
