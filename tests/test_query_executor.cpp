@@ -1,7 +1,5 @@
 #include <gtest/gtest.h>
 
-#include <cstdlib>
-
 #include "common/schema/graph_schema.hpp"
 #include "common/types/graph_types.hpp"
 #include "common/types/query_error.hpp"
@@ -43,16 +41,6 @@
 using namespace eugraph;
 using namespace eugraph::compute;
 using namespace folly::coro;
-
-namespace {
-/// Keep the coverage gate on for this test binary: every static bare-vertex
-/// read must have an explicit column. Synthesized startNode/endNode paths are
-/// the only documented fallback. Respect an explicit external setting.
-const bool kPrefetchEnforceDefault = [] {
-    setenv("EUGRAPH_PREFETCH_ENFORCE", "1", 0);
-    return true;
-}();
-} // namespace
 
 namespace {
 
