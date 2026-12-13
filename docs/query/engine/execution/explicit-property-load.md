@@ -631,6 +631,9 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
 - **读路径 prefetch 调用已基本删除**：Aggregate/Sort/TopN/Unwind/VLE/Foreach 的
   `prefetch()` 调用已移除；仅 `Filter` / `Project` 保留调用，用于 scoped synthesized
   entity fallback。全量默认与 enforce 测试均 773/773 通过。
+- 实验确认 Filter/Project 的调用**不能直接删除**：移除后 12 个测试失败，除 synthesized
+  外还包括 `LabelCast` 与 undeclared weak property 两类 static 读取。因此这两个调用点
+  保留，直到 weak/label-cast 的 PE 覆盖完成、并落地专用 synthesized 算子。
 
 ## 12. 相关文档
 
