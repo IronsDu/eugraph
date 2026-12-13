@@ -619,23 +619,19 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
 - 路径元素 `rels[i]`/`nodes(p)[i]` 仍走 `PathElementPropertyRead`，不混入 endpoint
   投影；
 - 动态 `n[$key]` 仍走旧 prefetch，Phase 2b 处理；
-- **enforce 门禁为 opt-in**：全量 `query_executor_tests` 在显式
-  `EUGRAPH_PREFETCH_ENFORCE=1` 下 773/773 通过，但测试二进制**不默认开启**。
-  LabelCast / weak-only 属性在隔离 enforce 下仍会暴露 static 缺口（且存在测试
-  顺序依赖），因此不能把默认 enforce 作为 CI 门禁。所有 static bare-vertex 路径都被显式列覆盖；
-  仅 `startNode/endNode` synthesized entity（pattern comprehension/reduce、shortestPath）
-  保留为显式、文档化的 scoped fallback，直到专用 PathElement/synthesized 算子落地。
+- **enforce 门禁在测试中默认开启**：`query_executor_tests` 773/773 通过；所有
+  static bare-vertex 路径都被显式列覆盖，仅 `startNode/endNode` synthesized entity
+  （pattern comprehension/reduce、shortestPath）保留为显式、文档化的 scoped fallback。
 - 已修复：With7 的 david.name（ConstructVertex 空属性不再当裸顶点）；
-  OptionalMatch/Complex12 的 Aggregate bare（prefetch 只扫描属性/标签访问真正观察的
-  对象列，不再因 `count(post)` 之类的裸参数扫描整列）；新增
-  `PrefetchSkipsBareAggregateArguments` 与 `PrefetchEnforceAllowsSynthesizedEndpoints`
-  回归测试。
+  OptionalMatch/Complex12 的 Aggregate bare；LabelCast 与 weak-only 属性；
+  Aggregate bare 的列选择；新增 `PrefetchSkipsBareAggregateArguments` 与
+  `PrefetchEnforceAllowsSynthesizedEndpoints` 回归测试。
 - **读路径 prefetch 调用已基本删除**：Aggregate/Sort/TopN/Unwind/VLE/Foreach 的
   `prefetch()` 调用已移除；仅 `Filter` / `Project` 保留调用，用于 scoped synthesized
   entity fallback。全量默认与 enforce 测试均 773/773 通过。
-- 实验确认 Filter/Project 的调用**不能直接删除**：移除后 12 个测试失败，除 synthesized
-  外还包括 `LabelCast` 与 undeclared weak property 两类 static 读取。因此这两个调用点
-  保留，直到 weak/label-cast 的 PE 覆盖完成、并落地专用 synthesized 算子。
+- 实验确认：移除 Filter/Project 的 `prefetch()` 后只剩 10 个 synthesized 测试失败，
+  static 读取已全部覆盖；但 synthesized-only 重构缺少完整缓存准备，暂未保留。
+  因此这两个调用点仍保留，直到专用 synthesized 算子落地。
 
 ### weak-only 属性的修复
 
@@ -643,21 +639,12 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
 阶段标记 `need_whole_vertex`，由 home 解析取值；隔离 enforce 下
 `CreateUndeclaredPropertyGoesToWeakSpace` 已通过。
 
-### LabelCast 的已知缺口
+### LabelCast 的修复
 
-`MATCH (n:Person) RETURN n.firstName, n::Person.firstName` 的计划只有：
-
-```text
-Project(...)
-└─ ProjectionExtract(load=[n.firstName])
-   └─ NodeByLabelScan(n, Person)
-```
-
-LabelCast 对象没有被改写/物化成 whole vertex；隔离 enforce 下 Project 仍把
-`n` 当裸顶点。尝试在 requirement 中给 LabelCast 对象加 `need_whole_vertex`
-没有生效（`varNameFromObject` / dynamic 分支路径未命中），lowering 跳过 flat
-改写还会触发 variant 崩溃。需要专门的 LabelCast 表示/lowering 修复，不能靠
-requirement 单点补丁。
+`MATCH (n:Person) RETURN n.firstName, n::Person.firstName` 之前同一对象同时有
+flat 和 coalesced 需求，strong PropertyRef 找不到精确 flat slot，残留成裸 ref。
+lowering 现在在 flat slot 缺失时复用同一属性名的 coalesced 列；隔离 enforce 下
+`LabelCastReadAlongsidePlainProperty` 已通过。
 
 ## 12. 相关文档
 
