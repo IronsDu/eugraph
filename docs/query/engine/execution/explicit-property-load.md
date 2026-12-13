@@ -599,15 +599,12 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
   投影；
 - 动态 `n[$key]` 仍走旧 prefetch，Phase 2b 处理；
 - **读路径 prefetch 调用尚未删除**：`EUGRAPH_PREFETCH_ENFORCE=1` 下 `query_executor_tests`
-  仍有 6 个用例失败；门禁已表示感知，且错误带算子 owner：
+  从 6 个降到 **5 个**用例失败：
   - `Aggregate` bare：`forum#<internal>.name`、`friend#<internal>.id`；
-  - `Filter` bare：`david#<internal>.name`；
   - `Filter` synthesized entities ×2（pattern comprehension/reduce）；
   - `Project` synthesized entities ×1（shortestPath endpoint）。
-  这些对象都落在 PE 分配的内部 slot 上。进一步打印 column index 后确认：
-  `david#2147483649@1` 指向的正是 ConstructVertex 的输出列（@1），但该列在运行时
-  仍是 bare VertexValue——问题在 ConstructVertex 对无 label/anon 属性的物化，
-  不是 property ref 没有解析到 PE 列。
+  `david#<internal>.name`（With7）已修复：prefetch 不再把“ConstructVertex 产出的、
+  labels 已发布但 properties 为空”的完整对象当作裸顶点重读。
   需要先补这些 coverage；DML/Merge 的已构造对象不再误报。
 
 ## 12. 相关文档
