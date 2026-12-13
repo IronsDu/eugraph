@@ -597,9 +597,12 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
   投影；
 - 动态 `n[$key]` 仍走旧 prefetch，Phase 2b 处理；
 - **读路径 prefetch 调用尚未删除**：`EUGRAPH_PREFETCH_ENFORCE=1` 下 `query_executor_tests`
-  仍有 6 个用例失败，集中在 pattern comprehension/reduce、shortestPath endpoint、
-  optional-match bound tail、c12 IndexScanValues 形状；需要先补 coverage。
-  门禁已表示感知：只有真正的裸顶点/合成实体读取才报错，DML/Merge 的已构造对象不再误报。
+  仍有 6 个用例失败；门禁已表示感知，且错误带算子 owner：
+  - `Aggregate` bare vertices ×2；
+  - `Filter` bare vertices ×1；
+  - `Filter` synthesized entities ×2（shortestPath/pattern comprehension）；
+  - `Project` synthesized entities ×1。
+  需要先补这些 coverage；DML/Merge 的已构造对象不再误报。
 
 ## 12. 相关文档
 
