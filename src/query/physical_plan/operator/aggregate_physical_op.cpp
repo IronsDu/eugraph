@@ -225,7 +225,7 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
             continue;
 
         evaluator.resetForChunk();
-        co_await evaluator.prefetch(prefetch_exprs, *chunk);
+        co_await evaluator.prefetch(prefetch_exprs, *chunk, "Aggregate");
 
         // Reuse the key columns and their buffers; the Row map still owns the
         // Values used as keys, so the columns themselves stay ANY.

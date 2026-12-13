@@ -208,7 +208,7 @@ folly::coro::AsyncGenerator<DataChunk> CreateNodePhysicalOp::executeChunk() {
         }
         auto child_gen = cancellable(child_->executeChunkTraced());
         while (auto chunk = co_await child_gen.next()) {
-            co_await evaluator.prefetch(prefetch_exprs, *chunk);
+            co_await evaluator.prefetch(prefetch_exprs, *chunk, "CreateNode");
             // Buffer all created rows for this input chunk and yield only
             // after the whole chunk is processed. Downstream operators may
             // restart right-side scans per output chunk (CrossProduct), so

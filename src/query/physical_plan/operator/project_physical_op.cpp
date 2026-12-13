@@ -35,7 +35,7 @@ folly::coro::AsyncGenerator<DataChunk> ProjectPhysicalOp::executeChunk() {
         output.columns.reserve(items_.size());
 
         evaluator.resetForChunk();
-        co_await evaluator.prefetch(prefetch_exprs, *chunk);
+        co_await evaluator.prefetch(prefetch_exprs, *chunk, "Project");
         for (const auto& item : items_) {
             auto col_kind = binder::getBoundExprType(item.expr).kind;
             // Multi-candidate property access may produce ListValue at runtime,

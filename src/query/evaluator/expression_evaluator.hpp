@@ -59,7 +59,8 @@ public:
     /// so it never blocks a compute thread on IO.
     ///
     /// No-op when none of the expressions contains a property reference.
-    folly::coro::Task<void> prefetch(const std::vector<const binder::BoundExpression*>& exprs, const DataChunk& input);
+    folly::coro::Task<void> prefetch(const std::vector<const binder::BoundExpression*>& exprs, const DataChunk& input,
+                                     std::string_view owner = "?");
 
     /// Diagnostics: property accesses that hit a bare vertex absent from the
     /// prefetch cache. Must stay 0 in tests/TCK; a non-zero value means an

@@ -259,7 +259,7 @@ folly::coro::AsyncGenerator<DataChunk> FilterPhysicalOp::executeChunk() {
         size_t n = chunk->numRows();
 
         evaluator.resetForChunk();
-        co_await evaluator.prefetch(prefetch_exprs, *chunk);
+        co_await evaluator.prefetch(prefetch_exprs, *chunk, "Filter");
         std::vector<bool> predicate(n);
         evaluator.evaluatePredicate(predicate_, *chunk, predicate);
 

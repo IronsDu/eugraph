@@ -112,7 +112,7 @@ folly::coro::AsyncGenerator<DataChunk> TopNPhysicalOp::executeChunk() {
         num_cols = shared_chunk->numColumns();
 
         evaluator.resetForChunk();
-        co_await evaluator.prefetch(prefetch_exprs, *shared_chunk);
+        co_await evaluator.prefetch(prefetch_exprs, *shared_chunk, "TopN");
         std::vector<Column> key_cols(n_keys);
         for (size_t k = 0; k < n_keys; ++k) {
             key_cols[k] = Column::flat(binder::BoundTypeKind::ANY, n);

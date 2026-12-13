@@ -173,7 +173,7 @@ folly::coro::Task<void> ExpressionEvaluator::loadVertexDataAndDefs(const std::ve
 }
 
 folly::coro::Task<void> ExpressionEvaluator::prefetch(const std::vector<const binder::BoundExpression*>& exprs,
-                                                      const DataChunk& input) {
+                                                      const DataChunk& input, std::string_view owner) {
     bool needs_dynamic = false;
     bool needed = false;
     for (const auto* expr : exprs) {
@@ -386,7 +386,8 @@ folly::coro::Task<void> ExpressionEvaluator::prefetch(const std::vector<const bi
     }
 
     if (!ids.empty() && std::getenv(config::kEnvPrefetchEnforce) != nullptr)
-        throw QueryException(QueryErrorKind::ExecutionFailed, "PrefetchCoverage: bare vertices still require prefetch");
+        throw QueryException(QueryErrorKind::ExecutionFailed,
+                             "PrefetchCoverage: " + std::string(owner) + " still requires prefetch for bare vertices");
     co_await loadVertexDataAndDefs(ids);
     for (VertexId id : ids) {
         auto it = prefetched_vertex_data_.find(id);
@@ -423,7 +424,8 @@ folly::coro::Task<void> ExpressionEvaluator::prefetch(const std::vector<const bi
                 break;
             if (std::getenv(config::kEnvPrefetchEnforce) != nullptr)
                 throw QueryException(QueryErrorKind::ExecutionFailed,
-                                     "PrefetchCoverage: synthesized entities still require prefetch");
+                                     "PrefetchCoverage: " + std::string(owner) +
+                                         " still requires prefetch for synthesized entities");
             std::vector<VertexId> pending;
             pending.swap(prefetch_pending_ids_);
             co_await loadVertexDataAndDefs(pending);

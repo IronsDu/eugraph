@@ -350,7 +350,7 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
                 }
             }
             evaluator.resetForChunk();
-            co_await evaluator.prefetch(exprs, *chunk);
+            co_await evaluator.prefetch(exprs, *chunk, "VarLenExpand");
             for (const auto* expr : exprs) {
                 Column values = Column::flat(binder::BoundTypeKind::ANY, input_rows);
                 evaluator.evaluate(*expr, *chunk, values);
