@@ -85,7 +85,7 @@ x86 上触发 SIGFPE（integer divide by zero），一条 Cypher 就能让服务
 ## 4. 与 neo4j 的差异（有意保留或尚未覆盖）
 
 * **`date - date` 保留**：neo4j 报 `Type mismatch`，我们支持并使其恒等于 `duration.between`
-  （见 [temporal-semantics.md](temporal-semantics.md)）。
+  （见 [temporal-semantics.md](temporal.md)）。
 * **`point()` 未实现**（本次范围外）：`point({...})` 在两边都报错，但我们报 `SyntaxError: Function not found`，
   neo4j 报 `ArgumentError: Unknown coordinate reference system`。用户已明确 point/CRS 不在本次范围内。
 * **map 参数的结构性规则未实现**：neo4j 另有 `year must be specified`、
@@ -105,7 +105,7 @@ x86 上触发 SIGFPE（integer divide by zero），一条 Cypher 就能让服务
 `tck_tests` 的比较是**文本**比较，值文本由 `temporalToIsoString`（Thrift/TCK 渲染）产生。
 BUG-04 修好 `toString()` 的秒分量后，值文本一度跟着变成 `12:00:00`，与 openCypher TCK 的期望文本
 （`12:00`）不一致，TCK 场景从 3844 掉到 3427。修法是把两种渲染分开（见
-[temporal-semantics.md](temporal-semantics.md) 第 5、8 节）：`toString()` 保持 neo4j 语义，
+[temporal-semantics.md](temporal.md) 第 5、8 节）：`toString()` 保持 neo4j 语义，
 Thrift/TCK 文本走 ISO 约定。`Temporal10` 的 8 个场景由 duration 负亚秒归一化修复（见该文档第 8 节）；`Temporal3` 的
 96 个场景是既有未实现能力（`localdatetime({..., time: <localtime>})` 的 time 基准键），与本阶段无关。
 

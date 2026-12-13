@@ -254,12 +254,12 @@ person/target；每条语句执行 3 次取 min，eugraph/neo4j 按 E→N→N→
 |---|---|---|---|---|
 | P1 | 🔴 complex-10 | 40.35 ms vs 5.90 ms（6.8×） | 946 次按帖 `PatternComprehensionApply`（self 3.5 ms/946 次）；`CorrelatedSource` self 1.8 ms/946 行；HAS_TAG Expand 12.2 ms；PC 内 Aggregate 3.5 ms | 去相关为按组聚合/半连接；相关列注入已落地，下一步是 Apply 按 chunk 驱动 |
 | P1 | 🟠 complex-14 | 56.19 ms vs 15.34 ms（3.7×） | ~~PC 公共前缀已共享（`PatternComprehensionFork`）~~（P4 已删除该重写，历史记录；
-SF1 同机对比 c14 现为 1.47× 回退，见 [Issue #338](https://github.com/IronsDu/eugraph/issues/338)）；端点 id 已提升成列、分支谓词与 PE 的按行 IO 已消除；剩余是每分支一遍的 `REPLY_OF`/`HAS_CREATOR` Expand | 见 [anchor-sharing 文档的 "Next: branch expansions"](../archive/query/engine/pattern-comprehension-anchor-sharing.md)：把 `REPLY_OF` 也并入共享段（目标标签集合 + 标签判定），或对 `HAS_CREATOR→b` 做顶点集合半连接 |
+SF1 同机对比 c14 现为 1.47× 回退，见 [Issue #338](https://github.com/IronsDu/eugraph/issues/338)）；端点 id 已提升成列、分支谓词与 PE 的按行 IO 已消除；剩余是每分支一遍的 `REPLY_OF`/`HAS_CREATOR` Expand | 见 anchor-sharing 文档的 "Next: branch expansions"：把 `REPLY_OF` 也并入共享段（目标标签集合 + 标签判定），或对 `HAS_CREATOR→b` 做顶点集合半连接 |
 | P2 | 🟠 complex-1 | 15.53 ms vs 3.44 ms（4.5×） | `shortestPath` self 1.75 ms/674 次 `scanNear`；后处理 LeftJoin/Aggregate 各 ~3 ms incl | 绝对值 ~15 ms；profile 后处理 |
 | P2 | 🟠 complex-4 | 8.90 ms vs 2.45 ms（3.6×，0 行） | 扫描/过滤成本；无结果也要全扫 | 低 ROI |
 | P2 | 🟠 complex-7 | 5.86 ms vs 1.80 ms（3.3×） | 大结果集 LIKES/HAS_CREATOR 展开 + `head(collect(...))` 聚合 | 排序/聚合前裁剪；增量 A/B −3.4% |
 | P2 | 🟡 short-2 | 4.55 ms vs 1.66 ms（2.7×） | 2 跳 + 固定开销；eugraph 每查约 0.3–0.5 ms 起跳 | 绝对值 ~5 ms；与短查询固定开销一并看 |
-| P2 | 🟡 complex-9 | 79.21 ms vs 27.14 ms（2.9×） | PE coalesce self 20.6 ms / 53,192 次 `wtSearchNear`；剩余是 7.7k 行物化 | 无索引时接近存储地板；见 [c5-c9 计划分析](../archive/query/ldbc-c5-c9-plan-analysis.md) |
+| P2 | 🟡 complex-9 | 79.21 ms vs 27.14 ms（2.9×） | PE coalesce self 20.6 ms / 53,192 次 `wtSearchNear`；剩余是 7.7k 行物化 | 无索引时接近存储地板；见 c5-c9 计划分析 |
 | P2 | 🟡 complex-3 | 71.33 ms vs 25.71 ms（2.8×） | 52k message 的 label+`creationDate` 读取；0 行也全扫 | 同 c9：存储地板；日期索引需同 schema 评估 |
 | P2 | 🟡 complex-11 | 5.35 ms vs 2.17 ms（2.5×） | 多跳展开/属性读取，具体热点未拆 | profile 该路径 |
 | P2 | 🟡 complex-6 | 63.22 ms vs 26.99 ms（2.3×） | Expand self 5.5+4.4 ms（scan 188,893）；PE 3.1 ms；`:Post` 过滤后 17,739→11,538 行 | 延迟 label 过滤扩展到 `Expand→Expand` |
@@ -477,7 +477,7 @@ short-2         4.14       3.93     0.950
 
 - 根因：`(friend)<-[:HAS_CREATOR]-(message:Message)` 在 53,192 条边上触发
   “扫整张 `label_fwd_Message`（286,744 行）再过滤”的启发式，实测 ~26 ms。
-- 改动：按 [deferred-label-filter-design.md](../query/engine/operators/deferred-label-filter-design.md)
+- 改动：按 [deferred-label-filter-design.md](../query/engine/operators/projection.md)
   把目标标签判定延迟到直接父节点的 `ProjectionExtract`：一次 `{vid}` 前缀扫描同时读标签与
   coalesce 候选属性，PE 按标签压缩输出行。仅对只读语句、宽标签（统计顶点数 ≥64K）启用；
   标签计数在图 open 时统计一次（sf0.1 74 ms）。
@@ -661,7 +661,7 @@ c8 绝对差仅 0.35 ms，符合“存储/扫描受限，evaluator 不是主成�
 
 **仍未做**：per-group batch aggregate update、typed GROUP BY key、Sort/Materialize/HashJoin
 的整行 `Row` 物化、短查询固定开销；完整候选与证据见 §3.10 与
-[value-copy-audit.md](../archive/query/engine/value-copy-audit.md)。
+value-copy-audit.md。
 
 ### 5.9 2026-11-04 第二轮：审计项落地与 A/B
 

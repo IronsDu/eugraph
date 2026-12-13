@@ -8177,7 +8177,7 @@ TEST_F(QueryExecutorTest, TemporalDateSubtractDates) {
     // Whole months are counted before days, exactly as duration.between() does:
     // neo4j answers duration.between(date('2024-01-01'), date('2024-06-01')) with
     // P5M, so `a - b` (an extension neo4j itself rejects with a type error) is P5M
-    // too, rather than 152 days. See docs/query/engine/execution/temporal-semantics.md.
+    // too, rather than 152 days. See docs/query/engine/execution/temporal.md.
     EXPECT_EQ(dur.months, 5);
     EXPECT_EQ(dur.days, 0);
 }
@@ -8723,7 +8723,7 @@ TEST_F(QueryExecutorTest, ErrorTimeStringRejectsNamedTimezone) {
     EXPECT_NE(err.find("ArgumentError"), std::string::npos) << err;
     EXPECT_NE(err.find("Using a named time zone"), std::string::npos) << err;
     // datetime 的字符串形式仍然支持命名时区（我们的 toString 会额外保留 [Zone] 后缀，
-    // neo4j 只打印偏移 —— 见 docs/query/engine/execution/temporal-semantics.md 第 7 节）。
+    // neo4j 只打印偏移 —— 见 docs/query/engine/execution/temporal.md 第 7 节）。
     auto dt = temporalRepr(*executor_, "datetime('2024-01-01T12:00:00[UTC]')");
     EXPECT_EQ(dt.rfind("2024-01-01T12:00:00+00:00", 0), 0u) << dt;
 }
@@ -14099,7 +14099,7 @@ TEST_F(QueryExecutorTest, VleDirectionIsNotRewrittenInLowering) {
     // Starting a zero-or-more VLE from the destination label is a *plan
     // decision* owned by optimizer direction candidates
     // (`GenerateVarLenDestinationAnchor/Probe`, see
-    // docs/query/engine/operators/varlen-direction-cbo-design.md). Lowering still must
+    // docs/query/engine/operators/vle.md). Lowering still must
     // never rewrite the direction itself: the old lowering rewrite replaced the
     // child subtree and silently dropped a pushed-down source predicate
     // (LDBC short-6 returned 3M rows instead of 1). This fixture has one Person

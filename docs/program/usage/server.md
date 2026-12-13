@@ -92,4 +92,4 @@ loader 会**先连服务器并做一次真实 RPC 握手**，再解析 schema；
 
 ## 架构参考
 
-设计文档见 [server-shell-design.md](../../archive/program/design/server-shell-design.md)。
+设计文档见 server-shell-design.md。

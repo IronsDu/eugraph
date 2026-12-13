@@ -518,7 +518,7 @@ class PhysicalOperator {
 
 **EdgeIndexScan**：由 `Filter(Expand)` 推导产生（单类型时）。边索引 value 包含邻接信息，可直接产出 src/dst/edge 列。
 
-**Expand**：对输入的每一行调用 `scanEdges(src_id, dir, label_filter, edge_scratch_)`，每条边产生一行输出。`edge_scratch_` 是算子的成员 vector，跨行/跨批复用；generator 每批最多 4096 条，内存不随 degree 线性增长。输入列以 DICTIONARY 形式共享给子算子。dst 顶点和边的属性由下游 `ProjectionExtractPhysicalOp` 按 `PlanRequirements` 统一延迟加载（见 [延迟属性物化](operators/projection-extract-design.md)）。
+**Expand**：对输入的每一行调用 `scanEdges(src_id, dir, label_filter, edge_scratch_)`，每条边产生一行输出。`edge_scratch_` 是算子的成员 vector，跨行/跨批复用；generator 每批最多 4096 条，内存不随 degree 线性增长。输入列以 DICTIONARY 形式共享给子算子。dst 顶点和边的属性由下游 `ProjectionExtractPhysicalOp` 按 `PlanRequirements` 统一延迟加载（见 [延迟属性物化](operators/projection.md)）。
 
 > 2026-10-29：批量路径现在按输入 chunk 预解析一次 `row_src_ids`，并直接把
 > `VertexRef` / `EdgeKey` 写入输出 `ColumnBuffer` 的 typed data，不再逐边经过
@@ -609,7 +609,7 @@ class PhysicalOperator {
 4. `agg_finalize(state)` → 输出最终结果。
 
 回调是 captureless 函数指针，不是 `std::function`；null/count(*)/DISTINCT 策略集中在算子中。
-详见 [aggregate-typed-execution-design.md](operators/aggregate-typed-execution-design.md)。
+详见 [aggregate-typed-execution-design.md](operators/aggregate.md)。
 
 ---
 
@@ -633,7 +633,7 @@ class PhysicalOperator {
 
 `prepareStream()` 执行步骤 1-9 后，将 generator + 事务打包为 `shared_ptr<StreamContext>` 返回，由 handler 层流式消费并提交事务。
 
-详细见 [execution-model.md](execution/execution-model.md) 和 [transaction-model.md](execution/transaction-model.md)。
+详细见 [execution-model.md](execution/execution-model.md) 和 [transaction-model.md](execution/transactions.md)。
 
 ---
 
@@ -767,7 +767,7 @@ using Schema = vector<string>;   // 列名列表
 - **LIMIT 不参与 DFS 剪枝**：DFS 先穷举当前 source vertex 的所有路径才输出，LIMIT 在后续 pipeline 截断。超级节点（100 条边）上 `[*2]` 会产生 ~10k 中间结果，此时 LIMIT 无法提前终止遍历。
 - **混合固定+varlen 链 + 命名路径**：`p = (a)-[:X]->(b)-[:Y*2..3]->(c)` 不支持（Binder 阶段拒绝）。
 - **边属性过滤仅支持字面常量**：`{prop: value}` 中 value 必须为字面量（int/string/bool/double），不支持表达式或变量引用。
-- **中间顶点属性加载**：DFS 构建 PathValue 时为所有顶点调用 `getVertexLabels()` 填充 `labels`（使 `nodes(p)` 结果能正确显示标签）。属性由下游 `PathElementPropertyReadPhysicalOp` 填充（当前全量加载，待优化为按需加载——见 [ProjectionExtract 按需属性物化设计](operators/projection-extract-design.md) PathElementPropertyRead 小节）。终点 dst 的属性由 `ProjectionExtractPhysicalOp` 按需加载。
+- **中间顶点属性加载**：DFS 构建 PathValue 时为所有顶点调用 `getVertexLabels()` 填充 `labels`（使 `nodes(p)` 结果能正确显示标签）。属性由下游 `PathElementPropertyReadPhysicalOp` 填充（当前全量加载，待优化为按需加载——见 [ProjectionExtract 按需属性物化设计](operators/projection.md) PathElementPropertyRead 小节）。终点 dst 的属性由 `ProjectionExtractPhysicalOp` 按需加载。
 - **多 MATCH + VarLenExpand 未实现**：当前不支持多条 MATCH 子句中包含变长邻接的组合（属于多 MATCH + JOIN 的通用待实现项）。
 
 ## 物化边界：LIMIT 与 Filter
@@ -783,7 +783,7 @@ using Schema = vector<string>;   // 列名列表
   该位置没有 LIMIT，sort key 仍是占位值，Sort 会按占位值选出错误的 Top-N。
 - 2026-10-25 已移除 filter-boundary split：LDBC c9 曾因此返回错误的 Top-20
   （旧 161.7 ms 作废，修复后 187.2 ms）。详见
-  [ldbc-c5-c9-plan-analysis.md](../../archive/query/ldbc-c5-c9-plan-analysis.md)。
+  ldbc-c5-c9-plan-analysis.md。
 
 ### Top-N（2026-12-08）
 
@@ -801,7 +801,7 @@ Limit[L](Skip[O]?(Project*(Sort(X))))
 带 `top_n` 的 Sort 同时是 `FilterPushdownRule` 的屏障（避免 `Filter(TopN)` 变成
 `TopN(Filter)`）。上面的 LIMIT/Filter LateMaterialize 拆分保持不变（Top-N 只替换
 排序侧的物化）。非常量 LIMIT/SKIP、`DISTINCT`、`LIMIT 0` 回退到原 Sort+Limit 路径。
-详见 [topn-operator.md](operators/topn-operator.md)。
+详见 [topn-operator.md](operators/order-topn.md)。
 
 ### Filter 边界（2026-11-29：决策在 optimizer/extraction）
 
@@ -828,7 +828,7 @@ Filter 不增加行数，也不改写 PE 所依赖的 passthrough（VertexRef / 
 
 实测（2026-11-29）：29 个 LDBC 查询文件的 EXPLAIN 与改动前逐字一致（0 diff）；7 条
 LateMaterialize 查询计划逐条恢复。实现细节见
-[late-materialization-design.md](operators/late-materialization-design.md)。
+[late-materialization-design.md](operators/projection.md)。
 
 ### 实体引用不物化（2026-10-29，已落地）
 

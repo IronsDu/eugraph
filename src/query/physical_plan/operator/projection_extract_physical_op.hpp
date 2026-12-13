@@ -80,7 +80,7 @@ struct ColumnSpec {
     std::string property_name;
     /// Non-empty: the coalesce prefetch also loads labels in the same prefix
     /// scan and rows lacking any of them are dropped (deferred destination
-    /// label filter; see docs/query/engine/operators/deferred-label-filter-design.md).
+    /// label filter; see docs/query/engine/operators/projection.md).
     std::vector<LabelId> required_labels;
 };
 
@@ -90,7 +90,7 @@ struct ColumnSpec {
 /// The operator takes a child producing topology columns (VertexRef, EdgeKey,
 /// or already-upgraded VertexValue/EdgeValue) and outputs exactly the columns
 /// described by its specs_. This is the physical realization of the Project
-/// semantic described in docs/query/engine/operators/projection-extract-design.md: the
+/// semantic described in docs/query/engine/operators/projection.md: the
 /// output schema is the downstream requirement, with each column sourced from
 /// either passthrough, per-property storage I/O, label/type name lookup, or
 /// full-entity construction.

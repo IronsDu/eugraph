@@ -14,4 +14,4 @@
 | [ddl.md](ddl.md) | DROP/列变更等 DDL 设计与实现状态 |
 | [multi-graph.md](multi-graph.md) | 多图隔离、Catalog、GraphManager |
 
-`scan-callback`（`folly::FunctionRef` 化）等已完成实现记录在 [docs/archive/storage](../archive/storage/)。
+`scan-callback`（`folly::FunctionRef` 化）的约束已并入 [interfaces.md](interfaces.md) §13。

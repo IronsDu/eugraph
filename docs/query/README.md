@@ -10,5 +10,4 @@
 | [engine/README.md](engine/README.md) | 查询引擎总览、执行、优化器、算子、EXPLAIN |
 | [known-defects-todo.md](known-defects-todo.md) | 当前已知缺陷/风险清单 |
 
-历史分析/排查记录（c5/c9、pattern comprehension、旧 TCK 设计等）在
-[docs/archive/query](../archive/query/README.md)。
+历史分析/排查记录（c5/c9、pattern comprehension、旧 TCK 设计等）已移出 docs；需要时查 Git 历史与相关 PR。

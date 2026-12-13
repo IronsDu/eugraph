@@ -5,14 +5,11 @@
 
 | 文档 | 内容 |
 |---|---|
-| [cascades-optimizer.md](cascades-optimizer.md) | Memo/GroupExpr/Task、规则系统、FilterPushdown |
-| [optimizer-architecture.md](optimizer-architecture.md) | binder/analysis/rules/extraction/framework 分层与 Columbia 迁移状态 |
-| [optimizer-next-steps.md](optimizer-next-steps.md) | 当前待办与优先级（活文档，定期刷新） |
+| [cascades.md](cascades.md) | Memo/GroupExpr/Task、规则系统、层契约与 Columbia 迁移 |
 | [physical-properties.md](physical-properties.md) | PhysProp/order propagation、P8.3/P16 |
-| [statistics-and-join-cbo-design.md](statistics-and-join-cbo-design.md) | 统计 journal、Join CBO 设计（分阶段实现） |
-| [user-slot-ownership-design.md](user-slot-ownership-design.md) | 用户 slot 归属契约（P1.1） |
-| [shadowed-name-slot-identity-design.md](shadowed-name-slot-identity-design.md) | shadowed-name slot 身份与 PE/VLE 布局契约 |
-| [pattern-join-planner-design.md](pattern-join-planner-design.md) | Pattern join / ScopedSlotResolver / LabelOrderContext |
+| [slots.md](slots.md) | 用户 slot 归属（P1.1）+ shadowed-name slot 身份/PE 布局契约 |
+| [pattern-join.md](pattern-join.md) | Pattern join / ScopedSlotResolver 设计（未实现） |
+| [statistics-cbo.md](statistics-cbo.md) | 统计 journal、Join CBO 设计（分阶段实现） |
+| [roadmap.md](roadmap.md) | 当前待办与优先级（活文档） |
 
-已完成的 Columbia 路线图、slot-id 早期设计、physical planner 审计、extraction lowering 落点等
-历史记录在 [docs/archive/query](../../../archive/query/)。
+返回：[engine/README.md](../README.md)。

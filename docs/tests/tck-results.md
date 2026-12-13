@@ -3,7 +3,7 @@
 > 状态：生成/参考。最后核验：2026-12-13，main `07c82af9`。
 > 本文件由 `scripts/gen_tck_report.py` 生成；**当前结果以 PR/CI 的 TCK report 为准**。
 > 2026-11-02 的历史快照在
-> [docs/archive/tests/tck-results-2026-11-02.md](../archive/tests/tck-results-2026-11-02.md)。
+> Git 历史。
 
 ## 当前口径
 

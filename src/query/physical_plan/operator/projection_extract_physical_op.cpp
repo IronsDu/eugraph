@@ -528,7 +528,7 @@ folly::coro::AsyncGenerator<DataChunk> ProjectionExtractPhysicalOp::executeChunk
         }
 
         // Deferred destination-label filters (see
-        // docs/query/engine/operators/deferred-label-filter-design.md): the Expand that
+        // docs/query/engine/operators/projection.md): the Expand that
         // would have dropped these rows already emitted them; dropping here,
         // before any downstream operator sees the row, is equivalent.
         std::vector<uint8_t> keep;

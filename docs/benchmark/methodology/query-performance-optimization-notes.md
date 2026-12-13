@@ -1,13 +1,15 @@
 # 查询性能排查与优化笔记（complex-3 复盘）
 
+> 状态：参考（历史复盘；文中绝对数值不作为当前基线）。最后核验：2026-12-13，main `07c82af9`。
+
 > **2026-11-03 更新**：顶点摘要、批量 SemiJoin/无向 Expand、`dst_bound` 精确 seek 等已落地；
 > 最新同机全量数据见 [ldbc-snb-sf0.1-comparison.md](../ldbc-snb-sf0.1-comparison.md) §2。
 > 本文保留当时的定位与推理，作为历史记录；绝对值不要按本文引用。
 > **注意（2026-11-30）**：文中提到的 physical helper（`computeFilterDeferredSlots`、
 > `ctx.defer_disabled_by_pc`、`correlated_subplan_depth` 等）已在 2026-11-28 的规则归位中
 > 删除/迁移；当前实现见
-> [late-materialization-design.md](../../query/engine/operators/late-materialization-design.md) 与
-> [optimizer-next-steps.md](../../query/engine/optimizer/optimizer-next-steps.md) §1。
+> [late-materialization-design.md](../../query/engine/operators/projection.md) 与
+> [optimizer-next-steps.md](../../query/engine/optimizer/roadmap.md) §1。
 
 > 目的：把 complex-3 从 ~490 ms 降到 ~136 ms 的排查过程固化成**可复用的方法**，
 > 并记录已经验证/否证的优化方向，避免后续重复踩坑。
@@ -60,7 +62,7 @@ done
   所以要结合执行计划推断“哪个算子发起了这类存储调用”。
 - **采样只用于定位候选热点**，最终结论用 A/B 计时 + 单变量改动验证。
 
-> 相关：`docs/archive/benchmark/query-value-copy-profiling.md` 记录了更早一轮用同一方法定位
+> 相关：`Git 历史` 记录了更早一轮用同一方法定位
 > complex-10 值拷贝问题的过程。
 
 ## 三、complex-3 案例
@@ -264,8 +266,8 @@ EUGRAPH_PLAN_DEBUG=1 EUGRAPH_PRED_DEBUG=1 ./build-release/eugraph-server ...
 ## 七、相关文档
 
 - [LDBC SNB SF0.1 对比测试](../ldbc-snb-sf0.1-comparison.md) §10：complex-3 的 A/B 数据、neo4j PROFILE 对照；
-- [查询值拷贝性能剖析](../../archive/benchmark/query-value-copy-profiling.md)：complex-10 的逐层归因与 GDB 采样方法；
-- [ProjectionExtract 设计](../../query/engine/operators/projection-extract-design.md) §3.4：本轮的批处理/共享句柄不变量；
+- 查询值拷贝性能剖析：complex-10 的逐层归因与 GDB 采样方法；
+- [ProjectionExtract 设计](../../query/engine/operators/projection.md) §3.4：本轮的批处理/共享句柄不变量；
 - [存储接口](../../storage/interfaces.md)：batch API 的去重语义与失败约定。
 
 ## 八、2026-10-29 当前状态（临时记录，供继续优化）

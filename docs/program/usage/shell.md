@@ -105,4 +105,4 @@ Bye!
 
 ## 架构参考
 
-设计文档见 [server-shell-design.md](../../archive/program/design/server-shell-design.md)。
+设计文档见 server-shell-design.md。

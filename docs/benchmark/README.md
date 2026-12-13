@@ -1,7 +1,6 @@
 # Benchmark 文档
 
 > 状态：当前。最后核验：2026-12-13，main `07c82af9`。
-> 历史 profiling/计划分析见 [docs/archive/benchmark](../archive/benchmark/)。
 
 ## 当前结果
 

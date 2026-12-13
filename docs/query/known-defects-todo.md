@@ -3,7 +3,7 @@
 > 排查 complex-10 正确性缺陷过程中**顺带确认**、但与 complex-10 **无关**的既有缺陷。
 > 每条都附最小复现或代码位置，可直接开工。
 >
-> 来源复盘见 [comprehension-defect-debugging-notes.md](../archive/query/comprehension-defect-debugging-notes.md)。
+> 来源复盘见 comprehension-defect-debugging-notes.md。
 >
 > **状态总览（更新至 2026-12-12）**：
 >
@@ -24,7 +24,7 @@
 > | 13 | 零或多跳 VLE lowering 丢谓词 | ✅ 已修复（2026-11-29） |
 | 14 | dynamic-key IndexJoin 缺 source key 列导致规划失败（#345） | ⏳ 待办 |
 >
-> 新会话的待办入口见 [optimizer-next-steps.md](engine/optimizer/optimizer-next-steps.md) §3。
+> 新会话的待办入口见 [optimizer-next-steps.md](engine/optimizer/roadmap.md) §3。
 
 ## 1. 反向关系模式不匹配 —— 已修复/不再复现（2026-11-29 验证）
 

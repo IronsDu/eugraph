@@ -25,12 +25,12 @@ inline constexpr const char* kEnvSharedPrefixOff = "EUGRAPH_SHARED_PREFIX_OFF";
 inline constexpr const char* kEnvVleOrSplitOff = "EUGRAPH_VLE_OR_SPLIT_OFF";
 /// A/B diagnostic: disable the Top-N runtime boundary pushdown into the
 /// producer (P9a). `1` = no descriptor is produced; the plan is byte-identical
-/// to the pre-P9a plan. Design: docs/query/engine/operators/topn-operator.md.
+/// to the pre-P9a plan. Design: docs/query/engine/operators/order-topn.md.
 inline constexpr const char* kEnvTopNBoundaryOff = "EUGRAPH_TOPN_BOUNDARY_OFF";
 /// A/B diagnostic: disable the destination-first VLE direction candidates
 /// (GenerateVarLenDestinationAnchor / GenerateVarLenDestinationProbe) so the
 /// same binary serves both plans interleaved. Design:
-/// docs/query/engine/operators/varlen-direction-cbo-design.md.
+/// docs/query/engine/operators/vle.md.
 inline constexpr const char* kEnvVleReverseOff = "EUGRAPH_VLE_REVERSE_OFF";
 /// Diagnostic: log the shared-prefix rule's candidate/bail reasons.
 inline constexpr const char* kEnvSharedPrefixDebug = "EUGRAPH_SHARED_PREFIX_DEBUG";
@@ -50,7 +50,7 @@ inline constexpr const char* kEnvProbeMaxCachedEdges = "EUGRAPH_PROBE_MAX_CACHED
 inline constexpr const char* kEnvExpandInputRows = "EUGRAPH_EXPAND_INPUT_ROWS";
 /// Per-Expand output-row budget. 0 disables the budget and restores the
 /// pre-#354 behaviour (one output chunk per 128-row input slice). Design:
-/// docs/query/engine/operators/expand-output-budget.md.
+/// docs/query/engine/operators/expand.md.
 inline constexpr const char* kEnvExpandOutputBudget = "EUGRAPH_EXPAND_OUTPUT_BUDGET";
 /// How many buffered input rows one Expand scan batch processes. The input
 /// slice cap (EUGRAPH_EXPAND_INPUT_ROWS) still bounds staging; this knob

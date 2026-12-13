@@ -1,8 +1,8 @@
 # EuGraph 文档导航
 
 > 状态：当前（导航）。最后核验：2026-12-13，main `07c82af9`。
-> 这里是知识入口：先按任务路由到稳定文档；历史设计/一次性排查在
-> [docs/archive](archive/README.md)，**不作为当前实现依据**。
+> 这里是知识入口：先按任务路由到当前文档。历史设计/一次性排查不再作为
+> docs 目录维护，需要时通过 Git 历史与相关 PR 查阅。
 
 ## 先读
 
@@ -19,13 +19,13 @@
 | 添加/修改 Cypher 语法 | [query/syntax/cypher-syntax.md](query/syntax/cypher-syntax.md)、[query/syntax/cypher-parser-design.md](query/syntax/cypher-parser-design.md) | `src/query/parser/`、`planner/` |
 | 添加查询算子 | [query/engine/README.md](query/engine/README.md)、[query/engine/query-engine-design.md](query/engine/query-engine-design.md) | `src/query/physical_plan/` |
 | 优化器规则/CBO/属性/统计 | [query/engine/optimizer/README.md](query/engine/optimizer/README.md) | `src/query/optimizer/` |
-| slot 身份/pattern join/PE 布局 | [query/engine/optimizer/user-slot-ownership-design.md](query/engine/optimizer/user-slot-ownership-design.md)、[shadowed-name-slot-identity-design.md](query/engine/optimizer/shadowed-name-slot-identity-design.md)、[pattern-join-planner-design.md](query/engine/optimizer/pattern-join-planner-design.md) | `src/query/optimizer/`、`src/query/lowering/` |
-| ORDER BY + LIMIT / TopN / 排序 | [query/engine/operators/topn-operator.md](query/engine/operators/topn-operator.md)、[index-ordered-scan.md](query/engine/operators/index-ordered-scan.md)、[physical-properties.md](query/engine/optimizer/physical-properties.md) | `src/query/physical_plan/operator/topn_*` |
-| Expand 预算/谓词/标签过滤 | [query/engine/operators/expand-output-budget.md](query/engine/operators/expand-output-budget.md)、[expand-neighbor-predicate-pushdown-design.md](query/engine/operators/expand-neighbor-predicate-pushdown-design.md) | `src/query/physical_plan/operator/expand_*` |
-| VLE / IndexProbe / IndexJoin | [query/engine/operators/README.md](query/engine/operators/README.md) | `src/query/optimizer/rules/`、`src/query/physical_plan/operator/` |
-| PE / 延迟物化 / TopN 边界 | [query/engine/operators/projection-extract-design.md](query/engine/operators/projection-extract-design.md)、[late-materialization-design.md](query/engine/operators/late-materialization-design.md) | `src/query/physical_plan/planner/` |
+| slot 身份/pattern join/PE 布局 | [query/engine/optimizer/slots.md](query/engine/optimizer/slots.md)、[pattern-join.md](query/engine/optimizer/pattern-join.md) | `src/query/optimizer/`、`src/query/lowering/` |
+| ORDER BY + LIMIT / TopN / 排序 | [query/engine/operators/order-topn.md](query/engine/operators/order-topn.md)、[physical-properties.md](query/engine/optimizer/physical-properties.md) | `src/query/physical_plan/operator/topn_*` |
+| Expand 预算/谓词/标签过滤 | [query/engine/operators/expand.md](query/engine/operators/expand.md) | `src/query/physical_plan/operator/expand_*` |
+| VLE / IndexProbe / IndexJoin | [query/engine/operators/vle.md](query/engine/operators/vle.md)、[index-access.md](query/engine/operators/index-access.md)、[operators/README.md](query/engine/operators/README.md) | `src/query/optimizer/rules/`、`src/query/physical_plan/operator/` |
+| PE / 延迟物化 / TopN 边界 | [query/engine/operators/projection.md](query/engine/operators/projection.md) | `src/query/physical_plan/planner/` |
 | 执行模型/协程/PROFILE/事务/错误 | [query/engine/execution/README.md](query/engine/execution/README.md) | `src/query/executor/`、`src/query/physical_plan/` |
-| EXPLAIN 计划树 | [query/engine/explain/explain-design.md](query/engine/explain/explain-design.md)、[explain-semantic-metadata.md](query/engine/explain/explain-semantic-metadata.md) | `src/query/physical_plan/explain/` |
+| EXPLAIN 计划树 | [query/engine/explain/explain.md](query/engine/explain/explain.md) | `src/query/physical_plan/explain/` |
 | KV 编码/存储接口/索引 | [storage/README.md](storage/README.md) | `src/storage/` |
 | 在线索引构建 | [storage/online-index-build-design.md](storage/online-index-build-design.md) | `src/storage/index/` |
 | 数据导入/CSV Loader | [program/usage/loader.md](program/usage/loader.md)、[program/design/loader-design.md](program/design/loader-design.md) | `src/program/loader/` |
@@ -33,7 +33,6 @@
 | 测试/TCK | [tests/README.md](tests/README.md) | `tests/`、`tests/tck/` |
 | 诊断/trace/环境变量 | [debugging/metrics-and-tracing.md](debugging/metrics-and-tracing.md)、[reference/environment-variables.md](reference/environment-variables.md) | `src/common/config/env_vars.hpp` |
 | 已知缺陷 | [query/known-defects-todo.md](query/known-defects-todo.md) | — |
-| 历史设计/旧 benchmark | [archive/README.md](archive/README.md) | — |
 
 ## 文档地图
 
@@ -47,12 +46,11 @@
 | 程序/服务 | [program/usage/server.md](program/usage/server.md)、[service/README.md](service/README.md) | server/shell/loader、RPC/Bolt/Web |
 | 测试 | [tests/README.md](tests/README.md) | TCK、Bolt 驱动 |
 | 构建/参考 | [build/build-guide.md](build/build-guide.md)、[reference/environment-variables.md](reference/environment-variables.md) | 构建、依赖、env |
-| 历史 | [archive/README.md](archive/README.md) | 已完成设计/审计/一次性分析 |
 
 ## 文档状态约定
 
 - **当前**：描述 main 上的实现；接口/行为变化时同 PR 更新。
-- **设计（未实现）**：写明前置条件/验收；实现后并入当前主题或 archive。
+- **设计（未实现）**：写明前置条件/验收；实现后并入当前主题；历史记录通过 Git 历史/PR 查阅。
 - **历史**：只用于复盘，不保证代码路径/数字正确；不进入主路由。
 - 每个目录的 `README.md` 是该目录的入口；新文档必须被某个目录 README 链接。
 - 提交前可跑 `python3 scripts/check_docs.py --strict --write-index`：检查链接/失效代码路径/

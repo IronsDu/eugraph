@@ -3,7 +3,7 @@
 
 Checks:
   - relative Markdown links resolve;
-  - active docs (not docs/archive) do not reference missing repo files in backticks;
+  - active docs do not reference missing repo files in backticks;
   - every active doc has a 状态/Status header (warning unless --strict).
 
 Usage:
@@ -112,19 +112,19 @@ def status_of(p: Path) -> str:
 
 
 def write_index() -> None:
-    active, archived = [], []
+    active = []
     for p in iter_docs():
         if p.name == "INDEX.md" or p.name == "README.md":
             continue
         if "已迁移" in status_of(p):
             continue
-        (archived if is_archive(p) else active).append(p)
+        active.append(p)
 
     lines = [
         "# 文档索引",
         "",
         "> 由 `python3 scripts/check_docs.py --write-index` 生成；不要手工编辑。",
-        "> 当前文档只列 active 区；历史设计/一次性分析见 [archive/README.md](archive/README.md)。",
+        "> 历史设计/一次性分析不再作为 docs 文件维护；需要时查 Git 历史与相关 PR。",
         "",
         "## 当前文档",
         "",
@@ -134,12 +134,8 @@ def write_index() -> None:
     for p in active:
         rel = p.relative_to(DOCS).as_posix()
         lines.append(f"| [{rel}]({rel}) | {title_of(p)} | {status_of(p)} |")
-    lines += ["", "## 归档", "", "| 文档 | 标题 | 状态 |", "|---|---|---|"]
-    for p in archived:
-        rel = p.relative_to(DOCS).as_posix()
-        lines.append(f"| [{rel}]({rel}) | {title_of(p)} | {status_of(p)} |")
     (DOCS / "INDEX.md").write_text("\n".join(lines) + "\n")
-    print(f"wrote {DOCS / 'INDEX.md'} ({len(active)} active, {len(archived)} archived)")
+    print(f"wrote {DOCS / 'INDEX.md'} ({len(active)} active)")
 
 
 def main() -> int:

@@ -233,7 +233,7 @@ grep '\[io-trace\]' /tmp/trace.log | tail -1
 ### 7.2 对照计划
 
 ```bash
-EUGRAPH_PLAN_DEBUG=1 EUGRAPH_PRED_DEBUG=1 ./build-release/eugraph-server ... 
+EUGRAPH_PLAN_DEBUG=1 EUGRAPH_PRED_DEBUG=1 ./build-release/eugraph-server ...
 # 触发一次规划后
 grep '\[PLAN\]' /tmp/server.log | tail -60
 grep '\[PRED\]' /tmp/server.log | tail -10
@@ -266,7 +266,7 @@ grep '\[DPL\]' /tmp/server.log | grep 'whole_vertex=1'
 - [执行模型：协程/流式与 IO 调度](../query/engine/execution/execution-model.md)
 - [Storage 操作成本与 seek/dispatch 基准](../benchmark/methodology/storage-operation-costs.md)
 - [查询性能排查与优化笔记（GDB 采样、A/B 纪律）](../benchmark/methodology/query-performance-optimization-notes.md)
-- [ProjectionExtract 按需物化与 slot 体系](../query/engine/operators/projection-extract-design.md)
+- [ProjectionExtract 按需物化与 slot 体系](../query/engine/operators/projection.md)
 - [构建指南](../build/build-guide.md)（ASan/UBSan）
 
 ## 10. 算子上下文归属：语句作用域，不用 TLS（2026-11-12）
