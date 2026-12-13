@@ -82,7 +82,7 @@ std::string describePrefetchGap(const binder::BoundExpression& expr);
 
 std::string objectLabel(const binder::BoundExpression& expr) {
     if (const auto* cref = std::get_if<binder::BoundColumnRef>(&expr))
-        return cref->name + "#" + std::to_string(cref->slot_id);
+        return cref->name + "#" + std::to_string(cref->slot_id) + "@" + std::to_string(cref->column_index);
     if (const auto* vref = std::get_if<binder::BoundVariableRef>(&expr))
         return vref->name;
     if (const auto* fn = std::get_if<std::unique_ptr<binder::BoundFunctionCall>>(&expr); fn && *fn) {
