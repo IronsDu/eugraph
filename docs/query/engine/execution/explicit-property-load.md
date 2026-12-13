@@ -451,9 +451,11 @@ Set(items=[n.count = n.count + 1])
 
 ### Phase 4：写路径
 
-- SET/MERGE/DELETE/CREATE 的写前读改为 `ReadEntityForWrite`，或形成明确的
-  “DML 内部读”例外清单并写入 explain/PROFILE。
-- 测试：写语义、并发/事务边界、TCK。
+- **已实现**：SET/MERGE/DELETE/CREATE 的 `ExpressionEvaluator::prefetch` 调用已移除；
+  写算子的表达式由需求侧 PE 物化，写前旧值/标签读取仍由各写算子的存储 API 承担。
+- 全量 `query_executor_tests` 771/771、`optimizer_tests` 238/238 通过。
+- 待办：把写算子内部的旧值/标签读取抽成 `ReadEntityForWrite`（或明确的 DML 内部读
+  例外清单），并写入 explain/PROFILE；DML 并发/事务边界测试。
 
 ### Phase 5：删除机制 + 强制不变量
 
