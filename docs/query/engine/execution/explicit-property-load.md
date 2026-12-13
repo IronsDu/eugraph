@@ -637,6 +637,22 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
   外还包括 `LabelCast` 与 undeclared weak property 两类 static 读取。因此这两个调用点
   保留，直到 weak/label-cast 的 PE 覆盖完成、并落地专用 synthesized 算子。
 
+### LabelCast 的已知缺口
+
+`MATCH (n:Person) RETURN n.firstName, n::Person.firstName` 的计划只有：
+
+```text
+Project(...)
+└─ ProjectionExtract(load=[n.firstName])
+   └─ NodeByLabelScan(n, Person)
+```
+
+LabelCast 对象没有被改写/物化成 whole vertex；隔离 enforce 下 Project 仍把
+`n` 当裸顶点。尝试在 requirement 中给 LabelCast 对象加 `need_whole_vertex`
+没有生效（`varNameFromObject` / dynamic 分支路径未命中），lowering 跳过 flat
+改写还会触发 variant 崩溃。需要专门的 LabelCast 表示/lowering 修复，不能靠
+requirement 单点补丁。
+
 ## 12. 相关文档
 
 - [evaluator.md](evaluator.md)：现有 prefetch 机制、目标不变量和迁移计划。
