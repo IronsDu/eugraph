@@ -16,6 +16,16 @@ namespace compute {
 
 namespace {
 
+/// Old value for rollback from the explicitly materialised whole vertex.
+/// SET targets are demand-collected as whole vertex, so this avoids a hidden
+/// per-property store read; the fallback is only for a partial object.
+std::optional<PropertyValue> oldPropertyFromVertex(const VertexValue& vertex, LabelId lid, uint16_t pid) {
+    auto it = vertex.properties.find(lid);
+    if (it == vertex.properties.end() || pid >= it->second.size())
+        return std::nullopt;
+    return it->second[pid];
+}
+
 void ensureLabelDefProp(std::unordered_map<LabelId, LabelDef>& label_defs, LabelId lid, uint16_t pid,
                         const std::string& prop_name, PropertyType prop_type) {
     auto it = label_defs.find(lid);
@@ -334,10 +344,12 @@ folly::coro::AsyncGenerator<DataChunk> SetPhysicalOp::executeChunk() {
                         };
                         std::vector<RemovedProp> removed;
                         auto remove_at = [&](LabelId lid, uint16_t pid) -> folly::coro::Task<void> {
-                            auto old_props = co_await store_.getVertexProperties(vid, lid);
-                            std::optional<PropertyValue> old;
-                            if (old_props && old_props->size() > pid && (*old_props)[pid].has_value())
-                                old = (*old_props)[pid].value();
+                            std::optional<PropertyValue> old = oldPropertyFromVertex(vertex, lid, pid);
+                            if (!old) {
+                                auto old_props = co_await store_.getVertexProperties(vid, lid);
+                                if (old_props && old_props->size() > pid && (*old_props)[pid].has_value())
+                                    old = (*old_props)[pid].value();
+                            }
                             co_await store_.deleteVertexProperty(vid, lid, pid);
                             removed.push_back(RemovedProp{lid, pid, std::move(old)});
                         };
@@ -429,10 +441,13 @@ folly::coro::AsyncGenerator<DataChunk> SetPhysicalOp::executeChunk() {
                                 "': the vertex does not have that label. Add it first with SET n:" + label_name +
                                 ", or write n." + item.prop_name + " (weak mode).");
                         }
-                        auto old_props = co_await store_.getVertexProperties(vid, *item.resolved_label_id);
-                        if (old_props && old_props->size() > *item.resolved_prop_id &&
-                            (*old_props)[*item.resolved_prop_id].has_value())
-                            rollback_value = (*old_props)[*item.resolved_prop_id].value();
+                        rollback_value = oldPropertyFromVertex(vertex, *item.resolved_label_id, *item.resolved_prop_id);
+                        if (!rollback_value.has_value()) {
+                            auto old_props = co_await store_.getVertexProperties(vid, *item.resolved_label_id);
+                            if (old_props && old_props->size() > *item.resolved_prop_id &&
+                                (*old_props)[*item.resolved_prop_id].has_value())
+                                rollback_value = (*old_props)[*item.resolved_prop_id].value();
+                        }
                         co_await store_.putVertexProperty(vid, *item.resolved_label_id, *item.resolved_prop_id, pv);
                         written_at = std::make_pair(*item.resolved_label_id, *item.resolved_prop_id);
                     } else {
@@ -469,9 +484,12 @@ folly::coro::AsyncGenerator<DataChunk> SetPhysicalOp::executeChunk() {
                                 }
                             }
                             if (pid != UINT16_MAX) {
-                                auto old_props = co_await store_.getVertexProperties(vid, home.label);
-                                if (old_props && old_props->size() > pid && (*old_props)[pid].has_value())
-                                    rollback_value = (*old_props)[pid].value();
+                                rollback_value = oldPropertyFromVertex(vertex, home.label, pid);
+                                if (!rollback_value.has_value()) {
+                                    auto old_props = co_await store_.getVertexProperties(vid, home.label);
+                                    if (old_props && old_props->size() > pid && (*old_props)[pid].has_value())
+                                        rollback_value = (*old_props)[pid].value();
+                                }
                                 co_await store_.putVertexProperty(vid, home.label, pid, pv);
                                 written_at = std::make_pair(home.label, pid);
                             }
