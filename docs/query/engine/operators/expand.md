@@ -1,14 +1,10 @@
 # Expand 算子
 
-> 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
-> 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
-> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
-> 本页内容：输出行预算（#354/#379）、邻居标量属性谓词下推、目标标签过滤优化。
-
+> 状态：当前设计。
+> 本文内容：输出行预算、邻居标量属性谓词下推、目标标签过滤。
 
 ## 输出行预算（#354/#379）
 
-> 状态：2026-12-13，**已实现并合并**（PR #379，main `07c82af9`）。
 > 关联：[Issue #354](https://github.com/IronsDu/eugraph/issues/354)、
 > [#290](https://github.com/IronsDu/eugraph/issues/290)（128 输入上限的来源）。
 > 入口：`src/query/physical_plan/operator/expand_physical_op.*`、
@@ -26,7 +22,7 @@
 - 输入切片放大到 512/1024 能减少 chunk 数和扫描/过滤 per-batch 开销，但直接放大默认值
   会让单输出 chunk 重新变成无界，违背 #290。
 
-当前 main 的基线（2026-12-12 重测，128 默认）：
+SF1 基线（128 默认）：
 
 | query | 128 min | 512 min | 1024 min |
 |---|---:|---:|---:|
@@ -189,10 +185,10 @@ SF1 的这些形状没有单个 Expand 调用输出超过 128k，因此 `budgetH
 
 - 不调大 `EUGRAPH_EXPAND_INPUT_ROWS` 默认值；不把输出预算做成计划决策/CBO。
 - 不做 PE 跨 chunk 聚合（把内存风险搬到 PE）。
-- 不做全局 MemoryTracker/spill（P10）。
+- 不做全局 MemoryTracker/spill（内存治理后续）。
 - 不按 label/query id 特判；宽输入列/STRING 的回退是行宽/拷贝成本启发式，不是查询特判。
 
-### 6. 复现
+### 6. 验证方法
 
 ```bash
 ## 构建
@@ -217,10 +213,8 @@ EUGRAPH_EXPAND_OUTPUT_BUDGET=0   # legacy
 - [#354](https://github.com/IronsDu/eugraph/issues/354)：本项 issue；
 - [SF1 benchmark 表](../../../benchmark/ldbc-snb-sf1-comparison.md)。
 
-
 ## 邻居标量属性谓词下推
 
-> 状态：已实现（Phase 1，2026-12-06；默认开启，A/B/行值/TCK 验证见 §14）。
 > 目标：把 **Filter 中针对 Expand 目标顶点标量属性的谓词**下推到 Expand，在扫描边后、
 > 构建中间结果前丢弃不匹配的行；不碰存储、不引入缓存、不依赖标签派生关系。
 > PoC 证据见文末 §11（本地未提交 PoC：c3 −30%、c9 −21%）。
@@ -239,7 +233,7 @@ EUGRAPH_EXPAND_OUTPUT_BUDGET=0   # legacy
 
 - 不改 KV 编码、不加索引/缓存、不做 edge projection、不改 label 语义。
 - 不做 VLE 的属性下推、不做源端属性下推、不做任意表达式/OR/IN/函数谓词（后续阶段）。
-- 不在本阶段删除 Filter 或改写 PE 需求（见 §8 的 Phase 2）。
+- 不在本阶段删除 Filter 或改写 PE 需求（见 §8 的 后续能力）。
 - 不优化 c5 的边属性（`joinDate`）——那是独立方向。
 
 ### 2. 现状与证据
@@ -309,7 +303,7 @@ PoC（把同样的 range 挂到 Expand，Expand 内读属性并过滤；Filter/P
 - coalesce 产生多个值（多标签都声明同名属性）：**不下推该行**，保留给上方 Filter
   判断，保证语义完全一致；只对“恰好一个标量值”的行做预过滤。
 - 值的运行时类型与字面量不一致：保留该行，交上方 Filter。
-- 下推是**冗余预过滤**：上方 Filter 原样保留（Phase 1），因此任何保守处理都不会
+- 下推是**冗余预过滤**：上方 Filter 原样保留（基础能力），因此任何保守处理都不会
   改变结果。
 
 ### 4. 模块归属与数据流
@@ -442,8 +436,8 @@ using ExpandPushedPredicateMap =
 把行原样交给上方 Filter。它只影响执行细节，不改变计划选择；用于避免非选择性谓词
 把属性读翻倍。descriptor 的存在/成本门控仍由 analysis 决定。
 
-**为什么不在这里删 Filter/PE**：Phase 1 保留 Filter 作为正确性兜底；survivor 仍会被
-上方 PE 读一次属性（c3 仅 13.7k 行，代价可忽略）。Phase 2 可在 optimizer 里删除已
+**为什么不在这里删 Filter/PE**：基础能力 保留 Filter 作为正确性兜底；survivor 仍会被
+上方 PE 读一次属性（c3 仅 13.7k 行，代价可忽略）。后续能力 可在 optimizer 里删除已
 下推的合取项/PE demand，省掉 survivor 的重复读，但会动 requirements/Filter 拆分，
 单独评估。
 
@@ -452,7 +446,7 @@ using ExpandPushedPredicateMap =
 设 Expand 输出 N 行，谓词通过 S 行：
 
 - baseline：Expand N；PE 读属性 N；Filter 丢弃 N−S；下游处理 N。
-- 下推（Phase 1）：Expand 读属性 N，过滤；PE 读 survivor S；下游处理 S。
+- 下推（基础能力）：Expand 读属性 N，过滤；PE 读 survivor S；下游处理 S。
 - 属性读：N+S（比 baseline 多 S）；节省：下游/PE 对 N−S 行的处理与中间结果。
 - 选择性好（S≪N）→ 净收益；选择性差（S≈N）→ 多 N 次属性读，可能回归。
 
@@ -464,11 +458,11 @@ using ExpandPushedPredicateMap =
 4. 观测：`pushedFilterDropped`/`pushedFilterDisabled`/EXPLAIN，测试必须证明路径生效；
 5. 不对 optional/left join、写语句、VLE、Limit/Aggregate 间的 Filter 下推。
 
-默认策略：**Phase 1 默认开启**（只对 eligible 形状生效），保留
-`EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF=1` 作为 kill switch；实现 PR 必须先跑 21 条 +
-TCK + 3×5 A/B，若出现回归则改为默认关。c9 通过率 13%，80% 的 guard 阈值不会误关。
+默认策略：对 eligible 形状默认开启，保留 `EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF=1`
+作为运行时回退。发布前需完成 21 条语义对照、受影响 TCK 子集和同二进制 A/B；若出现回归则改为默认关。
+c9 通过率 13%，80% 的 guard 阈值不会误关。
 
-### 9. 测试计划
+### 9. 验证要求
 
 #### 9.1 单元测试（optimizer）
 
@@ -492,42 +486,17 @@ TCK + 3×5 A/B，若出现回归则改为默认关。c9 通过率 13%，80% 的 
 - 受影响 TCK 子集；PR 后全量 TCK/ASan（CI）；
 - EXPLAIN 证明 `pushedPredicate` 生效，guard 未误关。
 
-### 10. 实施步骤
+### 12. 边界、兼容与回退
 
-1. **analysis + descriptor**（optimizer/analysis）：
-   - 新文件 `expand_predicate_pushdown.{hpp,cpp}`；`ExpandStrategy` 加 map；
-   - 单测覆盖 eligibility/成本/拒绝形状。
-2. **physical 转发 + 执行**：
-   - `plan_expand_operators.cpp` 传 descriptor；
-   - `expand_physical_op` 批量读/比较/过滤/guard/explain/计数器；
-   - 单测覆盖语义边界。
-3. **集成与测量**：21 行、A/B、TCK 子集；修正阈值。
-4. **文档/基准/PR**：设计文档与 benchmark 同步；默认开关决策。
-
-预计工作量：analysis/descriptor 2–3 天，physical 2–3 天，测试/测量 2–3 天；不涉及
-storage/KV/grammar/Bolt/Thrift。
-
-### 11. PoC 证据（未提交）
-
-- 分支 `poc/edge-projection`，patch 保存在 `bench-logs/poc-early-filter.patch`；
-  PoC 直接在 physical planner 解析 predicate 并挂到 Expand，另含内存仪表，**不是正式实现**。
-- 测量：SF1，personId=933，3 warmup + 5，同二进制交错；baseline 1479.9/1560.8 ms，
-  只下推 1032.5/1228.2 ms（−30%/−21%）；行数 1/20 一致。
-- 仅下推 + 内存仪表（非生产）556/645 ms（−62%/−59%），说明剩余瓶颈是 914k 次属性读；
-  这部分要 edge 投影/索引，不在本方案。
-
-### 12. 风险、兼容与回滚
-
-- **T2 计划形状/执行策略变更**：新增 per-Expand descriptor；无外部 API/KV/Bolt/grammar
+- **计划形状/执行策略变更**：新增 per-Expand descriptor；无外部 API/KV/Bolt/grammar
   变化，无 TCK 基线变化。
 - 风险：optional/limit 语义、非选择性回归、c9 余量小、物理重复属性读；通过 §3.2 限制、
   §8 守卫、§9 测试覆盖。
 - 回退：`EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF=1`；默认开启（eligible 形状）；
-  descriptor 不存在时 physical 行为与 baseline 完全一致。实现 PR 的 A/B/TCK 若有回归，
-  合并前改为默认关。
+  descriptor 不存在时 physical 行为与 baseline 完全一致。发布前 A/B/TCK 若有回归，改为默认关。
 - 兼容性：无历史数据/重导入要求；不碰存储。
 
-### 13. 已定决策（模块归属与落地方式）
+### 13. 模块归属与实现位置
 
 1. **descriptor 放在 `ExpandStrategy`（optimizer/analysis），不新增 `ChosenPlan` 字段。**
    原因：它是 per-Expand 执行策略，和 `neighbor_cache`/`defer_dst_label_filter` 同类；
@@ -536,19 +505,19 @@ storage/KV/grammar/Bolt/Thrift。
 2. **无 stats 时采用运行期 guard。** analysis 有统计时先估算选择性；无统计时产 descriptor
    但标记未知，Expand 采样后根据通过率关闭剩余预过滤。guard 是执行期预算/回退（同类于
    `dst_label_fetch_budget`），不是计划选择。
-3. **Phase 1 默认开启（仅 eligible 形状），实现 PR 的 A/B/TCK 无回归后保持默认开；**
+3. **基础能力 默认开启（仅 eligible 形状），发布前 A/B/TCK 无回归后保持默认开；**
    保留 `EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF` kill switch；若发现回归则合并前改为默认关。
-4. **Phase 2 单独 PR**：删除已下推的 Filter 合取项/PE demand（省 survivor 重复读）涉及
-   requirements/Filter 拆分，风险与收益不对等，不混入 Phase 1。
+4. **后续能力单独设计**：删除已下推的 Filter 合取项/PE demand（省 survivor 重复读）涉及
+   requirements/Filter 拆分，风险与收益不对等，不混入 基础能力。
 5. **调用点保持现有 `analyzeExpandStrategy` 位置**（planBound/planChosen 入口）：
    决策代码在 optimizer/analysis，physical planner 只是计划入口的调用者/转发者；不把
    eligibility 搬进 physical，也不为此重构 optimizer pipeline。
 
 上述决策不改变 §2 的预期收益（c3 −30%、c9 −21%）；实现按 §10 的顺序进行。
 
-### 14. 实现与验证（Phase 1，2026-12-06）
+### 14. 实现与验证
 
-#### 14.1 落地位置
+#### 14.1 实现位置
 
 | 层 | 文件 | 内容 |
 |---|---|---|
@@ -558,7 +527,7 @@ storage/KV/grammar/Bolt/Thrift。
 | physical_plan/planner | `plan_expand_operators.cpp` | 只查 map 并 `setPushedPredicate`；`dst_bound` 时不转发；不解析 Filter |
 | physical_plan/operator | `expand_physical_op.{hpp,cpp}` | 批量读 values-only coalesce、按 descriptor 比较/丢弃、运行期 guard、计数器、EXPLAIN |
 
-Phase 1 保留 Filter 与 PE demand 不变；下推只是冗余预过滤。缺失属性（null）丢弃；
+基础能力 保留 Filter 与 PE demand 不变；下推只是冗余预过滤。缺失属性（null）丢弃；
 多值 coalesce 或运行时类型不符的行保留给上方 Filter。`estimated_selectivity` 当前恒为 0
 （引擎还没有属性分布统计），因此所有下推都走运行期 guard。
 
@@ -606,15 +575,12 @@ Phase 1 保留 Filter 与 PE demand 不变；下推只是冗余预过滤。缺�
   本地 release 跑 434 scenarios / 1692 steps，全部通过；全量 TCK/ASan 由 PR 的
   required checks 覆盖。
 
-#### 14.4 Phase 2（未包含）
+#### 14.4 后续能力（不在本设计范围）
 
 删除已下推的 Filter 合取项与对应 PE demand，省掉 survivor 的重复属性读；需要动
 requirements/Filter 拆分，按 §13 决策单独 PR。
 
-
 ## 目标标签过滤优化
-
-> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
 
 ### 1. 背景
 
@@ -665,95 +631,17 @@ complex-3 的这一步约 5.8 万邻居，实测旧实现约 60.6ms。
 阈值 4096 是实测折中：小集合点查更便宜，无条件扫描会让 complex-2/8/10 这类
 小集合查询变慢。
 
-### 4. 性能
+### 4. 代价与边界
 
-#### 4.1 重新导入数据
-
-使用 sf0.1 原始 CSV 重新导入，避免沿用旧数据目录：
-
-```text
-social_network-sf0.1-CsvBasic-LongDateFormatter
-schema: /tmp/loader-schema-sf01-basic.json
-loader: --batch-size 5000 --rpc-connections 4 --parallel-files 4
-```
-
-说明：本节标签过滤 A/B 使用首次 fresh import（未导入 Person `email`/`speaks`），
-因为 friend_msg / complex-6 的读取路径不使用这两个属性；最终与 neo4j 对照使用补齐
-`email`/`speaks` 的导入数据（见 benchmark §4）。
-
-导入后核对：
-
-- 顶点：327,588
-- 边：1,477,965
-- Person：1,528
-- Message：286,744
-
-把导入后的数据目录复制成两份，分别启动：
-
-- `base`：`ad71a72^`（仅去掉标签过滤改动）
-- `opt`：`ad71a72`（本分支）
-
-同机、同数据、同参数、8 compute、cache 256MB，交错执行取 min。
-
-#### 4.2 核心步骤
-
-| 项目 | base | opt | 变化 |
-|---|---:|---:|---:|
-| friend_msg（complex-3 核心步骤） | 56.47ms | **35.64ms** | **1.58×** |
-
-#### 4.3 全量 short + complex
-
-| 查询 | base (ms) | opt (ms) | opt/base |
-|---|---:|---:|---:|
-| short-1 | 1.07 | 0.91 | 0.85 |
-| short-2 | 3.66 | 3.58 | 0.98 |
-| short-3 | 0.90 | 0.92 | 1.03 |
-| short-4 | 1363.08 | 1356.44 | 1.00 |
-| short-5 | 395.45 | 393.42 | 0.99 |
-| short-6 | 397.34 | 395.57 | 1.00 |
-| short-7 | 392.77 | 397.20 | 1.01 |
-| complex-1 | 16.82 | 16.92 | 1.01 |
-| complex-2 | 14.69 | 14.50 | 0.99 |
-| complex-3 | 130.90 | 131.63 | 1.01 |
-| complex-4 | 7.84 | 8.10 | 1.03 |
-| complex-5 | 504.36 | 470.32 | **0.93** |
-| complex-6 | 124.40 | 89.88 | **0.72** |
-| complex-7 | 4.40 | 4.36 | 0.99 |
-| complex-8 | 3.43 | 3.44 | 1.00 |
-| complex-9 | 407.48 | 393.71 | 0.97 |
-| complex-10 | 34.55 | 34.84 | 1.01 |
-| complex-11 | 6.89 | 6.52 | 0.95 |
-| complex-12 | 353.43 | 350.52 | 0.99 |
-| complex-13 | 1.12 | 1.07 | 0.96 |
-| complex-14 | 80651.68 | 75619.08 | **0.94** |
-
-读法：
-
-- complex-6 从 **124.4ms 降到 89.9ms（-28%）**，其计划中包含 `(post:Post)` 大集合目标标签过滤；
-- complex-5、complex-14 也分别约 -7%、-6%，但未像 friend_msg 一样逐算子拆解，不能全部归因于同一路径；
-- complex-3 整体仅 1% 波动：其核心 friend→message 步骤已 1.58×，但 City/Country/属性部分占主导；
-- short-4..7 是更新/事务型查询（约 0.4–1.3s），标签过滤不参与，base/opt 基本一致；
-- 其余 complex 在 ±3% 内，complex-4 约 +3% 属于小集合点查路径的边界波动。
-
-### 5. 代价与边界
-
-- 多标签过滤可能扫多张 `label_fwd`；小集合仍走点查；
+- 多标签过滤可能扫描多张 `label_fwd`；小集合仍走逐邻居点查，避免把小的 `complex-2/8/10` 拖慢；
 - `neighbor_set`/`members` 内存 O(邻居数 + 命中标签数)；
-- 大标签（如 Message 28 万）全扫是顺序 I/O，但若 neighbor 数很小，点查更便宜，故保留阈值；
-- 标签前向索引与标签点查结果必须一致；由现有 `scanVerticesByLabel` 提供。
+- 大标签（如 Message 28 万）全扫是顺序 I/O，但若 neighbor 数很小，点查更便宜，因此保留 4096 阈值；
+- 标签前向索引与标签点查结果必须一致；由现有 `scanVerticesByLabel` 提供；
+- 阈值可按 `label_count / neighbor_count` 自适应，但需要按查询形状/数据分布验证后再调整；
+- IN/OUT 邻接缓存默认关闭（N=0，`edge_index` 全量）；编码见 [kv-encoding.md](../../../storage/kv-encoding.md)。
 
-### 6. 验证
-
-- `query_executor_tests`：584/584
-- `eugraph_tests`：77/77
-- 全量 ctest：**1304/1304**，含 `tck_tests`（723.90s）全部通过
-- 上述 fresh import A/B 使用 baseline/opt 两个二进制，对同一份导入数据的两份副本交错测试
-
-### 7. 后续
-
-- 阈值可按实际标签基数自适应：例如 `label_count / neighbor_count` 决定扫描或点查；
-- IN/OUT 邻接缓存已在 `feat/storage-vertex-data` 中实现，但默认关闭（N=0，`edge_index` 全量）；编码与实测见 [kv-encoding.md](../../../storage/kv-encoding.md)。本文的分析范围仍只限标签过滤；
-- 本分支只提交标签过滤优化及本分析文档。
+验证以“标签过滤结果与逐邻居 `getVertexLabelsBatch` 逐行一致”为准；性能回归按同机
+A/B 与 benchmark 文档记录，不在本文重复原始测量表。
 
 ### 5. 无类型 Expand 的单次邻接扫描与计划显示
 
@@ -780,7 +668,7 @@ loader: --batch-size 5000 --rpc-connections 4 --parallel-files 4
 - `count(m)` 不生成只用于属性/标签物化的 `ProjectionExtract`；
 - `count(m.name)` 才生成属性加载的 `ProjectionExtract`。
 
-### 5. 按标签规模+目的端数估价的成本模型（2026-11-11）
+### 5. 按标签规模+目的端数估价的成本模型
 
 `ffd1ffdd` 把固定阈值从 4096 提到 65,536（按**边数**），仍是单点折中：
 每邻居 fetch 的成本按**去重后的目的端数**增长，标签扫描的成本按**该标签顶点数**
@@ -810,7 +698,7 @@ prefer_fetch = scan_rows > 0 ? distinct × 12 <= scan_rows
 回归：`query_executor_tests` 635/635、`optimizer_tests` 124/124、
 `verify_ldbc_results.py` 21/21 语义一致。
 
-### 6. 扫描路径按算子 memo（2026-11-12）
+### 6. 扫描路径按算子 memo
 
 `filterDstLabels` 每处理一个输入 chunk 调用一次，而扫描路径每次都会把**整张标签**
 从头扫一遍。c11/SF1 的 `(friend)-[workAt:WORK_AT]->(company:Company)` 有 2,089 个

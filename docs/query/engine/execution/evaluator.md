@@ -1,15 +1,9 @@
 # 表达式求值 / Evaluator
 
-> 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
-> 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
-> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
-> 本页内容：Prefetch 设计、临时对象复用与分配优化、表达式求值不发起 IO。
-
+> 状态：当前设计。
+> 本文内容：Prefetch 设计、临时对象复用与分配优化、表达式求值不发起 IO。
 
 ## Prefetch 设计
-
-> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
-
 
 ### 1. 问题
 
@@ -112,11 +106,8 @@ auto ldef    = folly::coro::blockingWait(meta->getLabelDefById(lid));
 - `src/query/physical_plan/operator/*.cpp`（prefetch 调用点）
 - `src/query/planner/bound_expression/bound_expression_walk.hpp`（共享的表达式 child 遍历）
 
-
 ## 临时对象复用与分配优化
 
-> **状态**：已落地第一批（P0/P1），后续项见 §8。
-> **日期**：2026-11-03。
 > **范围**：`ExpressionEvaluator` 及其在物理算子中的生命周期；不改 KV 布局、不加二级索引、不做
 > intra-query 并行、不写手写 SIMD。
 > **动机**：查询执行已经有 `DataChunk` / `ColumnBuffer` / `SelectionVector` 的列式外壳，但
@@ -142,7 +133,7 @@ auto ldef    = folly::coro::blockingWait(meta->getLabelDefById(lid));
 | [aggregate_physical_op.cpp](../../../../src/query/physical_plan/operator/aggregate_physical_op.cpp) | 每 chunk 构造 `vector<vector<Value>>` / `vector<vector<vector<Value>>>`，再逐行拷入 `Row` |
 | `temp_columns_` | `std::deque<Column>` 只 `push_back`，从不复用；Aggregate/Sort 的 evaluator 跨 chunk 复用，池会一直增长 |
 | evaluator 生命周期 | Filter/Project 每 chunk 新建；Aggregate/Sort 跨 chunk 复用但不 reset |
-| 存储回调 | `scanEdgesCallback` 是 `std::function`，每边一次类型擦除调用（P2） |
+| 存储回调 | `scanEdgesCallback` 是 `std::function`，每边一次类型擦除调用（后续） |
 
 旧版 c10 的采样曾显示 **80% 在堆分配/释放**；`evalMap` 的注释记录了
 `collect({msg, likeTime})` 从 **28.0M 次分配降到 1.7M**。说明这条线真实存在，但当前版本
@@ -373,7 +364,6 @@ DuckDB 的向量化执行里，以下模式和本设计同构（本次核对了
 完整审计、代码位置与 LDBC 证据见 Git 历史 与
 [comparison §3.10](../../../benchmark/ldbc-snb-sf0.1-comparison.md)。
 
-
 ## 表达式求值不发起 IO
 
 Status: 设计（未实施）。本文记录问题、证据、目标不变量与分阶段落地方案。
@@ -436,7 +426,7 @@ Status: 设计（未实施）。本文记录问题、证据、目标不变量与
    目前都依赖这条隐式兜底。需求侧已经存在（`PlanRequirements` / PE 计划），缺的
    是**覆盖完整性**——本轮卡住的正是"probe 产出的变量没有 PE 计划"这一类缺口。
 
-### 分阶段落地
+### 实现范围
 
 1. **让它变响**：求值器不再持有 `store`（或只记账不读）；本该 IO 的位置记
    `unplanned_io` 计数、返回 NULL，debug 构建直接 assert。
@@ -455,7 +445,7 @@ Status: 设计（未实施）。本文记录问题、证据、目标不变量与
 - 不得以"预取缓存"替代显式物化：缓存只能出现在 IO 算子内部，用于合并同一批
   顶点读取。
 
-### 已落地：`labels()` 读标签列（2026-11-11，提交 `5d023de8`）
+### `labels()` 读标签列
 
 `labels(x)` / `n:Label` 只需要标签集合，却曾只能从**已构造的 VertexValue** 里取标签，
 于是需求收集把实参标成"整顶点"，`WHERE m:Comment` 就变成逐行 `ConstructVertex`

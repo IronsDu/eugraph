@@ -1,15 +1,12 @@
 # PatternComprehension shared-prefix fork
 
-> 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
-> 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
-> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
-> 本页内容：共享前缀 fork 设计。
-
+> 状态：当前设计。
+> 本文内容：共享前缀 fork 设计。
 
 ## 共享前缀 fork 设计
 
 Status: **2026-12-02 已实现（optimizer 候选 + fork IR + physical lowering）**；c14 SF1
-同机 A/B 与 ≤600 ms 目标仍待 Phase 3 测量（见 §13）。本文是 c14（LDBC complex-14）性能
+同机 A/B 与 ≤600 ms 目标仍待 阶段 3 测量（见 §13）。本文是 c14（LDBC complex-14）性能
 优化的实施依据，替代“恢复历史短 anchor fork”的方案。历史背景见
 历史记录（Git 历史）、
 [Issue #338](https://github.com/IronsDu/eugraph/issues/338)。
@@ -31,7 +28,7 @@ c14 的两个 pattern comprehension 的 right sub-plan 并不只共享
 共享范围从历史短 anchor（约 110 ms）扩大到端点 Filter 和两条 Expand 之后，是达到
 c14 ≤ 600 ms 的必要条件。
 
-### 2. 证据（2026-12-02，main `101f117d`，SF1）
+### 2. 基线证据（SF1）
 
 同机 release，SF1 reflink 副本，`compute-threads=8 / storage-io-threads=4 /
 wt-cache-size-mb=4096 / wt-txn-sync=none`；warmup 3 + 5 次 × 3 轮：
@@ -75,7 +72,7 @@ PROFILE self time（两个 branch 合计）：
 - 不把 `SlotAllocator` 引入 optimizer rules；不新增 slot；
 - 不改写 c14 查询文本、期望值、索引或数据；
 - 不做跨语句/跨算子缓存；
-- 不优化存储布局/单次点读（后续 P6/存储项）。
+- 不优化存储布局/单次点读（后续 执行层优化/存储项）。
 
 ### 4. 计划形状
 
@@ -243,39 +240,15 @@ Expand(dstLabels={L})  ≈  Expand(dstLabels=union/all) + Filter(label(target) �
 - 不在 physical 里匹配两个 `PatternComprehensionApply`；
 - 不按查询文本/id/label 名进入 fork。
 
-### 9. 实施顺序
+### 9. 实现路径
 
-#### Phase 0（只读，半天）
+- optimizer：新增 fork 逻辑算子与 Memo 克隆/哈希/遍历支持；规则只对可证明安全的
+  共享前缀形状产出候选，并附带 Impl tag 与 cost；
+- physical：fork 算子的 spool/replay、输出列布局，以及 extraction/PE/EXPLAIN 接线；
+- 验证：c14 形状产 fork、其他 28 条计划不变、结果逐行一致、空 list/顺序/spool 上限回退。
 
-- 用 SF1 reflink 副本复测 c14 基线（当前 859.4/874.8 ms，12 行）；
-- 用 PROFILE 记录 §2 的 self time；
-- 确认 `main` 上两个 side 形状与 historical `describeSide` 一致。
-
-#### Phase 1（IR + 规则 + 成本，2–3 天）
-
-- 新增 fork op、variant 末尾、memo clone/hash/equal/child walker；
-- 实现规则 + Impl tag + cost；
-- 单测：
-  - c14 形态产生 fork；
-  - 前缀不同/写入/existence-only/outer 引用 inner → 不产生；
-  - clone 不丢 anchor/branches/correlation/outputs；
-  - fork 输出 slot 与两 Apply 一致。
-
-#### Phase 2（physical + PE/explain，2–3 天）
-
-- fork physical、spool/replay、输出布局；
-- extraction 遍历、PE 列、EXPLAIN；
-- 单测：结果逐行一致、空 list、list 顺序、batch 边界、spool 上限回退。
-
-#### Phase 3（性能与回归，1–2 天）
-
-- SF1 同机交错 A/B（main vs 分支，warmup 3 + 5 轮 min），c14 ≤600ms、12 行不变；
-- 29 条 EXPLAIN：c14 出现 fork，其余 28 条逐字不变；
-- `optimizer_tests`、`query_executor_tests`、ctest、受影响 TCK 子集、check-format；
-- 更新本文状态、`roadmap.md` R3、benchmark 表。
-
-基线测试数（main `101f117d`）：optimizer 188/188、query_executor 703/703、
-ctest 1750（1749 passed + 1 skipped）；新增测试后数量会增加。
+实现顺序遵循“rule + descriptor → physical lowering → explain/回归”的分层，不在
+binder 或 physical 里做形状特判。
 
 ### 10. 验收与回退
 
@@ -311,9 +284,9 @@ ctest 1750（1749 passed + 1 skipped）；新增测试后数量会增加。
 第一轮先给 5 行归属声明 + 文件级计划，再开始实现；不要先恢复短 anchor fork，也不要在
 binder/physical 里临时特判。
 
-### 13. 实现记录（2026-12-02）
+### 13. 实现说明
 
-#### 13.1 落地范围
+#### 13.1 实现范围
 
 | 产物 | 位置 |
 |---|---|
@@ -328,7 +301,7 @@ binder/physical 里临时特判。
 （不伪造 `FunctionDef`）；fork 候选插入外层 Apply 所在 group，由 CBO 与两段 Apply
 比较；physical 只在 `get_if<ForkOp>` 后实例化。
 
-#### 13.2 与设计文字的差异（实现裁决）
+#### 13.2 实现取舍
 
 1. **共享 Expand 的 dst label 不是并集，而是清空**（§5.3 允许的第二种写法）。
    `BoundExpandOp::dst_label_ids` 是 **AND** 语义（`ExpandPhysicalOp::filterDstLabels`
@@ -442,7 +415,7 @@ PROFILE（fork ON + labels 延迟物化，execution 647.5 ms；fork 子树 601.3
 
 > §14 在其上追加 endpoint-id hoisting，c14 最终 ~390 ms（≤600 ms 目标达成）。
 
-### 14. 后续实现：endpoint-id hoisting（2026-12-03）
+### 14. 后续实现：endpoint-id hoisting
 
 §13.5 显示共享前缀完成后仍有 637.6 ms，其中端点 Filter 占 **264 ms**（152,440 行 ×
 1,219,520 次 `startNode(r).id` / `endNode(r).id` 动态属性求值）。§3 曾把它列为

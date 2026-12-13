@@ -1,14 +1,10 @@
 # TopN 与有序扫描
 
-> 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
-> 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
-> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
-> 本页内容：Top-N 算子（ORDER BY + LIMIT）、Index-ordered scan / 流式有序扫描。
-
+> 状态：当前设计。
+> 本文内容：Top-N 算子（ORDER BY + LIMIT）、Index-ordered scan / 流式有序扫描。
 
 ## Top-N 算子（ORDER BY + LIMIT）
 
-> 状态：2026-12-13，**已实装并合并**（TopN #366/#372、boundary capability #373）。
 > 相关代码：`src/query/optimizer/normalization/plan_normalizations.cpp`（决策）、
 > `src/query/planner/logical_plan/operator/bound_sort_op.hpp`（`top_n` 标注）、
 > `src/query/physical_plan/operator/topn_physical_op.*`（算子）、
@@ -25,7 +21,7 @@ Top-N，EXPLAIN 里不再出现无意义的 `Limit(Sort(...))` 组合。
 
 - 不做索引序扫描（`ORDER BY age LIMIT n` 借索引避免排序，属 access path，另立规则）；
 - 不做统计信息驱动的「limit 很大时回退全排序」启发式（DuckDB `TopNHeap::CanOptimize` 依赖
-  基数估计；本仓库统计信息是 P3 待办）；
+  基数估计；本仓库统计信息仍是待办）；
 - 不做运行时动态 filter 下推（DuckDB 把 Top-N 边界值推进 scan，需要跨层 descriptor）；
 - 不融合 `DISTINCT`/聚合/非常量 LIMIT；
 - 不新增逻辑算子 `BoundTopNOp`（见 §2 归属说明）。
@@ -147,7 +143,7 @@ Project*
 | 计划决策 | optimizer rule + `LogicalTopN` | CBO 前 normalization 树重写 + `Sort.top_n` 标注 | 本决策无 CBO 替代项；Cascades 规则跨不过中间 Project 分组，新增 logical variant 会波及全部 visitor |
 | 候选载荷 | 入选行拷贝进 `heap_data`，`Reduce` 压缩 | 候选持有源 chunk 的 `shared_ptr`，淘汰即释放 | 本仓库 payload 可能很宽（LDBC c9 的 friends list）；既有 Sort 注释记录过「替换即拷贝宽行」是主要成本。代价是内存按候选涉及的 chunk 计，而不是精确 k 行 |
 | 排序键 | 编码为 order-preserving binary sort key | `Value` + `cypherCompareValues` | 编码需复刻 NULL/temporal/list 的 Cypher 序，风险高于收益 |
-| 大 limit | 有基数估计时回退全排序 | 恒融合 | 无统计（P3）；既有路径本来就是 partial_sort，不是回归 |
+| 大 limit | 有基数估计时回退全排序 | 恒融合 | 无统计；既有路径本来就是 partial_sort，不是回归 |
 | LIMIT 1 | `TopOne` 标量 min/max 快路径 | 容量 1 的 heap | 后续可加 |
 | 动态 filter | Top-N 边界值下推 scan | 无 | 需要跨层 runtime filter descriptor |
 
@@ -214,19 +210,18 @@ TopN 路径:   Project -> TopN(keys=[n.name DESC, n.id ASC], limit=100) -> Proje
 另有既有回归 `SkipWithOrderBy`、`FilterBoundaryDeferredSortKeyKeepsCorrectTopN` 自动覆盖
 Top-N 与 LIMIT 边界延迟物化的交互。
 
-### 8. 后续
+### 8. 边界与后续
 
-1. P3 统计落地后加入 DuckDB 式 `CanOptimize`（limit 占子基数比例过大时回退全排序）；
-2. ~~Top-N 边界动态 filter 下推~~ **已实现 v1（P9a，Expand + 第一 key，见 §9）**；后续：scan/IndexScan producer、dynamic-only 属性读、c9 order-driven early stop；
+1. 统计信息落地后加入 DuckDB 式 `CanOptimize`（limit 占子基数比例过大时回退全排序）；
+2. ~~Top-N 边界动态 filter 下推~~ **已实现 v1（运行时边界，Expand + 第一 key，见 §9）**；后续：scan/IndexScan producer、dynamic-only 属性读、c9 order-driven early stop；
 3. order-preserving sort-key 编码 + `TopOne` 快路径；
 4. 若后续引入独立 logical Top-N 变体（例如为了多算子融合），可把 `BoundSortOp::top_n`
    与 `absorbed_by_top_n` 迁移到该节点；当前 normalization + 标注已把决策留在 optimizer，
    physical 不再判断形状；LIMIT 节点保留也保证 LateMaterialize/Filter 屏障不需要重写。
 
-### 9. P9(a) 运行时边界值下推（v1：Expand + 第一 sort key）
+### 9. 运行时边界值下推（v1：Expand + 第一 sort key）
 
-> 状态：2026-12-10，分支 `perf/topn-dynamic-boundary`。设计目标与取舍见
-> [roadmap.md](../optimizer/roadmap.md) §3.2；实现只覆盖 c9/c2 形状。
+> [roadmap.md](../../../development/optimizer-roadmap.md) §3.2；实现只覆盖 c9/c2 形状。
 
 #### 9.1 形状与归属
 
@@ -267,7 +262,7 @@ cost/winner。本方案**不改变计划形状、访问路径、join 算法、�
 
 | 决策类型 | 本仓库机制 | 例子 |
 |---|---|---|
-| 计划形状 / 访问路径 / join / 成本 | Memo rules + candidate + cost/winner | R1 VLE 方向；P9a-4 order-driven early stop；换 scan/index |
+| 计划形状 / 访问路径 / join / 成本 | Memo rules + candidate + cost/winner | R1 VLE 方向；order-driven early stop order-driven early stop；换 scan/index |
 | winner 之后、不换计划的执行事实 | optimizer/analysis 产 descriptor，physical 只接线 | `expand_strategy`、`chosen_exists_probes`、`chosen_join_attrs`、`top_n`、本方案的 `TopNBoundaryPlan` |
 | 数据依赖的运行时值 | 算子间 runtime contract（共享状态） | `TopNBoundaryState` 的 boundary |
 
@@ -279,56 +274,29 @@ cost/winner。本方案**不改变计划形状、访问路径、join 算法、�
   结果集合单调不增，不存在“加了 filter 反而选错计划”的问题（只有每行比较开销，见 9.1.2）。
 
 **必须走 rule/cost 的边界**：任何改变访问路径、join、计划形状或成本的改动，例如
-P9a-4 的 c9 order-driven early stop（P8 DESC index-ordered scan + 反向 probe/早停）、
+order-driven early stop 的 c9 order-driven early stop（index-ordered scan DESC index-ordered scan + 反向 probe/早停）、
 为了利用边界而切换 scan/index，必须作为 Memo 的候选 + 成本比较，不能沿用本节的
 post-hoc descriptor。只给**已选定的** producer 加运行时过滤（不换计划）才属于 descriptor。
 
-#### 9.1.2 与“教科书式 Cascades”的差距与采用的做法
+#### 9.1.2 设计边界与后续
 
-v1 是保守的第一个落点；下面的差距不是正确性问题，而是**可组合性/成本/维护性**的后续：
+v1 的资格判断只覆盖 `TopN → Filter* → Expand` 这一具体形状；新增 producer、成本门槛、
+复合 key、通用 dynamic-filter、并行执行等都属于后续演进。扩展时必须遵守两条边界：
 
-| 差距 | 采用的做法 | 落点 |
-|---|---|---|
-| 资格判断是 `TopN → Filter* → Expand` 的具体形状匹配，加 producer 会堆 `get_if` 分支 | **a2a 已实现（含 A+B，PR #373）**：`TopKBoundaryRequirement` + `TopKBoundaryCapabilityResult`（typed producer、access）+ `shouldEnforce` policy；analysis 只做 requirement 推导、`Filter*` 传播和 descriptor 构造，producer 检查封装在 capability 里；当前 registry 仅 Expand；a2b 已评估 no-go（见下） | P9a-2a（#373 已合并）/ P9a-2b（no-go） |
-| 没有成本/收益门槛；边界几乎不剪时仍有每行比较 | **a5 已实现（#373）**：`observe` 采样 seen/rejected，seen≥4096 且 rejected<1% 关闭比较（结果不变）；PROFILE 暴露 `dynamicBoundarySeen/Rejected/Updates/Disabled`；静态成本估计作为可选后续（当前比较开销有界，guard 已兜底） | P9a-5（已完成）/ 可选静态成本 |
-| descriptor 按 materialized 逻辑节点指针索引 | **a6 已实现（#373）**：plan 存 typed `producer` + `sort_node`/`producer_node`；`TopNBoundaryBinding` 带 `producer_kind`，lowering 先校验；单测检查 `sort_node`/`producer_node` 身份；analysis/lowering 共用同一 materialized tree 的不变式写入注释。descriptor 集合变大时再迁 plan-level | P9a-6（已完成） |
-| 只剪第一 key；第一 key 等值时后续 key 未利用 | 在 guard/cost 之后做复合 key 的字典序边界；等值必须保留 | P9a-7 |
-| 依赖同属性 `pushedPredicate`（共享属性读） | 没有静态谓词时先做预算（属性读成本 vs 剪枝收益），再做 dynamic-only；不要默认全开 | P9a-3 |
-| 单协程、共享状态无锁 | 引入 per-query 并行前改成锁/原子或 per-driver 状态，并补并发测试 | 与 P9a-5 一起评审 |
-| 单一 Expand producer | a2b 评估 no-go：raw scan 不暴露 key，共享 producer（PE/Filter）在 key 物化之后，收益上限 3–12%；raw scan 需 storage key（a2b-2，T2）或 a4；capability 保留给 key-exposing producer / 通用 dynamic-filter | P9a-2b（no-go）/ P9a-2b-2（storage key）/ P9a-8 |
+- 只给**已选定的** producer 增加运行时过滤，不改变计划形状 → 继续用 analysis + descriptor；
+- 需要改变访问路径、join、早停或成本比较 → 必须走 rule/candidate/cost，不能藏在
+  post-hoc descriptor 或 physical lowering 里。
 
-> **a2b 评估（2026-12-11，SF1）**：scan 型 TopN 的 key 读取者是
-> `ProjectionExtract`；raw LabelScan/IndexScan 只输出 VertexRef，storage
-> `scanVerticesByIndex*` 只返回 VertexId。PE/Filter 边界在 key 物化之后，最多省
-> TopN/Filter 的 3–12%，不能省 PE 属性读（79–88%）。因此 **a2b v1 不做**；
-> raw scan 需要 storage 暴露 key（a2b-2，T2）或 a4 的有序索引/早停。
-> 详细测量见 [roadmap.md](../optimizer/roadmap.md) §3.2 的 a2b 记录。
+当前实现的边界：
 
-**推荐的长期形态**（不是现在就要做）：
+- capability 只登记 Expand；其他 producer 需要显式实现 `TopKBoundaryCapability`；
+- 低剪枝率 guard 在 seen ≥ 4096 且 rejected < 1% 时关闭比较，结果不变；
+- descriptor 绑定 typed producer/sort node；lowering 先校验 `producer_kind`；
+- 只利用第一 sort key；第一 key 等值时的后续 key、复合 key 字典序属于后续能力；
+- 单协程执行，共享状态无锁；若未来 per-query 并行需改为锁/原子或 per-driver 状态。
 
-```text
-TopN requirement: {first_key, direction, capacity}
-  └─ 沿 row-preserving 算子传播（Filter；Project 若 key 直通）
-       └─ producer.canEnforce(requirement) → {producer, dst_slot, property_access}
-            └─ shouldEnforce(policy/cost) → topn_boundary plan
-                 └─ physical lowering: 校验 producer_kind + 只接线 runtime state
-```
-
-- 只给现有计划加运行时过滤的 producer：继续 analysis + descriptor；
-- 需要换访问路径/join/早停才能利用边界的：rule + candidate + cost；
-- 两种决策不要混在同一个 analysis 里，否则会重演“在 physical 里做计划选择”的越界。
-
-> **a2a + A+B 落地（2026-12-10，本地 stacked 分支 `perf/topk-boundary-capability`）**：
-> capability/`shouldEnforce` 分离，producer 用 typed variant，`TopNBoundaryBinding` 校验
-> kind；`observe` 加低剪枝率 guard，PROFILE 显示运行时 seen/rejected/updates/disabled。
-> 行为保持：optimizer 230/230、executor 762/762，SF1 c9 仍是 20 行、两个
-> `dynamicBoundary=creationDate DESC` 标记；PROFILE Expand seen=108,948/rejected=108,895/
-> disabled=0，TopN updates=13。c9 ON/OFF 复测 813.4/1083.4ms（−24.9%），c2 27.6/28.2ms
-> （噪声内）。
-
-这些待办已按依赖顺序写入 [roadmap.md](../optimizer/roadmap.md) §3.2
-（P9a-2a/2b/3/4/5/6/7/8）。v1 的验收不依赖它们：当前 descriptor 不改变计划，
-21/21 语义、同机 A/B、EXPLAIN/开关都已覆盖。
+后续项与优先级见 [development/optimizer-roadmap.md](../../../development/optimizer-roadmap.md)；
+本文只保留设计与边界，不记录任务编号和实现批次。
 
 #### 9.2 安全边界
 
@@ -352,22 +320,8 @@ TopN requirement: {first_key, direction, capacity}
 | c2（同形状，附带获益） | 31.56 ms | 27.74 ms（噪声内） | 20 行一致 |
 
 c9 PROFILE：Expand 输出 **120,248 → 11,353** 行；两个 PE 294 → 28.6 ms；Expand self
-810 → 787 ms（**916k 边扫描/属性读不变**，这是 P3/P6/P8 的范围）。21 条 LDBC spot 中只有
+810 → 787 ms（**916k 边扫描/属性读不变**，这是 统计信息/执行层优化/index-ordered scan 的范围）。21 条 LDBC spot 中只有
 c2/c9 出现 `dynamicBoundary`，其余计划逐字不变。
-
-> 重复复测（VLE 目的标签 cache fast path 合入后，同一二进制/数据）：c9 OFF
-> **1122.88/1185.40** → ON **816.43/832.84 ms（min/p50 −27.3%/−29.7%）**；
-> 两次测量都落在 −25%~−30%，20 行值一致；21 条 LDBC 与 neo4j 仍 **21/21**。
-> 该 fast path 是 R1 的 CI 修复：VLE 每边 `co_await hasDstLabels` 在 cache hit 时也会
-> 嵌套 coroutine 帧，2k 边 hub 在 ASan 下栈溢出；改为同步 cache 检查，DFS 的
-> "是否继续下探"语义不变。
-
-
-> A+B（capability/policy 分离 + typed identity + guard/观测）复测：c9 OFF
-> **1083.41/1093.60** → ON **813.36/826.19 ms（min/p50 −24.9%/−24.5%）**；
-> c2 28.17/29.11 → 27.64/28.82 ms（噪声内）；行值仍一致。PROFILE Expand
-> `dynamicBoundarySeen=108,948 / Rejected=108,895 / Disabled=0`，TopN
-> `dynamicBoundaryUpdates=13`，证明计数/guard 可观测且未误触发。
 
 #### 9.4 测试
 
@@ -376,13 +330,11 @@ c2/c9 出现 `dynamicBoundary`，其余计划逐字不变。
   `TopNDynamicBoundaryKeepsResultsAndAttaches`（5000 行跨 chunk、SKIP+LIMIT、ties、多 key、
   小输入、EXPLAIN 标记）。
 
-
 ## Index-ordered scan / 流式有序扫描
 
-> 状态：2026-12-13，**已实装并合并**（P8.1 + P8.2 core，PR #368）。
-> P8.3 已把本设计中的 chosen-plan 特判替换为 exact required-property +
+> Order propagation 已把本设计中的 chosen-plan 特判替换为 exact required-property +
 > `InputReqdProp`/`FindPhysProp` + required-order context，见
-> [physical-properties.md](../optimizer/physical-properties.md)。本文件保留 P8.1/P8.2 首切片记录。
+> [physical-properties.md](../optimizer/physical-properties.md)。本文保留有序扫描的基础实现说明。
 >
 > 相关代码：`optimizer/framework/{order_key,cbo,chosen_plan,memo,task,physical_expr,cost_model}.*`、
 > `optimizer/rules/physical/impl_rules.cpp`（双 Sort 候选）、
@@ -430,9 +382,9 @@ Top-N 窗口，则用 `Skip(offset) → Limit(limit)` 流式执行，而不是�
 - **access path**：仍由 `rules/logical/GenerateIndexScan` + CBO 选择；本切片不新增规则、
   不在 normalization 里抢 access-path 决策。
 
-#### P8.2：物理属性搜索（core）
+#### 物理属性搜索（core）
 
-在 P8.1 的 chosen-plan 推导之上，CBO 也把顺序作为物理属性：
+在 有序扫描 的 chosen-plan 推导之上，CBO 也把顺序作为物理属性：
 
 - `PhysProp` 增加 `order_keys`（`OrderKey` 向量：slot + label + prop + direction），
   `satisfies()` 按前缀比较；
@@ -450,7 +402,7 @@ Top-N 窗口，则用 `Skip(offset) → Limit(limit)` 流式执行，而不是�
   `ChosenPlan.input_ordered` 来自 `PhysicalExpr::sort_streaming`，lowering 走
   `Skip+Limit` 或 no-op；
 - 弱属性（`n.name`）有多个 label 候选时，streaming 候选只在候选唯一时生成；歧义情况
-  由 P8.1 的 chosen-child provided-order 兜底。
+  由 有序扫描 的 chosen-child provided-order 兜底。
 
 **没有做的**：`O_INPUTS` 还没有把 required order 作为 Context 向所有 child group 传播；
 当前只在 streaming Sort 的 child 查找时使用 order-only 属性，并由 winner 自带
@@ -585,7 +537,7 @@ fallback: TopN(keys=[n.age ASC], limit=100) -> IndexScan(range=[1000..+inf])
 5. **跨 Expand/VLE/Apply/LeftJoin 的重复 ORDER BY 消除**：内层 `Sort+Limit` 已排序后，
    如果中间是 per-left-row 执行且外层 ORDER BY 是同 slot 同方向前缀，外层 Sort 可消除
    （外层 LIMIT 直接流式）。需要 `provided_order` 继承到“保留左序”的算子、alias/column
-   sort key，以及区分保留左序 vs HashJoin 的物理属性；详见 P16。
+   sort key，以及区分保留左序 vs HashJoin 的物理属性；详见 order propagation。
 5. **等值前缀列本身作为 sort key**（值全相同，收益很小）。
 6. **`STARTS WITH` order 前缀**。
-7. **TopN 边界值下推（P9）与 ordered scan 组合**。
+7. **TopN 边界值下推（order-driven early stop）与 ordered scan 组合**。

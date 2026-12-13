@@ -1,6 +1,6 @@
 # 运行时执行模型
 
-> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
+> 状态：当前设计。
 > 返回：[execution/README.md](README.md) · [engine/README.md](../README.md)
 
 ---
@@ -48,7 +48,7 @@ Compute 池由 `GraphManager::init` 创建（`NamedThreadFactory("eugraph-comput
 `QueryExecutor::Config::compute_pool` 注入每个图实例，因此 G 个图共享 1 个池，而不是
 `G × --compute-threads` 个线程。
 
-### IoScheduler：真正跨线程（2026-10-31 修复）
+### IoScheduler：跨线程执行
 
 `IoScheduler::dispatch/dispatchVoid` 用 `co_withExecutor(io_ka_, child)`，**不是**
 `co_viaIfAsync(io_ka_, child)`：
@@ -144,7 +144,7 @@ OS 线程；需要线程本地状态的地方不能假设“原线程”。
 > 完整的环境变量、字段表、归因/日志量限制见
 > [metrics-and-tracing.md](../../../debugging/metrics-and-tracing.md)。
 
-### 表达式求值不做 IO（2026-10-31 修复）
+### 表达式求值不做 IO
 
 拓扑阶段（Scan/Expand/VarLenExpand/ShortestPath）产出的 `VertexValue` 可能只有 id，
 属性需要从存储补齐；`startNode/endNode` 还会在求值过程中**新造**一个裸顶点。旧实现

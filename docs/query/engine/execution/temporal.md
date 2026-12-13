@@ -1,27 +1,14 @@
 # 时间语义
 
-> 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
-> 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
-> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
-> 本页内容：时间语义（对齐 neo4j）。
+> 状态：当前设计。
+> 本文内容：时间语义（对齐 neo4j）。
 
-
-## 时间语义（对齐 neo4j）
-
-> 分支: `fix/type-op-bugs`
-> 状态: **阶段 1 已实现并对照验证**（50/50 与 neo4j 5.26.30 一致）
+## 语义规则
 
 ### 背景
 
-另一款图数据库的《测试报告_类型与运算_BUG记录.md》列了 16 个类型/运算问题（不代表我们也有）。本分支的做法是**逐条用本机 neo4j 5.26.30 对照**：同一条语句在 neo4j（7687）与我们（7688）各跑一次，以 neo4j 的输出为判定基准。对照脚本见下方「验证方式」。
-
-分类结果：
-
-| 类别 | 项 |
-|------|-----|
-| 我们确实存在的语义问题 | BUG-01/02/03/04/05/06（时间语义，本文件）、BUG-10/11（参数与序列化）、BUG-12/13（错误模型）、BUG-15/16（函数） |
-| 我们没有的问题 | BUG-08 `keys(map)` 顺序稳定、BUG-09 `percentileDisc` 保持整数、BUG-14 `ORDER BY 1` 正常 |
-| 不做 | BUG-07 `point()` / CRS（开发者决定不实现） |
+本设计以 neo4j 5.26.30 为语义基准：同一语句在 neo4j 与 EuGraph 上对照，以 neo4j 的输出为判定基准。
+覆盖时间类型/运算、参数序列化、错误模型与相关函数。
 
 ### 已对齐的规则（每条都有 neo4j 实测值）
 
@@ -56,9 +43,9 @@ nanos  = ChronoUnit.NANOS.between(from, to)    // 精确剩余，可为负
 | 表达式 | neo4j |
 |--------|-------|
 | `duration.between(date('2024-01-31'), date('2024-03-01'))` | `P1M1D` |
-| `duration.between(date('2024-01-31'), date('2024-02-29'))` | `P29D` |
+| `duration.between(date('2024-01-31'), date('2024-02-29'))` | `PE enforcer 后续9D` |
 | `duration.between(date('2024-03-31'), date('2024-02-29'))` | `P-1M` |
-| `duration.between(datetime('2024-01-31T10:00:00Z'), datetime('2024-03-01T09:00:00Z'))` | `P29DT23H` |
+| `duration.between(datetime('2024-01-31T10:00:00Z'), datetime('2024-03-01T09:00:00Z'))` | `PE enforcer 后续9DT23H` |
 | `duration.between(datetime('2024-01-15T10:00:00Z'), datetime('2024-02-29T09:00:00Z'))` | `P1M13DT23H` |
 
 #### 3. `date - date`：保留我们的扩展，但必须自洽（刻意偏离 neo4j）
@@ -115,7 +102,7 @@ neo4j 只输出偏移（`2024-01-01T12:00:00+00:00`）。保留 `[Zone]` 让 `da
   这与各语言驱动渲染 Bolt 时间值的形式一致（neo4j + cypher-shell 打印 `1816-01-01T00:00`、`12:34Z`），
   openCypher TCK 的期望文本也用的是这个约定。
 
-把两者混为一谈会让 TCK 的字符串比较一次性失败约 410 个场景（曾实际发生过），而“修 TCK”就会破坏 BUG-04 要求的 `toString`。
+把两者混为一谈会让 TCK 的字符串比较一次性失败约 410 个场景（曾实际发生过），而“修 TCK”就会破坏上述 `toString` 规则。
 
 **负亚秒已归一化**：Java `Duration` 的不变量是 `0 ≤ nanos < 1e9`，符号由 `seconds` 承担；
 我们以前在构造处维持的是"seconds 与 nanos 同号"的另一种约定，于是 `.seconds` / `.nanosecondsOfSecond`
@@ -180,6 +167,6 @@ neo4j 只输出偏移（`2024-01-01T12:00:00+00:00`）。保留 `[Zone]` 让 `da
 ### 验证方式
 
 开发期把用例同时打到 neo4j 5.26（7687）与 eugraph（7688）逐条比对，输出一致才写入断言；
-对照脚本属一次性工具，不入库。回归固定在 `tests/test_query_executor.cpp` 的 `Temporal*` 用例里。
+回归固定在 `tests/test_query_executor.cpp` 的 `Temporal*` 用例里。
 
 回归固定在 `tests/test_query_executor.cpp` 的 `Temporal*` 用例里，期望值即上表的 neo4j 实测值。

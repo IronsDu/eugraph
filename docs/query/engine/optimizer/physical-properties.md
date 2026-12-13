@@ -1,18 +1,12 @@
-# Physical properties / order propagation（P8.3 / P16）
+# Physical properties / order propagation
 
-> 状态：2026-12-13，P8.3/P16 核心已实装并合并（main `07c82af9`，基于 PR #368/#369）。
+> 状态：当前设计（部分能力未实现）。
 >
-> 已实现：exact required-property winner、`InputReqdProp`/`FindPhysProp`、
-> 两阶段 physical build + per-context CostContext 链、Sort 双候选（无逻辑 gate）、
-> Project/alias order 映射、Expand/VLE/Apply/LeftJoin/IndexJoin 左序、
-> HashJoin probe/build、Enricher 自引用拓扑输入、重复 ORDER BY 端到端测试。
-> 未实现：`InterestingProps` / M_WINNER 预热、ordered+materialization 同时要求
-> 的完整 Enricher 顺序属性、SF1 LDBC 真实数据对照。
->
-> 参考实现：Columbia Optimizer（`/home/dodo/code/fuck/columbia`）。
-> 相关代码：`optimizer/framework/{cbo,memo,task,physical_expr,cost_model}`、
-> `optimizer/analysis/{order_analysis,log_prop}`、
-> `optimizer/rules/{logical,physical}`、`physical_plan/planner`。
+> 范围：Cascades 物理属性、required/provided order、Sort 双候选与 Join/Apply 顺序传播。
+> 已实现 exact required-property winner、`InputReqdProp`/`FindPhysProp`、两阶段 physical build、
+> Sort 双候选、Project/alias order 映射、Expand/VLE/Apply/LeftJoin/IndexJoin 左序、HashJoin
+> probe/build、Enricher 自引用拓扑输入；`InterestingProps`、M_WINNER 预热、
+> ordered+materialization 的完整 Enricher 顺序属性、SF1 真实数据对照仍未实现。
 
 ## 1. 目标
 
@@ -26,7 +20,7 @@
 - Sort 由“普通 enforcer / pass-through”两个候选表达，由成本选择；
 - 外层重复 `ORDER BY` 在 child 已提供同 key 顺序时被消除，外层 `LIMIT` 流式截断。
 
-典型目标 query（P16）：
+典型目标 query：
 
 ```cypher
 MATCH (:Person {id: 933})<-[:HAS_CREATOR]-(message)
@@ -62,7 +56,7 @@ LIMIT 3
 - HashJoin 按 `build_left` 选择 probe 侧；
 - `OrderKey::column`，property/column 不互相冒充；
 - 测试：`DuplicateOrderByEliminatedAcrossExpand`（inner TopN + Expand，外层 Sort 消失）、
-  `HashJoinPropagatesOrderToProbeSide`、P8.2/P8.1 回归。
+  `HashJoinPropagatesOrderToProbeSide`、有序扫描 回归。
 
 未完成/偏差：
 
@@ -71,7 +65,7 @@ LIMIT 3
   实现（见 1.2），但没有 Columbia `CONT::vc` 的动态 context 复用。
 - `extractChosen` 对 ordered child 仍允许一次 order-only / any 的 materialization
   回退；这是物理提取边界，不是 winner 语义。
-- P16 的真实 SF1 LDBC query 未在本机数据上跑（只有小 fixture 端到端测试）。
+- 目标真实 SF1 LDBC query 未在本机数据上跑（只有小 fixture 端到端测试）。
 
 ### 1.2 Context 生命周期（已实装）
 
@@ -105,7 +99,7 @@ LIMIT 3
 - ordered-index 7 个用例 + `DuplicateOrderByEliminatedAcrossExpand` 全部通过；
 - 全量 `optimizer_tests 218/218`、`query_executor_tests 753/753`。
 
-### 1.3 SF1 目标 query 证据（2026-12-09）
+### 1.3 SF1 目标 query 证据
 
 在 release + SF1 数据副本（reflink）上跑本文 §1 的 query：
 
@@ -150,7 +144,7 @@ Columbia 的正统结构（详见 `header/ssp.h`、`cpp/tasks.cpp`、`cpp/physop
 
 ## 3. 现状与偏差
 
-当前 P8.2 是可工作的首切片，但不是完整 Cascades：
+当前 有序扫描 是可工作的首切片，但不是完整 Cascades：
 
 1. `Winner` 存 required prop，同时另存 `provided_order`；`getSatisfyingWinner`
    用 provided order 扫描。这绕过了 child group 在 order context 下的重新优化，
@@ -292,7 +286,7 @@ output materializations。这样“需要物化但已有序”的输入不会丢
 ## 8. 风险
 
 T2：改动 winner circle / O_GROUP / O_INPUTS / chosen extraction，可能改变既有
-计划选择。每一步都跑全量回归；先做物理属性主干，再接 P16 query。
+计划选择。每一步都跑全量回归；先做物理属性主干，再接 目标 query。
 
 ## 9. 实施步骤
 
@@ -303,4 +297,4 @@ T2：改动 winner circle / O_GROUP / O_INPUTS / chosen extraction，可能改�
 4. ✅ 左序算子 + HashJoin probe/build；⏳ enricher 顺序保留在 ordered+materialization
    同时要求的场景仍用 order-only context；
 5. ⏳ InterestingProps / M_WINNER 预热；
-6. ✅ P16 小 fixture / 负向 / 全量回归；⏳ SF1 LDBC 对照。
+6. ✅ 小 fixture / 负向 / 全量回归；⏳ SF1 LDBC 对照。

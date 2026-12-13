@@ -1,14 +1,10 @@
 # PROFILE 设计
 
-> 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
-> 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
-> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
-> 本页内容：PROFILE 设计。
+> 状态：当前设计。
+> 本文内容：PROFILE 设计。
 
+## 设计
 
-## PROFILE 设计
-
-> 状态：**Phase 1 已实现**（Bolt + Web Console + Thrift/shell）。
 > 目标：让 `PROFILE <cypher>` 像 neo4j 一样执行查询并返回结果摘要，同时在 plan 节点上
 > 暴露 EuGraph 自己的调度/存储/预取指标，直接用于定位热点算子。
 
@@ -48,7 +44,7 @@ DDL interception 里先于 parser 处理。第一期：
 后续若要支持 `PROFILE CALL`，复用同一 ProfileCollector，但需要单独定义 procedure 的
 plan 节点语义。
 
-### 1.4 Phase 1 实现结果
+### 1.4 核心实现
 
 已落地：
 
@@ -63,7 +59,7 @@ plan 节点语义。
   算子级 profile；
 - 保持 `EXPLAIN` 行为不变；PROFILE 关闭时零采集开销。
 
-Phase 2（可选增强）：
+可选增强：
 
 - Web 的火焰图/排序交互（当前是 Profile 表格 + 热点高亮）；
 - `PROFILE CALL` / DDL / procedure 级 profile。
@@ -345,7 +341,7 @@ Web Console 直接用官方 neo4j driver，所以只要 Bolt 的 `profile` 摘�
 
 ### 6. 实现分期
 
-#### Phase 1（核心闭环）
+#### 核心闭环
 
 1. grammar/AST/parser + generated files；
 2. `QueryContext` profile 节点注册、`StorageOpCounters` 扩展、dispatch 归属；
@@ -355,7 +351,7 @@ Web Console 直接用官方 neo4j driver，所以只要 Bolt 的 `profile` 摘�
 6. Thrift `ResultRowBatch.profile` + shell 文本树；
 7. 单元测试、Bolt/Thrift driver 集成测试、TCK 回归、无 profile 路径开销检查。
 
-#### Phase 2（指标完善）
+#### 指标完善
 
 - prefetch hits/misses 的精细分类（顶点/边/属性）；
 - WT page cache 统计（若可拿）；
@@ -363,7 +359,7 @@ Web Console 直接用官方 neo4j driver，所以只要 Bolt 的 `profile` 摘�
 - Web Console profile 可视化；
 - 多语句/UNION 的根节点分组展示。
 
-#### Phase 3（可选）
+#### 可选扩展
 
 - `PROFILE` 的 JSON/CSV 导出；
 - 采样/低开销模式（只统计行数，不统计时间）；
@@ -385,7 +381,7 @@ Web Console 直接用官方 neo4j driver，所以只要 Bolt 的 `profile` 摘�
 ### 8. 风险与待确认
 
 1. **Bolt 兼容性**：`profile` map 的标准字段必须被三个官方 driver 接受；`eugraph`
-   扩展字段是否被 driver 保留/忽略需要在 Phase 1 实测。若不兼容，降级为
+   扩展字段是否被 driver 保留/忽略需要在 首版实测。若不兼容，降级为
    `args.eugraph` 或只放在 `eugraph` 根字段。
 2. **Thrift 兼容性**：给 `ResultRowBatch` 加 optional 字段要重新生成 Thrift；旧客户端
    看到最终空 batch 是否安全需要 loader/TCK/shell 全量验证。

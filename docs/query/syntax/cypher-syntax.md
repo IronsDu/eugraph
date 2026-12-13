@@ -1,9 +1,8 @@
 # Cypher 语法参考
 
-> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
+> 状态：当前设计。
 
-
-本文档描述 EuGraph 当前支持的 Cypher 语法。已知未支持能力集中在第三节，按实测的 neo4j 差异维护。
+本文档描述 EuGraph 当前支持的 Cypher 语法。已知未支持能力集中在第三节，按与 neo4j 的语义差异维护。
 
 ---
 
@@ -448,16 +447,16 @@ FOREACH`）；需要逐元素 MATCH 时用 `UNWIND`。
 
 ---
 
-## 三、Neo4j 支持但 EuGraph 尚未支持（待确认）
+## 三、Neo4j 支持但 EuGraph 尚未支持
 
-以下为与本地 neo4j 5 实测确认的差距。`CALL` 子查询、`LOAD CSV`、约束相关功能本轮明确不做；其余保留项单独说明：
+以下为与本地 neo4j 5 实测确认的差距。`CALL` 子查询、`LOAD CSV`、约束相关功能当前版本不计划支持；其余保留项单独说明：
 
 | 特性 | 当前行为 | 备注 |
 |------|----------|------|
 | `CALL { ... }` / `CALL () { ... }` 子查询 | 语法错误 | neo4j 支持变量作用域子查询 |
 | `LOAD CSV FROM ...` | 语法错误 | neo4j 支持导入 |
 | `CREATE CONSTRAINT ...` | 语法错误 | EuGraph 目前只有自己的 `CREATE INDEX` DDL |
-| `SHOW CONSTRAINTS` | 语法错误（约束功能本轮明确不做） | `SHOW INDEXES` 已支持 |
+| `SHOW CONSTRAINTS` | 语法错误（约束功能当前版本不计划支持） | `SHOW INDEXES` 已支持 |
 | RETURN/CASE 中的完整 `EXISTS`（无外部相关变量） | 绑定错误 | 相关变量、单 MATCH 形式已支持；WITH/聚合等复杂形式仍拒绝 |
 
 另外，`CALL db.labels()` 暴露内部 `__anon__` 标签，这是 EuGraph 与 neo4j 的有意差异，不属于“未支持”。

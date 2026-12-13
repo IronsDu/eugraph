@@ -264,7 +264,7 @@ WiredTiger 没有 thread-local 状态（hazard pointer 数组在 session 内）�
 
 **遗留**：多节点机器验证 NUMA 收益；TSan 闸门挂 CI（当前为本地手工跑，2026-10-20 已复跑 PASS）。
 其余 2026-09 记录的引擎遗留项（`Memo::copyIn` 深链爆栈、WT checkpoint 崩溃、谓词多属性成本等）
-以 [known-defects-todo.md](../query/known-defects-todo.md) 的当前状态为准；未在其中列出的视为历史记录。
+以 [known-defects-todo.md](../development/known-defects.md) 的当前状态为准；未在其中列出的视为历史记录。
 
 ## DDL 协调流程
 

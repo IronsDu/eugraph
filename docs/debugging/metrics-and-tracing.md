@@ -286,4 +286,4 @@ grep '\[DPL\]' /tmp/server.log | grep 'whole_vertex=1'
   （`tls_storage_op_counters_owner`），同步 store 的 `recordWt*` 只读裸指针镜像。
 
 新增 trace/metrics 代码时按此契约写；修复记录与复现见
-[known-defects §11](../query/known-defects-todo.md)（Issue #310）。
+[known-defects §11](../development/known-defects.md)（Issue #310）。

@@ -1,6 +1,6 @@
 # 查询引擎设计
 
-> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
+> 状态：当前设计。
 > 返回：[engine/README.md](README.md) · [docs/README.md](../../README.md)
 >
 > 本文是查询引擎的**总览 + 组件参考**，先建立全局模型；执行语义、优化器规则、
@@ -527,7 +527,6 @@ class PhysicalOperator {
 > `VertexRef` / `EdgeKey` 写入输出 `ColumnBuffer` 的 typed data，不再逐边经过
 > `Value` + `Column::setValue`。c5/c9/c14 本地约再降 5–8%。
 
-
 **Filter**：`VectorizedEvaluator` 求值 BoundExpression 谓词，DICTIONARY 选择向量标记有效行。
 
 **Project**：`VectorizedEvaluator` 求值 BoundExpression 投影项，写入新 FLAT 列。
@@ -667,229 +666,20 @@ using Schema = vector<string>;   // 列名列表
 
 ## 十二、已知限制与后续规划
 
-> 本节早期列出的 MERGE 执行、数组属性写入、DDL 异步等限制多数已经实现，不再逐条维护。
-> 当前缺陷/风险以 [known-defects-todo.md](../known-defects-todo.md) 为准；优化器/访问路径
-> 待办见 [optimizer/roadmap.md](optimizer/roadmap.md)；执行边界见
+> 当前缺陷/限制以 [开发跟踪：已知缺陷](../../development/known-defects.md) 为准；优化器/访问路径
+> 路线见 [优化器路线图](../../development/optimizer-roadmap.md)；执行边界见
 > [execution-model.md](execution/execution-model.md)。
 >
-> 如果发现本文与上述文档冲突，以当前实现和 `known-defects-todo` 为准，并顺手修正本节。
+> 本文不维护逐条缺陷清单；如与上述文档冲突，以当前实现和开发跟踪为准。
 
 ---
 
-## 变长邻接查询（VarLen Expand）
+## 十三、专题设计
 
-`BoundVarLenExpandOp`（逻辑算子）+ `VarLenExpandPhysicalOp`（物理算子）实现 `(a)-[r:TYPE*min..max]->(b)` 变长邻接模式。
+以下语义/执行细节已经拆到专题文档，本文只保留总览，避免与专题页重复：
 
-### 逻辑算子：BoundVarLenExpandOp
+- 变长邻接（VLE）的语义、方向/锚点规则、零或多跳边界：见 [operators/vle.md](operators/vle.md)；
+- LIMIT/Filter 物化边界、Late Materialization、ProjectionExtract：见 [operators/projection.md](operators/projection.md)；
+- GROUP BY / DISTINCT 的 null 容器等价与聚合不变量：见 [operators/aggregate.md](operators/aggregate.md)。
 
-定义于 `src/query/planner/logical_plan/operator/bound_varlen_expand_op.hpp`。
-
-| 字段 | 类型 | 说明 |
-|------|------|------|
-| `src_variable` / `src_column_index` | string / uint32 | 起点变量名及列索引 |
-| `dst_variable` / `dst_column_index` | string / uint32 | 终点变量名及列索引 |
-| `edge_label_ids` | `vector<EdgeLabelId>` | 边类型过滤；空 = 全部类型 |
-| `direction` | `RelationshipDirection` | OUT / IN / BOTH |
-| `min_hops` / `max_hops` | int64 | `max=-1` 表示无上界 |
-| `dst_label_prop_ids` | `unordered_map<LabelId, vector<uint16>>` | 目标顶点投影下推 |
-| `path_variable` / `path_column_index` | string / uint32 | 命名路径变量（可选） |
-| `path_handled_by_varlen` | bool | 为 true 时跳过 PathBuildOp 创建 |
-| `edge_variable` / `edge_column_index` | string / uint32 | 命名边变量 → `LIST<EDGE>`（可选） |
-| `edge_prop_filters` | `unordered_map<EdgeLabelId, vector<pair<uint16, PropertyValue>>>` | 逐跳边属性过滤 |
-| `child` | `BoundLogicalOperator` | 子算子（通常为 Scan） |
-
-### 物理算子：VarLenExpandPhysicalOp
-
-定义于 `src/query/physical_plan/operator/varlen_expand_physical_op.hpp`。
-
-**遍历算法**：DFS + 显式栈。`StackFrame` 记录当前顶点、深度、预取邻边列表、边索引、入边信息。每步：
-
-1. 检查边是否重复（`visited_edges` per-source-row，含 src_id/edge_label_id/dst_id/edge_id）——保证**路径内边唯一性**
-2. 检查边属性过滤条件——不满足则 `continue`
-3. 若 `next_depth >= min_hops`，emit 一条结果（含路径/边列表）
-4. 若未达深度上限（或 unbounded），扫描邻边、顶点循环检测（线性扫描 stack）、入栈
-
-**输出列顺序**：`[child cols...] [dst_vertex] [path?] [edge_list?]`
-
-**Identity path**（`min_hops=0`）：DFS 前额外 emit 一行：
-- `dst` = `src`（相同顶点），`path` = PathValue 仅含起点，`edge_list` = 空 ListValue
-- `max_hops=0` 时跳过边扫描和 DFS
-
-**Undirected**：通过 `MergedEdgeScanCursor` 合并 OUT + IN 两个方向的扫描结果。
-
-**边属性过滤**：DFS 中逐跳 `co_await getEdgeProperties()` 检查 `{prop: value}` 条件，不满足则剪枝。
-
-**Filter 下推控制**：`FilterPushdownRule` 禁止 Filter 通过 VarLenExpand 下推——filter 可能引用算子产出的 path / dst / edge 列。
-
-**顶点循环检测**：对 unbounded（`max_hops < 0`）或未达 max 深度的遍历，线性扫描 stack 检查候选邻点是否已在当前路径中。
-
-### 路径谓词
-
-`BoundAllExpr` / `BoundAnyExpr` / `BoundNoneExpr` / `BoundSingleExpr` 四种 BoundExpression（`bound_quantifier_expr.hpp`），支持 `ALL/ANY/NONE/SINGLE(x IN list WHERE pred)` 语法。
-
-关键实现决策：
-
-- **循环变量作用域在 Binder 处理**：绑定 `where_pred` 前将循环变量临时注册到 `BindContext`（分配真实 column_index），绑定后移除。`where_pred` 中的循环变量自然解析为 `BoundColumnRef`，无需修改 ColumnResolver 的核心逻辑。
-- **运行时求值**：`VectorizedEvaluator::evalQuantifierExpr()` 为 list 中每个元素构建临时单行 DataChunk（input columns + loop var column），走正常 `evaluateInternal` 路径求值 `where_pred`。不修改 `BoundVariableRef`/`BoundColumnRef` 的现有求值分支。
-- **量词语义**：遵循 Cypher 标准——ALL 空列表→true，ANY 空列表→false，NONE 空列表→true，SINGLE→恰好一个元素满足。
-- **嵌套量词与 ANY 类型**：当列表元素类型为 ANY（如路径元素），`resolveBinaryBatchFn` 的 ANY-type fallback 必须对算术与比较一致使用 `generic*Batch` 变体。`genericMulBatch/genericAddBatch` 通过 `numericPair` 产生 double 结果，若比较算子用 `int64Lt/Gt` 等只接受 int64_t 的变体，会在运行时因类型不匹配返回 null，导致嵌套谓词（如 `any(y IN ... WHERE 2*x+y > 20)`）全部误判为 false。
-- `BoundList` 求值同步修复（此前落入 evaluator 的 catch-all else，返回空列）。
-
-### 已知限制（VarLenExpand 特有）
-
-- **LIMIT 不参与 DFS 剪枝**：DFS 先穷举当前 source vertex 的所有路径才输出，LIMIT 在后续 pipeline 截断。超级节点（100 条边）上 `[*2]` 会产生 ~10k 中间结果，此时 LIMIT 无法提前终止遍历。
-- **混合固定+varlen 链 + 命名路径**：`p = (a)-[:X]->(b)-[:Y*2..3]->(c)` 不支持（Binder 阶段拒绝）。
-- **边属性过滤仅支持字面常量**：`{prop: value}` 中 value 必须为字面量（int/string/bool/double），不支持表达式或变量引用。
-- **中间顶点属性加载**：DFS 构建 PathValue 时为所有顶点调用 `getVertexLabels()` 填充 `labels`（使 `nodes(p)` 结果能正确显示标签）。属性由下游 `PathElementPropertyReadPhysicalOp` 填充（当前全量加载，待优化为按需加载——见 [ProjectionExtract 按需属性物化设计](operators/projection.md) PathElementPropertyRead 小节）。终点 dst 的属性由 `ProjectionExtractPhysicalOp` 按需加载。
-- **多 MATCH + VarLenExpand 未实现**：当前不支持多条 MATCH 子句中包含变长邻接的组合（属于多 MATCH + JOIN 的通用待实现项）。
-
-## 物化边界：LIMIT 与 Filter
-
-### LIMIT 边界（LateMaterialize）
-
-`LateMaterializePhysicalOp` 只能放在 **LIMIT 之后**，并且被延迟的列不得被 LIMIT
-之前的算子（Sort / Filter / Aggregate / Join 条件）读取。
-
-- 合法：`LIMIT(Project(...))` → `Project(LateMaterialize(LIMIT(...)))`；
-  只被 RETURN 使用、不参与 Sort/Filter 的列延后到 20 行。
-- 非法：Filter 与 Sort 之间插入 `LateMaterialize` 来延迟 **Sort key**。
-  该位置没有 LIMIT，sort key 仍是占位值，Sort 会按占位值选出错误的 Top-N。
-- 2026-10-25 已移除 filter-boundary split：LDBC c9 曾因此返回错误的 Top-20
-  （旧 161.7 ms 作废，修复后 187.2 ms）。详见
-  Git 历史。
-
-### Top-N（2026-12-08）
-
-常量 `LIMIT`（可带常量 `SKIP`）与 Sort 的组合由 CBO 之前的
-`optimizer/normalization::AnnotateTopNNormalization` 标注：
-
-```text
-Limit[L](Skip[O]?(Project*(Sort(X))))
-  => Limit[L](absorbed)(Skip[O]?(absorbed)(Project*(Sort(top_n={L+O, O})(X))))
-```
-
-窗口写到 `BoundSortOp::top_n`，LIMIT/SKIP 节点保留但标记 `absorbed_by_top_n`（LIMIT
-边界的 LateMaterialize 和 Filter 屏障仍依赖节点）；CBO/Memo 克隆保留标注，lowering
-在 Sort 处实例化有界 `TopNPhysicalOp` 并跳过被吸收的节点，不再生成 `Limit(Sort(...))`。
-带 `top_n` 的 Sort 同时是 `FilterPushdownRule` 的屏障（避免 `Filter(TopN)` 变成
-`TopN(Filter)`）。上面的 LIMIT/Filter LateMaterialize 拆分保持不变（Top-N 只替换
-排序侧的物化）。非常量 LIMIT/SKIP、`DISTINCT`、`LIMIT 0` 回退到原 Sort+Limit 路径。
-详见 [order-topn.md](operators/order-topn.md)。
-
-### Filter 边界（2026-11-29：决策在 optimizer/extraction）
-
-Filter 不增加行数，也不改写 PE 所依赖的 passthrough（VertexRef / EdgeKey）列。因此
-**谓词不读、且 Filter 子树内没有任何算子读**的 PE 输出列可以在 Filter 之后再物化。
-
-规划决策（Limit + Filter）统一由
-`optimizer/extraction::computeMaterializationBoundaries` 在 alias/column-index lowering
-之后计算，结果写入 `SplitPEPlans::limit_deferrals` / `filter_deferrals`（按边界节点索引）；
-`physical_plan` 只查表并在边界处实例化 `materializeDeferred`。语义与守卫：
-
-- 候选 = PE 输出 slot − 谓词引用 slot − 子树 `collectOpSlots` 引用 slot − 外层已延迟 slot；
-  canonical slot 比较（alias 链）；
-- 嵌套边界：LIMIT 边界对其子树**替换**继承集（存活行在 LIMIT 之上物化），Filter 边界**追加**；
-- 相关算子右侧（SemiJoin / LeftJoin / PatternComprehensionApply）重置继承集；
-- **含 PatternComprehensionApply 的语句整体禁用 Filter 边界**：PC 的 list/unwind/pattern
-  管线会消费“没有 slot 引用命名”的表示（如 `collect(post)` 已构造的 post），把 Construct
-  移到 Filter 之上会改变 PC 看到的值；
-- Project/Aggregate 直接位于 Filter 之上且转发整个实体时不做边界：延迟的 Construct 列会在
-  Filter 之上按原 slot 追加，别名读取仍是 NULL（openCypher TCK 的 `WITH other WHERE r IS NULL`
-  / TriadicSelection1 回归即此形态）；
-- 物化发生在父算子（Sort / Join / Aggregate）规划之前，父算子按追加后的 layout 编译
-  （2026-10-25 的失败尝试是把 materialize 放在 Sort 下方、Sort 仍按旧 layout 编译）。
-
-实测（2026-11-29）：29 个 LDBC 查询文件的 EXPLAIN 与改动前逐字一致（0 diff）；7 条
-LateMaterialize 查询计划逐条恢复。实现细节见
-[projection.md](operators/projection.md)。
-
-### 实体引用不物化（2026-10-29，已落地）
-
-Cypher 的节点/关系相等是**身份相等**。`valueEquals` 现在把
-`VertexRef` / `VertexValuePtr`、`EdgeKey` / `EdgeValuePtr` 都折叠到 id 再比较，
-因此 `x IN collect(y)` 在 list 已物化、x 仍是引用时也能正确命中。
-
-在此基础上：
-
-- `lowerPredicateRefs` 在 requirements collection 之前把
-  `x IN list` 的 `x` 降到 source `VERTEX_REF` / `EDGE_KEY` 列，membership-only 的变量
-  不再产生 Construct 列；
-- `lowerEdgeUniquenessRefs` 把 `__edge_unique` 的参数改绑 source `EdgeKey`
-  （`edgeUniqueScalar` 接受 EdgeKey，只用 edge id），关系唯一性不再要求构造整条边。
-
-两者都只改变“从哪一列读”，不改变谓词结果；c5 的右子计划因此从
-“89,415 行先构造 friend/forum/edge”变成“Expand + Filter，262 行再物化”。
-
-### 关系唯一性逐跳下推与零分配 kernel（2026-11-05，已落地）
-
-固定长度模式的三跳/多跳匹配不能只在全部 Expand 完成后放一个
-`__edge_unique`：那会先把所有路径展开出来，再过滤复用边的路径。Binder 现在在每个
-fixed-length `Expand` 之后对**当前 pattern part 的前缀**插入唯一性 filter：
-
-```text
-Expand e0
-Expand e1
-Filter edge_unique(e0, e1)
-Expand e2
-Filter edge_unique(e0, e1, e2)
-```
-
-单 pattern、全 fixed-length 的链不再追加一个重复的全局 filter；包含 varlen 或多 pattern
-的查询仍保留最终全局 `__edge_unique`，覆盖 varlen edge list 和跨 pattern 的复用。
-
-`edgeUniqueBatch` 对 ≤ 8 个 flat/dictionary `EDGE_KEY` / `EDGE` 参数使用栈数组 +
-两两比较，不再为每行建立/清空 `unordered_set`。这消除了 85M 行、每行 3 个 edge 时约
-2.5 亿次哈希节点分配/释放；谓词结果与旧实现逐行一致。Filter 的输出是 DICTIONARY，
-Expand 追加的 edge 列是 FLAT，fast path 必须同时解析两种物理索引，否则第三跳 filter
-会退回哈希路径。
-
-远端 SF0.1 Release 实测（85,350,462 行）：
-
-| 版本 | 耗时 |
-|---|---:|
-| 优化前 | 109.3–110.8s |
-| 逐跳唯一性 + 零分配 kernel | 69.9–72.0s |
-| + 链式 Expand 邻接缓存 | 32.5–32.7s |
-| + 超级节点保护（单源 16,384 上限） | **30.3–30.8s** |
-
-同一查询 neo4j 约 50s。链式 Expand 缓存只对 read-only 子计划启用：First-hop 的
-源点通常各出现一次，不缓存；后续 Expand 若下方（可能隔着 Filter/PE）还有 Expand，
-则复用中间顶点已经过滤过的邻接列表。缓存上限 1,000,000 条边/算子，单源上限
-16,384 条边；任一上限在构建过程中命中时，当前 chunk 立即放弃缓存并回退到直接
-邻接扫描，同时对该算子关闭后续缓存。这样超级节点不会先生成超大的 `fresh` 向量
-再被全局 cap 拒绝；缓存命中与否不改变谓词/输出顺序语义。
-
-### 延迟槽必须按 canonical slot 识别
-
-`computeDeferredSlots` 从 RETURN Project 收集的是 canonical slot，而 `PEPlan` 里
-`prop_slot_ids` / `coalesce_vertices` / `object_slot_id` 可能仍持有别名链上的原始 slot。
-`buildDeferredPlans` 和 `dispatchProjectionExtract` 必须用
-`optimizer::getCanonicalSlot(ctx.alias_map, slot)` 做二次匹配；只做裸
-`deferred.contains(slot)` 会把本应延迟的列继续在 LIMIT 前物化。
-2026-10-28 修复后本地 c5/c9/c14 分别约 276→225ms、184→160ms、138→119ms，
-21 条 LDBC 读查询结果哈希与修复前逐条一致。
-
-新增任何物化边界优化，必须同时满足：
-
-1. 行结果与 neo4j 逐行一致（不能只与原路径比较，原路径可能同错）；
-2. 被延迟列的所有下游消费者都在边界之后，且不在边界之前的 Filter / Sort / Join 条件里；
-3. LIMIT 边界之外不得把 `LateMaterialize(after LIMIT)` 放在 Sort 下方；Filter 边界必须用
-   普通 PE，并在父算子规划之前把列追加进 layout。
-
-## GROUP BY / DISTINCT 的 null 容器等价
-
-`valueEquals` 是**三值逻辑**：`null = null` 返回 unknown，列表里只要含 null 也返回 unknown。
-这符合 WHERE 谓词语义，但**不能直接用于哈希容器的键等价**——GROUP BY / DISTINCT 需要
-一个全等价关系。
-
-因此哈希容器使用独立的 `valueContentEquals`：
-
-- `null` 与 `null` 相等；
-- list / map / path 递归比较，元素级 null 视为相等；
-- 其他类型仍走 `valueEquals`；
-- 必须与 `ValueHash` 保持同一等价类。
-
-LDBC c1 的 `WITH friend, collect(...) AS unis, ... OPTIONAL MATCH ... WITH friend, collect(...) AS companies, unis`
-中，`unis = [null]`。旧代码用三值 `valueEquals` 做分组键比较，`[null] != [null]`，每个
-workAt 行都新建一个 group，最终同一 friend 出现多行、companies 各只有一条。修复后 c1
-15/15 行与 neo4j 一致；TCK 场景 `group by a list containing null` 覆盖该回归。
+修改上述机制时以专题页为准，并同步更新本文的入口描述。

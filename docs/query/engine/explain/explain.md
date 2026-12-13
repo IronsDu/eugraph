@@ -1,10 +1,7 @@
 # EXPLAIN 计划树与语义元信息
 
-> 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
-> 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
-> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
-> 本页内容：EXPLAIN 计划树设计、EXPLAIN 语义元信息。
-
+> 状态：当前设计。
+> 本文内容：EXPLAIN 计划树设计、EXPLAIN 语义元信息。
 
 ## EXPLAIN 计划树设计
 
@@ -96,7 +93,6 @@ Limit(10)
 - 已有 PropertyExtractPlanTest 更新为新 operators 名称/`materialize=` details；
 - `EXPLAIN` 不执行查询，普通结果/TCK 不受影响。
 
-
 ### 5. Bolt plan metadata
 
 `EXPLAIN` 在最终 `PULL` 的 SUCCESS metadata 中额外发送：
@@ -136,10 +132,8 @@ Plan 文本。
 Neo4j Browser 的 Plan 页依赖 `summary.plan`，但 Browser 本身还会调用
 `dbms.procedures`、`db.labels`、`SHOW DATABASES` 等；这些不是本设计的一部分。
 
-
 ## EXPLAIN 语义元信息
 
-> 状态：2026-11-25。EXPLAIN 读取 Binder SlotSemantics、PEPlan 和 Catalog，
 > 把逻辑属性、PE 派生列和索引都渲染成用户可读名称；不改变计划与执行。
 > 2026-11-30（R5 第一批）：`buildExplainSymbols` 与 label 展示顺序迁入
 > `physical_plan/explain/`，输入显式参数化，explain 层不再依赖 physical planner；
@@ -215,7 +209,7 @@ Project(mapping=[message.id AS postOrCommentId, coalesce(message.content, messag
 - `index_id=N` 未解析索引：6 → **0**；
 - 29 条 interactive 语句（含 update）全部成功生成计划。
 
-P5 收口（2026-12-02）：
+slot 语义 收口（2026-12-02）：
 
 - 顶点/边 PE 符号在派生 label（如 Post ⊂ Message）或共享 edge label 上找不到属性时，
   回退到整张 label 表解析，不再输出 `<prop#N>` / `<eprop#N>`；
@@ -248,8 +242,8 @@ after:  "__" 0 次，[internal] 39 次，edge_uniqueness 15 次
 不隐藏实际执行节点：
 
 - `edge_uniqueness` 是真实 Filter；
-- `ReexecuteSource` 是真实执行路径，且是 P1 shared-source 债务
-  （见 [roadmap.md](../optimizer/roadmap.md) P1）。
+- `ReexecuteSource` 是真实执行路径，且是 shared-source 债务
+  （见开发跟踪中的优化器路线图）。
 
 ### 5. 扩展方式
 

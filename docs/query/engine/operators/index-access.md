@@ -1,19 +1,14 @@
 # 索引方向、IndexProbe 与 DynamicIndexJoin
 
-> 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
-> 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
-> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
-> 本页内容：索引方向（ASC/DESC）、IndexProbe operator and rule split、Dynamic IndexJoin：单次 Source 消费。
-
+> 状态：当前设计。
+> 本文内容：索引方向（ASC/DESC）、IndexProbe operator and rule split、Dynamic IndexJoin：单次 Source 消费。
 
 ## 索引方向（ASC/DESC）
 
-> 状态：2026-12-13，**已实现并合并**（PR #375；SF0.1+SF1 重导、21 条 LDBC 21/21）。目标是在**一个 PR** 内完成索引方向相关能力；
-> 优化器/CBO 与 c9/LDBC 优化另开阶段。暂无用户/历史数据，不做兼容与迁移。
-> 实现决策见 §11.1，验证记录见 §11.2。
+> 范围：索引 accessor 的逐列 ASC/DESC、IndexProbe 与 DynamicIndexJoin；CBO 成本化与
+> c9/LDBC 优化属于后续工作。实现决策见 §11.1，验证见 §11.2。
 >
 > 关联：[vle.md](vle.md)、
-> [roadmap.md](../optimizer/roadmap.md) P8/P9。
 
 ### 0. 决策摘要
 
@@ -42,12 +37,12 @@
 7. 重新导入 SF1/SF0.1 并重建索引的路径与验证。
 8. 完整测试覆盖，包括现有 ASC 查询的 0 回归。
 
-**非目标（本 PR 不做）**
+**非目标（不在本设计范围）**
 
 - CBO 的 `indexProvidedOrder`/`findPhysProp`/streaming Sort/TopN/cost；
 - `GenerateIndexScan` 的方向感知条件/range 选择；
-- c9 的 friend lookup/rule/cost、a4 的 order-driven early stop；
-- reverse cursor（ASC 索引倒读）——不作为本 PR 需求；需要单独提案；
+- c9 的 friend lookup/rule/cost、c9 order-driven 的 order-driven early stop；
+- reverse cursor（ASC 索引倒读）——不作为本设计 需求；需要单独提案；
 - `NULLS FIRST/LAST` 语法（保持现有 null 排序语义，见 §4）；
 - 唯一/PK 索引的 DESC（见 §3 的明确范围）。
 
@@ -55,7 +50,7 @@
 
 - 没有外部用户和历史数据；索引 key 编码/元数据可以直接改。
 - 不实现双格式读取、不写 schema/索引迁移；不保留旧 key 的兼容分支。
-- 本 PR 合并后：
+- 当前实现：
   1. 重新导入 SF1/SF0.1 数据（现有 benchmark 导入脚本）；
   2. 按 benchmark 的索引定义重建索引（含新的方向索引）；
   3. 运行 21 条 LDBC 与索引/全量测试。
@@ -95,7 +90,7 @@ CREATE INDEX idx_edge FOR ()-[r:KNOWS]-() ON (r.creationDate DESC)
   方向对访问路径没有收益，先避免改动 edge reference/PK lookup 的编码假设。
   DDL 对 `UNIQUE`/PK 指定 DESC 时返回明确错误。
 - 二级（非唯一）vertex 索引和 edge 索引支持方向。
-- 如果后续确实需要唯一 DESC 索引，再单独提案；不在本 PR 内留下半支持状态。
+- 如果后续确实需要唯一 DESC 索引，再单独提案；不在本设计内留下半支持状态。
 
 ### 4. Key 编码
 
@@ -128,7 +123,7 @@ string: 0x04 + escaped bytes + 0x00 0x00
 
 #### 4.3 Null / 类型 / 排序
 
-- null 在 ASC 中排最前（0x00）；DESC 取反后排最后。本 PR 不引入
+- null 在 ASC 中排最前（0x00）；DESC 取反后排最后。本设计不引入
   `NULLS FIRST/LAST`，文档与测试固化该行为。
 - 可索引/有序类型沿用现有规则（int/float/bool/string；数组不可索引；
   temporal 等沿用 `orderablePropertyType` 的现有约束）。
@@ -175,9 +170,9 @@ string: 0x04 + escaped bytes + 0x00 0x00
 - edge index：value 中的 adjacency payload 不变，仅 key 的属性分量方向化；
 - 重新导入 SF1/SF0.1 后重建索引；index build 时间记录在验收里。
 
-### 7. 优化器边界（本 PR 不扩展 CBO）
+### 7. 优化器边界（本设计不扩展 CBO）
 
-本 PR **不**改 `indexProvidedOrder`/`findPhysProp`/streaming Sort/TopN/cost，
+本设计 **不**改 `indexProvidedOrder`/`findPhysProp`/streaming Sort/TopN/cost，
 也不做方向感知的 `GenerateIndexScan`。为避免 DESC 索引被现有（只理解 ASC 的）
 访问路径错误使用：
 
@@ -202,7 +197,7 @@ guard 是**有意的正确性边界**，不是永久限制；优化器 PR 必须
 
 ### 8. 单 PR 工作清单
 
-按模块列出（不是阶段；全部在本 PR 内完成）：
+按模块列出（不是阶段；全部在本设计内完成）：
 
 - **parser/DDL**：`ASC|DESC` 解析、默认值、错误；`IndexPropertyAccessor.ascending`；
 - **schema/catalog/meta**：`IndexAccessorDef.ascending`、序列化、clone/eq/hash、
@@ -215,7 +210,7 @@ guard 是**有意的正确性边界**，不是永久限制；优化器 PR 必须
 - **optimizer guard**：跳过 DESC 索引，ASC 0 回归；
 - **数据/benchmark**：SF1/SF0.1 重新导入与索引重建路径；记录 build 时间；
 - **测试**：见 §9；
-- **文档**：本设计 + docs/README 路由 + 现有 P8/P9 文档交叉链接。
+- **文档**：本设计 + docs/README 路由 + 现有 index-ordered scan/order-driven early stop 文档交叉链接。
 
 ### 9. 测试与验收
 
@@ -245,9 +240,9 @@ guard 是**有意的正确性边界**，不是永久限制；优化器 PR 必须
 - DESC 索引不被 CBO 错误选择（guard 测试）；
 - SF1/SF0.1 可重新导入并重建索引；
 - 无兼容/迁移代码；
-- CBO/streaming/a4 明确不在本 PR（避免混入半成品）。
+- CBO/streaming/c9 order-driven 明确不在本设计（避免混入半成品）。
 
-### 10. 对 c9 / a4 的后续影响
+### 10. 对 c9 / c9 order-driven 的后续影响
 
 索引 PR 合并后：
 
@@ -258,7 +253,7 @@ guard 是**有意的正确性边界**，不是永久限制；优化器 PR 必须
    `findPhysProp`/streaming TopN；
 3. c9 的候选计划变成**正向混合索引 + friend lookup + streaming TopN/早停**，
    不再需要 reverse cursor 或 partial-order TopN tie 特判；
-4. c9 的 110 条候选/2,089 friends 数据仍是 Phase 0 证据，不是常量；cost/fallback
+4. c9 的 110 条候选/2,089 friends 数据仍是 阶段 0 证据，不是常量；cost/fallback
    在优化器阶段实现。
 
 ### 11. 风险与未决问题
@@ -268,13 +263,13 @@ guard 是**有意的正确性边界**，不是永久限制；优化器 PR 必须
 - **range 边界**：value-space 到 key-space 的映射要集中在 codec/helper，
   不能让 optimizer/lowering 各自实现；DESC 分量 lower/upper 交换。
 - **prefix DESC string**：取反 prefix 的连续性/escape 边界要专门测试。
-- **unique/PK**：本 PR 限 ASC；若需要 DESC 唯一索引，单独提案（涉及 edge
+- **unique/PK**：本设计 限 ASC；若需要 DESC 唯一索引，单独提案（涉及 edge
   reference/PK lookup）。
 - **索引 build 时间**：SF1 3M 顶点上新建复合索引要记录；benchmark 数据重建
   流程要文档化。
 - **guard 的移除**：优化器 PR 必须同时移除 guard 并补方向选路测试，避免
   “DESC 索引永远不被选”变成隐性负债。
-- **null 排序**：本 PR 固化 ASC-first/DESC-last；如果未来需要 NULLS FIRST/LAST，
+- **null 排序**：本设计 固化 ASC-first/DESC-last；如果未来需要 NULLS FIRST/LAST，
   单独设计。
 
 ### 11.1 实现备注（2026-12-11，索引 PR）
@@ -307,7 +302,7 @@ guard 是**有意的正确性边界**，不是永久限制；优化器 PR 必须
   `(creationDate DESC, id ASC)` 索引；现该索引**不随 schema 默认 `pre_statements` 创建**，
   需要 c9 早停时按需显式 `CREATE INDEX`（性能影响见 benchmark 文档 §2 注）。
 
-### 11.2 验证记录（2026-12-11，L2）
+### 11.2 验证
 
 - **构建**：`build/release`，`-j1`/`-j2` 低优先级。本机 14 GB 内存，`-j8` 并行构建期间
   两次整机假死（内核日志无 OOM/hung-task 记录）；低并行度构建峰值约 5.8 GB，正常。
@@ -331,14 +326,14 @@ guard 是**有意的正确性边界**，不是永久限制；优化器 PR 必须
 - **TCK 子集**：`string-index-boundaries` 6/6；`show-indexes` 1 scenario 失败
   （state `BUILDING` vs `PUBLIC`，**main 基线同样失败**，属异步 DDL 状态可见性既有问题）；
   `property-ownership/03-index` 8 失败，与本仓库文档记录的既有 8 个失败一致
-  （async DDL 返回文案 + 属性所有权断言，均不在本 PR 改动路径）。
+  （async DDL 返回文案 + 属性所有权断言，均不在本设计 改动路径）。
 - **ASC 计划回归**：未单独做 plan dump A/B——ASC 分量编码字节不变，optimizer 侧 guard
   对全 ASC 索引恒为真（等价原行为）；现有 ASC 计划断言（equality/prefix/`IS NOT NULL`
   全索引扫描）与 TCK 子集全绿。跨构建同数据 A/B 不可行：元数据格式变更后旧数据目录
   无法被基线 binary 打开。
 - **未跑**：L3 ASan/UBSan、全量 TCK（交 CI 门禁）。
 
-### 11.3 优化器阶段（方向感知选路，本 PR）
+### 11.3 优化器阶段（方向感知选路，本设计）
 
 - `optimizer/analysis` 成为 **index provided order 的唯一实现**：
   `indexProvidedOrder` 读 `IndexDef.accessors[].ascending`，按分量方向产出
@@ -382,10 +377,8 @@ guard 是**有意的正确性边界**，不是永久限制；优化器 PR 必须
 - 优化器 guard：`GenerateIndexScan`/index candidate 收集处（仅加跳过 DESC 的
   正确性 guard，不做方向选路）。
 
-
 ## IndexProbe operator and rule split
 
-> 状态：2026-11-27。R1/R2/R3 + physical lowering 已落地；未标注目标变量的索引覆盖
 > 判定仍缺 catalog 元数据（见 §6）。
 
 ### Purpose
@@ -521,10 +514,8 @@ forward 计划的 op-trace 显示 `Expand(friend->message)` 914,399 行、creati
 PE ~1225 ms self_cpu；probe 形态把该段换成日期窗口 46,680 条索引命中。
 带标签版本只是诊断，不是提交的查询特化；无标签版本要拿到同样收益需先完成 §6 元数据。
 
-
 ## Dynamic IndexJoin：单次 Source 消费
 
-> 状态：2026-11-25。动态 key 的 IndexJoin 已从
 > `ReexecuteSource + Apply + HashJoin` 改成单个 `DynamicIndexJoinPhysicalOp`。
 > 磁盘 spill 是后续阶段，接口按可替换 row store 设计。
 
@@ -598,7 +589,7 @@ for chunk in index_chain.executeChunk():  // index probe + reverse expand
 当前 `max_build_rows` 是按行数的硬预算，超限抛错。下一阶段按以下路线替换为可 spill
 存储，不改变算子外部语义。
 
-#### Phase 2：SpillableRowStore 抽象
+#### SpillableRowStore 抽象
 
 ```cpp
 class SpillableRowStore {
@@ -613,7 +604,7 @@ public:
 
 先提供纯内存实现，替换当前 `unordered_map<RowDigest, vector<vector<Value>>>`。
 
-#### Phase 3：按 join key 分区
+#### 阶段 3：按 join key 分区
 
 ```text
 source row → hash(join_key) % N
@@ -629,7 +620,7 @@ probe match partition
 
 上限从“整个 source”降为“最大单 partition”。
 
-#### Phase 4：磁盘 spill
+#### 阶段 4：磁盘 spill
 
 - partition 超过内存预算时写临时文件；
 - 格式：schema + 行数 + column chunks + terminator；
@@ -652,7 +643,7 @@ probe match partition
 - 还没有分区和临时文件；
 - CBO 仍使用过渡常数，未计 spill。
 
-这些限制由后续 P3 统计/成本和 spill 阶段处理，不在当前正确性修复中混入。
+这些限制由后续 统计信息/成本和 spill 阶段处理，不在当前正确性修复中混入。
 
 ### 5. 验证
 

@@ -1,20 +1,14 @@
 # Slot 身份与归属契约
 
-> 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
-> 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
-> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
-> 本页内容：用户 Slot 归属（P1.1）、Shadowed-name slot 身份与 PE/VLE 布局契约。
+> 状态：当前设计。
+> 本文内容：用户 Slot 归属、Shadowed-name slot 身份与 PE/VLE 布局契约。
 
+## 用户 Slot 归属
 
-## 用户 Slot 归属（P1.1）
-
-> 状态：2026-11-30 **v2 已实现**（v1 "把 `allocateAllSlots` 搬进 binder" 的方案已废弃：
-> 那是把补偿机制固化，等于把第二身份永久化）。实现结果见 §11。
-> 本文按"每个概念只有一个归属"重写。R12-1/R12-2 后 extraction 已拆分为
-> `plan_data`/`slot_resolution`/`requirement_collection`/`pe_plan_builder`/
-> `materialization_boundary`/`slot_lowering` 等文件，文中链接已指向拆分后的对应实现。
-> 关联：[roadmap.md](roadmap.md) §3 P1.1、
-> [module-responsibilities.md](../module-responsibilities.md)、历史记录（Git 历史）、
+> 用户 Slot 归属回答 Project 输出列的三类问题：绑定哪个用户变量、值由哪个物理列承载、
+> 值来自哪个源槽。每个概念只有一个归属。extraction 已拆分为 `plan_data`/`slot_resolution`/
+> `requirement_collection`/`pe_plan_builder`/`materialization_boundary`/`slot_lowering` 等文件；
+> 相关契约见 [module-responsibilities.md](../module-responsibilities.md) 与
 > [pattern-join.md](pattern-join.md) §4.4。
 
 ### 1. alias slot 为什么存在：它回答两个被混在一起的问题
@@ -45,7 +39,7 @@ Project 是**行形状 + 名字绑定**同时变化的唯一算子。它的每�
 
 ### 1.1 实测：同一条输出列在链路中出现 4 个不同槽
 
-2026-11-30 实测（release，临时 `EUGRAPH_SLOT_DEBUG=1` 埋点，已撤销）。
+实测（release，临时 `EUGRAPH_SLOT_DEBUG=1` 埋点，已撤销）。
 
 **语句 A**：`MATCH (n:Person) WITH n.name AS name RETURN name ORDER BY name`
 
@@ -68,7 +62,7 @@ Project 是**行形状 + 名字绑定**同时变化的唯一算子。它的每�
 两个后果都能直接看到：
 
 1. WITH item 的 `expr` 在 lowering 时被改写成指向 `0x80000001`（**逻辑树在 lowering 期被改**）；
-2. 输出列按槽 **4** 布局，而 `SlotSemantics` 只登记了 **2** → 该列无法按语义命名（P5 `<prop#N>` 泄漏的来源）；
+2. 输出列按槽 **4** 布局，而 `SlotSemantics` 只登记了 **2** → 该列无法按语义命名（slot 语义 `<prop#N>` 泄漏的来源）；
    上层 RETURN item 仍引用 **2**，与子层布局的 **4** 不一致，只能靠 `column_index` legacy 回退命中（单列时侥幸正确）。
 
 **语句 B**：`MATCH (n:Person) RETURN n`
@@ -230,22 +224,14 @@ WITH 路径（[:3180-3186](../../../../src/query/planner/binder/bind_return.cpp#
 
 ### 9. 非目标
 
-- 不改 PE/enforcer 边界（P2）；
+- 不改 PE/enforcer 边界（PE enforcer 后续）；
 - 不把 V2–V5（历史审计记录，见 Git 历史）混入；
 - 不把 `Schema`（`std::vector<std::string>`）槽位化——那是另一个独立议题；
 - 不改 memo hash/eq 字段集合。
 
-### 10. 待评审决策
+### 10. 实现说明
 
-1. **D1 身份语义**：确认"每个 Project 输出绑定一个唯一 slot（含 `WITH n AS m` 与 `WITH n, n AS m`）"，
-   即别名是新变量身份，而不是复用源槽？（本文的终态与校验都依赖它）
-2. **D2 `slot` 字段名**：直接叫 `slot`，还是保留 `output_slot` 名字但只给 binder 写？
-3. **D3 零拷贝布局**：接受"layout 表达 identity→源列映射"（S3 的主要改动），
-   还是暂时保留 lowering 写回 `output_slot`（少改一处，但树在 lowering 期仍可变）？
-
-### 11. 实现记录（2026-11-30）
-
-#### 11.1 落地内容
+#### 10.1 实现范围
 
 | 设计点 | 实现 |
 |---|---|
@@ -280,21 +266,19 @@ WITH 路径（[:3180-3186](../../../../src/query/planner/binder/bind_return.cpp#
 | LDBC 21 条 EXPLAIN / SF1 A/B | **未执行**（需要启动 SF1 server；留待 PR CI/后续会话） |
 | TCK 子集 | **未执行**（同上） |
 
-#### 11.4 后续项处置
+#### 10.4 后续项
 
 | 项 | 处置 | 说明 |
 |---|---|---|
 | `ExpandPhysicalOp` allowed-dst 死代码（`setAllowedDst*` 无调用者、`allowed_dst_*` 恒空） | **已删除** | 连带 `allowed_filter` 的 4 个分支、`allowed_seen` 与 `!allowed_filter &&` 守卫一并移除；Expand 相关 106 个测试 + 全量 697/178 通过 |
-| `planner_*_slot_id` / fresh-expand 机制 | **已删除（2026-12-01）** | P1.1 后 `resolveSlotReferences` 的 `ensureSlot` 只查不造，`dst_slot_id` / `edge_slot_id` 在 binder 构造点已全部写入，`planner_*` 分支从未命中；该 pass 连带 `buildFreshExpandMap` / `findFreshExpandSlot` / hash/eq 字段一并删除，binder 不再 include/call optimizer |
-| UNION 分支 name→slot 丢失（第二分支实体返回 null） | **已修复（2026-12-01）** | UNION 子查询在临时 BindContext 中绑定后 restore，分支 symbols/binding_order 被丢弃；P1.1 的 `ensureSlot` 只查不造后暴露。现在 `Binder` 收集 `union_var_slots_` 并在最终 `var_slots` 合并，同时把 slot 高水位推进到所有分支；回归 `UnionBranchesKeepEntityMaterialization`，TCK union/with/match 422/422 |
+| `planner_*_slot_id` / fresh-expand 机制 | **已删除（2026-12-01）** | 本设计后 `resolveSlotReferences` 的 `ensureSlot` 只查不造，`dst_slot_id` / `edge_slot_id` 在 binder 构造点已全部写入，`planner_*` 分支从未命中；该 pass 连带 `buildFreshExpandMap` / `findFreshExpandSlot` / hash/eq 字段一并删除，binder 不再 include/call optimizer |
+| UNION 分支 name→slot 丢失（第二分支实体返回 null） | **已修复（2026-12-01）** | UNION 子查询在临时 BindContext 中绑定后 restore，分支 symbols/binding_order 被丢弃；本设计 的 `ensureSlot` 只查不造后暴露。现在 `Binder` 收集 `union_var_slots_` 并在最终 `var_slots` 合并，同时把 slot 高水位推进到所有分支；回归 `UnionBranchesKeepEntityMaterialization`，TCK union/with/match 422/422 |
 | 内部列（`__agg_*` / `__pc_*` / reduce `index_slot`）迁到内部槽命名空间 | **未做（下一步）** | 需要同时给 `SlotAllocator` 增加内部高水位并在 UNION 分支/executor 双计数器 seed，否则 binder 内部槽会与 PE 的 `nextInternal()` 撞号；触碰 explain/SlotSemantics。高水位校验已覆盖边界不变量，故不与本次合并 |
 | V5 Expand 邻居缓存策略（residue audit §1.1） | **已归位** | `optimizer/analysis::analyzeExpandStrategy` 从逻辑计划算出策略表（链式 Expand / pattern-comprehension 右子计划 / read_only），lowering 只查表；`hasExpandDescendant` 删除 |
 | 边界回归 | **已加** | `ProjectSlotOwnershipTest.CloneKeepsOutputIdentity`（规则 clone 必须保真 identity）、`UserSlotAuditTest.FlagsProjectItemWithoutIdentity` / `FlagsUserSlotAllocatedAfterBinding`（校验器 fail-before 语义） |
 
-
 ## Shadowed-name slot 身份与 PE/VLE 布局契约
 
-> 状态：2026-12-03，`perf/c12-index-anchored-or`。本文记录 c12 index-anchored OR split
 > 启用前必须修好的跨层契约：**变量身份是 Binder SlotId，名字只是 presentation**。
 > 相关：`pattern-join.md` §4.4、`projection.md`、
 > `cascades.md`、Issue #350。
@@ -403,7 +387,7 @@ index-anchored split 候选通过两个 **rule-owned** 成本字段让 LogProp �
 
 - SF1 c12 仍明显慢于 SF0.1（161 ms vs 12 ms），主要成本在 c12 第二段 pattern（Comment/
   Post/HAS_TAG 展开）；本次只保证 split 被选中且行值正确。
-- 规则成本描述符是基于 catalog 顶点数的上界/比例估计，不是统计直方图；P3 统计接入后
+- 规则成本描述符是基于 catalog 顶点数的上界/比例估计，不是统计直方图；统计信息接入后
   应替换为统一 selectivity。
 - `startNode(r).p` 仍会对每行构造 edge 对象（语义正确，非最优）；后续可在保持不扁平化
   的前提下按端点 id 直接取值。

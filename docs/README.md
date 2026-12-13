@@ -43,20 +43,21 @@ EuGraph 是一个单机图数据库：C++20 + WiredTiger，支持 openCypher、B
 | Bolt / RPC / Web Console / 线程归属 | [service/README.md](service/README.md) | `src/service/`、`src/program/server/` |
 | 测试/TCK | [tests/README.md](tests/README.md) | `tests/`、`tests/tck/` |
 | 诊断/trace/环境变量 | [debugging/metrics-and-tracing.md](debugging/metrics-and-tracing.md)、[reference/environment-variables.md](reference/environment-variables.md) | `src/common/config/env_vars.hpp` |
-| 已知缺陷 | [query/known-defects-todo.md](query/known-defects-todo.md) | — |
+| 已知缺陷 | [development/known-defects.md](development/known-defects.md) | — |
 
 ## 文档地图
 
 | 区域 | 入口 | 说明 |
 |---|---|---|
 | 架构 | [architecture/system-architecture.md](architecture/system-architecture.md) | 分层、sync/async、线程模型 |
-| 查询 | [query/README.md](query/README.md) | syntax、engine、known defects |
+| 查询 | [query/README.md](query/README.md) | syntax、engine |
 | 查询引擎 | [query/engine/README.md](query/engine/README.md) | execution / optimizer / operators / explain |
 | 存储 | [storage/README.md](storage/README.md) | KV、索引、在线构建、多图、会话 |
 | Benchmark | [benchmark/README.md](benchmark/README.md) | 当前结果与测量方法 |
 | 程序/服务 | [program/usage/server.md](program/usage/server.md)、[service/README.md](service/README.md) | server/shell/loader、RPC/Bolt/Web |
 | 测试 | [tests/README.md](tests/README.md) | TCK、Bolt 驱动 |
 | 构建/参考 | [build/build-guide.md](build/build-guide.md)、[reference/environment-variables.md](reference/environment-variables.md) | 构建、依赖、env |
+| 开发跟踪 | [development/README.md](development/README.md) | 已知缺陷、优化器路线图 |
 
 ## 文档状态约定
 

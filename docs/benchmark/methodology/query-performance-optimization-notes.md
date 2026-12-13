@@ -9,7 +9,7 @@
 > `ctx.defer_disabled_by_pc`、`correlated_subplan_depth` 等）已在 2026-11-28 的规则归位中
 > 删除/迁移；当前实现见
 > [projection.md](../../query/engine/operators/projection.md) 与
-> [roadmap.md](../../query/engine/optimizer/roadmap.md) §1。
+> [roadmap.md](../../development/optimizer-roadmap.md) §1。
 
 > 目的：把 complex-3 从 ~490 ms 降到 ~136 ms 的排查过程固化成**可复用的方法**，
 > 并记录已经验证/否证的优化方向，避免后续重复踩坑。

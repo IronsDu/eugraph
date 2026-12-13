@@ -24,7 +24,7 @@
 > | 13 | 零或多跳 VLE lowering 丢谓词 | ✅ 已修复（2026-11-29） |
 | 14 | dynamic-key IndexJoin 缺 source key 列导致规划失败（#345） | ⏳ 待办 |
 >
-> 新会话的待办入口见 [roadmap.md](engine/optimizer/roadmap.md) §3。
+> 新会话的待办入口见 [roadmap.md](optimizer-roadmap.md) §3。
 
 ## 1. 反向关系模式不匹配 —— 已修复/不再复现（2026-11-29 验证）
 

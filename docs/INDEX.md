@@ -18,38 +18,38 @@
 | [build/build-guide.md](build/build-guide.md) | 构建与运行指南 | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
 | [build/dependency-versions.md](build/dependency-versions.md) | 依赖版本（vcpkg） | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
 | [debugging/metrics-and-tracing.md](debugging/metrics-and-tracing.md) | 指标与诊断日志（op-trace / io-trace / plan debug） | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
+| [development/known-defects.md](development/known-defects.md) | 已知缺陷待办 | **状态总览（更新至 2026-12-12）**： |
+| [development/optimizer-roadmap.md](development/optimizer-roadmap.md) | Optimizer / Access Path 路线图 | 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。 |
 | [features/strong-weak-hybrid.md](features/strong-weak-hybrid.md) | 强/弱混合属性模式 | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
 | [program/design/loader-design.md](program/design/loader-design.md) | Loader 设计 | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
 | [program/usage/loader.md](program/usage/loader.md) | CSV Loader 使用指南 | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
 | [program/usage/server.md](program/usage/server.md) | Server 使用指南 | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
 | [program/usage/shell.md](program/usage/shell.md) | Shell 使用指南 | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
 | [query/engine/execution/error-model.md](query/engine/execution/error-model.md) | 查询错误模型（错误分类 → Neo4j 状态码） | # 查询错误模型（错误分类 → Neo4j 状态码） |
-| [query/engine/execution/evaluator.md](query/engine/execution/evaluator.md) | 表达式求值 / Evaluator | 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。 |
-| [query/engine/execution/execution-model.md](query/engine/execution/execution-model.md) | 运行时执行模型 | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
-| [query/engine/execution/profile.md](query/engine/execution/profile.md) | PROFILE 设计 | 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。 |
-| [query/engine/execution/temporal.md](query/engine/execution/temporal.md) | 时间语义 | 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。 |
-| [query/engine/execution/transactions.md](query/engine/execution/transactions.md) | 事务模型 | 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。 |
-| [query/engine/explain/explain.md](query/engine/explain/explain.md) | EXPLAIN 计划树与语义元信息 | 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。 |
-| [query/engine/module-responsibilities.md](query/engine/module-responsibilities.md) | 模块职责与代码归属 | 状态：当前。最后核验：2026-12-13，main `07c82af9`（R12-1 数据边界 + R12-2 实现拆分完成）。 |
-| [query/engine/operators/aggregate.md](query/engine/operators/aggregate.md) | Aggregate Typed Execution | 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。 |
-| [query/engine/operators/expand.md](query/engine/operators/expand.md) | Expand 算子 | 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。 |
-| [query/engine/operators/index-access.md](query/engine/operators/index-access.md) | 索引方向、IndexProbe 与 DynamicIndexJoin | 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。 |
-| [query/engine/operators/misc-operators.md](query/engine/operators/misc-operators.md) | 其他算子（PathCount / MERGE / Correlated EXISTS） | 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。 |
-| [query/engine/operators/order-topn.md](query/engine/operators/order-topn.md) | TopN 与有序扫描 | 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。 |
-| [query/engine/operators/pattern-comprehension.md](query/engine/operators/pattern-comprehension.md) | PatternComprehension shared-prefix fork | 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。 |
-| [query/engine/operators/projection.md](query/engine/operators/projection.md) | ProjectionExtract 与延迟物化 | 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。 |
-| [query/engine/operators/vle.md](query/engine/operators/vle.md) | VLE 方向/锚点与 c9 早停 | 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。 |
-| [query/engine/optimizer/cascades.md](query/engine/optimizer/cascades.md) | Cascades 优化器与框架契约 | 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。 |
-| [query/engine/optimizer/pattern-join.md](query/engine/optimizer/pattern-join.md) | Pattern Join Planner（设计未实现） | 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。 |
-| [query/engine/optimizer/physical-properties.md](query/engine/optimizer/physical-properties.md) | Physical properties / order propagation（P8.3 / P16） | 状态：2026-12-13，P8.3/P16 核心已实装并合并（main `07c82af9`，基于 PR #368/#369）。 |
-| [query/engine/optimizer/roadmap.md](query/engine/optimizer/roadmap.md) | Optimizer / Access Path 路线图 | 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。 |
-| [query/engine/optimizer/slots.md](query/engine/optimizer/slots.md) | Slot 身份与归属契约 | 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。 |
-| [query/engine/optimizer/statistics-cbo.md](query/engine/optimizer/statistics-cbo.md) | 统计信息与 Join CBO | 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。 |
-| [query/engine/query-engine-design.md](query/engine/query-engine-design.md) | 查询引擎设计 | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
-| [query/known-defects-todo.md](query/known-defects-todo.md) | 已知缺陷待办 | **状态总览（更新至 2026-12-12）**： |
-| [query/syntax/ast-reference.md](query/syntax/ast-reference.md) | AST 节点参考 | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
-| [query/syntax/cypher-parser-design.md](query/syntax/cypher-parser-design.md) | Cypher Parser 设计 | 状态：参考设计（2026-06）。最后核验：2026-12-13，main `07c82af9`；行为以 `src/query/parser/` 为准。 |
-| [query/syntax/cypher-syntax.md](query/syntax/cypher-syntax.md) | Cypher 语法参考 | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
+| [query/engine/execution/evaluator.md](query/engine/execution/evaluator.md) | 表达式求值 / Evaluator | 状态：当前设计。 |
+| [query/engine/execution/execution-model.md](query/engine/execution/execution-model.md) | 运行时执行模型 | 状态：当前设计。 |
+| [query/engine/execution/profile.md](query/engine/execution/profile.md) | PROFILE 设计 | 状态：当前设计。 |
+| [query/engine/execution/temporal.md](query/engine/execution/temporal.md) | 时间语义 | 状态：当前设计。 |
+| [query/engine/execution/transactions.md](query/engine/execution/transactions.md) | 事务模型 | 状态：当前设计。 |
+| [query/engine/explain/explain.md](query/engine/explain/explain.md) | EXPLAIN 计划树与语义元信息 | 状态：当前设计。 |
+| [query/engine/module-responsibilities.md](query/engine/module-responsibilities.md) | 模块职责与代码归属 | 状态：当前设计。 |
+| [query/engine/operators/aggregate.md](query/engine/operators/aggregate.md) | Aggregate Typed Execution | 状态：当前设计。 |
+| [query/engine/operators/expand.md](query/engine/operators/expand.md) | Expand 算子 | 状态：当前设计。 |
+| [query/engine/operators/index-access.md](query/engine/operators/index-access.md) | 索引方向、IndexProbe 与 DynamicIndexJoin | 状态：当前设计。 |
+| [query/engine/operators/misc-operators.md](query/engine/operators/misc-operators.md) | 其他算子（PathCount / MERGE / Correlated EXISTS） | 状态：当前设计。 |
+| [query/engine/operators/order-topn.md](query/engine/operators/order-topn.md) | TopN 与有序扫描 | 状态：当前设计。 |
+| [query/engine/operators/pattern-comprehension.md](query/engine/operators/pattern-comprehension.md) | PatternComprehension shared-prefix fork | 状态：当前设计。 |
+| [query/engine/operators/projection.md](query/engine/operators/projection.md) | ProjectionExtract 与延迟物化 | 状态：当前设计。 |
+| [query/engine/operators/vle.md](query/engine/operators/vle.md) | VLE 方向/锚点与 c9 早停 | 状态：当前设计。 |
+| [query/engine/optimizer/cascades.md](query/engine/optimizer/cascades.md) | Cascades 优化器与框架契约 | 状态：当前设计。 |
+| [query/engine/optimizer/pattern-join.md](query/engine/optimizer/pattern-join.md) | Pattern Join Planner（设计未实现） | 状态：设计（未实现）。 |
+| [query/engine/optimizer/physical-properties.md](query/engine/optimizer/physical-properties.md) | Physical properties / order propagation | 状态：当前设计（部分能力未实现）。 |
+| [query/engine/optimizer/slots.md](query/engine/optimizer/slots.md) | Slot 身份与归属契约 | 状态：当前设计。 |
+| [query/engine/optimizer/statistics-cbo.md](query/engine/optimizer/statistics-cbo.md) | 统计信息与 Join CBO | 状态：设计（分阶段实现）。 |
+| [query/engine/query-engine-design.md](query/engine/query-engine-design.md) | 查询引擎设计 | 状态：当前设计。 |
+| [query/syntax/ast-reference.md](query/syntax/ast-reference.md) | AST 节点参考 | 状态：当前设计。 |
+| [query/syntax/cypher-parser-design.md](query/syntax/cypher-parser-design.md) | Cypher Parser 设计 | 状态：当前设计。 |
+| [query/syntax/cypher-syntax.md](query/syntax/cypher-syntax.md) | Cypher 语法参考 | 状态：当前设计。 |
 | [reference/environment-variables.md](reference/environment-variables.md) | 环境变量参考 | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
 | [service/neo4j-bolt-protocol.md](service/neo4j-bolt-protocol.md) | Neo4j Bolt 协议支持设计 | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
 | [service/rpc-service.md](service/rpc-service.md) | RPC 服务层设计 | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |

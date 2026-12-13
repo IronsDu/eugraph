@@ -1,6 +1,6 @@
 # 查询引擎文档
 
-> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
+> 状态：当前设计。
 > 上级导航：[docs/README.md](../../README.md) · [query/README.md](../README.md)
 
 查询引擎文档按“总览 / 执行 / 优化器 / 算子 / EXPLAIN”分组。**当前**文档描述 main 上的实现；
@@ -13,10 +13,9 @@
 | [query-engine-design.md](query-engine-design.md) | 查询引擎总览：Catalog、类型、函数、BoundExpression、DataChunk、执行流水线 |
 | [module-responsibilities.md](module-responsibilities.md) | parser/binder/optimizer/physical/storage/explain 的职责边界与归属判断 |
 | [execution/README.md](execution/README.md) | Pull-based 执行、PROFILE、事务、错误、时间、表达式求值 |
-| [optimizer/README.md](optimizer/README.md) | Cascades、CBO、physical properties、slot、pattern join、roadmap |
+| [optimizer/README.md](optimizer/README.md) | Cascades、CBO、physical properties、slot、pattern join |
 | [operators/README.md](operators/README.md) | Expand、ProjectionExtract、TopN、VLE、IndexProbe、DynamicIndexJoin 等 |
 | [explain/explain.md](explain/explain.md) | EXPLAIN 计划树与语义元信息 |
-| [../known-defects-todo.md](../known-defects-todo.md) | 当前已知缺陷/风险 |
 
 ## 约定
 

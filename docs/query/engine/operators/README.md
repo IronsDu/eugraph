@@ -1,6 +1,6 @@
 # 算子与访问路径文档
 
-> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
+> 状态：当前设计。
 > 算子只消费 ChosenPlan/descriptor；归属见 [../module-responsibilities.md](../module-responsibilities.md)。
 
 | 文档 | 内容 |

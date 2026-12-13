@@ -1,14 +1,10 @@
 # Aggregate Typed Execution
 
-> 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
-> 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
-> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
-> 本页内容：Aggregate typed 执行。
-
+> 状态：当前设计。
+> 本文内容：Aggregate typed 执行。
 
 ## Aggregate typed 执行
 
-> 状态：已确认，随 `perf/evaluator-scratch-reuse` 分支落地第一批。
 > 目标：把 AggregatePhysicalOp 从「每行构造 `std::vector<Value>`，再走
 > `std::function<void(AggStateBase&, const std::vector<Value>&)>`」改成
 > 「每 chunk 求值一次 typed 列，按行传递列视图，函数指针回调」。
@@ -176,7 +172,7 @@ double  getDouble(size_t i) const;
 - 全量 `query_executor_tests`（当前基线 609）必须保持全绿。
 - 性能判据：同二进制、交错顺序 A/B；不在没有数据/服务环境时宣称倍数。
 
-### 9. 落地与验证（2026-11-03）
+### 9. 实现与验证
 
 - `query_executor_tests` **614/614**，包含新增的跨 chunk / double / null+collect /
   多 group / 复杂聚合用例；`count(DISTINCT m)` 与 `WITH DISTINCT m` 的一致性回归通过。
@@ -194,10 +190,10 @@ double  getDouble(size_t i) const;
   `sum`/`avg` 的数值参数允许 typed 列，因为它们的算术语义本来就做数值提升。
 - 尚未做：per-group batch update（selection vector）、typed group key hashing、同二进制性能 A/B。
 - 2026-11-04 LDBC 读基准（Release，全量预热稳态）：complex 合计 637.0 ms vs neo4j
-  269.8 ms；本分支改动的绝对值/剩余候选见
+  269.8 ms；本次优化的的绝对值/剩余候选见
   [comparison §5.8](../../../benchmark/ldbc-snb-sf0.1-comparison.md) 与 §3.10。
 
-#### 9.1 第二批：typed DISTINCT / global fast path / batch collect（2026-12-08）
+#### 9.1 第二批：typed DISTINCT / global fast path / batch collect
 
 **背景**：`count(DISTINCT x % 1000)` / `collect(DISTINCT x % 1000)` 在 1M 行上
 约 82 ms，`collect(x)` 约 57 ms，neo4j 约 28–30 ms。

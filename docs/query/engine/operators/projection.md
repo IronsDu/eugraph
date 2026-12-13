@@ -1,14 +1,9 @@
 # ProjectionExtract 与延迟物化
 
-> 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
-> 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
-> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
-> 本页内容：ProjectionExtract 按需属性物化、Late Materialization、延迟目标标签过滤。
-
+> 状态：当前设计。
+> 本文内容：ProjectionExtract 按需属性物化、Late Materialization、延迟目标标签过滤。
 
 ## ProjectionExtract 按需属性物化
-
-> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
 
 > `ProjectionExtractPhysicalOp` 是 EuGraph 查询引擎的按需属性物化算子。它插入在 Scan/Expand 等拓扑算子的输出位置，根据下游消费者的需求（Filter 过滤某属性、RETURN 返回整节点、SET/REMOVE 修改节点等），一次性加载所需的属性、标签或构造完整对象，输出适配下游需求的扁平列布局。核心原则：**拓扑算子只生产最小形态（VertexRef/EdgeKey），语义数据由 Extractor 按需追加。本文统称"Demand-Pull Lowering（DPL）"。**
 
@@ -114,36 +109,36 @@ struct ProjectItem {
 `PhysicalPlanner::planBound` 入口按顺序运行：
 
 ```
-Phase 0:  Slot 预分配
+阶段 0:  Slot 预分配
   allocateAllSlots         → 每个变量名分配 slot_id
   collectAliasSlotMap      → 构建 alias_map（alias_slot → input_slot）
   buildFreshExpandMap      → 收集 WITH 后重新引入的 Expand 变量
 
-Phase 1: 需求收集
+阶段 1: 需求收集
   collectPlanRequirements  → 遍历下游表达式，汇总 per-slot VariableRequirement
 
-Phase 2: 决策
+阶段 2: 决策
   collectSourceTypes       → 获取各 slot 的 BoundTypeKind（VERTEX_REF vs VERTEX）
   buildExtractionInfo      → 根据 reqs + source_types 生成 PEPlan，分配内部 slot
 
-Phase 3: 别名透传
+阶段 3: 别名透传
   lowerAliasPassthrough    → 为每个 WITH alias 传播 PE 派生 slot
 
-Phase 4: 表达式改写
+阶段 4: 表达式改写
   lowerColumnIndices     → BoundPropertyRef → BoundColumnRef(slot_id)
 ```
 
 完成上述 Pass 后进入 `planBoundOperator`（RBO 遍历 Bound 树生成物理算子），最后 `compileOperatorTree` 把 `slot_id` 映射为物理列下标。
 
-#### Phase 0: Slot 预分配
+#### 阶段 0：Slot 预分配
 
 **`allocateAllSlots`**：深度优先遍历 Bound 树，为每个变量（Scan/LabelScan/Expand/Create/Project alias/Aggregate 等）分配 slot_id。递归进入子节点（bottom-up）：先处理 child，再捕获 `input_slot`，最后分配 `alias_slot`。这是 scope 隔离的关键——child 结束后输入 scope 固定，再覆写 `name_to_slot` 才不会干扰 `input_slot` 捕获。
 
 **`collectAliasSlotMap`**：遍历 Project 中 `BoundVariableRef(X) AS Y`（X ≠ Y），记录 `alias_map[slot(Y)] = slot(X)`。读取 `item.input_slot` / `item.alias_slot` 而非从 `name_to_slot` 查。
 
-**`buildFreshExpandMap`**：当 MATCH 在 WITH 后重新引入同名变量（`WITH a AS b ... MATCH (a)-[r]->(b)`），binder 为 Expand 的 dst/edge 分配新的 planner slot（不与别名链混淆）。该 map 传给 Phase 1/Phase 2 以创建独立 PEPlan。
+**`buildFreshExpandMap`**：当 MATCH 在 WITH 后重新引入同名变量（`WITH a AS b ... MATCH (a)-[r]->(b)`），binder 为 Expand 的 dst/edge 分配新的 planner slot（不与别名链混淆）。该 map 传给 阶段 1/阶段 2 以创建独立 PEPlan。
 
-#### Phase 1: 需求收集
+#### 阶段 1：需求收集
 
 `collectPlanRequirements` 遍历整个 Bound 树，从每个下游消费者的表达式中提取需求：
 - **Project/RETURN**：按 `BoundColumnRef` 类型标记 `need_whole_*`（VERTEX/EDGE/PATH 类型）；对 `BoundPropertyRef` 提取 `(label, prop)` 对；对 `labels(n)`/`type(r)` 标记标签/类型需求
@@ -154,7 +149,7 @@ Phase 4: 表达式改写
 
 所有变量引用经 `SlotResolver::canonicalForName` 解析为 canonical slot ID，需求按 canonical slot 聚合。
 
-#### Phase 2: 决策
+#### 阶段 2：决策
 
 `collectSourceTypes` 记录各 slot 的 `BoundTypeKind`：Scan/Expand 输出 `VERTEX_REF`/`EDGE_KEY`，CreateNode/CreateEdge/Merge 输出 `VERTEX`/`EDGE`。
 
@@ -169,13 +164,13 @@ Phase 4: 表达式改写
 
 覆盖原则：一旦 `object_slot_id` 是真正的 Construct 列（非 alias），所有扁平需求被吸收——运行时从构造对象取值。
 
-#### Phase 3: 别名透传
+#### 阶段 3：别名透传
 
-`lowerAliasPassthrough` 的核心问题：`WITH n AS a ... RETURN a.name` 中，`a` 是 `n` 的透传别名。`n` 的 PEPlan 里有追加属性列，但 `a` 的 PEPlan（如果有的话）是空的——Phase 1 的需求收集 key 在 `n` 的 canonical slot 上。
+`lowerAliasPassthrough` 的核心问题：`WITH n AS a ... RETURN a.name` 中，`a` 是 `n` 的透传别名。`n` 的 PEPlan 里有追加属性列，但 `a` 的 PEPlan（如果有的话）是空的——阶段 1 的需求收集 key 在 `n` 的 canonical slot 上。
 
-解法：对所有 `BoundVariableRef(X) AS Y` 透传项，将 `X` 的 PEPlan 派生 slot 全部传播到 `Y`：为每个派生 slot 分配内部 alias slot，记录 `alias_map[alias_slot] = derived_slot`，并向 Project 追加 `BoundColumnRef(derived_slot) AS __alias_<Y>_<kind>` passthrough item。Phase 4 的 rewrite 自动将 `a.name` 的 `BoundPropertyRef` 的 target slot 从 `SLOT_N_OBJ` 改为 `SLOT_A_OBJ_ALIAS`。
+解法：对所有 `BoundVariableRef(X) AS Y` 透传项，将 `X` 的 PEPlan 派生 slot 全部传播到 `Y`：为每个派生 slot 分配内部 alias slot，记录 `alias_map[alias_slot] = derived_slot`，并向 Project 追加 `BoundColumnRef(derived_slot) AS __alias_<Y>_<kind>` passthrough item。阶段 4 的 rewrite 自动将 `a.name` 的 `BoundPropertyRef` 的 target slot 从 `SLOT_N_OBJ` 改为 `SLOT_A_OBJ_ALIAS`。
 
-#### Phase 4: 表达式改写
+#### 阶段 4：表达式改写
 
 `lowerColumnIndices` → `rewriteOp` → `rewriteExpr` 递归处理所有 BoundExpression：
 
@@ -205,7 +200,6 @@ Phase 4: 表达式改写
    - `ConstructEdge`：内存组装 `EdgeValue`；planner 传入 `EdgeLabelId → 声明属性数`，
      **无属性边不查 eprop 表**（`properties` 保持 `nullopt`）
 3. `co_yield` 输出 chunk
-
 
 #### 3.2 dispatchProjectionExtract
 
@@ -260,24 +254,24 @@ BoundProjectOp(items=[n, n.age])
     BoundLabelScanOp(variable=n, labels=[Person])
 ```
 
-**Phase 0**：`allocateAllSlots` 为 `n` 分配 `SLOT_N=1`。
+**阶段 0**：`allocateAllSlots` 为 `n` 分配 `SLOT_N=1`。
 
-**Phase 1**：需求收集
+**阶段 1**：需求收集
 - Filter 访问 `n.name` → `reqs[SLOT_N].vertex_props = [(Person, name)]`
 - Project item 0：`BoundColumnRef(n)` of VERTEX_REF → `need_whole_vertex = true`
 
 合并需求：`reqs[SLOT_N] = {need_whole_vertex=true, vertex_props=[(Person, name)]}`
 
-**Phase 2**：决策
+**阶段 2**：决策
 - LabelScan 输出 VERTEX_REF → 非构造对象
 - `need_whole_vertex=true` → 分配 `SLOT_N_OBJ`（ConstructVertex）
 - vertex_props 被覆盖原则吸收，不分配扁平列
 
 PEPlan：`{source=SLOT_N, object=SLOT_N_OBJ}`
 
-**Phase 3**：无 WITH alias，跳过。
+**阶段 3**：无 WITH alias，跳过。
 
-**Phase 4**：改写
+**阶段 4**：改写
 - Filter predicate `n.name`：`BoundPropertyRef` 找到 `PEPlan[SLOT_N].object_slot_id`，走 covering 路径 → 内层 `BoundColumnRef.slot_id = SLOT_N_OBJ`，外层保留 `BoundPropertyRef`（运行时从 VertexValue 取 name）
 - Project item 1 `n.age`同上
 
@@ -294,13 +288,13 @@ ProjectPhysicalOp(items=[BoundColumnRef(SLOT_N_OBJ), BoundPropertyRef(BoundColum
 
 与示例 1 区别：Project 不要求整对象，只有 `n.name` 访问。
 
-Phase 1 需求：`reqs[SLOT_N] = {vertex_props=[(Person, name)]}`（无 `need_whole_vertex`）。
+阶段 1 需求：`reqs[SLOT_N] = {vertex_props=[(Person, name)]}`（无 `need_whole_vertex`）。
 
-Phase 2 决策：无覆盖 → 分配 `SLOT_N_NAME`（LoadVertexProp）。
+阶段 2 决策：无覆盖 → 分配 `SLOT_N_NAME`（LoadVertexProp）。
 
 PEPlan：`{source=SLOT_N, prop_order=[(Person, name)], prop_slot_ids=[SLOT_N_NAME]}`
 
-Phase 4 改写：`n.name` 走 flat 路径 → 整体替换为 `BoundColumnRef(SLOT_N_NAME)`。
+阶段 4 改写：`n.name` 走 flat 路径 → 整体替换为 `BoundColumnRef(SLOT_N_NAME)`。
 
 **物理算子**：
 ```
@@ -339,7 +333,7 @@ ProjectPhysicalOp(items=[BoundColumnRef(SLOT_N_NAME)])
 
 风险：低。type gate 覆盖了已知 case，仅在出现 binder 发出非图类型但 optimizer 错误认为是图类型的 forward 时漏。
 
-### 六、身份需求与对象需求（2026-11-07）
+### 六、身份需求与对象需求
 
 #### 6.1 背景
 
@@ -365,7 +359,7 @@ forum 只有 72k 个，且 `forum` 只被 `WITH forum` / `GROUP BY forum` 转发
 
 规则：只有 object 类设置 `need_whole_vertex/edge`；identity 类不设置；property 类照旧。
 
-#### 6.3 Phase 1 的调整
+#### 6.3 需求收集阶段的调整
 
 - `collectOpReqs` 的 Project 分支：item 是直接实体引用时**不**设置 whole-object；其它表达式仍走 `collectExprReqs`（列表/Map/函数参数/`collect(n)` 里的实体仍是 object）。
 - `collectOpReqs` 的 Aggregate 分支：group key 是直接实体引用时**不**设置 whole-object；分组哈希/相等按实体 id 折叠（`RowHash/RowEqual`、`RowDigest`），语义不变。
@@ -398,15 +392,15 @@ forum 只有 72k 个，且 `forum` 只被 `WITH forum` / `GROUP BY forum` 转发
 
 | 文件 | 角色 |
 |------|------|
-| `src/query/optimizer/extraction/plan_data.hpp` | `PEPlan`、`VariableRequirement`、`PEPlans`/`SplitPEPlans` 等纯数据契约（R12-1） |
+| `src/query/optimizer/extraction/plan_data.hpp` | `PEPlan`、`VariableRequirement`、`PEPlans`/`SplitPEPlans` 等纯数据契约（extraction 拆分） |
 | `src/query/optimizer/extraction/plan_walk.hpp` | extraction 子树遍历（`IndexJoin` 为边界） |
 | `src/query/optimizer/extraction/slot_resolution.{hpp,cpp}` | `SlotResolver`、canonical slot、alias map、名字提取 |
 | `src/query/optimizer/extraction/requirement_collection.{hpp,cpp}` | per-slot demand、source types、topology-only guard |
 | `src/query/optimizer/extraction/requirement_normalization.{hpp,cpp}` | requirements 收集前的需求 shaping（`normalize*Refs`） |
 | `src/query/optimizer/extraction/pe_plan_builder.{hpp,cpp}` | PE 列计划 + internal PE slot 分配 |
 | `src/query/optimizer/extraction/materialization_boundary.{hpp,cpp}` | pre-LIMIT/deferred 拆分与逐节点边界 |
-| `src/query/lowering/slot_lowering.{hpp,cpp}` | alias passthrough、column-index lowering（R12-3 移出 optimizer） |
-| `src/query/optimizer/extraction/slot_representation.{hpp,cpp}` | slot → 运行期 `BoundType`（R12-1 从 analysis/ 迁入） |
+| `src/query/lowering/slot_lowering.{hpp,cpp}` | alias passthrough、column-index lowering（extraction 拆分 移出 optimizer） |
+| `src/query/optimizer/extraction/slot_representation.{hpp,cpp}` | slot → 运行期 `BoundType`（extraction 拆分 从 analysis/ 迁入） |
 | `src/query/optimizer/analysis/requirement_collector.cpp` | `collectOpRequirements`（CBO 路径用） |
 | `src/query/physical_plan/planner/physical_planner.cpp` | `planBound` 入口、`dispatchProjectionExtract`、`compileOperatorTree` |
 | `src/query/physical_plan/operator/projection_extract_physical_op.hpp` | `ColumnSpec`、`ProjectionExtractPhysicalOp` |
@@ -416,10 +410,7 @@ forum 只有 72k 个，且 `forum` 只被 `WITH forum` / `GROUP BY forum` 转发
 | `Git 历史` | 物理算子职责审计 |
 | `docs/benchmark/methodology/query-performance-optimization-notes.md` | 性能排查方法、complex-3 复盘与后续优化方向 |
 
-
 ## Late Materialization
-
-> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
 
 ### Goal
 
@@ -446,7 +437,7 @@ rows after LIMIT, without duplicating policy decisions in the physical planner.
 
 > 边界位置（要不要在某个边界延迟）是 demand 的确定性推论（LIMIT/Filter 只减行、延迟
 > weakly better），因此当前由 extraction 统一计算；把它升级为 PhysProp/enforcer 让 CBO
-> 做成本判断是后续项（`roadmap.md` §3 P2）。
+> 做成本判断是后续项（`roadmap.md` §3 PE enforcer 后续）。
 
 ### Data flow
 
@@ -546,7 +537,7 @@ next operator stores the ref into a VertexValue column and silently loses it.
   interleaved A/B is within ±1.5%. c2 is unchanged (~34ms).
 - Results equal neo4j; TCK passes; sf1 A/B before/after.
 
-### Implementation status (2026-11-07)
+### Implementation status
 
 - Whole-object identity rules (intermediate `WITH` / Aggregate group keys) are
   implemented in extraction, together with the representation metadata fix in
@@ -557,7 +548,7 @@ next operator stores the ref into a VertexValue column and silently loses it.
   back to `computeDeferredSlots`. This does not affect the whole-object change;
   it is tracked as separate ownership work.
 
-### Collected-list element demand (2026-11-11)
+### Collected-list element demand
 
 `collect(x)` used to raise whole-object demand on `x` unconditionally. For
 
@@ -601,7 +592,7 @@ one element, `head`, and a second UNWIND over the collected list). See
 Git 历史 for the
 companion endpoint work.
 
-### Correlated right-side PE suppression (2026-12-07)
+### Correlated right-side PE suppression
 
 An OPTIONAL MATCH / LeftJoin right side is planned with its own demand model.
 When it consumes an outer binding only as an identity (pattern endpoint) and
@@ -627,10 +618,8 @@ SF1 same-binary interleaved 3x(3 warmup+5): c5 **2613.5/2682.0 → 2005.2/2030.2
 Unit coverage: `MaterializationBoundaryTest.LeftJoinRightSideSkipsUnusedOuterPe`
 (positive + negative where the right side reads the property slot).
 
-
 ## 延迟目标标签过滤
 
-> 状态：**已实现（label 顶点数 ≥64K 门控；2026-11-02）**；门控与只读资格已于
 > 2026-11-30 上移 `optimizer/analysis`（residue audit V2）。目标：消除 LDBC c9
 > （`label_fwd_Message` 286,744 行扫描，
 > 实测 ~26 ms）与 c6（`label_fwd_Post` 135,701 行，13.3 ms）这类“目标标签成员判定”
@@ -763,7 +752,7 @@ batchGetVertexCoalescePropertiesAndLabels(const std::vector<VertexId>& vids,
 - 若要进一步消除 c5 的 89k 次 per-edge seek，仍需 planner 半连接/反向展开（见
   历史记录见 Git 历史）。
 
-### 8. 实现与实测（2026-11-02）
+### 8. 实现与实测
 
 首版按 §3 实现，并增加 **label 顶点数门控**：只有目标标签的统计顶点数 ≥ 64K 时才延迟。
 `GraphManager` 在图 open 时扫描一次 `label_fwd` 得到每标签计数（本机 sf0.1：20 个标签、
@@ -796,7 +785,7 @@ complex-3      99.28      96.32     0.970
 但实测 c5 在小标签上延迟会回退，因此 §8 的 ≥64K 门控保留；审计指出的“lowering 拥有
 统计门控”已修正——只读资格与 label 基数门控上移
 `optimizer/analysis::analyzeExpandStrategy`（`defer_dst_label_filter`），lowering 只消费
-策略并检查 PE 结构。P2（PE enforcer 化）后，物化边界本身也应成为计划属性，届时这里
+策略并检查 PE 结构。PE enforcer 后续（PE enforcer 化）后，物化边界本身也应成为计划属性，届时这里
 仅剩纯结构检查。
 
 ### 9. c6 Expand→Expand 扩展（2026-11-07，已回退）

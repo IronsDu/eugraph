@@ -1,10 +1,7 @@
 # Cascades 优化器与框架契约
 
-> 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
-> 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
-> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
-> 本页内容：Cascades 优化器、Optimizer 架构与 Columbia 迁移。
-
+> 状态：当前设计。
+> 本文内容：Cascades 优化器、Optimizer 架构与 Columbia 迁移。
 
 ## Cascades 优化器
 
@@ -12,10 +9,9 @@
 > 源码：`src/query/optimizer/`
 > 分层与 Columbia 迁移审计：见本文后半部分
 >
-> **2026-11-30 状态**：CBO 已默认启用（`extractChosen` 成功即执行 chosen plan，RBO 只作
-> fallback）；文末“CBO standalone 未启用”是 2026 年中的历史状态。全对象 Enricher 的
-> alias/整对象问题已由“`need_entire` 只在查询输出链声明”从根因解决（不再需要
-> Enricher→RBO gate，见 `roadmap.md` §1 与 Issue #338 的 c14 讨论）。
+> CBO 默认启用：`extractChosen` 成功即执行 chosen plan，RBO 只作 fallback。
+> 全对象 Enricher 的 alias/整对象问题由“`need_entire` 只在查询输出链声明”解决，
+> 不再需要 Enricher→RBO gate。
 
 ---
 
@@ -222,7 +218,7 @@ OGroupTask(GroupId, ContextId)
     它的 ~OExprTask 负责收尾）。Columbia 原版只对 first logical expr 推
     O_EXPR，依赖 transformation rule 合流性——我们的 FilterPushdown 不合流
     （Filter→Expand 后没有任何规则能从其他 expr 到达这个新 Expand），
-    所以必须遍历全部，参见第九节 Phase 4 修复说明。
+    所以必须遍历全部，参见第九节端到端阶段说明。
   → case 4 (已优化、新 context): 对所有 physical mexpr 推 OInputsTask
     (尚未实现，目前 case 3 路径覆盖了主要场景)
 
@@ -416,7 +412,7 @@ CBO 扩展需要增加 `E_GROUP` Task（探索子 Group 的所有等价表达式
 
 #### 已完成
 
-**Phase 1 — 内容感知的哈希与相等性（已完成）**
+**内容感知的哈希与相等性（已完成）**
 
 修复 Columbia `SSP::FindDup` + `OP::operator==` 对应物缺失导致的去重错误。原本 `Memo::computeHash` 仅按 variant 索引 + child_groups 哈希，两个内容不同的同型算子（如不同 `label_ids` 的两个 `BoundLabelScanOp`）会被错误合并，`MATCH (a), (b)` 退化为自连接。
 
@@ -426,7 +422,7 @@ CBO 扩展需要增加 `E_GROUP` Task（探索子 Group 的所有等价表达式
 - `copyOut` 改用 `cloneBoundLogicalOperator`（原 `std::move` 在共享子树下会让第二个父节点拿到空 variant）
 - 测试：`MemoContentHash_*` 7 例，覆盖相同/不同 label_ids、相同/不同变量、Filter 谓词相等性、共享子树 copyOut
 
-**Phase 2 — CBO 管线（已完成）**
+**CBO 管线（已完成）**
 
 让 CBO 真正跑起来：根 context 构造、O_INPUTS 多次触发、winner-based copyOut。
 
@@ -436,7 +432,7 @@ CBO 扩展需要增加 `E_GROUP` Task（探索子 Group 的所有等价表达式
 - `Group::newWinner` 移除错误的 `changed = true`（代价更新不应触发表达式变更标记）
 - 测试：`CBOPlumbingTest.*` 5 例，验证 context 创建、winner 流程、多层 plan、copyOut 回退
 
-**Phase 3 — 代价模型 + 逻辑属性（已完成）**
+**代价模型 + 逻辑属性（已完成）**
 
 给 Group 一份 cardinality/schema 估计，给物理算子预定义代价公式。
 
@@ -447,9 +443,9 @@ CBO 扩展需要增加 `E_GROUP` Task（探索子 Group 的所有等价表达式
 - `query_optimizer.{hpp,cpp}` — `optimize()` 接受可选 `const catalog::Catalog*`
 - 测试：`LogPropTest.*` 11 例（cardinality/schema/懒推导/失效传播）+ `CostModelTest.*` 7 例（公式验证）
 
-#### 待实施（Phase 4 — 端到端管线已接通，CBO 物理选择已生效）
+#### 端到端管线（已接通，CBO 物理选择已生效）
 
-##### Phase 4 — 实现规则把物理算子接入 Memo
+##### 端到端阶段：实现规则把物理算子接入 Memo
 
 **当前状态**：基础设施 + 端到端管线全部实现（PhysicalExpr、ChosenPlan、GroupExpr 物理 support、19 个实现规则、Memo hash/equality/copyOut dispatch、`PhysicalPlanner::planChosen`、`query_executor` planChosen 分支），46/46 optimizer 测试通过，384/384 query_executor 测试通过，CBO 选出的物理 plan 已在实际查询执行中生效。
 
@@ -482,7 +478,7 @@ CBO 扩展需要增加 `E_GROUP` Task（探索子 Group 的所有等价表达式
 **后续修复（框架正确性对齐）**：
 - `Memo::copyOut(gid, prop)` 子节点递归改用 `copyOut(child_gid, PhysProp{})`（先前是无 prop 版本，命中 winner 后子树会回退 RBO，使 plan.root 与返回的 ChosenPlan 结构不一致）
 
-#### ✅ 已完成（Phase B — Cascades PhysProp + Enforcer 框架）
+#### Cascades PhysProp + Enforcer 框架（已完成）
 
 把 Columbia 的 Enforcer 模式接入 Cascades，让优化器能在代价搜索过程中识别"拓扑形 → 语义形"的属性升级需求并按需插入 Enricher enforcer。这是早期 physical operator 审计中 demand-driven Enricher 设计的优化器侧基础（历史记录见 Git 历史）。
 
@@ -552,10 +548,10 @@ CBO 扩展需要增加 `E_GROUP` Task（探索子 Group 的所有等价表达式
 每期都会动的文件：
 
 - `src/query/optimizer/memo.{hpp,cpp}`
-- `src/query/optimizer/framework/task.cpp`（Phase 2/4）
-- `src/query/optimizer/query_optimizer.cpp`（Phase 2/4）
-- `src/query/optimizer/framework/cbo.hpp`（Phase 3）
-- `src/query/physical_plan/planner/physical_planner.cpp`（Phase 4）
+- `src/query/optimizer/framework/task.cpp`
+- `src/query/optimizer/query_optimizer.cpp`
+- `src/query/optimizer/framework/cbo.hpp`
+- `src/query/physical_plan/planner/physical_planner.cpp`
 
 #### 复用现有代码
 
@@ -571,12 +567,10 @@ CBO 扩展需要增加 `E_GROUP` Task（探索子 Group 的所有等价表达式
 1. `cmake --build build -j$(nproc)`
 2. `ctest --test-dir build -j4 -E tck_tests`（全量单元测试，目前 700 例）
 3. 新增单元测试按期归类加入 `tests/test_optimizer.cpp`
-4. Phase 4 额外跑端到端冒烟：小计划优化 → `ChosenPlan` 由 `PhysicalPlanner` 消费 → `query_executor_tests` 跑同一条 query → 结果与 RBO 路径一致
-
+4. 端到端冒烟：小计划优化 → `ChosenPlan` 由 `PhysicalPlanner` 消费 → `query_executor_tests` 跑同一条 query → 结果与 RBO 路径一致
 
 ## Optimizer 架构与 Columbia 迁移
 
-> 状态：当前（框架契约）。最后核验：2026-12-13，main `07c82af9`。
 > 本文记录 layer contract、目录布局与 Columbia 迁移缺口；详细规则框架见
 > 详见本文“Optimizer 架构与 Columbia 迁移”一节。
 
@@ -645,7 +639,7 @@ See [src/query/optimizer/README.md](../../../../src/query/optimizer/README.md).
   `join_conditions` 是 CBO 的事实输入，算法/tag 由 Impl 规则产出、由成本模型选 winner。
   **策略属性**：会改变执行策略但依赖运行期数据的标志（`build_left`、`batch_shortest_path`）
   是 `PhysicalExpr`/`ChosenPlan` 属性，由 Impl 规则产出、lowering 只转发；logical operator
-  不再携带策略字段（P3 把 `batch_shortest_path` 从 `BoundVarLenExpandOp` 移出）。
+  不再携带策略字段（统计信息接入把 `batch_shortest_path` 从 `BoundVarLenExpandOp` 移出）。
   **join key**：`join_conditions` 就是 key descriptor（EQ 语义 + 两侧表达式）；Impl 规则先校验
   形状，lowering 只按 child layout 解析列，不做“列 → label/property”反解（E1）。
 - `rules/logical/` — `FilterPushdown`、`EdgeUniquenessPushdown`、`PathCountFusion`、
@@ -655,7 +649,7 @@ See [src/query/optimizer/README.md](../../../../src/query/optimizer/README.md).
   comprehension 的共享前缀 fork 候选，纯结构等价 + CBO 选择）；不包含按 LDBC
   label/关系名特判的规则。
 - `rules/physical/` — implementation rules.
-- `post_cbo/` — removed (2026-11-28, P4): the shared-anchor fork rewrite it
+- `post_cbo/` — removed (2026-11-28, 规则归位): the shared-anchor fork rewrite it
   contained. **Correction (2026-11-30)**: the “0 ms” A/B was measured on an
   already-degraded build (781 vs 784 ms); the same-machine comparison now shows
   c14 586.7 → 863.1 ms (1.47×, [Issue #338](https://github.com/IronsDu/eugraph/issues/338)).
@@ -694,9 +688,9 @@ Known framework debt:
    `PlanRequirements` for PE) traverse expressions separately. They have
    different output contracts, so they are kept in `analysis/` and
    `extraction/` rather than merged; sharing the AST walk is a future cleanup.
-2. R12-1 moved the extraction data contracts to `plan_data.hpp`; R12-2 split
+2. extraction 拆分 moved the extraction data contracts to `plan_data.hpp`; extraction 拆分 split
    requirement collection, PE plan building, materialization boundaries and
-   slot resolution into their own units; R12-3 moved expression lowering to
+   slot resolution into their own units; extraction 拆分 moved expression lowering to
    `query/lowering` (planner no longer depends on extraction lowering). The
    remaining extraction unit is `requirement_collection` (demand facts), which
    is intentionally separate from `analysis/requirement_collector`.

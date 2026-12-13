@@ -1,20 +1,16 @@
 # 其他算子（PathCount / MERGE / Correlated EXISTS）
 
-> 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
-> 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
-> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
-> 本页内容：固定路径 count 融合、MERGE Clause、Correlated EXISTS probe。
+> 状态：当前设计。
+> 本文内容：固定路径 count 融合、MERGE Clause、Correlated EXISTS probe。
 > 这三个算子不属于主访问路径（Expand/PE/IndexProbe/TopN）；放在同一页便于查找，
 > 但各自的语义/不变量仍按节独立维护。
 
-
 ## 固定路径 count 融合
 
-> Status: implemented as a logical rewrite plus a CBO implementation
-> alternative. Scope: fixed-length OUT expansions whose final vertex is only
-> consumed by a non-DISTINCT `count`.
+> 适用范围：固定长度 OUT 展开，最终顶点仅被非 DISTINCT `count` 消费；
+> 其他形状回退到通用计划。
 
-### 1. Motivation
+### 1. 动机
 
 For a three-hop walk with no final label/property constraint:
 
@@ -47,7 +43,7 @@ because relationship uniqueness forbids reusing `e0` or `e1`. `source(e0)` and
 `source(e1)` are already present in the prefix row. This formula generalises to
 N hops: subtract every previous edge whose source is the current vertex.
 
-### 2. Operator
+### 2. 算子
 
 `PathCountPhysicalOp`:
 
@@ -63,7 +59,7 @@ duration of the operator.
 
 No final `m`/edge columns are materialised.
 
-### 3. Optimizer recognition
+### 3. 优化器识别
 
 `PathCountFusionRule` rewrites the logical aggregate into `BoundPathCountOp`
 when all of these hold:
@@ -91,7 +87,7 @@ physical planner.
 addition to `count(m)`. `count(NULL)` and `count(DISTINCT ...)` are not.
 Everything else keeps the regular Expand/Filter/Aggregate plan.
 
-### 4. Correctness
+### 4. 正确性
 
 - Relationship uniqueness: each previous edge whose source equals the current
   vertex is subtracted once; the prefix filter guarantees the previous edges
@@ -106,7 +102,7 @@ Everything else keeps the regular Expand/Filter/Aggregate plan.
   be NULL.
 - `count(m.firstName)` and any DISTINCT/grouped aggregate are not fused.
 
-### 5. Memory bounds
+### 5. 内存边界
 
 `PathCountPhysicalOp` is streaming with respect to the prefix and never
 materialises the final rows. Its only growing container is the per-operator
@@ -134,7 +130,7 @@ The current cache bound protects the large-graph case where the prefix reaches
 millions of distinct vertices, while leaving normal LDBC-sized working sets
 (about 327k distinct vertices) fully cached.
 
-### 6. Verification
+### 6. 验证
 
 - `PathCountMatchesUnfusedAggregate`: compares fused `count(m)`, `count(*)`
   and `count(1)` with their two-aggregate forms (which cannot fuse) for 2-hop
@@ -158,10 +154,7 @@ count(m.firstName) = 8,819,691, ~26-28s
 - `query_executor_tests` and TCK targeted features must pass; LDBC 21-query
   result verification is the external semantic check.
 
-
 ## MERGE Clause
-
-> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
 
 ### 语义概述
 
@@ -432,10 +425,8 @@ ON CREATE SET / ON MATCH SET 针对节点属性时（例如 `ON CREATE SET b.cre
 
 **55 / 75 MERGE 场景通过**（73%），20 个失败场景详见 `docs/tests/tck-results.md` MERGE TCK 专项。
 
-
 ## Correlated EXISTS probe
 
-> 状态：当前（已实现）。最后核验：2026-12-13，main `07c82af9`；基于 PR #341 合并后的实现。
 > 目标：让相关 `EXISTS { (a)-[:R]->(b:Label) }` 不再物化右侧全部边，而是
 > 在第一条满足 edge label + destination label 的邻边出现时停止。
 
@@ -511,12 +502,12 @@ binder 的逻辑计划，不是物理层的硬编码。
 
 ### 6. 选择与成本
 
-当前没有 P3 degree/selectivity 统计。精确 EXISTS 形状下，probe 的语义工作
+当前没有 统计信息 degree/selectivity 统计。精确 EXISTS 形状下，probe 的语义工作
 严格少于“物化右侧全部边 + semijoin”，因此 `ImplSemiJoinRule` 对该形状不提供
 普通 SemiJoin 候选；成本模型给 `ExistsProbe` 记 `input0Cardinality`（每左行
 一次探针），作为后续统计驱动的起点。
 
-后续 P3 可以改成两个候选（普通 SemiJoin / ExistsProbe）+ 期望首命中成本，
+后续 统计信息 可以改成两个候选（普通 SemiJoin / ExistsProbe）+ 期望首命中成本，
 由 CBO 选择；当前确定性规则只覆盖可证明更少工作的精确形状。
 
 ### 7. 验证
@@ -532,8 +523,8 @@ binder 的逻辑计划，不是物理层的硬编码。
 
 - 多 edge label、多跳 EXISTS、带 edge property/filter 的 EXISTS 仍走普通
   SemiJoin；
-- P3 后做成本化并评估首命中较晚的数据分布；
+- 统计信息 后做成本化并评估首命中较晚的数据分布；
 - Q1 后续性能（probe 批量化/目标 label 成员缓存、VLE top-N）记入
-  [roadmap.md](../optimizer/roadmap.md) §3 **P7**；
-- Q2 的 `__fwd_*` 内部列宽度收敛记入 R12-3（Q2 本身 1.7ms，不是性能问题）；
+  [优化器路线图](../../../development/optimizer-roadmap.md)；
+- Q2 的 `__fwd_*` 内部列宽度收敛记入 extraction 拆分（Q2 本身 1.7ms，不是性能问题）；
 - 相关执行细节（批量 probe、label 批查）属于后续性能项，不改变本文的边界。

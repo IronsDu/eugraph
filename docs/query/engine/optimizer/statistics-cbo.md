@@ -1,14 +1,10 @@
 # 统计信息与 Join CBO
 
-> 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
-> 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
-> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
-> 本页内容：统计信息与 Join CBO 统一设计。
-
+> 状态：设计（分阶段实现）。
+> 本文内容：统计信息与 Join CBO 统一设计。
 
 ## 统计信息与 Join CBO 统一设计
 
-> 状态：设计定稿，分阶段实现。目标不是“让某个 LDBC 查询变快”，而是让 CBO 在
 > 任意 schema 上用统计和代价选计划；禁止按查询文本/query id/label 名/关系名分支。
 
 ### 1. 目标与非目标
@@ -217,7 +213,7 @@ UNKNOWN / BUILDING / STALE / APPROX / READY
 
 ### 7. 分阶段交付
 
-#### Phase 1：StatsStore + StatsDelta + journal 表（基础已落地）
+#### 阶段一：StatsStore + StatsDelta + journal 表（基础已实现）
 
 - ✅ `GraphStatsStore` / `GraphStatsSnapshot`（原子槽位、不可变快照）；
 - ✅ `GraphSession` stats delta；
@@ -229,7 +225,7 @@ UNKNOWN / BUILDING / STALE / APPROX / READY
 - ✅ CBO 读取内存 snapshot（label/edge 统计）；
 - ⏳ 尚未做：旧数据全量重建/ANALYZE、NDV/直方图/索引统计。
 
-#### Phase 2：崩溃恢复/重建
+#### 阶段二：崩溃恢复/重建
 
 - ✅ snapshot 持久化 + journal offset；
 - ✅ 启动重放；
@@ -238,7 +234,7 @@ UNKNOWN / BUILDING / STALE / APPROX / READY
 - ✅ journal 压缩后 close/reopen，load snapshot + replay 的完整重启测试；
 - ⏳ kill-after-commit / checkpoint 崩溃窗口测试。
 
-#### Phase 3：CBO HashJoin 候选（已落地基础版）
+#### 阶段三：CBO HashJoin 候选（基础版已实现）
 
 - ✅ 逻辑 `join_conditions`（Filter 原谓词保留，作为语义兜底）；
 - ✅ `ImplHashJoinRule` + HashJoin cost；
@@ -248,7 +244,7 @@ UNKNOWN / BUILDING / STALE / APPROX / READY
 - ✅ 1×3 选 CrossProduct、2×20 选 HashJoin 有单测；
 - ⏳ NestedLoop/IndexJoin 候选未接；physical planner 仍保留 HashJoin 代价/预算门禁。
 
-#### Phase 4：通用 Join 规则
+#### 阶段四：通用 Join 规则
 
 - ✅ 通用 destination-index join：Filter(Expand) 的 dst 属性索引 → IndexScan(dst)
   → 反向 Expand → HashJoin；条件/索引全部来自 catalog/predicate，无 label 名；
@@ -270,7 +266,7 @@ UNKNOWN / BUILDING / STALE / APPROX / READY
 - ⏳ 共享锚点；
 - ⏳ 统计 confidence 驱动。
 
-#### Phase 5：性能验证（合成基线已完成，LDBC 待做）
+#### 阶段五：性能验证（合成基线已完成，LDBC 待做）
 
 - 同二进制、同数据、交错 A/B；
 - 结果行一致（全量/哈希）；
@@ -299,7 +295,7 @@ UNKNOWN / BUILDING / STALE / APPROX / READY
 
 - journal 写放大：只记必要 delta，批量合并，snapshot 后压缩；
 - 统计锁竞争：分片锁/原子，不长持；
-- ChosenPlan physical tag 传递是跨层改动，需单独 review；
+- ChosenPlan physical tag 传递是跨层改动，需单独评审；
 - 统计 stale 导致计划差：confidence/age + fallback，而不是错误结果。
 
 ### 10. HashJoin 合成 A/B 基线
@@ -311,7 +307,7 @@ EUGRAPH_TEST_DATA_DIR=/home/dodo/.cache/eugraph-bench \
 EUGRAPH_BENCH_N=1000 ./build/release/bench_hash_join
 ```
 
-结果（2026-11-21，本机，合成 Person/City 等值 join，结果行数一致）：
+合成基线结果（本机，Person/City 等值 join，结果行数一致）：
 
 ```text
 n=1000 runs=7
@@ -321,9 +317,9 @@ cross    min=189.077ms p50=190.62ms  max=192.163ms
 
 - `cross` 通过 `EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS=0` 强制回退；
 - benchmark 在每次测量前检查 `EXPLAIN` 确实出现/不出现 HashJoin，防止“计时了别的计划”；
-- 这是合成基线，不是 LDBC 最终结论；LDBC/SF1 语义+性能对照仍需按 §Phase 5 执行。
+- 这是合成基线，不是 LDBC 最终结论；LDBC/SF1 语义+性能对照仍需按 §阶段 5 执行。
 
-### 11. LDBC SF1 spot check（2026-11-21）
+### 11. LDBC SF1 spot check
 
 同一 SF1 数据、`eugraph-server`、4 compute / 4 IO / 1GB WT cache、`--wt-txn-sync none`，
 `database=sf1`，固定真实 `personId=933`、`tagName=Hamid_Karzai`，2 warmup + 5 iters：
@@ -349,7 +345,7 @@ semi-join/decorrelation 和 destination-index 的 CBO 决策。当前不能把�
 已回退，没有保留半接线代码。下一轮若要再做，必须先定位 predicate clone/move
 后的 BoundType/dangling 问题，并补 memcheck 覆盖；不能直接把该 pass 重新挂上。
 
-#### 12.1 第二次尝试（2026-11-21）
+#### 12.1 第二次尝试
 
 - 将 `op = std::move(filter.child)` 改为先落本地 `BoundLogicalOperator moved` 再赋给
   variant，修掉了 BoundFilterOp 析构段错误；
@@ -385,7 +381,7 @@ property 需求，而不是直接删除 Filter。
 query 681/681、optimizer 129/129 通过。SF1 c6 仍约 1.98s、c9 约 1.59s；
 说明 c6 的 Filter 并不在逻辑 Project 上，或者物理 PE 边界才是实际成本所在。
 
-#### 6.5 edge 统计进入 CBO（已落地）
+#### 6.5 edge 统计进入 CBO
 
 - `QueryExecutor` 把 `GraphStatsSnapshot.edge_labels` 的 edge_count/avg_out_degree 注入 Catalog；
 - `LogPropDeriver::deriveExpand/VarLenExpand` 在 avg_out_degree 为 0 时用
