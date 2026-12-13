@@ -630,8 +630,10 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
   `prefetch()` 调用已移除；仅 `Filter` / `Project` 保留调用，用于 scoped synthesized
   entity fallback。全量默认与 enforce 测试均 773/773 通过。
 - 实验确认：移除 Filter/Project 的 `prefetch()` 后只剩 10 个 synthesized 测试失败，
-  static 读取已全部覆盖；但 synthesized-only 重构缺少完整缓存准备，暂未保留。
-  因此这两个调用点仍保留，直到专用 synthesized 算子落地。
+  static 读取已全部覆盖。
+- 进一步尝试 `prefetchSynthesized`（只跑 dry-pass）仍失败 10 个 synthesized 测试：
+  dry-pass 不能替代完整 prefetch 的缓存/标签准备。该实现已回退；Filter/Project
+  继续使用完整 prefetch，直到专用 PathElement/synthesized 算子落地。
 
 ### weak-only 属性的修复
 
