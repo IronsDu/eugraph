@@ -457,6 +457,14 @@ Set(items=[n.count = n.count + 1])
 - 待办：把写算子内部的旧值/标签读取抽成 `ReadEntityForWrite`（或明确的 DML 内部读
   例外清单），并写入 explain/PROFILE；DML 并发/事务边界测试。
 
+### shortestPath endpoint 的已知阻塞
+
+`startNode(rels[0]).name` 目前仍走旧路径。实测把 subscript 作为 `endpointRef`
+实参时，运行时 Value 是 `ListValuePtr`（variant idx=14），不是 EdgeKey/EdgeValuePtr；
+说明 function-call 实参里的 subscript 求值边界没有把 list 元素拆出来。下一版应显式
+引入 `edgeAt(list, index)`（或先 Project 出元素列）再交给 endpoint 加载，而不是把
+subscript 直接塞进 endpointRef。
+
 ### Phase 5：删除机制 + 强制不变量
 
 - **已实现 opt-in 门禁**：`EUGRAPH_PREFETCH_ENFORCE=1` 时，`prefetch()` 在发现
