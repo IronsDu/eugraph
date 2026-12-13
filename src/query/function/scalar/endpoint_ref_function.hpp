@@ -36,7 +36,7 @@ inline VertexId endpointIdOf(const Value& arg, bool start) {
     }
     if (std::holds_alternative<std::monostate>(arg))
         return INVALID_VERTEX_ID;
-    throw std::runtime_error("TypeError: InvalidArgumentValue");
+    throw std::runtime_error("TypeError: InvalidArgumentValue idx=" + std::to_string(arg.index()));
 }
 
 inline std::optional<VertexId> endpointIdOrNull(const Value& arg, bool start) {
