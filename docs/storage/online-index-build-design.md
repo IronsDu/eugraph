@@ -1,6 +1,7 @@
 # 在线索引构建 v2 设计（基于 main 重做：后台构建 + 变更表 + 构建闸门）
 
-> 状态：**设计稿 v2（待评审）**，基线 `main@b52ca8f6`（`refactor(storage): split session/index out of storage/data` 之后）。
+> 状态：**已实现（as-built）**；PR #322 合并，main `07c82af9`。本文保留 v2 设计/协议，
+> 具体实现以 `src/storage/index/` 与 `src/query/executor/` 为准。
 > 本文**取代** 2026-10 的旧稿（分支 `docs/online-index-build-design` / `feature/online-index-build`，PR #247，已废弃）。
 > 旧稿的协议缺陷见 §1，被否决的具体做法见 §16；本文只保留仍然成立的部分，其余重新设计。
 >
@@ -35,7 +36,7 @@
 |---|---|---|
 | `CREATE INDEX` 在查询执行器里同步完成：建定义（`WRITE_ONLY`）→ 建表 → **分批**回填 → 置 `PUBLIC` | `src/query/executor/query_executor.cpp` | "单一大事务"与"提交失败不检查"**已经修好**：分批提交 + 失败置 `ERROR`。本设计不再重复这两项 |
 | 回填期间并发写入**直接写索引表**（`WRITE_ONLY` 与 `PUBLIC` 都算 live） | `src/storage/index/index_maintenance.hpp`、各 DML 算子 | 回填"读属性 → 写条目"之间若有并发更新，会留下**过期条目**；规划器选中索引后**不再复核谓词**（`physical_planner.cpp` 在匹配完整时丢弃 Filter）⇒ 过期条目 = **错结果**。这是本设计要根治的核心问题 |
-| 规划器已只使用 `state == PUBLIC` 的索引（7 处） | `src/query/physical_plan/physical_planner.cpp` | I1 在规划器侧**已满足**，无需"收紧判定"；需要补的是**读准入**（DROP 与在飞查询） |
+| 规划器已只使用 `state == PUBLIC` 的索引（7 处） | `src/query/physical_plan/planner/physical_planner.cpp` | I1 在规划器侧**已满足**，无需"收紧判定"；需要补的是**读准入**（DROP 与在飞查询） |
 | 语句会话模型：`SessionPool` 拥有 `GraphSession`，`SessionLease` 非拥有；`AsyncGraphDataStore` **构造即绑定会话**（`for_session`） | `src/storage/session/` | 后台构建可以**借自己的会话**，天然与查询隔离；事务/准入的生命周期单位 = `GraphSession` |
 | 索引维护有 **7 条写路径** + 批量装载路径 | `create_node`/`create_edge`/`delete`/`merge`/`remove`/`set` 算子 + `storage/index/index_maintenance.hpp` | 准入必须收敛到**一个汇聚点**，逐算子改必然漏 |
 | 索引定义持久化在 `GraphSchema`，`IndexState{WRITE_ONLY,PUBLIC,DELETE_ONLY,ERROR}`；`next_index_id` 每图单调递增 | `src/common/types/graph_types.hpp`、`src/storage/meta/` | `index_id` **不复用**（H15 的前提成立）；`DELETE_ONLY` 是遗留值，v2 不使用 |
@@ -574,7 +575,7 @@ recover(idx):
   数据删除要等它的读句柄释放（§9.3）。
 * **算子**：`IndexScanPhysicalOp` / `EdgeIndexScanPhysicalOp` / 复合索引扫描在打开游标前 `acquireRead`；`ReadHandle` 持有期间 DROP 不会删表。释放由 RAII 保证（含取消/异常路径）。
 * **`EXPLAIN`**：只展示可用索引；`BUILDING`/`ERROR` 索引不出现。
-* **错误语义**：读准入失败 ⇒ 可重试错误（`TxnErrorClass::is_retryable`/查询错误分类沿用 [error-model.md](../query/engine/error-model.md)），由客户端或语句层重试；**不回退到全表扫**（静默降级会掩盖问题，且代价不可控）。
+* **错误语义**：读准入失败 ⇒ 可重试错误（`TxnErrorClass::is_retryable`/查询错误分类沿用 [error-model.md](../query/engine/execution/error-model.md)），由客户端或语句层重试；**不回退到全表扫**（静默降级会掩盖问题，且代价不可控）。
 
 ### 10.1 元数据版本与在线 schema 变更（对齐 F1）
 

@@ -1,10 +1,12 @@
 # 强/弱混合属性模式
 
+> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
+
 > **权威文档**：属性归属、读写、索引、多标签差异都以本文为准。
 > 通用多标签语义（一个节点可有多个标签、`labels(n)`、标签集合操作）遵循 Neo4j/Cypher，
 > 本文不重复介绍，只描述 EuGraph 特有的「属性按标签分列 + 弱空间」部分。
 > 引擎实现细节（MERGE 执行算法、计划形状）见
-> [merge-clause-design.md](../query/engine/merge-clause-design.md)、[docs/README.md](../README.md)。
+> [misc-operators.md](../query/engine/operators/misc-operators.md)、[docs/README.md](../README.md)。
 
 ## 1. 为什么是混合模式
 
@@ -207,5 +209,5 @@ binder 报 `AmbiguousProperty`；无人声明 → 写 `__anon__`。
 - [Neo4j Cypher Manual — Patterns](https://neo4j.com/docs/cypher-manual/current/patterns/)（多标签语法）
 - [Neo4j Cypher Manual — Scalar functions](https://neo4j.com/docs/cypher-manual/current/functions/scalar/)（`properties()` / `keys()`）
 - openCypher TCK：`third_party/openCypher/tck/features/clauses/{match,set,remove,merge,with-*}`。
-- [MERGE 执行设计](../query/engine/merge-clause-design.md)（引擎内部，不重复语义）。
+- [MERGE 执行设计](../query/engine/operators/misc-operators.md)（引擎内部，不重复语义）。
 - [TCK 指南](../tests/tck-guide.md)。

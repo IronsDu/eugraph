@@ -1,6 +1,7 @@
 # 系统架构
 
-> [当前实现] 参见 [README.md](../README.md) 返回文档导航
+> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
+> 返回：[docs/README.md](../README.md)
 
 ## 系统架构图
 
@@ -20,7 +21,7 @@
 │  │                    Compute Layer (计算线程池)                           │  │
 │  │                   (CPUThreadPoolExecutor)                              │  │
 │  │                                                                       │  │
-│  │  Cypher Parser → Binder → PhysicalPlanner (planBound) → Execute │  │
+│  │  Parser → Binder → Optimizer(CBO) → PhysicalPlanner → Execute         │  │
 │  │                                                                       │  │
 │  │  依赖: IAsyncGraphDataStore, IAsyncGraphMetaStore                     │  │
 │  │  不依赖任何 sync 接口                                                  │  │
@@ -114,7 +115,7 @@
 | 类 | 文件 | 职责 |
 |----|------|------|
 | `QueryExecutor` | `query/executor/` | 查询编排（parse → plan → execute），事务管理 |
-| `PhysicalPlanner` | `query/physical_plan/physical_planner.hpp` | 逻辑计划 → 物理算子，每种算子有独立 planning 方法 |
+| `PhysicalPlanner` | `src/query/physical_plan/planner/physical_planner.hpp` | 只把 ChosenPlan/descriptor lowering 为物理算子；每种算子有独立 planning 方法 |
 | `PhysicalOperator` | `query/physical_plan/physical_operator_base.hpp` | 物理算子抽象基类（火山模型 pull-based 迭代器） |
 | 13 种物理算子 | `query/physical_plan/operator/*.hpp` | AllNodeScan/LabelScan/IndexScan/Expand/Filter/Project/Aggregate/Sort/Skip/Limit/Distinct/CreateNode/CreateEdge |
 | `LogicalOperator` | `query/logical_plan/logical_operator_fwd.hpp` | variant typedef（前向声明 + unique_ptr 打破循环依赖） |
@@ -263,7 +264,7 @@ WiredTiger 没有 thread-local 状态（hazard pointer 数组在 session 内）�
 
 **遗留**：多节点机器验证 NUMA 收益；TSan 闸门挂 CI（当前为本地手工跑，2026-10-20 已复跑 PASS）。
 其余 2026-09 记录的引擎遗留项（`Memo::copyIn` 深链爆栈、WT checkpoint 崩溃、谓词多属性成本等）
-以 [known-defects-todo.md](../query/known-defects-todo.md) 的当前状态为准；未在其中列出的视为历史记录。
+以 [known-defects-todo.md](../development/known-defects.md) 的当前状态为准；未在其中列出的视为历史记录。
 
 ## DDL 协调流程
 

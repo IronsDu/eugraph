@@ -1,8 +1,8 @@
 # Cypher 语法参考
 
-> [当前实现] 参见 [README.md](../../README.md) 返回文档导航
+> 状态：当前设计。
 
-本文档描述 EuGraph 当前支持的 Cypher 语法。已知未支持能力集中在第三节，按实测的 neo4j 差异维护。
+本文档描述 EuGraph 当前支持的 Cypher 语法。已知未支持能力集中在第三节，按与 neo4j 的语义差异维护。
 
 ---
 
@@ -447,16 +447,16 @@ FOREACH`）；需要逐元素 MATCH 时用 `UNWIND`。
 
 ---
 
-## 三、Neo4j 支持但 EuGraph 尚未支持（待确认）
+## 三、Neo4j 支持但 EuGraph 尚未支持
 
-以下为与本地 neo4j 5 实测确认的差距。`CALL` 子查询、`LOAD CSV`、约束相关功能本轮明确不做；其余保留项单独说明：
+以下为与本地 neo4j 5 实测确认的差距。`CALL` 子查询、`LOAD CSV`、约束相关功能当前版本不计划支持；其余保留项单独说明：
 
 | 特性 | 当前行为 | 备注 |
 |------|----------|------|
 | `CALL { ... }` / `CALL () { ... }` 子查询 | 语法错误 | neo4j 支持变量作用域子查询 |
 | `LOAD CSV FROM ...` | 语法错误 | neo4j 支持导入 |
 | `CREATE CONSTRAINT ...` | 语法错误 | EuGraph 目前只有自己的 `CREATE INDEX` DDL |
-| `SHOW CONSTRAINTS` | 语法错误（约束功能本轮明确不做） | `SHOW INDEXES` 已支持 |
+| `SHOW CONSTRAINTS` | 语法错误（约束功能当前版本不计划支持） | `SHOW INDEXES` 已支持 |
 | RETURN/CASE 中的完整 `EXISTS`（无外部相关变量） | 绑定错误 | 相关变量、单 MATCH 形式已支持；WITH/聚合等复杂形式仍拒绝 |
 
 另外，`CALL db.labels()` 暴露内部 `__anon__` 标签，这是 EuGraph 与 neo4j 的有意差异，不属于“未支持”。
@@ -502,14 +502,15 @@ FOREACH`）；需要逐元素 MATCH 时用 `UNWIND`。
 | `nodes(path)` | 返回路径中的顶点列表 |
 | `relationships(path)` | 返回路径中的边列表 |
 | `length(path)` | 返回路径长度（边数） |
-| `datetime(map\|string)` | 构造带时区的日期时间（string） |
-| `date(map\|string)` | 构造日期（string） |
-| `time(map\|string)` | 构造带时区的时间（string） |
-| `localdatetime(map\|string)` | 构造本地日期时间（string） |
-| `localtime(map\|string)` | 构造本地时间（string） |
-| `duration(map\|string)` | 构造 ISO 8601 时间段（string） |
+| `datetime(map\|string)` | 构造带时区的 DateTime |
+| `date(map\|string)` | 构造日期（内部用 DateTime 表示） |
+| `time(map\|string)` | 构造带时区的 Time |
+| `localdatetime(map\|string)` | 构造本地 DateTime |
+| `localtime(map\|string)` | 构造本地 Time |
+| `duration(map\|string)` | 构造 ISO 8601 Duration |
 
-**限制**：时间日期构造函数返回 STRING 类型。成员访问器（`.year`、`.month` 等）、比较运算、算术运算尚未实现（Phase 2）。
+**类型**：构造函数返回时间类型（DateTime/Time/Duration），不是字符串。成员访问器（`.year`、`.month` 等）
+尚未实现；比较/算术语义见 [temporal.md](../engine/execution/temporal.md)。
 
 ---
 

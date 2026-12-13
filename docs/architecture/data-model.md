@@ -1,6 +1,7 @@
 # 数据模型
 
-> [当前实现] 参见 [README.md](../README.md) 返回文档导航
+> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
+> 返回：[docs/README.md](../README.md)
 
 ---
 

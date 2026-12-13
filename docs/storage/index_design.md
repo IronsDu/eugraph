@@ -1,6 +1,7 @@
 # 二级索引设计
 
-> [当前实现] 参见 [README.md](../README.md) 返回文档导航
+> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
+
 
 源码：`src/storage/kv/index_key_codec.hpp`、`src/storage/meta/async_graph_meta_store.cpp`、
 `src/query/physical_plan/operator/index_scan_physical_op.*`、
@@ -89,7 +90,7 @@ enum class IndexState : uint8_t {
 索引 key 格式版本为 `encoding_version = 2`。v1（无 terminator）索引不读取、不迁移；
 planner 只使用 v2 的 PUBLIC 索引，旧索引必须 `DROP INDEX` / `CREATE INDEX` 重建。
 
-`tryBoundIndexScan` 支持：
+optimizer 的 IndexProbe/IndexScan 候选支持：
 
 - 等值：所有 accessor 都有 `=` 条件；
 - 前缀：leading accessor 序列上的 `STARTS WITH`，可带前面的等值列；
@@ -222,7 +223,7 @@ std::unordered_map<PropKey, std::vector<IndexId>, PropKeyHash> prop_pair_to_inde
 
 ## 10. 查询优化
 
-`PhysicalPlanner` 的 `tryBoundIndexScan`：
+optimizer/rules 的 `GenerateIndexProbe` / IndexScan 候选：
 
 - 从 Filter 谓词提取 `property op literal`；
 - 支持未降级的 `BoundPropertyRef`，也支持 column-rewrite 后的 `BoundColumnRef`
@@ -230,9 +231,9 @@ std::unordered_map<PropKey, std::vector<IndexId>, PropKeyHash> prop_pair_to_inde
 - 按 accessors 顺序匹配：
   - 弱 accessor 按属性名匹配；
   - 强 accessor 要求 `cond.label_id == source_label_id`；
-- 命中 PUBLIC 索引则替换为 `IndexScanPhysicalOp`（使用 `index_id` 扫描 `vidx_{index_id}`）。
+- 命中 PUBLIC 索引后产出 descriptor；physical 只把它 lowering 为 `IndexScanPhysicalOp`（使用 `index_id` 扫描 `vidx_{index_id}`）。
 
-`tryBoundEdgeIndexScan` 处理 `Filter(Expand)` 的边属性索引。
+边属性索引同理，由 optimizer 的边索引候选产出 descriptor，physical 只 lowering 为 `EdgeIndexScanPhysicalOp`。
 
 ## 11. 实现状态与待办
 

@@ -18,7 +18,7 @@ namespace service {
 /// The Thrift handler must keep its handler/stream loop on the network IO
 /// thread: fbthrift's RocketServerConnection::WriteBatcher only flushes a
 /// request/response reply promptly when it is produced on the connection's
-/// EventBase thread (see docs/query/engine/execution-model.md §3).  Operator
+/// EventBase thread (see docs/query/engine/execution/execution-model.md §3).  Operator
 /// execution, however, belongs on the compute pool.
 ///
 /// `AsyncGenerator::next()`'s `viaIfAsync()` sets the generator promise's

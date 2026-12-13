@@ -1,5 +1,7 @@
 # 环境变量参考
 
+> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
+
 > 运行期环境变量的统一入口。代码中的变量名集中定义在
 > [`src/common/config/env_vars.hpp`](../../src/common/config/env_vars.hpp)；
 > 新增运行期变量时，请同时更新本页和该头文件。
@@ -28,8 +30,8 @@
 | `EUGRAPH_SHARED_PREFIX_DEBUG` | 关闭 | 优化器 | 值为任意非空时输出 shared-prefix 规则的候选/放弃原因 | 诊断用；只影响日志 |
 | `EUGRAPH_ENDPOINT_HOIST_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 `startNode(r).id`/`endNode(r).id` 的 post-CBO 提升 | A/B 诊断；结果不变 |
 | `EUGRAPH_VLE_OR_SPLIT_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 index-anchored VLE OR split 候选（`SplitVarlenOrByIndex`） | 同二进制交错 A/B 用；结果不变，只影响计划选择 |
-| `EUGRAPH_TOPN_BOUNDARY_OFF` | 关闭 | 优化器/执行 | 值为 `1` 时禁用 TopN 动态边界下推（P9a，Expand producer） | 同二进制交错 A/B 用；结果不变，只影响执行路径；设计见 [topn-operator.md](../query/engine/topn-operator.md) §9 |
-| `EUGRAPH_VLE_REVERSE_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 VLE 目的端反向候选（`GenerateVarLenDestinationAnchor` / `GenerateVarLenDestinationProbe`） | 同二进制交错 A/B 用；结果不变，只影响计划选择；设计见 [varlen-direction-cbo-design.md](../query/engine/varlen-direction-cbo-design.md) |
+| `EUGRAPH_TOPN_BOUNDARY_OFF` | 关闭 | 优化器/执行 | 值为 `1` 时禁用 TopN 动态边界下推（P9a，Expand producer） | 同二进制交错 A/B 用；结果不变，只影响执行路径；设计见 [order-topn.md](../query/engine/operators/order-topn.md) §9 |
+| `EUGRAPH_VLE_REVERSE_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 VLE 目的端反向候选（`GenerateVarLenDestinationAnchor` / `GenerateVarLenDestinationProbe`） | 同二进制交错 A/B 用；结果不变，只影响计划选择；设计见 [vle.md](../query/engine/operators/vle.md) |
 | `EUGRAPH_AGG_PROP_DEFERRAL_OFF` | 关闭 | optimizer/extraction | 值为 `1` 时禁用 Aggregate 边界的 flat-property 延迟物化 | 同二进制交错 A/B 用；结果不变，只影响物化位置 |
 | `EUGRAPH_INDEX_ORDER_OFF` | 关闭 | optimizer/framework | 值为 `1` 时禁止 `ChosenPlan.provided_order` 让 Sort 走流式 ordered 路径 | 同二进制交错 A/B 用；结果不变，只影响执行路径 |
 | `EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF` | 关闭 | optimizer/analysis | 值为 `1`/`true` 时禁用 Filter 目标属性谓词向 Expand 下推 | A/B 诊断；结果不变，只关闭冗余预过滤 |
@@ -40,9 +42,9 @@
 | `EUGRAPH_CACHE_MAX_EDGES_PER_SOURCE` | 16384 | Expand 执行 | 单个 source 的邻接缓存上限；超过则绕过 | 0 或非法值回退默认 |
 | `EUGRAPH_PROBE_MAX_EDGES_PER_SOURCE` | 16384 | Expand 集合探针 | 单个目的端可物化的邻接边上限；超过则回退批量精确 seek | 0 或非法值回退默认；结果不变 |
 | `EUGRAPH_PROBE_MAX_CACHED_EDGES` | 262144 | Expand 集合探针 | 探针缓存的总边预算；超过后未缓存目的端回退批量精确 seek | 0 或非法值回退默认；结果不变 |
-| `EUGRAPH_EXPAND_INPUT_ROWS` | 128 | Expand 执行 | 输入 staging 切片的最大行数；上限 4096；输出侧行预算见 [expand-output-budget.md](../query/engine/expand-output-budget.md)（#354） | 只控制切片拷贝/缓冲追加粒度；单次展开批大小由 `EUGRAPH_EXPAND_BATCH_ROWS` 控制 |
+| `EUGRAPH_EXPAND_INPUT_ROWS` | 128 | Expand 执行 | 输入 staging 切片的最大行数；上限 4096；输出侧行预算见 [expand.md](../query/engine/operators/expand.md)（#354） | 只控制切片拷贝/缓冲追加粒度；单次展开批大小由 `EUGRAPH_EXPAND_BATCH_ROWS` 控制 |
 | `EUGRAPH_EXPAND_BATCH_ROWS` | 1024 | Expand 执行 | 输入缓冲中一次展开批处理的最大行数；上限 4096 | 0/非法值回退默认；放大到 1024 可摊薄 per-batch 扫描/过滤开销；仍受输入切片上限约束 |
-| `EUGRAPH_EXPAND_OUTPUT_BUDGET` | 131072 | Expand 执行 | 单个 Expand 输出 chunk 的行预算；上限 1,048,576；`0` 关闭并回退到 128 行切片旧路径（同二进制 A/B/回退开关） | 行边界优先；单行 degree 超预算时该行单独成 chunk（允许超预算，不截断）；见 [expand-output-budget.md](../query/engine/expand-output-budget.md) |
+| `EUGRAPH_EXPAND_OUTPUT_BUDGET` | 131072 | Expand 执行 | 单个 Expand 输出 chunk 的行预算；上限 1,048,576；`0` 关闭并回退到 128 行切片旧路径（同二进制 A/B/回退开关） | 行边界优先；单行 degree 超预算时该行单独成 chunk（允许超预算，不截断）；见 [expand.md](../query/engine/operators/expand.md) |
 | `EUGRAPH_LABEL_MEMO_MAX_VIDS` | 65536 | Expand 目的端标签过滤 | 扫描路径按算子 memo 的 vid 总预算；超过后该标签不缓存、逐 chunk 重扫 | 0 或非法值回退默认；只影响缓存，结果不变 |
 | `EUGRAPH_INDEX_BACKFILL_BATCH` | 20000 | 索引回填 | 索引回填事务的行数；上限 1,000,000 | 0 或非法值回退默认 |
 | `EUGRAPH_INDEX_PIN_WAIT_TIMEOUT_MS` | 0 | 索引构建 | SCAN 前等待旧 schema pin 的上限；0=无限等待 | 超时索引置 ERROR，不扫描数据 |

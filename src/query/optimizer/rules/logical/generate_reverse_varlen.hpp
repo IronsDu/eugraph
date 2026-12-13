@@ -18,7 +18,7 @@ namespace optimizer {
 /// Eligibility (analysis): the child group must be the sole plain single-label
 /// LabelScan, and the pattern must have no path/edge/shortest/allow-set
 /// descriptors. CBO compares this candidate against the binder orientation.
-/// Design: docs/query/engine/varlen-direction-cbo-design.md.
+/// Design: docs/query/engine/operators/vle.md.
 class GenerateVarLenDestinationAnchorRule : public OptRule {
 public:
     std::string name() const override {

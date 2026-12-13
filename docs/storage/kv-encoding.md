@@ -1,6 +1,7 @@
 # KV 编码设计
 
-> [当前实现] 参见 [README.md](../README.md) 返回文档导航
+> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
+
 
 源码：`src/storage/kv/key_codec.hpp`、`src/storage/kv/index_key_codec.hpp`
 

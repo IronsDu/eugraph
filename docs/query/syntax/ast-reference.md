@@ -1,6 +1,6 @@
 # AST 节点参考
 
-> [当前实现] 参见 [README.md](../../README.md) 返回文档导航
+> 状态：当前设计。
 
 源码：`src/query/parser/ast.hpp`
 

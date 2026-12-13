@@ -1,6 +1,9 @@
 # CSV Loader 使用指南
 
-> [当前实现] 参见 [README.md](../../README.md) 返回文档导航
+> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
+
+> 命令示例假设 `build/release` 在 `PATH`；在仓库内直接运行请用 `./build/release/eugraph-*`。
+
 
 批量 CSV 数据装载工具（`eugraph-loader`），通过 RPC 连接 eugraph server，将 CSV 数据导入图数据库。
 

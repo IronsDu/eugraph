@@ -312,7 +312,7 @@ physical 允许的判断只有：descriptor 已明确给出策略后做结构合
 
 ### 5.5 Binder 身份模型（修改 Binder/DPL 时强制）
 
-> 完整不变量见 [docs/query/engine/pattern-join-planner-design.md](docs/query/engine/pattern-join-planner-design.md) §4.4。
+> 完整不变量见 [docs/query/engine/optimizer/pattern-join.md](docs/query/engine/optimizer/pattern-join.md) §4.4。
 
 - **`VariableId = SlotId`**：语义身份是 Binder 分配的绑定槽；禁止以变量名或 `ScopeId + name` 作为语义身份；
 - **`ScopeId` 只用于可见性/provenance**；save/restore 必须恢复作用域信息；

@@ -6,7 +6,7 @@
 /// Rationale: keeping a query's storage read and the compute consuming it on the same node means
 /// the produced chunk is first-touched and consumed locally (node-local L3, no cross-socket
 /// traffic). Node granularity — not core pinning — so the node's cores stay interchangeable for
-/// load balancing. See docs/storage/thread-bound-session-cursor-pool.md (§3).
+/// load balancing. See docs/storage/session-cursor-pool-design.md (§3).
 ///
 /// Without libnuma: discovery reads sysfs and binding uses pthread_setaffinity_np
 /// (see numa_topology.hpp). The parsing/lookup logic is unit-tested there.

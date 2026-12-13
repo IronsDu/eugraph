@@ -1,6 +1,7 @@
 # Thrift 线程模型：计算 / 网络 / 存储 IO 分离
 
-> [当前实现] 参见 [README.md](../../README.md) 返回文档导航
+> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
+
 
 ## 1. 目标
 
@@ -158,6 +159,6 @@ meta 读写）都经 `IoScheduler::dispatch` 到 Storage IO 池。
 - `src/service/thrift/eugraph_handler.cpp` / `.hpp`
 - `src/service/query_stream_hop.hpp`
 - `src/service/graph_service.cpp`（`computeExecutor()`）
-- `src/graph/graph_manager.hpp/.cpp`（进程共享 Compute 池）
-- `docs/query/engine/execution-model.md` §三
+- `src/graph/graph_manager.hpp` / `src/graph/graph_manager.cpp`（进程共享 Compute 池）
+- `docs/query/engine/execution/execution-model.md` §三
 - `docs/architecture/system-architecture.md`「线程模型」

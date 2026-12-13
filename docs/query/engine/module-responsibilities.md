@@ -1,6 +1,7 @@
 # 模块职责与代码归属
 
-> 状态：2026-12-02（R12-1 数据边界 + R12-2 实现拆分完成）。新增/修改代码前先确认归属；边界不清时先问开发者，不要自行跨层放代码。
+> 状态：当前设计。
+> 新增/修改代码前先确认归属；边界不清时先问开发者，不要自行跨层放代码。
 > optimizer 内部子目录的现状与待办见 §2.1。
 
 ## 1. 分层职责
@@ -12,7 +13,7 @@
 | `query/optimizer/analysis` | 与优化相关的分析：IndexCondition/range 合并、selectivity、requirements、slot 语义、LogProp | 创建 PhysicalOperator、分配执行 buffer |
 | `query/optimizer/rules` | 逻辑/物理候选规则，输出 `ChosenPlan` / descriptor；refinement/prune 必须显式标注 | 手工 lowering、执行期决策、分配用户 slot、依赖 group 单例的隐藏选择 |
 | `query/optimizer/normalization` | memo 前的语义规范化/标注（join conditions、endpoint probe、join safety）；不改选择、不读成本 | 产生 alternative、比成本、决定 access path |
-| `query/optimizer/extraction` | PE 列/物化边界决策、需求归并、internal PE slot 分配 | 创建 PhysicalOperator、决定 access path/join tag；**当前仍含 expression lowering，待拆（R12）** |
+| `query/optimizer/extraction` | PE 列/物化边界决策、需求归并、internal PE slot 分配 | 创建 PhysicalOperator、决定 access path/join tag；**当前仍含 expression lowering，待拆** |
 | `query/lowering` | 消费已决定的 PE/alias/边界，把 bound tree 机械改写为 slot 引用（alias passthrough、column-index lowering） | 产生候选/比较成本/选择 access path；分配用户 slot；实例化物理算子 |
 | `query/optimizer/framework` | Memo/GroupExpr/Task/RuleSet、cost model、LogProp、ChosenPlan 类型 | 具体业务规则策略、physical lowering |
 | `query/physical_plan` | `ChosenPlan` → PhysicalOperator：schema/layout、column_index、表达式编译、PE/enforcer 实例化、internal PE slot | 选择 forward/reverse、决定 join tag、重新推断 property 语义、重新规划 access path |
@@ -39,7 +40,7 @@
 - 重新推断 `BoundColumnRef` 对应的 label/property；
 - 查 catalog 选 index 或重新解析 range 谓词；
 - 分配/重写用户 SlotId（**已归位**：`ProjectItem::slot` 由 binder 唯一分配，lowering 只读；
-  校验见 [用户 Slot 归属设计](user-slot-ownership-design.md) §5.3 与 `optimizer::auditUserSlots`）；
+  校验见 [用户 Slot 归属设计](optimizer/slots.md) §5.3 与 `optimizer::auditUserSlots`）；
 - 决定 PE / LateMaterialize 边界；
 - 在 CBO 之后改变计划形状来“优化”查询。
 
@@ -48,13 +49,13 @@
 > 如果这个决定会改变计划或成本，它属于 optimizer；如果只是把已决定的计划
 > 变成可执行对象，它属于 physical lowering。
 
-## 2.1 optimizer 子目录边界（2026-12-01）
+## 2.1 optimizer 子目录边界
 
 - `framework/`：搜索框架、memo/task/rule 扩展点、代价与 LogProp、ChosenPlan 结果类型；
   **不定义具体规则策略**。
 - `analysis/`：只读事实（IndexCondition、requirements、slot/plan refs、property demand）。
   `analysis/expand_strategy.*` 目前输出的是 **interim 策略表**（V2–V5），不是纯事实；
-  标注清楚，并在 P3 后候选化（R14）。
+  标注清楚，并在统计信息可用后候选化。
 - `normalization/`：memo 前的语义规范化/标注，必须幂等、不产生 alternative、不读成本；
   `probe_bound_dst` / endpoint probe 是策略标注的过渡形态（R6/R14）。
 - `rules/logical`：真正会改变计划/形状的候选应在这里；当前同时放着
@@ -78,9 +79,9 @@
   - `requirement_collection.*`：per-slot demand、source types、topology-only guard；
   - `pe_plan_builder.*`：PE 列计划 + internal PE slot 分配（唯一分配点）；
   - `materialization_boundary.*`：pre-LIMIT/deferred 拆分与逐节点边界；
-  - `slot_representation.*`：slot → 运行期 `BoundType`（R12-1 从 analysis 迁入）。
+  - `slot_representation.*`：slot → 运行期 `BoundType`（extraction 拆分 从 analysis 迁入）。
   analysis/explain 只依赖 `plan_data.hpp`，不反向 include extraction 实现头。
-- `lowering/`：R12-3 起承接 expression lowering（`slot_lowering.*`：
+- `lowering/`：extraction 拆分 起承接 expression lowering（`slot_lowering.*`：
   `lowerAliasPassthrough` / `lowerColumnIndices`）。只做“已决定计划”的机械改写：
   不产生候选、不比成本、不决定 access path/物化边界、不改用户 slot；
   `physical_plan/planner` 调用它，但 lowering 不 include physical_plan。
@@ -131,16 +132,16 @@ physical: 只实例化 bound-dst Expand / 已标注的 probe
 ```
 
 反例：先造 `Filter(id(dst)=id(saved))` 再让某层折叠（形状与策略耦合），
-或让 physical 按“是否相关”决定 probe。策略的成本化（Impl 候选）等 P3 统计。
+或让 physical 按“是否相关”决定 probe。策略的成本化（Impl 候选）等统计信息接入。
 
-### 迁移后的形状/语义守卫（2026-11-29 记录）
+### 迁移后的形状/语义守卫
 
 - **前缀索引**：`STARTS WITH` 必须走 `IndexableCondition → chooseIndexScan → ScanMode::PREFIX`
   （单列/复合末位/复合首列），不要退化成 LabelScan+Filter；只有全部谓词被索引消费时才丢 Filter。
 - **VLE 方向**：lowering 不得把“从目的 label 反向开始”作为优化重写（会替换子树、丢源侧谓词）；
-  方向选择属于 optimizer 规则（见 `optimizer-next-steps.md` §3 R1）。
+  方向选择属于 optimizer 规则（见 `roadmap.md` §3 R1）。
 - **UNION slot 身份**：分支 BindContext 必须延续全局 `SlotAllocator`（`VariableId = SlotId`），
-  否则跨分支 slot 冲突会让按槽取值错位（`pattern-join-planner-design.md` §4.4 第 11 条）。
+  否则跨分支 slot 冲突会让按槽取值错位（`pattern-join.md` §4.4 第 11 条）。
 
 ### 策略属性（HashJoin build 侧 / shortestPath batch）
 
@@ -165,8 +166,8 @@ binder/normalization: 只产语义形状与不变量，不写策略字段
 
 ## 6. 相关文档
 
-- [Optimizer 架构与 Columbia 迁移](optimizer-architecture.md)
-- [Optimizer / Access Path 后续规划](optimizer-next-steps.md)
-- [Physical planner 遗留决策清单](physical-planner-residue-audit.md)
-- [EXPLAIN 语义元信息](explain-semantic-metadata.md)
-- [Dynamic IndexJoin 单次 Source 消费](dynamic-index-join-shared-source.md)
+- [Optimizer 架构与 Columbia 迁移](optimizer/cascades.md)
+- [Optimizer / Access Path 后续规划](../../development/optimizer-roadmap.md)
+- Physical planner 遗留决策清单
+- [EXPLAIN 语义元信息](explain/explain.md)
+- [Dynamic IndexJoin 单次 Source 消费](operators/index-access.md)

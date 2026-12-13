@@ -1,0 +1,24 @@
+# Benchmark 文档
+
+> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
+
+## 当前结果
+
+| 文档 | 内容 |
+|---|---|
+| [ldbc-snb-sf1-comparison.md](ldbc-snb-sf1-comparison.md) | SF1：EuGraph vs Neo4j 同机交错 A/B、21 条读查询、RSS/计划注释 |
+| [ldbc-snb-sf0.1-comparison.md](ldbc-snb-sf0.1-comparison.md) | SF0.1：同口径 A/B、并发 QPS、慢查询/能力缺口 |
+| [methodology/storage-operation-costs.md](methodology/storage-operation-costs.md) | WT seek / IO dispatch 单次成本与语句级归因 |
+| [methodology/scheduler-hop-throughput.md](methodology/scheduler-hop-throughput.md) | compute→IO→compute hop 的吞吐/延迟 |
+| [methodology/query-performance-optimization-notes.md](methodology/query-performance-optimization-notes.md) | 排查方法、执行形状 checklist、被否证方向 |
+
+## 口径
+
+- 性能结论要求**同二进制交错 A/B**；跨时间数字先确认机器状态（CPU 频率可漂移约 2×）。
+- 报告 min/p50 + 绝对差；1–4 ms 差异不写成优化/回归。
+- benchmark 表注明轮数、warmup、机器状态、数据目录、线程数。
+- 当前 SF 结果表来自 main 上的 release 构建；历史轮次不直接可比。
+
+复现脚本：`scripts/bench_ldbc_ab.py`、`scripts/bench_ldbc_interactive.py`、
+`scripts/dump_ldbc_rows.py`、`scripts/verify_ldbc_results.py`；
+协议/数据准备见两份 comparison 的“口径/复现”章节。

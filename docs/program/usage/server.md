@@ -1,6 +1,9 @@
 # Server 使用指南
 
-> [当前实现] 参见 [README.md](../../README.md) 返回文档导航
+> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
+
+> 命令示例假设 `build/release` 在 `PATH`；在仓库内直接运行请用 `./build/release/eugraph-*`。
+
 
 ---
 
@@ -51,10 +54,10 @@ eugraph-server --thrift-port 9090 --data-dir ./eugraph-data --compute-threads 4
 - 启动日志会打印生效模式：`Storage dispatch: same (compute threads 8, storage IO threads 4; ...)`。
 - 实测（SF1 complex-only、官方 LDBC driver、同二进制 `EUGRAPH_IO_MODE` 交错两轮）：
   **2 线程 3.71–3.79 vs 2.93 op/s（+27%）；4 线程 6.44–6.60 vs 3.90–3.99 op/s（+66%）**。
-  分析细节见 `docs/benchmark/ldbc-snb-concurrency.md`（PR #311 分支）。
+  分析细节见 [benchmark/README.md](../../benchmark/README.md)。
 
 线程归属：Thrift IO、Storage IO、Compute 是**三个独立线程池**。Thrift / RPC 模式下网络 IO、fbthrift 流循环与序列化在 `--thrift-io-threads` 池；全部 RPC handler body 经 `async_tm_*` 调度到 `--compute-threads` 池，完成回调显式投回连接 EventBase（否则请求-响应 RPC 会因 fbthrift WriteBatcher 停顿 5–7s）。数据操作的存储调用按上面的“存储调度模式”执行（默认回到 Compute 池）；会话控制
-（BEGIN/COMMIT/ROLLBACK）固定在 `--storage-io-threads` 池。Bolt 模式下 session 处理也被调度到 Compute 池。详见 [运行时执行模型](../../query/engine/execution-model.md)。
+（BEGIN/COMMIT/ROLLBACK）固定在 `--storage-io-threads` 池。Bolt 模式下 session 处理也被调度到 Compute 池。详见 [运行时执行模型](../../query/engine/execution/execution-model.md)。
 
 > `--wt-txn-sync none` 会关闭 WiredTiger commit 级 fsync，写入更快，但崩溃时可能丢失最近一段事务。
 > 适合纯导入场景；正式在线服务建议保持默认 `fsync`。
@@ -90,4 +93,4 @@ loader 会**先连服务器并做一次真实 RPC 握手**，再解析 schema；
 
 ## 架构参考
 
-设计文档见 [server-shell-design.md](../design/server-shell-design.md)。
+线程/执行归属见 [execution-model.md](../../query/engine/execution/execution-model.md)，存储调度见上文。
