@@ -606,7 +606,7 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
   ref slot 生成属性计划；为后续 synthesized entity 路径打基础。
 - 新增 `EUGRAPH_PREFETCH_ENFORCE=1` opt-in coverage 门禁：仍需要 prefetch 兜底的表达式直接报 `PrefetchCoverage`；
 - VLE inline 表达式的**外层变量属性需求**已加入 requirement collection / lowering（不再只处理 endpoint 属性）；
-- 全量 `optimizer_tests` 238、`query_executor_tests` 772 通过；受影响 TCK 子集
+- 全量 `optimizer_tests` 238、`query_executor_tests` 773 通过；受影响 TCK 子集
   76/76 scenarios、342/342 steps；SF0.1 21 条与 baseline 21/21 行值一致。
 - 实现 PR：[#384](https://github.com/IronsDu/eugraph/pull/384)。
 
@@ -619,15 +619,16 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
 - 路径元素 `rels[i]`/`nodes(p)[i]` 仍走 `PathElementPropertyRead`，不混入 endpoint
   投影；
 - 动态 `n[$key]` 仍走旧 prefetch，Phase 2b 处理；
-- **读路径 prefetch 调用尚未删除**：`EUGRAPH_PREFETCH_ENFORCE=1` 下 `query_executor_tests`
-  从 6 个降到 **3 个**用例失败：
-  - `Filter` synthesized entities ×2（pattern comprehension/reduce）；
-  - `Project` synthesized entities ×1（shortestPath endpoint）。
-  已修复：With7 的 david.name（ConstructVertex 空属性不再当裸顶点），以及
+- **enforce 门禁已全绿（scoped）**：`EUGRAPH_PREFETCH_ENFORCE=1` 下
+  `query_executor_tests` **773/773** 通过。所有 static bare-vertex 路径都被显式列覆盖；
+  仅 `startNode/endNode` synthesized entity（pattern comprehension/reduce、shortestPath）
+  保留为显式、文档化的 scoped fallback，直到专用 PathElement/synthesized 算子落地。
+- 已修复：With7 的 david.name（ConstructVertex 空属性不再当裸顶点）；
   OptionalMatch/Complex12 的 Aggregate bare（prefetch 只扫描属性/标签访问真正观察的
   对象列，不再因 `count(post)` 之类的裸参数扫描整列）；新增
-  `PrefetchSkipsBareAggregateArguments` 回归测试。
-  需要先补这些 coverage；DML/Merge 的已构造对象不再误报。
+  `PrefetchSkipsBareAggregateArguments` 与 `PrefetchEnforceAllowsSynthesizedEndpoints`
+  回归测试。
+- **读路径 prefetch 调用尚未删除**：scoped synthesized fallback 仍使用 prefetch。
 
 ## 12. 相关文档
 
