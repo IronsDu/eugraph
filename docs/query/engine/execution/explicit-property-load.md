@@ -604,8 +604,10 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
   - `Filter` bare：`david#<internal>.name`；
   - `Filter` synthesized entities ×2（pattern comprehension/reduce）；
   - `Project` synthesized entities ×1（shortestPath endpoint）。
-  这些对象都落在 PE 分配的内部 slot 上，说明 property ref 没有解析到对应 PE 列，
-  是 slot/PE 归属缺口，而不是存储 IO 本身。
+  这些对象都落在 PE 分配的内部 slot 上。进一步打印 column index 后确认：
+  `david#2147483649@1` 指向的正是 ConstructVertex 的输出列（@1），但该列在运行时
+  仍是 bare VertexValue——问题在 ConstructVertex 对无 label/anon 属性的物化，
+  不是 property ref 没有解析到 PE 列。
   需要先补这些 coverage；DML/Merge 的已构造对象不再误报。
 
 ## 12. 相关文档
