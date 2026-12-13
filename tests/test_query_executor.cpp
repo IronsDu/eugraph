@@ -12923,6 +12923,21 @@ TEST_F(QueryExecutorTest, PrefetchEnforceAllowsExplicitEndpointLoads) {
     EXPECT_TRUE(result.error.empty()) << "explicit endpoint load must not need the prefetch fallback: " << result.error;
 }
 
+TEST_F(QueryExecutorTest, PrefetchSkipsBareAggregateArguments) {
+    blockingWait(async_meta_->addVertexLabelProperties("Person", {{"epName", PropertyType::STRING}}));
+    ASSERT_TRUE(
+        execSync(*executor_, "CREATE (a:Person {epName: 'pf1'})-[:KNOWS]->(b:Person {epName: 'pf2'})").error.empty());
+
+    ScopedEnvVar enforce("EUGRAPH_PREFETCH_ENFORCE", "1");
+    // count(b) must not drag the bare b vertex into prefetch just because the
+    // sibling aggregate reads a.epName.
+    auto result = execSync(*executor_, "MATCH (a:Person)-[:KNOWS]->(b:Person) "
+                                       "RETURN count(b) AS c, min(a.epName) AS m");
+    EXPECT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 1);
+}
+
 TEST_F(QueryExecutorTest, EndpointPropertyInForeachList) {
     blockingWait(async_meta_->addVertexLabelProperties("Person", {{"epName", PropertyType::STRING}}));
     ASSERT_TRUE(
