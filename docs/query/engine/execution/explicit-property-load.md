@@ -582,6 +582,7 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
   multi-label coalesce，`startNode(r).id` 用户属性语义；
 - Phase 3 已接入 Aggregate/Sort/TopN/Unwind/Foreach 消费者与 VLE inline 表达式，并在同一 edge 的多个消费者间共享 endpoint 列；
 - 新增 `EUGRAPH_PREFETCH_ENFORCE=1` opt-in coverage 门禁：仍需要 prefetch 兜底的表达式直接报 `PrefetchCoverage`；
+- VLE inline 表达式的**外层变量属性需求**已加入 requirement collection / lowering（不再只处理 endpoint 属性）；
 - 全量 `optimizer_tests` 238、`query_executor_tests` 771 通过；受影响 TCK 子集
   76/76 scenarios、342/342 steps；SF0.1 21 条与 baseline 21/21 行值一致。
 - 实现 PR：[#384](https://github.com/IronsDu/eugraph/pull/384)。
@@ -595,7 +596,9 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
 - 路径元素 `rels[i]`/`nodes(p)[i]` 仍走 `PathElementPropertyRead`，不混入 endpoint
   投影；
 - 动态 `n[$key]` 仍走旧 prefetch，Phase 2b 处理；
-- **读路径 prefetch 调用尚未删除**：需要先完成 coverage 校验与上述剩余路径。
+- **读路径 prefetch 调用尚未删除**：`EUGRAPH_PREFETCH_ENFORCE=1` 下 `query_executor_tests`
+  仍有 55 个用例失败，集中在 DML/Merge、dynamic/unlabeled 属性、pattern comprehension、
+  shortestPath endpoint、VLE inline 等路径；需要先补 coverage。
 
 ## 12. 相关文档
 
