@@ -235,22 +235,29 @@ PathElementPropertyDemand
 
 | 算子 | 职责 | 输入 → 输出 | 替代的隐藏路径 |
 |---|---|---|---|
-| `ProjectionExtract`（现有） | 为已绑定 slot 物化点/边属性、标签、类型、整对象、coalesce | 拓扑列 → 追加列 | 普通 `n.p` / `labels(n)` / `RETURN n` |
-| **`LoadEndpointProperty`（新增）** | 从边列取 start/end 端点，加载端点顶点的单个属性 | 边列 → 追加属性列 | `startNode(r).p` / `endNode(r).p` |
+| **`Project` + `EndpointRef`（新增纯结构表达式）** | 从边列取 start/end 端点，输出 id-only `VertexRef`；**零 IO** | 边列 → 端点顶点列 | `startNode(r)` / `endNode(r)` 的端点身份 |
+| `ProjectionExtract`（现有） | 为已绑定 slot 物化点/边属性、标签、类型、整对象、coalesce | 拓扑列 / `VertexRef` → 追加列 | 普通 `n.p` / `startNode(r).p` / `endNode(r).p` |
 | **`LoadDynamicProperty`（新增）** | 用运行期 key 列加载实体属性 | 实体列 + key 列 → 追加 ANY 列 | `n[$key]` / `r[$key]` |
 | `PathElementPropertyRead`（现有，可改名/归位） | 路径元素属性批量读取 | path 列 → 追加列 | `nodes(p)[i].p` |
 | **`ReadEntityForWrite`（新增，Phase 4）** | 写前读旧 labels/props，交给 SET/MERGE/DELETE | 实体列 → 追加旧值列 | DML 内部 prefetch |
 
 约束：
 
-- 每个算子只认一种输入形态（slot / edge / entity+key / path / write-target），
-  不把多种语义塞进一个 `ColumnSpec` 分支。
-- load 算子 append-only；输出 schema/layout 必须发布 binder slot 或内部 slot。
-- 所有 load 算子批量执行；`LoadEndpointProperty` / `LoadDynamicProperty` 按
-  `EdgeId`/`VertexId` 去重，禁止逐行读。
+- `EndpointRef(r, START/END)` 是**纯结构表达式**：只读 `EdgeKey/EdgeValue` 的
+  `src_id`/`dst_id`，返回 `VertexRef{id}`；不得调用 `startNode(r).id`/`.p` 的
+  旧求值路径（那会触发 prefetch）。`.id` 对 `VertexRef` 是结构字段，零 IO；
+  `.p` 交给下游 `ProjectionExtract`。
+- `Project` 只做行保持的列计算；它不读属性、不做过滤/join。
+- `ProjectionExtract` 只加载；它可以消费 `VertexRef` 列（端点或普通顶点），
+  按 `LoadVertexProp` / `LoadVertexPropCoalesce` 批量、按 VertexId 去重。
+- 每个算子只认一种输入形态；load 算子 append-only；输出 schema/layout 必须发布
+  binder slot 或内部 slot。
 - load 算子的 `explain()` 必须打印：
   `source=..., endpoint=start|end, label=..., property=..., output=...`；
   动态属性打印 `entity=..., key=..., output=...`。
+- 不再新增专用 `LoadEndpointProperty` 算子：端点身份由 `EndpointRef` 投影，
+  属性由现有 PE 加载；如果未来 profiling 证明额外的 Project 节点不可接受，
+  再评估把两者融合为一个 load 算子，但不作为终态。
 
 ### 5.3 计划形状（终态）
 
@@ -262,14 +269,23 @@ Filter(predicate=(lastName = 'A'))
    └─ NodeByLabelScan(n:Person)
 ```
 
-端点属性：
+端点属性（`startNode(r).p` / `endNode(r).p`）：
 
 ```text
-Filter(predicate=(firstName = 'A'))
-└─ LoadEndpointProperty(edge=r, endpoint=start, label=Person, property=firstName, output=f)
-   └─ Expand(src=a, dst=b, edge=r, labels=[KNOWS], direction=OUT)
-      └─ NodeByLabelScan(a:Person)
+Filter(predicate=(start.firstName = 'A'))
+└─ ProjectionExtract(load=[start.firstName])
+   └─ Project(items=[edge=r, start=EndpointRef(r, START)])
+      └─ Expand(src=a, dst=b, edge=r, labels=[KNOWS], direction=OUT)
+         └─ NodeByLabelScan(a:Person)
 ```
+
+如果同时使用两个端点：
+
+```text
+Project(items=[edge=r, start=EndpointRef(r, START), end=EndpointRef(r, END)])
+```
+
+只使用一个端点时只投影一个，不物化另一个。
 
 动态属性：
 
@@ -304,8 +320,10 @@ Set(items=[n.count = n.count + 1])
    **输入列引用**（`BoundColumnRef`）。
 2. 如果解析不到，说明 extraction 漏了 demand：lowering 必须 fail-fast，而不是留到运行时
    prefetch。错误信息包含 `operator / variable / property / slot`。
-3. `startNode(r).p` 优先走 `LoadEndpointProperty`；只有 `RETURN startNode(r)`（整个对象）
-   才走 `ConstructVertex`。两者可以同时存在（不同 consumer 不同需求）。
+3. `startNode(r).p` 走 `Project(EndpointRef(r, START))` + `ProjectionExtract(load=[start.p])`；
+   `startNode(r).id` 在 `EndpointRef` 返回的 `VertexRef` 上是结构字段，零 IO；
+   只有 `RETURN startNode(r)`（整个对象）才走 `ConstructVertex`。三者可以同时存在
+   （不同 consumer 不同需求）。
 4. 动态属性 `n[$key]` 走 `LoadDynamicProperty`；key 本身是标量列，不触发额外 IO。
 5. 表达式中不允许出现“运行期猜属性”的 fallback；唯一例外是显式的动态属性算子。
 
@@ -357,14 +375,19 @@ Set(items=[n.count = n.count + 1])
 这与 [AGENTS.md](../../../../AGENTS.md) §0.2.1/§5.1.2 的归属判定一致；#336 已经
 把访问路径决策从 physical 移走，本设计不回退。
 
-### 6.4 为什么端点单独一个算子，而不是扩展 PE 的 ColumnSpec
+### 6.4 为什么用 `Project(EndpointRef)` + PE，而不是端点专用 load 算子
 
-- PE 的输入是“已绑定 slot 的实体列”；端点的输入是“边列 + endpoint 方向”；
-- 动态属性的输入是“实体列 + key 列”；
-- 三者的 explain、成本、批量策略、NULL 语义不同；
-- 单独算子让 EXPLAIN 一眼能看懂“这笔 IO 是端点属性”，也避免 PE 继续膨胀成
-  god operator。
-- 共享的是执行工具（批量读、去重、slot/layout 发布），不是算子语义。
+- 端点身份和端点属性是两件事：身份来自边的 `src_id/dst_id`，是纯结构；属性才需要 IO。
+  把它们拆开后，`startNode(r).id` 不再经过 `startNode(r).id` 的 prefetch 路径。
+- `EndpointRef` 只返回 id-only `VertexRef`，不读属性；`Project` 行保持、无 IO。
+- `ProjectionExtract` 已经能消费 `VertexRef` 并按 `VertexId` 批量/去重；不需要新的
+  属性读取实现。
+- 端点列可以被 `startNode(r).id`、`startNode(r).p`、`endNode(r).p` 共享；专用
+  `LoadEndpointProperty` 反而要为每种属性访问重复处理端点身份。
+- 代价是多一个轻量 Project 节点；它只做 id 投影，不改变行数，成本可忽略。
+- 如果未来 profiling 显示 Project 节点在高频小查询上有明显开销，再把
+  `Project(EndpointRef)` 与紧随其后的 PE 融合为一个 load 算子；那是执行层优化，
+  不改变逻辑计划语义。
 
 ---
 
@@ -382,13 +405,19 @@ Set(items=[n.count = n.count + 1])
 - 测试：`startNode` 形状的 fail-before；现有查询 warn 清单。
 - 开关：`EUGRAPH_PROPERTY_COVERAGE=warn|enforce`。
 
-### Phase 1：`LoadEndpointProperty`
+### Phase 1：`Project(EndpointRef)` + PE
 
-- 新增算子 + demand + extraction 插入 + lowering 重写 + explain。
-- 覆盖 `startNode(r).p` / `endNode(r).p`，包括匿名端点。
+- 新增纯结构 `EndpointRef(r, START/END)` 表达式/函数：只读 `EdgeKey/EdgeValue`
+  的 `src_id`/`dst_id`，返回 `VertexRef`；不访问存储。
+- analysis 收集 `startNode(r).p` / `endNode(r).p` 的端点属性 demand；extraction
+  分配端点列/属性列的 internal slot；lowering 在消费者下插入
+  `Project(EndpointRef)` + `ProjectionExtract(load=...)`，并把原属性访问改写为
+  PE 输出列。
+- 覆盖 start/end、匿名端点、`startNode(r).id` 结构读取、`startNode(r).p` 属性读取。
 - 测试：`Filter`/`Project` 的 `wtSearchNear==0`；端点属性值/Null/strong-weak；
-  多行批量/去重；EXPLAIN 出现 `LoadEndpointProperty`。
-- 开关：`EUGRAPH_ENDPOINT_LOAD_OFF=1` 回退 prefetch。
+  多行批量/去重；EXPLAIN 出现 `Project(start=EndpointRef(...))` 和
+  `ProjectionExtract(load=[...])`。
+- 开关：`EUGRAPH_ENDPOINT_REF_OFF=1` 回退旧 prefetch。
 - 验收：21 条 LDBC/c9/c12/c14 行值一致；性能不回退。
 
 ### Phase 2：`LoadDynamicProperty`
@@ -428,8 +457,9 @@ Set(items=[n.count = n.count + 1])
 
 ### 8.1 单测
 
-- `LoadEndpointProperty`：
+- `EndpointRef` + `Project` + `ProjectionExtract`：
   - start/end、匿名端点、单值/多值、NULL 属性、缺失 label；
+  - `startNode(r).id` 不产生 IO；`startNode(r).p` 的 IO 只在 PE；
   - 一个 chunk 多行、重复边、空 chunk；
   - `ioDispatches`/`wtSearchNear` 计数符合批量+去重；
   - strong/weak 语义与现有属性读取一致。
@@ -491,8 +521,8 @@ Set(items=[n.count = n.count + 1])
 1. `ExpressionEvaluator` 不再持有 `store/meta`，`evaluate` 无 IO/无协程。
 2. 任意只读查询的 PROFILE：Filter/Project/Aggregate/Sort/Unwind/TopN 的
    `wtSearchNear==0`、`ioDispatches==0`。
-3. EXPLAIN 中每个属性读取都能追到 `ProjectionExtract` / `LoadEndpointProperty` /
-   `LoadDynamicProperty` / `PathElementPropertyRead` 节点。
+3. EXPLAIN 中每个属性读取都能追到 `ProjectionExtract` / `LoadDynamicProperty` /
+   `PathElementPropertyRead` 节点；端点身份能追到 `Project(EndpointRef)`。
 4. `startNode(r).p` / `n[$key]` 的计划形状符合 §5.3；没有 hidden prefetch。
 5. 21 条 LDBC 逐值一致；c9/c12/c14 A/B 不回退；TCK/单测全绿。
 6. validator 在 enforce 模式下无未覆盖 demand；fail-before 测试能失败。
@@ -507,8 +537,8 @@ Set(items=[n.count = n.count + 1])
 2. DML 写前读是新增 `ReadEntityForWrite` 还是保留“写算子内部读”的例外；需要
    事务/并发评审。
 3. 动态属性的 key 是否允许非字符串/运行期函数；若允许，key 求值本身必须已是列。
-4. 多个 endpoint/dynamic demand 是否合并成一个 load 算子（减少节点）还是保持
-   一算子一职责（更直观）；Phase 1 先按“一种输入形态一个算子”，后续用 A/B 决定合并。
+4. 多个 endpoint demand 的 Project 是否共享（同一 edge producer 下只插一次）还是
+   每个消费者各插一次；Phase 1 先按消费者插入并保证正确，后续用 A/B 决定共享。
 5. load 成本的统计口径；P3 统计接入前使用 rule-owned descriptor。
 
 ---
