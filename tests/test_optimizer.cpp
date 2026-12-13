@@ -4682,6 +4682,74 @@ TEST(SplitVarlenOrByIndexTest, RequiresBothIndexesAndSlots) {
     }
 }
 
+// c12 shape: `Filter(src.prop = v OR dst.prop = v)` over a VLE whose endpoints
+// both have a usable equality index. The rule-level test above proves the split
+// can be built; this test proves the *CBO* actually selects it. Without the
+// rule-owned cardinality hints (or with the rule unregistered) the full-scan
+// VLE wins and c12 regresses from ~10 ms to ~190 ms.
+TEST(SplitVarlenOrByIndexTest, CboSelectsIndexAnchoredUnion) {
+    auto schema = makeVleOrCatalog();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    auto root = makeVleOrFilterPlan(/*include_tag_index=*/true);
+    auto& filter = std::get<std::unique_ptr<BoundFilterOp>>(root);
+    auto& vle = std::get<std::unique_ptr<BoundVarLenExpandOp>>(filter->child);
+    vle->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    vle->src_slot_id = SlotId{1};
+    vle->dst_slot_id = SlotId{2};
+    auto& scan = std::get<BoundLabelScanOp>(vle->child);
+    scan.slot_id = SlotId{1};
+
+    binder::SlotSemanticMap semantics;
+    binder::SlotSemantics tc;
+    tc.slot = 1;
+    tc.kind = binder::SlotSemanticKind::Vertex;
+    tc.name = "tc";
+    tc.vertex_labels = {LabelId{1}};
+    semantics[1] = tc;
+    binder::SlotSemantics tag;
+    tag.slot = 2;
+    tag.kind = binder::SlotSemanticKind::Vertex;
+    tag.name = "tag";
+    tag.vertex_labels = {LabelId{2}};
+    semantics[2] = tag;
+
+    BoundLogicalPlan plan;
+    plan.root = std::move(root);
+    QueryOptimizer optimizer;
+    auto chosen = optimizer.optimize(plan, &catalog, &semantics);
+    ASSERT_NE(chosen, nullptr) << "CBO must produce a winner for the c12 VLE-OR shape";
+
+    std::vector<PhysicalOpTag> tags;
+    std::vector<uint32_t> index_ids;
+    bool has_reverse_vle = false;
+    std::function<void(const ChosenPlan&)> walk = [&](const ChosenPlan& node) {
+        tags.push_back(node.tag);
+        if (node.tag == PhysicalOpTag::IndexScan) {
+            if (const auto* s = std::get_if<BoundLabelScanOp>(&node.op); s != nullptr && s->index_scan)
+                index_ids.push_back(s->index_id);
+        }
+        if (node.tag == PhysicalOpTag::VarLenExpand) {
+            if (const auto* v = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&node.op); v != nullptr && *v) {
+                if ((*v)->src_variable == "tag" && (*v)->dst_variable == "tc" &&
+                    (*v)->direction == cypher::RelationshipDirection::RIGHT_TO_LEFT)
+                    has_reverse_vle = true;
+            }
+        }
+        for (const auto& child : node.children)
+            walk(*child);
+    };
+    walk(*chosen);
+
+    EXPECT_NE(std::find(tags.begin(), tags.end(), PhysicalOpTag::Union), tags.end())
+        << "the index-anchored UnionAll candidate must be the chosen plan";
+    ASSERT_GE(index_ids.size(), 2u) << "both endpoint indexes must be probed by the chosen plan";
+    EXPECT_NE(std::find(index_ids.begin(), index_ids.end(), 11u), index_ids.end());
+    EXPECT_NE(std::find(index_ids.begin(), index_ids.end(), 12u), index_ids.end());
+    EXPECT_TRUE(has_reverse_vle) << "the chosen split must contain the reverse VLE (direction=IN)";
+}
+
 // ==================== VLE OR condition analysis (rule facts) ====================
 
 TEST(VarlenOrConditionsTest, ResolvesEndpointSlotsAndRejectsUnrepresentableShapes) {
