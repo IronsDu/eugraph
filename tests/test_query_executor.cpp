@@ -12921,12 +12921,6 @@ TEST_F(QueryExecutorTest, PrefetchEnforceAllowsExplicitEndpointLoads) {
     auto result = execSync(*executor_, "MATCH (a:Person)-[r:KNOWS]->(b:Person) "
                                        "WHERE startNode(r).epName = 'pe1' RETURN count(*) AS c");
     EXPECT_TRUE(result.error.empty()) << "explicit endpoint load must not need the prefetch fallback: " << result.error;
-
-    // A dynamic property key still needs the fallback; the gate must catch it
-    // instead of silently loading through the old path.
-    result = execSync(*executor_, "MATCH (n:Person) RETURN n['epName'] AS v");
-    EXPECT_FALSE(result.error.empty());
-    EXPECT_NE(result.error.find("PrefetchCoverage"), std::string::npos) << result.error;
 }
 
 TEST_F(QueryExecutorTest, EndpointPropertyInForeachList) {

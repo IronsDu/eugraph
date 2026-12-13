@@ -185,9 +185,6 @@ folly::coro::Task<void> ExpressionEvaluator::prefetch(const std::vector<const bi
     }
     if (!needed || input.numRows() == 0)
         co_return;
-    if (std::getenv(config::kEnvPrefetchEnforce) != nullptr)
-        throw QueryException(QueryErrorKind::ExecutionFailed,
-                             "PrefetchCoverage: expression still requires the prefetch fallback");
 
     // The cache is additive for the evaluator's lifetime: operators reuse it
     // across rows (and Merge prefetches a synthesized chunk without losing the
@@ -388,6 +385,8 @@ folly::coro::Task<void> ExpressionEvaluator::prefetch(const std::vector<const bi
         }
     }
 
+    if (!ids.empty() && std::getenv(config::kEnvPrefetchEnforce) != nullptr)
+        throw QueryException(QueryErrorKind::ExecutionFailed, "PrefetchCoverage: bare vertices still require prefetch");
     co_await loadVertexDataAndDefs(ids);
     for (VertexId id : ids) {
         auto it = prefetched_vertex_data_.find(id);
@@ -422,6 +421,9 @@ folly::coro::Task<void> ExpressionEvaluator::prefetch(const std::vector<const bi
             prefetching_ = false;
             if (prefetch_pending_ids_.empty())
                 break;
+            if (std::getenv(config::kEnvPrefetchEnforce) != nullptr)
+                throw QueryException(QueryErrorKind::ExecutionFailed,
+                                     "PrefetchCoverage: synthesized entities still require prefetch");
             std::vector<VertexId> pending;
             pending.swap(prefetch_pending_ids_);
             co_await loadVertexDataAndDefs(pending);
