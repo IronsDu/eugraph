@@ -598,10 +598,12 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
 - 动态 `n[$key]` 仍走旧 prefetch，Phase 2b 处理；
 - **读路径 prefetch 调用尚未删除**：`EUGRAPH_PREFETCH_ENFORCE=1` 下 `query_executor_tests`
   仍有 6 个用例失败；门禁已表示感知，且错误带算子 owner：
-  - `Aggregate` bare vertices ×2；
-  - `Filter` bare vertices ×1；
-  - `Filter` synthesized entities ×2（shortestPath/pattern comprehension）；
-  - `Project` synthesized entities ×1。
+  - `Aggregate` bare：`forum#<internal>.name`、`friend#<internal>.id`；
+  - `Filter` bare：`david#<internal>.name`；
+  - `Filter` synthesized entities ×2（pattern comprehension/reduce）；
+  - `Project` synthesized entities ×1（shortestPath endpoint）。
+  这些对象都落在 PE 分配的内部 slot 上，说明 property ref 没有解析到对应 PE 列，
+  是 slot/PE 归属缺口，而不是存储 IO 本身。
   需要先补这些 coverage；DML/Merge 的已构造对象不再误报。
 
 ## 12. 相关文档
