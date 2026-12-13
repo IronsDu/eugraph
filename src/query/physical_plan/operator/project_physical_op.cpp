@@ -35,6 +35,8 @@ folly::coro::AsyncGenerator<DataChunk> ProjectPhysicalOp::executeChunk() {
         output.columns.reserve(items_.size());
 
         evaluator.resetForChunk();
+        // Keep the scoped fallback: Project is the other remaining prefetch
+        // call site (synthesized entities and weak/label-cast reads).
         co_await evaluator.prefetch(prefetch_exprs, *chunk, "Project");
         for (const auto& item : items_) {
             auto col_kind = binder::getBoundExprType(item.expr).kind;

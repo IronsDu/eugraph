@@ -259,6 +259,10 @@ folly::coro::AsyncGenerator<DataChunk> FilterPhysicalOp::executeChunk() {
         size_t n = chunk->numRows();
 
         evaluator.resetForChunk();
+        // Keep the scoped fallback: Filter is one of the two remaining
+        // prefetch call sites. It covers synthesized startNode/endNode
+        // entities and weak/label-cast reads that have no PE column yet;
+        // static bare-vertex paths are already covered by explicit columns.
         co_await evaluator.prefetch(prefetch_exprs, *chunk, "Filter");
         std::vector<bool> predicate(n);
         evaluator.evaluatePredicate(predicate_, *chunk, predicate);
