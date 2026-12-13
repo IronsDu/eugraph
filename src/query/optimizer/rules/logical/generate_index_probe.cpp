@@ -153,7 +153,7 @@ std::vector<std::unique_ptr<GroupExpr>> GenerateIndexProbeRule::substitute(Group
     // for. A one-sided range can scan almost the whole label and, without index
     // statistics, the cost model cannot tell it apart from a selective range;
     // keep the generic plan rather than speculate. Tracked as J8 in
-    // docs/query/engine/physical-planner-residue-audit.md.
+    // docs/archive/query/engine/physical-planner-residue-audit.md.
     if (!equality && (!range.lower || !range.upper))
         return {};
 

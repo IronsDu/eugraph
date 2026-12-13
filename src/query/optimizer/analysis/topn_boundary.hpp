@@ -64,7 +64,7 @@ inline TopKBoundaryProducerKind producerKindOf(const TopKBoundaryProducerRef& pr
 /// producer drops rows whose first key is strictly worse than it. This is a
 /// runtime execution descriptor: the plan shape and the Filter stay unchanged.
 ///
-/// Eligibility (v1, see docs/query/engine/topn-operator.md):
+/// Eligibility (v1, see docs/query/engine/operators/topn-operator.md):
 /// - `BoundSortOp` with the fused `top_n` window, not `input_ordered`;
 /// - first sort item is `vertex.property`, descending or ascending;
 /// - child chain is `Filter* -> single capability producer (Expand for now)`;

@@ -1,6 +1,8 @@
 # 接口设计
 
-> [当前实现] 参见 [README.md](../README.md) 返回文档导航
+> 状态：当前（接口摘要）。最后核验：2026-12-13，main `07c82af9`。
+> session/cursor/transaction 的权威归属见 [session-cursor-pool-design.md](session-cursor-pool-design.md)。
+> 返回：[storage/README.md](README.md) · [docs/README.md](../README.md)
 
 ## 架构原则
 
@@ -199,14 +201,14 @@ public:
 4. **DDL 协调**：显式 DDL（CREATE LABEL/EDGE LABEL）由 handler 层协调（先调 `async_meta_.createLabel()` 持久化元数据，再调 `async_data_.createLabel()` 创建物理表）。运行时隐式 DDL（CREATE 语句中引用不存在的边类型或属性）由物理算子 `CreateEdgeLabelPhysicalOp` / `AlterEdgeLabelPhysicalOp` 在执行阶段处理。
 5. **ISyncGraphMetaStore DDL 方法为 no-op**：元数据只存在自己的 `table:metadata` 中；物理表的创建由 data store 负责。
 6. **批量操作使用独立会话+事务**：`GraphService` 的 `batchInsertVertices`/`batchInsertEdges` 各取一个租约、一个写事务，读预检与写同事务，不参与外层 Cypher 事务。
-7. **存储层不参与取消**：取消是语句级（compute 层）的概念，归属 `compute::QueryContext`（每语句一份）。早期版本把它作为 `IAsyncGraphDataStore` 的可写字段——而该类型的实例（`QueryExecutor::async_data_`）被一个图里所有查询共享，一旦有人对共享实例 setter，`for_session()` 的拷贝就会让之后每个查询"一出生就是已取消"。现在存储接口上没有令牌、没有 setter，扫描算子通过 `PhysicalOperator::cancellable(gen)` 在消费上游 chunk 时检查（代价是最多多做一个 batch）。详见 [execution-model.md](../query/engine/execution-model.md)。
+7. **存储层不参与取消**：取消是语句级（compute 层）的概念，归属 `compute::QueryContext`（每语句一份）。早期版本把它作为 `IAsyncGraphDataStore` 的可写字段——而该类型的实例（`QueryExecutor::async_data_`）被一个图里所有查询共享，一旦有人对共享实例 setter，`for_session()` 的拷贝就会让之后每个查询"一出生就是已取消"。现在存储接口上没有令牌、没有 setter，扫描算子通过 `PhysicalOperator::cancellable(gen)` 在消费上游 chunk 时检查（代价是最多多做一个 batch）。详见 [execution-model.md](../query/engine/execution/execution-model.md)。
 8. **扫描走游标，不预先物化**：`ISyncGraphDataStore` 上的扫描有回调式（`scanVerticesByLabel(session, label, cb)` / `scanEdges(...)`）与游标式（`createVertexScanCursor` / `createEdgeScanCursor` / `createAllVertexScanCursor`）两套；异步包装（`IAsyncGraphDataStore`）用游标实现分批流式输出，容量为 1024/批，**不把整个匹配集收进 `std::vector` 再吐**。`createAllVertexScanCursor` 服务"不限标签"的全图扫描：它读顶点存在表（vertex-existence key），因此每个顶点恰好出现一次、天然按 vid 升序；按标签扫描则读该标签的前向表（label-forward key），同样是 vid 升序且内部唯一。这两个"升序 + 内部唯一"的性质是上层 `AllNodeScanPhysicalOp` 能用 k 路归并在流式前提下完成去重的前提。早期 `scanAllVertices()` 曾把全部 vid 物化后再分批，首行延迟等于整图扫完、RSS 随图规模线性增长。
    - 异步流式扫描统一使用 **caller-owned buffer**：`scanVerticesByLabel(label, out)` / `scanEdges(vid, dir, filter, out)` / `scanEdgesByType(..., out)` 等接收 `std::vector<T>& out`，每批先 `clear()` 再填充，返回 `AsyncGenerator<std::span<const T>>`；span 只在本批有效。调用方可以跨批复用同一个 vector，不再为每批分配临时 vector。
    - `ExpandPhysicalOp` 直接把成员 `edge_scratch_` 传给 `scanEdges`，由 generator 内部按 4096 条/批填充；单源高 degree 时内存仍以 batch 为上限，不需要单独的 page API。
    - 当前默认邻接缓存关闭（N=0），流式扫描走全量 `edge_index`；若未来启用 COMPLETE/OVERFLOW 缓存，需要在 cursor 层支持缓存分支。
 9. **融合属性批量读**：`getVertexCoalescePropertiesBatch(session, vids, candidates)` / `batchGetVertexCoalesceProperties(vids, candidates)` 对每个 vid 扫一次 `vertex_data` 的 `{vid}{0x01}` 前缀，同时完成候选 label/prop 的取值；返回值按 `candidates` 顺序排列，缺失候选直接省略。默认 async 实现退化为逐候选点查，`AsyncGraphDataStore` 覆盖为一次前缀扫描。
 10. **批量邻接扫描**：`scanEdgesBatch(session, src_ids, dir, filter, cb)` 每 4,096 个 source 复用一个 `edge_index` cursor；邻接缓存启用时回退逐 source 的 `createEdgeScanCursor`。批量接口与 caller-owned 流式 `scanEdges` 都不把整个邻接集物化到共享状态里。
-    - **批量精确查**：`scanEdgesExactBatch(session, queries, cb)` 用一个 cursor 服务整批 `{src}{dir}{label}{neighbor}` seek，callback 收到 query index 以便调用方映射回输入行；异步版每 4,096 条查询一次 IO dispatch。用于 Expand 的 dst-bound 分支（[correlated-endpoint-set-probe.md](../query/engine/correlated-endpoint-set-probe.md)）。邻接缓存启用时回退逐查询 `scanEdges`（COMPLETE 邻接不在 `edge_index`），`Direction::BOTH` 在批内拆 OUT + IN。
+    - **批量精确查**：`scanEdgesExactBatch(session, queries, cb)` 用一个 cursor 服务整批 `{src}{dir}{label}{neighbor}` seek，callback 收到 query index 以便调用方映射回输入行；异步版每 4,096 条查询一次 IO dispatch。用于 Expand 的 dst-bound 分支（[correlated-endpoint-set-probe.md](../archive/query/engine/correlated-endpoint-set-probe.md)）。邻接缓存启用时回退逐查询 `scanEdges`（COMPLETE 邻接不在 `edge_index`），`Direction::BOTH` 在批内拆 OUT + IN。
 11. **DROP 清理**：`dropLabel`/`dropEdgeLabel` 在 drop per-label 表之前，先按 `label_fwd`/`etype` 枚举并删除 `vertex_data` 标签/属性记录或 `edge_index`/缓存邻接记录；具体编码见 [kv-encoding.md](kv-encoding.md)。
 12. **邻接缓存容量**：`SyncGraphDataStore` 的构造参数 `adjacency_cache_capacity` 是每方向 COMPLETE 邻接上限；默认 0 表示关闭缓存、`edge_index` 保存全量边，测试可传小的 N 覆盖 COMPLETE/OVERFLOW 路径。**风险**：N>0 时每个顶点方向的 state/count 是共享 key，边增删做 count RMW；不同边只要共享端点就可能并发冲突，启用前必须补 per-vertex 写串行化/重试。
-13. **同步扫描回调是非拥有 view**：`scanVerticesByLabel` / `scanEdges` / `scanEdgesBatch` / index scan 的 callback 使用 `folly::FunctionRef`，只在调用期间有效；实现不得保存或异步投递。需要跨调用保存的工厂仍用拥有型 `std::function`。详见 [scan-callback-design.md](scan-callback-design.md)。
+13. **同步扫描回调是非拥有 view**：`scanVerticesByLabel` / `scanEdges` / `scanEdgesBatch` / index scan 的 callback 使用 `folly::FunctionRef`，只在调用期间有效；实现不得保存或异步投递。需要跨调用保存的工厂仍用拥有型 `std::function`。详见 [scan-callback-design.md](../archive/storage/scan-callback-design.md)。

@@ -1,7 +1,7 @@
 # 在线索引构建 v2 测试计划（判据先行）
 
 > 配套设计：[online-index-build-design.md](online-index-build-design.md)（§13.3 的 T1–T20 是验收判据，本文把它们展开成**可执行用例**）。
-> 状态：**待评审**。评审通过后作为 P0–P4 的测试契约。
+> 状态：**已落地为测试契约**（在线索引构建 v2，PR #322）。
 >
 > 三条原则：
 > 1. **判据先行**：每个"修缺陷"的用例先证明缺陷存在时会失败（fail-first）；新能力用例先明确"在旧实现上必然不成立"的观测。
@@ -56,7 +56,7 @@ void clear();
 
 ### 2.2 oracle：索引结果 vs 全表扫
 
-统一 helper（放 `tests/test_index_oracle.hpp`）：
+统一 helper（规划放 `tests/test_index_oracle.hpp`，当前实现按现有测试文件组织）：
 
 ```cpp
 // 1) 用 EXPLAIN 断言"这条查询确实走了索引"（否则用例无效）

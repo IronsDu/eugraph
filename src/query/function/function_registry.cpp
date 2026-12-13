@@ -938,7 +938,7 @@ void FunctionRegistry::registerScalarBuiltins() {
 namespace {
 
 // Aggregate callbacks are captureless function pointers (see
-// docs/query/engine/aggregate-typed-execution-design.md): no std::function
+// docs/query/engine/operators/aggregate-typed-execution-design.md): no std::function
 // allocation per group/row and no per-row vector<Value> argument container.
 std::unique_ptr<AggStateBase> initCountState() {
     return std::make_unique<aggregate::CountState>();

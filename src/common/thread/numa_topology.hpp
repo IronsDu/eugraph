@@ -3,7 +3,7 @@
 ///
 /// Why: a query's storage read and the compute that consumes it should stay on one NUMA node, so
 /// the data is first-touched and consumed on the same node (node-local L3, no cross-socket traffic).
-/// See docs/storage/thread-bound-session-cursor-pool.md (§3).
+/// See docs/storage/session-cursor-pool-design.md (§3).
 ///
 /// Discovery uses sysfs (`/sys/devices/system/node/nodeN/cpulist`); binding uses
 /// pthread_setaffinity_np with a CPU set built from that list. The parsing and node lookup are

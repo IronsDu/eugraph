@@ -1,5 +1,7 @@
 # Shell 使用指南
 
+> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
+
 > [当前实现] 参见 [README.md](../../README.md) 返回文档导航
 
 ---
@@ -103,4 +105,4 @@ Bye!
 
 ## 架构参考
 
-设计文档见 [server-shell-design.md](../design/server-shell-design.md)。
+设计文档见 [server-shell-design.md](../../archive/program/design/server-shell-design.md)。

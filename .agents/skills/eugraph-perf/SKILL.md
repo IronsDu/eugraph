@@ -259,14 +259,14 @@ done
 ## 10. 本仓库性能复盘（经验清单）
 
 > 来源：complex-3 复盘、c10/c14、VLE、调度器与存储成本等文档。都是已经踩过的坑，优先复用，不要重复试错。
-> 详见 [query-performance-optimization-notes](../../../docs/benchmark/query-performance-optimization-notes.md)、
-> [storage-operation-costs](../../../docs/benchmark/storage-operation-costs.md)、
-> [correlated-endpoint-set-probe](../../../docs/query/engine/correlated-endpoint-set-probe.md)、
-> [late-materialization-design](../../../docs/query/engine/late-materialization-design.md)、
-> [expand-label-filter-optimization](../../../docs/query/expand-label-filter-optimization.md)、
-> [pattern-comprehension-anchor-sharing](../../../docs/query/engine/pattern-comprehension-anchor-sharing.md)、
-> [query-value-copy-profiling](../../../docs/benchmark/query-value-copy-profiling.md)、
-> [scheduler-hop-throughput](../../../docs/benchmark/scheduler-hop-throughput.md)、
+> 详见 [query-performance-optimization-notes](../../../docs/benchmark/methodology/query-performance-optimization-notes.md)、
+> [storage-operation-costs](../../../docs/benchmark/methodology/storage-operation-costs.md)、
+> [correlated-endpoint-set-probe](../../../docs/archive/query/engine/correlated-endpoint-set-probe.md)、
+> [late-materialization-design](../../../docs/query/engine/operators/late-materialization-design.md)、
+> [expand-label-filter-optimization](../../../docs/query/engine/operators/expand-label-filter-optimization.md)、
+> [pattern-comprehension-anchor-sharing](../../../docs/archive/query/engine/pattern-comprehension-anchor-sharing.md)、
+> [query-value-copy-profiling](../../../docs/archive/benchmark/query-value-copy-profiling.md)、
+> [scheduler-hop-throughput](../../../docs/benchmark/methodology/scheduler-hop-throughput.md)、
 > [ldbc-snb-sf1-comparison](../../../docs/benchmark/ldbc-snb-sf1-comparison.md)。
 
 ### 10.1 成本结构
@@ -292,7 +292,7 @@ done
   上界被大幅下修；先窄实现验证量级再推广。
 - **短查询 ROI 低**：4–11 ms 的 c1/c4/c7/short 不优先；先做 c14/c5/c9/c3 等大头。
 - **调度 hop 的固定成本**：并发只能填满管线，batch 才摊薄单位 hop 成本；scheduler 微基准见
-  [scheduler-hop-throughput](../../../docs/benchmark/scheduler-hop-throughput.md)，不要只加并发。
+  [scheduler-hop-throughput](../../../docs/benchmark/methodology/scheduler-hop-throughput.md)，不要只加并发。
 
 ### 10.3 取证与记录
 

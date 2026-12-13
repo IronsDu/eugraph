@@ -1,5 +1,7 @@
 # Loader 设计
 
+> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
+
 > [当前实现] 参见 [docs/README.md](../../README.md) 返回文档导航
 > 使用文档见 [loader.md](../usage/loader.md)
 
@@ -109,7 +111,7 @@
 |---|---|---|
 | 端点解析点查 | 自己实现 | `scanVerticesByIndexId(index_id, {pk_value})`（[i_async_graph_data_store.hpp](../../../src/storage/data/i_async_graph_data_store.hpp#L172)） |
 | 唯一性检查 | 自己做 | `checkUniqueConstraint` + `insertVertexIndexEntriesChecked`（[vertex_index_maintenance.hpp](../../../src/query/physical_plan/operator/vertex_index_maintenance.hpp#L207-L220)） |
-| 查询加速 `MATCH (n:Person {id: $x})` | 接入规划器 = 另一个任务 | **免费**：`tryBoundIndexScan` 只认 `LabelDef.indexes`（[physical_planner.cpp](../../../src/query/physical_plan/physical_planner.cpp#L1023-L1053)） |
+| 查询加速 `MATCH (n:Person {id: $x})` | 接入规划器 = 另一个任务 | **免费**：`tryBoundIndexScan` 只认 `LabelDef.indexes`（[physical_planner.cpp](../../../src/query/physical_plan/planner/physical_planner.cpp#L1023-L1053)） |
 | 删除 / 改属性时的维护 | 要自己接 | 现有 `collectVertexIndexEntries` / `deleteVertexIndexEntries` 已覆盖全部标签与弱 accessor |
 
 **问题二**：既然主键就是索引，还需要 `LabelDef.pk_prop_ids` 吗？**保留，但只作为「哪个属性是主键」的声明**（不再是存储结构）：

@@ -161,7 +161,7 @@ std::string temporalToString(const DurationValue& tv);
 
 /// 客户端/ISO-8601 渲染：零秒与零小数省略（Java 驱动渲染 Bolt 时间值的形式）。
 /// Thrift/Shell/TCK 的文本输出用它；`toString()` 仍走 temporalToString（秒始终输出）。
-/// 见 docs/query/engine/temporal-semantics.md 第 5 节。
+/// 见 docs/query/engine/execution/temporal-semantics.md 第 5 节。
 std::string temporalToIsoString(const DateTimeValue& tv);
 std::string temporalToIsoString(const TimeValue& tv);
 std::string temporalToIsoString(const DurationValue& tv);

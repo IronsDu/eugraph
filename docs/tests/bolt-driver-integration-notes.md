@@ -1,5 +1,7 @@
 # Bolt 驱动集成测试：设施说明与已知缺陷排查记录
 
+> 状态：当前测试设施 + 历史排查记录。最后核验：2026-12-13，main `07c82af9`。
+
 > 适用：`bolt_python_driver_integration_tests` / `bolt_java_driver_integration_tests` /
 > `bolt_js_ws_driver_integration_tests`（三个官方驱动兼容性测试）。
 > 本文记录**测试设施**约定与一次完整排查的根因链，避免后续重复踩坑。

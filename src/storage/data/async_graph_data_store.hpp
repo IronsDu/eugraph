@@ -210,7 +210,7 @@ public:
                 return store_.getVertexPropertiesBatch(session_, label_id, ids);
             // One cursor covers the whole batch instead of one open/close per (row, property):
             // cursor open/close measured at 51.6% of a point lookup
-            // (docs/storage/session-cursor-ownership.md, POC-1).
+            // (docs/storage/session-cursor-pool-design.md, POC-1).
             return store_.getVertexPropertiesBatchProjected(session_, label_id, ids, proj);
         });
         co_return std::move(result);

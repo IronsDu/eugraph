@@ -1,5 +1,7 @@
 # LDBC SNB Interactive SF1 对照（最终版）
 
+> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
+
 > 最新测量：2026-12-12（`feature/c9-order-driven-join` release 构建：PR #377 的方向感知选路
 > + Phase 3 ordered probe join 与流式早停；两引擎同轮交错重测，5 轮全量预热 +
 > warmup 3 + 15 轮计时取 min；eugraph/neo4j 均为本轮数据）；
@@ -110,7 +112,7 @@
 >   （3 warmup + 5））on/off 为 **2610.8/2672.8 vs 2659.0/2689.0 ms（min/median）**，
 >   on 略快 1.8%，两边 EXPLAIN 逐字一致。
 > - EXPLAIN 中对应 Expand 带 `pushedPredicate=...`；实现与守卫见
->   [expand-neighbor-predicate-pushdown-design](../query/engine/expand-neighbor-predicate-pushdown-design.md) §14。
+>   [expand-neighbor-predicate-pushdown-design](../query/engine/operators/expand-neighbor-predicate-pushdown-design.md) §14。
 
 > **2026-12-07 c5 边属性批量探测排序**：`ProjectionExtract` 的
 > `getEdgePropertyBatch` 原来按展开顺序逐条 `search`，c5 的 538k 条
@@ -144,7 +146,7 @@
 > - **c14** 从 2026-11-29 的 863.10 ms 降到 **376.30 ms**（−56.4%），12 行逐行一致；
 >   来源是 shared-prefix fork（规则化共享前缀）与 endpoint-id hoisting（端点 id 每 r
 >   计算一次）；同二进制 A/B 与设计见文末两节及
->   [pattern-comprehension-shared-prefix-design](../query/engine/pattern-comprehension-shared-prefix-design.md) §14。
+>   [pattern-comprehension-shared-prefix-design](../query/engine/operators/pattern-comprehension-shared-prefix-design.md) §14。
 > - **c12** 从 2026-11-29 的 335.10 ms 降到 **164.69 ms（min）/ 166.31（median）**（−51%），
 >   4 行值不变；来源是 index-anchored OR split（`UnionAll(idx_Tag_name 正向 VLE ∪
 >   idx_TagClass_name 反向 VLE)`）。同数据 `sf1` 图上 baseline `30fb8c91` 同机复查为
@@ -217,7 +219,7 @@
 ## 2026-12-02 c14 shared-prefix fork A/B
 
 实现背景见
-[pattern-comprehension-shared-prefix-design.md](../query/engine/pattern-comprehension-shared-prefix-design.md)
+[pattern-comprehension-shared-prefix-design.md](../query/engine/operators/pattern-comprehension-shared-prefix-design.md)
 §13。同一 release 二进制、同一 SF1 数据目录（`eugraph-data-sf1`，graph `sf1`），
 `--compute-threads 8 --storage-io-threads 4 --wt-cache-size-mb 4096 --wt-txn-sync none`；
 c14 参数 person1Id=933 / person2Id=1129；每次 warmup 3 + iters 5，3 轮交错
@@ -401,4 +403,4 @@ p50 **8.06 ms**。该 query 不在官方 21 条文件里，属于本设计的回
   方案 847.4 / 920.3 / 744.2 / 570.9。c5 另一次 128k 测量为 909.5 MB，与 1024 的
   904.3 MB 处于同一测量噪声带。
 - 设计/预算档位/回退见
-  [expand-output-budget.md](../query/engine/expand-output-budget.md)。
+  [expand-output-budget.md](../query/engine/operators/expand-output-budget.md)。

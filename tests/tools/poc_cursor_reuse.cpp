@@ -1,4 +1,4 @@
-// POC-1 / POC-2（见 docs/storage/session-cursor-ownership.md §5）：
+// POC-1 / POC-2（见 docs/storage/session-cursor-pool-design.md §5）：
 // 量"cursor 每次开关"在一次点查里占多少，以及"扫描期复用一把 cursor"能省多少。
 //
 // 对照（同一批顶点、同一属性、同为点查）：

@@ -1,5 +1,7 @@
 # TCK 测试执行指南
 
+> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
+
 ## 概述
 
 EuGraph 使用 [openCypher TCK](https://github.com/opencypher/openCypher/tree/master/tck)（Technology Compatibility Kit）作为 Cypher 查询语言的兼容性测试套件。TCK 基于 Cucumber BDD 框架，使用 `.feature` 文件描述测试场景。EuGraph 自己的扩展场景放在 `tests/tck/features-eugraph/`：`correlated-endpoint-and-size-list-regressions.feature`（相关端点/批量精确 seek/集合探针/目标标签过滤成本模型/`size([...])` 列表元素拓扑化，期望值以 neo4j SF1 为准）、`multi-label-strong-mode.feature`
@@ -199,8 +201,7 @@ Server 输出写入 `/tmp/eugraph_tck_server.log`。如果 server 崩溃，`run_
 | `tests/tck/tck_context.hpp` | TCK 上下文头文件 |
 | `tests/tck/tck_types.hpp` | 数据类型定义（SideEffects, TckCell 等） |
 | `tests/tck/CMakeLists.txt` | 构建配置（ccr_ext ExternalProject + CTest 注册） |
-| `scripts/gen_tck_report.py` | 生成详细分类 TCK 报告（按表达式/子句/useCases 分类） |
-| `scripts/compare_tck.py` | 独立脚本：直接对比两个 cucumber 文本报告 |
+| `scripts/gen_tck_report.py` | 生成详细分类 TCK 报告（按表达式/子句/useCases 分类；并支持对比两份 cucumber 报告） |
 | `third_party/openCypher/tck/features/` | openCypher TCK feature 文件（git submodule） |
 | `docs/tests/tck-results.md` | 测试结果分类报告 |
 

@@ -1,5 +1,7 @@
 # 指标与诊断日志（op-trace / io-trace / plan debug）
 
+> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
+
 > 面向性能排查与回归定位：怎么打开、日志字段是什么意思、哪些结论不能从这些日志里直接得出。
 > 所有开关**默认关闭**，只在排查时短时间打开；不要在生产常开，也不要拿开着 trace 的
 > wall time 当基准数字。
@@ -8,7 +10,7 @@
 > - `src/query/physical_plan/query_context.hpp` / `physical_operator_base.cpp`（算子 trace）
 > - `src/query/executor/query_executor.hpp`（语句结束输出 op/io trace）
 > - `src/storage/data/async_graph_data_store.hpp`（IO dispatch / WT seek 计数）
-> - `src/query/physical_plan/physical_planner.cpp`、`src/query/optimizer/extraction/requirement_collection.cpp`
+> - `src/query/physical_plan/planner/physical_planner.cpp`、`src/query/optimizer/extraction/requirement_collection.cpp`
 >   （plan / predicate / DPL debug）
 
 ## 1. 环境变量总表
@@ -116,8 +118,8 @@ grep '\[io-trace\]' /tmp/server.log | tail -1
 可按约 10 µs/次作为上界估算（`storage_op_bench` 的 `ProductionDispatchVoid`）；修复前的
 inline 路径保留为 `LegacyInlineDispatchVoid` 仅用于同二进制 A/B。`io_dispatches` 高说明
 需要批量化，而不是 seek 慢。详见
-[storage-operation-costs.md](../benchmark/storage-operation-costs.md) 与
-[execution-model.md](../query/engine/execution-model.md) §三。
+[storage-operation-costs.md](../benchmark/methodology/storage-operation-costs.md) 与
+[execution-model.md](../query/engine/execution/execution-model.md) §三。
 
 ### 3.4 用计数估算 seek 成本
 
@@ -226,7 +228,7 @@ grep '\[io-trace\]' /tmp/trace.log | tail -1
 
 先看 `[op-trace]` 里 `self_cpu_ms` 最大的算子，再看 `[io-trace]` 的 seek 次数是否
 与之匹配；两者不一致时用 GDB/perf 采样（见
-[query-performance-optimization-notes.md](../benchmark/query-performance-optimization-notes.md) §2）。
+[query-performance-optimization-notes.md](../benchmark/methodology/query-performance-optimization-notes.md) §2）。
 
 ### 7.2 对照计划
 
@@ -261,10 +263,10 @@ grep '\[DPL\]' /tmp/server.log | grep 'whole_vertex=1'
 
 ## 9. 相关文档
 
-- [执行模型：协程/流式与 IO 调度](../query/engine/execution-model.md)
-- [Storage 操作成本与 seek/dispatch 基准](../benchmark/storage-operation-costs.md)
-- [查询性能排查与优化笔记（GDB 采样、A/B 纪律）](../benchmark/query-performance-optimization-notes.md)
-- [ProjectionExtract 按需物化与 slot 体系](../query/engine/projection-extract-design.md)
+- [执行模型：协程/流式与 IO 调度](../query/engine/execution/execution-model.md)
+- [Storage 操作成本与 seek/dispatch 基准](../benchmark/methodology/storage-operation-costs.md)
+- [查询性能排查与优化笔记（GDB 采样、A/B 纪律）](../benchmark/methodology/query-performance-optimization-notes.md)
+- [ProjectionExtract 按需物化与 slot 体系](../query/engine/operators/projection-extract-design.md)
 - [构建指南](../build/build-guide.md)（ASan/UBSan）
 
 ## 10. 算子上下文归属：语句作用域，不用 TLS（2026-11-12）

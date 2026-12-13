@@ -23,7 +23,7 @@ openCypher TCK 当前为 **3959 scenarios / 3906 passed / 52 undefined / 1 known
 - `PROFILE` 前缀（执行查询并返回普通结果 + 算子级 profile；与 `EXPLAIN` 互斥）
   - 指标包括 rows/chunks、dbHits（WT seek + scan rows）、ioDispatches、WT search/search_near、
     self/inclusive wall/CPU、prefetch hits/misses；支持 Bolt、Web Console、Thrift 和 shell
-  - 详见 [docs/query/engine/profile-design.md](docs/query/engine/profile-design.md)
+  - 详见 [docs/query/engine/execution/profile-design.md](docs/query/engine/execution/profile-design.md)
 - `FOREACH (x IN list | ...)` 更新子句
 - 内置过程调用：`CALL db.*`、`SHOW ...`、`CALL ... YIELD ...`；自定义过程尚未实现
 - 多标签与强弱模式混合属性访问

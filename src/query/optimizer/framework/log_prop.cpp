@@ -316,7 +316,7 @@ LogProp LogPropDeriver::deriveVarLenExpand(const binder::BoundVarLenExpandOp& op
     } else if (op.anchor_at_destination) {
         // Optimizer direction candidate: same output multiset as the forward
         // orientation, scaled by the anchor input fraction (I1 in
-        // docs/query/engine/varlen-direction-cbo-design.md).
+        // docs/query/engine/operators/varlen-direction-cbo-design.md).
         lp.cardinality = estimateAnchoredVarLenRows(op, input.cardinality, input);
     } else {
         double avgDeg = 0.0;

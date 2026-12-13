@@ -2,7 +2,7 @@
 #
 # 原则：**不抑制任何 eugraph::storage / session / cursor 相关符号**——那些一旦出现就是真问题，
 # 必须让闸门判红。下面三类是实测确认的外部噪声（见
-# docs/storage/thread-bound-session-cursor-pool.md §12）：
+# docs/storage/session-cursor-pool-design.md §12）：
 #
 # 1) folly 的协程 / Executor 机制使用自定义同步（KeepAlive 引用计数、ViaCoroutine 交接、
 #    AsyncGeneratorPromise::setContinuation 的续体移交、异步栈帧），本身不是 TSan-clean。

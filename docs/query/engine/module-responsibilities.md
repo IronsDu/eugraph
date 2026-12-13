@@ -1,6 +1,7 @@
 # 模块职责与代码归属
 
-> 状态：2026-12-02（R12-1 数据边界 + R12-2 实现拆分完成）。新增/修改代码前先确认归属；边界不清时先问开发者，不要自行跨层放代码。
+> 状态：当前。最后核验：2026-12-13，main `07c82af9`（R12-1 数据边界 + R12-2 实现拆分完成）。
+> 新增/修改代码前先确认归属；边界不清时先问开发者，不要自行跨层放代码。
 > optimizer 内部子目录的现状与待办见 §2.1。
 
 ## 1. 分层职责
@@ -39,7 +40,7 @@
 - 重新推断 `BoundColumnRef` 对应的 label/property；
 - 查 catalog 选 index 或重新解析 range 谓词；
 - 分配/重写用户 SlotId（**已归位**：`ProjectItem::slot` 由 binder 唯一分配，lowering 只读；
-  校验见 [用户 Slot 归属设计](user-slot-ownership-design.md) §5.3 与 `optimizer::auditUserSlots`）；
+  校验见 [用户 Slot 归属设计](optimizer/user-slot-ownership-design.md) §5.3 与 `optimizer::auditUserSlots`）；
 - 决定 PE / LateMaterialize 边界；
 - 在 CBO 之后改变计划形状来“优化”查询。
 
@@ -165,8 +166,8 @@ binder/normalization: 只产语义形状与不变量，不写策略字段
 
 ## 6. 相关文档
 
-- [Optimizer 架构与 Columbia 迁移](optimizer-architecture.md)
-- [Optimizer / Access Path 后续规划](optimizer-next-steps.md)
-- [Physical planner 遗留决策清单](physical-planner-residue-audit.md)
-- [EXPLAIN 语义元信息](explain-semantic-metadata.md)
-- [Dynamic IndexJoin 单次 Source 消费](dynamic-index-join-shared-source.md)
+- [Optimizer 架构与 Columbia 迁移](optimizer/optimizer-architecture.md)
+- [Optimizer / Access Path 后续规划](optimizer/optimizer-next-steps.md)
+- [Physical planner 遗留决策清单](../../archive/query/engine/physical-planner-residue-audit.md)
+- [EXPLAIN 语义元信息](explain/explain-semantic-metadata.md)
+- [Dynamic IndexJoin 单次 Source 消费](operators/dynamic-index-join-shared-source.md)

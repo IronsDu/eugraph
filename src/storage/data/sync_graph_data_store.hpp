@@ -75,7 +75,7 @@ public:
     // Vertex Properties
     std::optional<Properties> getVertexProperties(GraphSession& session, VertexId vid, LabelId label_id) override;
     /// One cursor covers the whole batch: `openCursor` once, then a point `search` per
-    /// (row, property). Measured (see docs/storage/session-cursor-ownership.md, POC-1):
+    /// (row, property). Measured (see docs/storage/session-cursor-pool-design.md, POC-1):
     /// cursor open/close is 51.6% of a point lookup, so paying it once per batch instead of
     /// once per lookup is the single biggest per-row saving available in the storage layer.
     std::vector<std::optional<Properties>>

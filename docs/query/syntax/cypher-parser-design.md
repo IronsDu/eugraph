@@ -1,5 +1,7 @@
 # Cypher Parser 设计
 
+> 状态：参考设计（2026-06）。最后核验：2026-12-13，main `07c82af9`；行为以 `src/query/parser/` 为准。
+
 > [当前实现] 参见 [README.md](../../README.md) 返回文档导航
 
 ---

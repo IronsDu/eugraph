@@ -94,7 +94,7 @@ public:
     /// Shared query-compute pool (one for the whole process): Bolt session
     /// handling, and Thrift query planning / operator execution. The Thrift
     /// handler and stream loop stay on the network IO pool (fbthrift
-    /// WriteBatcher constraint, see docs/query/engine/execution-model.md §3).
+    /// WriteBatcher constraint, see docs/query/engine/execution/execution-model.md §3).
     folly::Executor* computeExecutor() const {
         return compute_pool_.get();
     }

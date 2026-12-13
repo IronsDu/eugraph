@@ -13,7 +13,7 @@ namespace optimizer {
 /// is equivalent to the unlabeled probe only when every possible destination
 /// vertex is known to be L-labeled, which is exactly what an explicit pattern
 /// label states. Unlabeled destinations stay unresolved rather than guessing a
-/// "covering" label (see docs/query/engine/optimizer-next-steps.md P4).
+/// "covering" label (see docs/query/engine/optimizer/optimizer-next-steps.md P4).
 class ResolveIndexProbeRule : public OptRule {
 public:
     std::string name() const override {
