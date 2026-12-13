@@ -5,14 +5,14 @@
 > docs 目录维护，需要时通过 Git 历史与相关 PR 查阅。
 
 EuGraph 是一个单机图数据库：C++20 + WiredTiger，支持 openCypher、Bolt 协议和内置
-Web Console；查询引擎采用 Cascades 优化器 + Pull-based 协程算子。
+[Web Console](service/web-console.md)；查询引擎采用 Cascades 优化器 + Pull-based 协程算子。
 
 ## 第一次来
 
 1. 看 [architecture/system-architecture.md](architecture/system-architecture.md) 了解分层；
 2. 按 [build/build-guide.md](build/build-guide.md) 构建；
 3. 按 [program/usage/server.md](program/usage/server.md) 启动 server，用
-   [program/usage/shell.md](program/usage/shell.md) 或 Web Console 连接；
+   [program/usage/shell.md](program/usage/shell.md) 或 [Web Console](service/web-console.md) 连接；
 4. 想看查询引擎内部，从 [query/engine/README.md](query/engine/README.md) 进入。
 
 ## 先读
