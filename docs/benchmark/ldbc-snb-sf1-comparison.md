@@ -377,3 +377,28 @@ p50 **8.06 ms**。该 query 不在官方 21 条文件里，属于本设计的回
 关键前提：`message.creationDate` / `message.id` 是 weak property（label 在 plan 时
 不唯一），OrderKey 用 `(object slot, property name)` 作为稳定身份；Project alias
 通过 `SlotSemantics.source_slot/property_name` 归一化后与 weak property 比较。
+
+## 2026-12-12 Expand 输出行预算（#354）
+
+同二进制、同数据（`eugraph-data-direction-sf1`）交错 A/B：5 轮全量预热 + 3 warmup +
+15 轮，min/p50；`EUGRAPH_EXPAND_OUTPUT_BUDGET=0` 为 pre-#354 的 128 行切片旧路径，
+默认 128k 预算为本次实现。机器/服务参数见 §1（8 compute / 4 IO / 2 GB WT cache）。
+
+| query | OFF(legacy) min | OFF p50 | ON(128k) min | ON p50 | ON/OFF |
+|---|---:|---:|---:|---:|---:|
+| c3 | 888.9 | 905.9 | **681.2** | 706.5 | 0.766 |
+| c5 | 1799.7 | 1810.5 | **1724.0** | 1728.8 | 0.958 |
+| c9 | 813.2 | 822.6 | **730.0** | 732.7 | 0.898 |
+| c10 | 231.1 | 234.8 | **229.1** | 232.4 | 0.991 |
+| c12 | 147.9 | 150.7 | **137.3** | 139.9 | 0.928 |
+| c14 | 356.1 | 361.9 | 358.6 | 361.7 | 1.007 |
+| **6 条合计** | **4236.9** | | **3860.2** | | **0.911** |
+
+- c3/c5/c9 均优于同轮 1024 输入方案（753.2 / 1777.8 / 761.5 ms）；21 条 rows 与 128
+  baseline 逐值一致。
+- c14 因输入列数 ≥8 自动回退 legacy（宽行拷贝成本），与 OFF 持平。
+- fresh-server VmHWM（MB）：c3 837.2 / c5 896.8 / c9 744.2 / c14 569.8；对应 1024 输入
+  方案 847.4 / 920.3 / 744.2 / 570.9。c5 另一次 128k 测量为 909.5 MB，与 1024 的
+  904.3 MB 处于同一测量噪声带。
+- 设计/预算档位/回退见
+  [expand-output-budget.md](../query/engine/expand-output-budget.md)。

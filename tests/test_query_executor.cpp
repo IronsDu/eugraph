@@ -7298,6 +7298,7 @@ TEST_F(QueryExecutorTest, DestinationLabelScanIsMemoisedAcrossChunks) {
         // One input row per chunk: the filter runs ten times. The label must be
         // scanned once and probed from the per-operator memo afterwards.
         ScopedEnvVar chunk("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
         ExpandPhysicalOp::resetLabelFilterCounts();
         auto result = execSync(*executor_, query);
         expect_rows(result);
@@ -7308,6 +7309,7 @@ TEST_F(QueryExecutorTest, DestinationLabelScanIsMemoisedAcrossChunks) {
         // A one-vid budget forces the uncached branch: every chunk scans, and
         // the answer must not change.
         ScopedEnvVar chunk("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
         ScopedEnvVar budget("EUGRAPH_LABEL_MEMO_MAX_VIDS", "1");
         ExpandPhysicalOp::resetLabelFilterCounts();
         auto result = execSync(*executor_, query);
@@ -7315,6 +7317,102 @@ TEST_F(QueryExecutorTest, DestinationLabelScanIsMemoisedAcrossChunks) {
         EXPECT_EQ(ExpandPhysicalOp::labelScanCount(), 10u) << "uncached branch must rescan per chunk";
         EXPECT_EQ(ExpandPhysicalOp::labelScanMemoHitCount(), 0u);
     }
+}
+
+TEST_F(QueryExecutorTest, ExpandOutputBudgetSplitsChunksAndKeepsRows) {
+    // Fifty input rows with one edge each: row-atomic chunking can fill the
+    // budget exactly and must split across several chunks.
+    ASSERT_TRUE(execSync(*executor_, "UNWIND range(1, 50) AS i "
+                                     "CREATE (:TckBudgetHub {id: i})-[:TCK_BUDGET_E]->(:TckBudgetLeaf {id: i})")
+                    .error.empty());
+    const std::string query = "MATCH (h:TckBudgetHub)-[:TCK_BUDGET_E]->(l:TckBudgetLeaf) "
+                              "RETURN l.id AS id ORDER BY id";
+
+    {
+        ScopedEnvVar budget("EUGRAPH_EXPAND_OUTPUT_BUDGET", "8");
+        ExpandPhysicalOp::resetOutputBudgetCounts();
+        auto result = execSync(*executor_, query);
+        ASSERT_TRUE(result.error.empty()) << result.error;
+        ASSERT_EQ(result.rows.size(), 50u);
+        for (size_t i = 0; i < result.rows.size(); ++i)
+            EXPECT_EQ(std::get<int64_t>(result.rows[i][0]), static_cast<int64_t>(i + 1));
+        EXPECT_GT(ExpandPhysicalOp::outputBudgetHitCount(), 0u);
+        EXPECT_GT(ExpandPhysicalOp::outputChunkCount(), 1u);
+        EXPECT_LE(ExpandPhysicalOp::maxOutputChunkRows(), 8u);
+    }
+    {
+        // Budget 0 restores the legacy one-chunk-per-input-slice path; the
+        // answer must not change and the budget counters must stay at zero.
+        ScopedEnvVar off("EUGRAPH_EXPAND_OUTPUT_BUDGET", "0");
+        ExpandPhysicalOp::resetOutputBudgetCounts();
+        auto result = execSync(*executor_, query);
+        ASSERT_TRUE(result.error.empty()) << result.error;
+        ASSERT_EQ(result.rows.size(), 50u);
+        for (size_t i = 0; i < result.rows.size(); ++i)
+            EXPECT_EQ(std::get<int64_t>(result.rows[i][0]), static_cast<int64_t>(i + 1));
+        EXPECT_EQ(ExpandPhysicalOp::outputChunkCount(), 0u);
+    }
+}
+
+TEST_F(QueryExecutorTest, ExpandOutputBudgetAccumulatesAcrossInputSlices) {
+    ASSERT_TRUE(execSync(*executor_, "UNWIND range(1, 5) AS h CREATE (:TckBudgetHub2 {id: h})").error.empty());
+    ASSERT_TRUE(execSync(*executor_, "UNWIND range(1, 15) AS i CREATE (:TckBudgetLeaf2 {id: i})").error.empty());
+    ASSERT_TRUE(execSync(*executor_, "MATCH (h:TckBudgetHub2), (l:TckBudgetLeaf2) "
+                                     "WHERE l.id > (h.id - 1) * 3 AND l.id <= h.id * 3 "
+                                     "CREATE (h)-[:TCK_BUDGET_E2]->(l)")
+                    .error.empty());
+
+    // One input row per staging slice, but the default 1024-row batch (and the
+    // 1000-row budget) means the fifteen rows must accumulate into one output
+    // chunk: the output chunk is decoupled from the 128-row input slice.
+    ScopedEnvVar input("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+    ScopedEnvVar budget("EUGRAPH_EXPAND_OUTPUT_BUDGET", "1000");
+    ExpandPhysicalOp::resetOutputBudgetCounts();
+    auto result = execSync(*executor_, "MATCH (h:TckBudgetHub2)-[:TCK_BUDGET_E2]->(l:TckBudgetLeaf2) "
+                                       "RETURN l.id AS id ORDER BY id");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 15u);
+    EXPECT_EQ(ExpandPhysicalOp::outputChunkCount(), 1u);
+    EXPECT_EQ(ExpandPhysicalOp::maxOutputChunkRows(), 15u);
+}
+
+TEST_F(QueryExecutorTest, ExpandOutputBudgetSingleOversizedRowIsNotTruncated) {
+    ASSERT_TRUE(execSync(*executor_, "CREATE (h:TckBudgetHub3 {id: 1})").error.empty());
+    ASSERT_TRUE(execSync(*executor_, "UNWIND range(1, 20) AS i CREATE (l:TckBudgetLeaf3 {id: i})").error.empty());
+    ASSERT_TRUE(execSync(*executor_, "MATCH (h:TckBudgetHub3), (l:TckBudgetLeaf3) "
+                                     "CREATE (h)-[:TCK_BUDGET_E3]->(l)")
+                    .error.empty());
+
+    // One input row owns twenty edges, more than the budget. The row must be
+    // emitted as one oversized chunk rather than split or truncated.
+    ScopedEnvVar budget("EUGRAPH_EXPAND_OUTPUT_BUDGET", "4");
+    ExpandPhysicalOp::resetOutputBudgetCounts();
+    auto result = execSync(*executor_, "MATCH (h:TckBudgetHub3)-[:TCK_BUDGET_E3]->(l:TckBudgetLeaf3) "
+                                       "RETURN l.id AS id ORDER BY id");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 20u);
+    for (size_t i = 0; i < result.rows.size(); ++i)
+        EXPECT_EQ(std::get<int64_t>(result.rows[i][0]), static_cast<int64_t>(i + 1));
+    EXPECT_EQ(ExpandPhysicalOp::outputChunkCount(), 1u);
+    EXPECT_EQ(ExpandPhysicalOp::maxOutputChunkRows(), 20u);
+}
+
+TEST_F(QueryExecutorTest, ExpandOutputBudgetLimitAndUndirectedStayCorrect) {
+    ASSERT_TRUE(execSync(*executor_, "UNWIND range(1, 10) AS i CREATE (:TckBudgetHub4 {id: i})").error.empty());
+    ASSERT_TRUE(execSync(*executor_, "UNWIND range(1, 10) AS i CREATE (:TckBudgetLeaf4 {id: i})").error.empty());
+    ASSERT_TRUE(execSync(*executor_, "MATCH (h:TckBudgetHub4), (l:TckBudgetLeaf4) "
+                                     "WHERE h.id = l.id CREATE (h)-[:TCK_BUDGET_E4]->(l)")
+                    .error.empty());
+
+    ScopedEnvVar budget("EUGRAPH_EXPAND_OUTPUT_BUDGET", "3");
+    ExpandPhysicalOp::resetOutputBudgetCounts();
+    auto result = execSync(*executor_, "MATCH (a:TckBudgetHub4)-[:TCK_BUDGET_E4]-(b:TckBudgetLeaf4) "
+                                       "RETURN b.id AS id ORDER BY id LIMIT 5");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 5u);
+    for (size_t i = 0; i < result.rows.size(); ++i)
+        EXPECT_EQ(std::get<int64_t>(result.rows[i][0]), static_cast<int64_t>(i + 1));
+    EXPECT_GT(ExpandPhysicalOp::outputChunkCount(), 0u);
 }
 
 TEST_F(QueryExecutorTest, UserWrittenEndpointIdEqualityIsNotFoldedIntoExpand) {

@@ -6,8 +6,10 @@
 #include "common/types/graph_types.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
+#include <stdexcept>
 
 #include "query/dataset/cell_access.hpp"
 #include "query/dataset/row.hpp"
@@ -21,6 +23,10 @@ std::atomic<uint64_t> ExpandPhysicalOp::label_fetch_count_{0};
 std::atomic<uint64_t> ExpandPhysicalOp::label_scan_count_{0};
 std::atomic<uint64_t> ExpandPhysicalOp::label_scan_memo_hit_count_{0};
 std::atomic<uint64_t> ExpandPhysicalOp::probe_fallback_count_{0};
+std::atomic<uint64_t> ExpandPhysicalOp::output_chunk_count_{0};
+std::atomic<uint64_t> ExpandPhysicalOp::output_budget_hit_count_{0};
+std::atomic<uint64_t> ExpandPhysicalOp::global_max_output_chunk_rows_{0};
+std::atomic<uint64_t> ExpandPhysicalOp::output_budget_legacy_fallback_count_{0};
 std::atomic<uint64_t> ExpandPhysicalOp::pushed_dropped_count_{0};
 std::atomic<uint64_t> ExpandPhysicalOp::pushed_disabled_count_{0};
 
@@ -72,6 +78,35 @@ size_t ExpandPhysicalOp::pushedGuardMinRows() {
     return envBudget(config::kEnvExpandPushdownGuardMin, 1024);
 }
 
+namespace {
+/// Parse an optional byte/row budget where 0 is a meaningful "disabled"
+/// value. Negative, malformed, or out-of-range values fall back to the
+/// default instead of silently becoming 0 (which would disable the guard).
+size_t envBudgetAllowZero(const char* name, size_t fallback, size_t maximum) {
+    const char* env = std::getenv(name);
+    if (env == nullptr || *env == '\0')
+        return fallback;
+    if (env[0] == '-')
+        return fallback;
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long parsed = std::strtoull(env, &end, 10);
+    if (end == env || end == nullptr || *end != '\0' || errno == ERANGE)
+        return fallback;
+    if (parsed == 0)
+        return 0;
+    if (parsed > maximum)
+        return fallback;
+    return static_cast<size_t>(parsed);
+}
+} // namespace
+
+size_t ExpandPhysicalOp::outputBudget() {
+    constexpr size_t kDefaultOutputBudget = 131'072;
+    constexpr size_t kMaxOutputBudget = 1'048'576;
+    return envBudgetAllowZero(config::kEnvExpandOutputBudget, kDefaultOutputBudget, kMaxOutputBudget);
+}
+
 uint64_t ExpandPhysicalOp::pushedFilterDroppedCount() noexcept {
     return pushed_dropped_count_.load(std::memory_order_relaxed);
 }
@@ -109,6 +144,29 @@ uint64_t ExpandPhysicalOp::probeFallbackCount() noexcept {
 
 void ExpandPhysicalOp::resetProbeFallbackCount() noexcept {
     probe_fallback_count_.store(0, std::memory_order_relaxed);
+}
+
+uint64_t ExpandPhysicalOp::outputChunkCount() noexcept {
+    return output_chunk_count_.load(std::memory_order_relaxed);
+}
+
+uint64_t ExpandPhysicalOp::outputBudgetHitCount() noexcept {
+    return output_budget_hit_count_.load(std::memory_order_relaxed);
+}
+
+uint64_t ExpandPhysicalOp::maxOutputChunkRows() noexcept {
+    return global_max_output_chunk_rows_.load(std::memory_order_relaxed);
+}
+
+uint64_t ExpandPhysicalOp::outputBudgetLegacyFallbackCount() noexcept {
+    return output_budget_legacy_fallback_count_.load(std::memory_order_relaxed);
+}
+
+void ExpandPhysicalOp::resetOutputBudgetCounts() noexcept {
+    output_chunk_count_.store(0, std::memory_order_relaxed);
+    output_budget_hit_count_.store(0, std::memory_order_relaxed);
+    global_max_output_chunk_rows_.store(0, std::memory_order_relaxed);
+    output_budget_legacy_fallback_count_.store(0, std::memory_order_relaxed);
 }
 
 namespace {
@@ -226,6 +284,10 @@ std::string literalText(const PropertyValue& literal) {
 namespace {
 
 constexpr size_t kDefaultExpandInputRows = 128;
+/// With a live dynamic Top-N boundary, a huge output chunk delays the
+/// boundary update. Cap the effective budget so the producer still emits
+/// chunks the TopN can use to tighten its boundary (LIMIT early-stop guard).
+constexpr size_t kTopNBoundaryFlushRows = 8'192;
 
 /// Bound how many input rows one Expand call may process at once. This is the
 /// main defence against a single wildly expanding hop materialising tens of
@@ -238,6 +300,22 @@ size_t expandInputRows() {
     const unsigned long parsed = std::strtoul(env, &end, 10);
     if (end == env || end == nullptr || *end != '\0' || parsed == 0)
         return kDefaultExpandInputRows;
+    return static_cast<size_t>(std::min<unsigned long>(parsed, 4096));
+}
+
+/// Buffered rows per expansion scan batch. This is deliberately larger than
+/// the 128-row staging slice: the input buffer keeps the staging memory bound,
+/// while batching amortises per-batch scans/filters (the #354 effect).
+constexpr size_t kDefaultExpandBatchRows = 1024;
+
+size_t expandBatchRows() {
+    const char* env = std::getenv(config::kEnvExpandBatchRows);
+    if (env == nullptr || *env == '\0')
+        return kDefaultExpandBatchRows;
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(env, &end, 10);
+    if (end == env || end == nullptr || *end != '\0' || parsed == 0)
+        return kDefaultExpandBatchRows;
     return static_cast<size_t>(std::min<unsigned long>(parsed, 4096));
 }
 
@@ -324,6 +402,13 @@ std::string ExpandPhysicalOp::toString() const {
 
 std::string ExpandPhysicalOp::profileDetails() const {
     std::string details = toString();
+    if (configured_output_budget_ != 0) {
+        details += ", outputBudget=" + std::to_string(configured_output_budget_);
+        details += ", effectiveBudget=" + std::to_string(effective_output_budget_);
+        details += ", outputChunks=" + std::to_string(output_chunks_);
+        details += ", budgetHits=" + std::to_string(output_budget_hits_);
+        details += ", maxChunkRows=" + std::to_string(max_output_chunk_rows_);
+    }
     if (!topn_boundary_)
         return details;
     details += ", dynamicBoundary=" + topn_boundary_->label();
@@ -334,7 +419,7 @@ std::string ExpandPhysicalOp::profileDetails() const {
     return details;
 }
 
-folly::coro::Task<void> ExpandPhysicalOp::probeBoundDst(const DataChunk& chunk, size_t input_rows,
+folly::coro::Task<void> ExpandPhysicalOp::probeBoundDst(const DataChunk& chunk, size_t row_begin, size_t row_end,
                                                         const std::vector<VertexId>& row_src_ids,
                                                         std::vector<EdgeEntryScratch>& edges) {
     if (!label_filters_.has_value() || label_filters_->empty() || dst_col_idx_ < 0)
@@ -348,7 +433,7 @@ folly::coro::Task<void> ExpandPhysicalOp::probeBoundDst(const DataChunk& chunk, 
 
     std::vector<VertexId> miss_ids;
     std::unordered_set<VertexId> seen;
-    for (size_t row = 0; row < input_rows; ++row) {
+    for (size_t row = row_begin; row < row_end; ++row) {
         if (row_src_ids[row] == INVALID_VERTEX_ID)
             continue;
         const VertexId dst = columnVertexId(chunk.columns[dst_col_idx_], row);
@@ -416,7 +501,7 @@ folly::coro::Task<void> ExpandPhysicalOp::probeBoundDst(const DataChunk& chunk, 
         (direction_ == cypher::RelationshipDirection::LEFT_TO_RIGHT) ? Direction::OUT : Direction::IN;
     std::vector<ISyncGraphDataStore::ExactEdgeQuery> fallback_queries;
     std::vector<size_t> fallback_rows;
-    for (size_t row = 0; row < input_rows; ++row) {
+    for (size_t row = row_begin; row < row_end; ++row) {
         const VertexId src_id = row_src_ids[row];
         if (src_id == INVALID_VERTEX_ID)
             continue;
@@ -483,7 +568,166 @@ folly::coro::Task<void> ExpandPhysicalOp::probeBoundDst(const DataChunk& chunk, 
     }
 }
 
+DataChunk ExpandPhysicalOp::buildOutputChunk(const DataChunk& chunk, const std::vector<VertexId>& row_src_ids,
+                                             const EdgeEntryScratch* edges, size_t edge_count) {
+    const size_t input_cols = chunk.numColumns();
+    DataChunk output;
+    output.columns.reserve(output_types_.size());
+
+    // Input columns: DICTIONARY sharing the input buffer / slice buffer. The
+    // buffered path deliberately keeps one flat backing store per buffer, so a
+    // chunk spanning multiple input slices still shares exactly one buffer.
+    for (size_t c = 0; c < input_cols; ++c) {
+        const auto& src_col = chunk.columns[c];
+        if ((src_col.form == VectorForm::FLAT || src_col.form == VectorForm::DICTIONARY) && src_col.buffer) {
+            SelectionVector mapped;
+            mapped.is_identity = false;
+            mapped.indices.reserve(edge_count);
+            for (size_t i = 0; i < edge_count; ++i) {
+                const uint32_t physical = static_cast<uint32_t>(edges[i].src_row);
+                if (src_col.form == VectorForm::DICTIONARY)
+                    mapped.indices.push_back(src_col.dict_sel[physical]);
+                else
+                    mapped.indices.push_back(physical);
+            }
+            mapped.count = edge_count;
+            output.columns.push_back(Column::dict(src_col.buffer, mapped));
+        } else if (src_col.form == VectorForm::CONSTANT) {
+            output.columns.push_back(Column::constant(src_col.constant_value));
+        } else {
+            output.columns.push_back(Column::flat(src_col.type, edge_count));
+        }
+    }
+
+    // New columns: FLAT (dst vertex, edge).
+    for (size_t c = input_cols; c < output_types_.size(); ++c)
+        output.columns.push_back(Column::flat(output_types_[c].kind, edge_count));
+
+    // Fill new columns directly into their typed buffers. This used to go
+    // through Value + Column::setValue per edge, which dominated Expand on
+    // c5/c9/c14 (100k+ rows); the topology columns are fixed-layout.
+    const bool append_edge = !edge_bound_ && !edge_var_.empty();
+    const bool append_dst = !dst_bound_ && !dst_var_.empty();
+    const size_t edge_col_idx = input_cols;
+    const size_t dst_col_idx = append_edge ? input_cols + 1 : input_cols;
+
+    VertexRef* dst_data = nullptr;
+    EdgeKey* edge_data = nullptr;
+    if (append_dst && dst_col_idx < output.columns.size())
+        dst_data = output.columns[dst_col_idx].buffer->vertex_ref_data.data();
+    if (append_edge && edge_col_idx < output.columns.size())
+        edge_data = output.columns[edge_col_idx].buffer->edge_key_data.data();
+
+    for (size_t i = 0; i < edge_count; ++i) {
+        const auto& e = edges[i];
+        if (append_dst)
+            dst_data[i] = VertexRef{e.dst_id};
+        if (append_edge) {
+            const VertexId sid = row_src_ids[e.src_row];
+            // EdgeKey.src_id / dst_id must reflect the physically stored edge
+            // direction so path rendering (`<-[:T]-` vs `-[:T]->`) is correct
+            // for undirected traversals. For Direction::IN hits during an
+            // UNDIRECTED scan, the physical src is the neighbor.
+            const VertexId physical_src = e.physical_out ? sid : e.dst_id;
+            const VertexId physical_dst = e.physical_out ? e.dst_id : sid;
+            edge_data[i] = EdgeKey{e.edge_id, physical_src, physical_dst, e.edge_label_id};
+        }
+    }
+    output.count = edge_count;
+    return output;
+}
+
+VertexId ExpandPhysicalOp::srcIdAt(const DataChunk& chunk, size_t row) const {
+    VertexId src_id = INVALID_VERTEX_ID;
+    if (src_col_idx_ >= 0 && static_cast<size_t>(src_col_idx_) < chunk.numColumns()) {
+        const Value& val = chunk.columns[src_col_idx_].getValue(row);
+        if (std::holds_alternative<VertexValuePtr>(val))
+            src_id = (*std::get<VertexValuePtr>(val)).id;
+        else if (std::holds_alternative<VertexRef>(val))
+            src_id = std::get<VertexRef>(val).id;
+        else if (std::holds_alternative<int64_t>(val))
+            src_id = static_cast<VertexId>(std::get<int64_t>(val));
+    }
+    return src_id;
+}
+
+void ExpandPhysicalOp::appendSliceToBuffer(const DataChunk& slice, DataChunk& buffer,
+                                           std::vector<VertexId>& buffer_src_ids) {
+    const size_t rows = slice.numRows();
+    if (rows == 0)
+        return;
+    const size_t cols = slice.numColumns();
+    if (buffer.columns.empty()) {
+        buffer.columns.reserve(cols);
+        for (size_t c = 0; c < cols; ++c)
+            buffer.columns.push_back(Column::flat(slice.columns[c].type));
+    }
+    if (buffer.columns.size() != cols)
+        throw std::runtime_error("Expand input buffer: column count changed mid-stream");
+
+    const size_t base = buffer.count;
+    const size_t needed = base + rows;
+    for (size_t c = 0; c < cols; ++c) {
+        Column& dst = buffer.columns[c];
+        const Column& src = slice.columns[c];
+        if (dst.type != src.type)
+            throw std::runtime_error("Expand input buffer: column type changed mid-stream");
+        // reserve() grows typed payloads + validity bitmap in one place; the
+        // fast path then copies the typed payload without constructing a Value.
+        dst.buffer->reserve(needed);
+        for (size_t i = 0; i < rows; ++i) {
+            const size_t dst_row = base + i;
+            if (dst.copyValueFrom(src, i, dst_row))
+                continue;
+            // DICTIONARY/CONSTANT/ANY-ish sources: preserve the legacy
+            // getValue/setValue semantics. Only cheap typed columns reach this
+            // path because STRING/ANY input schemas fall back to legacy up
+            // front (see executeChunk).
+            if (src.isNull(i))
+                dst.setNull(dst_row);
+            else
+                dst.setValue(dst_row, src.getValue(i));
+        }
+    }
+    buffer.count = needed;
+    buffer.sel = SelectionVector::identity(needed);
+    buffer_src_ids.resize(needed, INVALID_VERTEX_ID);
+    for (size_t i = 0; i < rows; ++i)
+        buffer_src_ids[base + i] = srcIdAt(slice, i);
+}
+
+size_t ExpandPhysicalOp::effectiveOutputBudget() const {
+    size_t budget = configured_output_budget_;
+    if (budget == 0)
+        return 0;
+    if (topn_boundary_ && budget > kTopNBoundaryFlushRows)
+        budget = kTopNBoundaryFlushRows;
+    return budget;
+}
+
+folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunkLegacy() {
+    auto child_gen = cancellable(slicedChild());
+    std::vector<VertexId> row_src_ids;
+    std::vector<EdgeEntryScratch> edges;
+    while (auto chunk = co_await child_gen.next()) {
+        const size_t rows = chunk->numRows();
+        if (rows == 0)
+            continue;
+        row_src_ids.resize(rows);
+        for (size_t row = 0; row < rows; ++row)
+            row_src_ids[row] = srcIdAt(*chunk, row);
+        edges.clear();
+        co_await expandInputRange(*chunk, 0, rows, row_src_ids, edges);
+        if (edges.empty())
+            continue;
+        co_yield buildOutputChunk(*chunk, row_src_ids, edges.data(), edges.size());
+    }
+}
+
 folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
+    configured_output_budget_ = outputBudget();
+    effective_output_budget_ = effectiveOutputBudget();
+
     if (full_edge_scan_) {
         size_t remaining_rows = limit_hint_.value_or(std::numeric_limits<size_t>::max());
         for (EdgeLabelId lid : full_scan_labels_) {
@@ -513,10 +757,7 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
                     edge_data[i] = EdgeKey(e.edge_id, e.src_vertex_id, e.dst_vertex_id, lid);
                     dst_data[i] = VertexRef(e.dst_vertex_id);
                 }
-                if (direction_ == cypher::RelationshipDirection::UNDIRECTED)
-                    remaining_rows = (remaining_rows > n) ? remaining_rows - n : 0;
-                else
-                    remaining_rows = (remaining_rows > n) ? remaining_rows - n : 0;
+                remaining_rows = (remaining_rows > n) ? remaining_rows - n : 0;
                 co_yield std::move(out);
 
                 if (remaining_rows == 0)
@@ -569,8 +810,186 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
         co_return;
     }
 
-    auto child_gen = cancellable(slicedChild());
+    // The buffer copies each input row once, so it only pays off when the
+    // per-chunk saving (fewer scans/output chunks) dominates that copy. A
+    // STRING passthrough would be deep-copied per row, and very wide rows
+    // (8+ pass-through columns, e.g. the allShortestPaths path bindings in
+    // c14) spend more on the copy than they save. Keep the pre-#354 slicing
+    // path for both. ANY is buffered: its non-string alternatives are handles
+    // (vertex/edge/path/list/map/bytes) and its string alternative is bounded
+    // by the output-row budget.
+    constexpr size_t kMaxBufferedInputColumns = 8;
+    bool legacy_input = input_schema_.size() >= kMaxBufferedInputColumns;
+    const size_t input_cols = std::min(input_schema_.size(), output_types_.size());
+    for (size_t c = 0; !legacy_input && c < input_cols; ++c) {
+        if (output_types_[c].kind == binder::BoundTypeKind::STRING) {
+            legacy_input = true;
+            break;
+        }
+    }
+    if (configured_output_budget_ == 0 || legacy_input) {
+        if (configured_output_budget_ != 0)
+            output_budget_legacy_fallback_count_.fetch_add(1, std::memory_order_relaxed);
+        auto legacy = executeChunkLegacy();
+        while (auto chunk = co_await legacy.next())
+            co_yield std::move(*chunk);
+        co_return;
+    }
 
+    const size_t budget = effective_output_budget_;
+    const size_t slice_rows = expandInputRows();
+    const size_t batch_rows = std::max(expandBatchRows(), slice_rows);
+    const size_t buffer_cap = std::max({budget, batch_rows, slice_rows, size_t{1}});
+    auto child_gen = cancellable(slicedChild());
+    DataChunk input_buffer;
+    std::vector<VertexId> buffer_src_ids;
+    std::vector<EdgeEntryScratch> group_edges;
+    std::vector<EdgeEntryScratch> pending;
+    size_t pending_start = 0;
+    size_t unexpanded_begin = 0;
+
+    auto pending_count = [&]() { return pending.size() - pending_start; };
+    auto compact_pending = [&]() {
+        if (pending_start == 0)
+            return;
+        if (pending_start == pending.size()) {
+            pending.clear();
+            pending_start = 0;
+            return;
+        }
+        if (pending_start >= 1024 && pending_start * 2 >= pending.size()) {
+            pending.erase(pending.begin(), pending.begin() + static_cast<std::ptrdiff_t>(pending_start));
+            pending_start = 0;
+        }
+    };
+    auto emit = [&](size_t count) -> DataChunk {
+        DataChunk out = buildOutputChunk(input_buffer, buffer_src_ids, pending.data() + pending_start, count);
+        pending_start += count;
+        ++output_chunks_;
+        max_output_chunk_rows_ = std::max(max_output_chunk_rows_, count);
+        output_chunk_count_.fetch_add(1, std::memory_order_relaxed);
+        uint64_t previous = global_max_output_chunk_rows_.load(std::memory_order_relaxed);
+        while (static_cast<uint64_t>(count) > previous &&
+               !global_max_output_chunk_rows_.compare_exchange_weak(previous, static_cast<uint64_t>(count))) {}
+        return out;
+    };
+
+    // Expand [begin, end) of the buffered input and append the filtered edges
+    // to `pending`, flushing row-atomic budget chunks. A coroutine generator
+    // keeps the co_yield logic in one place: the normal batch path, the
+    // buffer-cap path and the child-end path all consume the same block.
+    auto expand_and_append = [&](size_t begin, size_t end) -> folly::coro::AsyncGenerator<DataChunk> {
+        group_edges.clear();
+        co_await expandInputRange(input_buffer, begin, end, buffer_src_ids, group_edges);
+
+        // Prefer row-atomic chunks: a row's edges stay together, and a row
+        // larger than the budget becomes one (documented) oversized chunk.
+        // If a batch's edges are not row-ordered (rare: one source id repeated
+        // across input rows), fall back to exact budget prefixes so memory is
+        // still bounded; no row is ever dropped.
+        const bool ordered =
+            std::is_sorted(group_edges.begin(), group_edges.end(),
+                           [](const EdgeEntryScratch& a, const EdgeEntryScratch& b) { return a.src_row < b.src_row; });
+        if (ordered) {
+            size_t i = 0;
+            while (i < group_edges.size()) {
+                const size_t row = group_edges[i].src_row;
+                size_t j = i + 1;
+                while (j < group_edges.size() && group_edges[j].src_row == row)
+                    ++j;
+                const size_t run = j - i;
+                if (pending_count() > 0 && pending_count() + run > budget) {
+                    co_yield emit(pending_count());
+                    compact_pending();
+                }
+                pending.insert(pending.end(), group_edges.begin() + static_cast<std::ptrdiff_t>(i),
+                               group_edges.begin() + static_cast<std::ptrdiff_t>(j));
+                i = j;
+                if (pending_count() >= budget) {
+                    co_yield emit(pending_count());
+                    ++output_budget_hits_;
+                    output_budget_hit_count_.fetch_add(1, std::memory_order_relaxed);
+                    compact_pending();
+                }
+            }
+        } else {
+            pending.insert(pending.end(), group_edges.begin(), group_edges.end());
+            while (pending_count() >= budget) {
+                co_yield emit(budget);
+                ++output_budget_hits_;
+                output_budget_hit_count_.fetch_add(1, std::memory_order_relaxed);
+                compact_pending();
+            }
+        }
+    };
+
+    auto flush_pending_all = [&]() -> folly::coro::AsyncGenerator<DataChunk> {
+        while (pending_count() > 0) {
+            const size_t n = std::min(pending_count(), budget);
+            co_yield emit(n);
+            compact_pending();
+        }
+    };
+
+    auto reset_buffer = [&]() {
+        input_buffer = DataChunk{};
+        buffer_src_ids.clear();
+        unexpanded_begin = 0;
+    };
+
+    while (auto slice = co_await child_gen.next()) {
+        const size_t rows = slice->numRows();
+        if (rows == 0)
+            continue;
+
+        if (input_buffer.count + rows > buffer_cap) {
+            if (unexpanded_begin < input_buffer.count) {
+                auto chunks = expand_and_append(unexpanded_begin, input_buffer.count);
+                while (auto chunk = co_await chunks.next())
+                    co_yield std::move(*chunk);
+                unexpanded_begin = input_buffer.count;
+            }
+            auto chunks = flush_pending_all();
+            while (auto chunk = co_await chunks.next())
+                co_yield std::move(*chunk);
+            reset_buffer();
+        }
+
+        appendSliceToBuffer(*slice, input_buffer, buffer_src_ids);
+
+        if (input_buffer.count - unexpanded_begin >= batch_rows || input_buffer.count >= buffer_cap) {
+            auto chunks = expand_and_append(unexpanded_begin, input_buffer.count);
+            while (auto chunk = co_await chunks.next())
+                co_yield std::move(*chunk);
+            unexpanded_begin = input_buffer.count;
+        }
+
+        // Every edge referencing the buffer is now pending and will be emitted
+        // before the buffer is dropped. Drop it at the cap so one buffer stays
+        // bounded; when pending is empty we can reset even below the cap.
+        if (input_buffer.count >= buffer_cap || (unexpanded_begin == input_buffer.count && pending_count() == 0)) {
+            auto chunks = flush_pending_all();
+            while (auto chunk = co_await chunks.next())
+                co_yield std::move(*chunk);
+            reset_buffer();
+        }
+    }
+
+    if (unexpanded_begin < input_buffer.count) {
+        auto chunks = expand_and_append(unexpanded_begin, input_buffer.count);
+        while (auto chunk = co_await chunks.next())
+            co_yield std::move(*chunk);
+        unexpanded_begin = input_buffer.count;
+    }
+    auto chunks = flush_pending_all();
+    while (auto chunk = co_await chunks.next())
+        co_yield std::move(*chunk);
+}
+
+folly::coro::Task<void> ExpandPhysicalOp::expandInputRange(const DataChunk& chunk, size_t row_begin, size_t row_end,
+                                                           const std::vector<VertexId>& row_src_ids,
+                                                           std::vector<EdgeEntryScratch>& edges) {
+    const size_t input_rows = row_end - row_begin;
     auto dir = Direction::OUT;
     if (direction_ == cypher::RelationshipDirection::RIGHT_TO_LEFT) {
         dir = Direction::IN;
@@ -613,484 +1032,386 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
         return !collapse_label_scans || collapsed_labels.find(lid) != collapsed_labels.end();
     };
 
-    // Reused across chunks: clearing keeps the capacity, so the per-chunk heap
-    // traffic for edge accumulation drops to (near) zero. `edges` grows to the
-    // chunk's expansion count, which is the hot allocation otherwise.
-    std::vector<EdgeEntryScratch> edges;
-    // Per-input-row source ids, resolved once per chunk and reused by both the
-    // batched and per-row paths (the output EdgeKey also needs them).
-    std::vector<VertexId> row_src_ids;
+    const size_t input_cols = chunk.numColumns();
+    edges.clear();
 
-    while (auto chunk = co_await child_gen.next()) {
-        const size_t input_rows = chunk->numRows();
-        const size_t input_cols = chunk->numColumns();
-
-        row_src_ids.assign(input_rows, INVALID_VERTEX_ID);
-        for (size_t src_row = 0; src_row < input_rows; ++src_row) {
-            VertexId src_id = INVALID_VERTEX_ID;
-            if (src_col_idx_ >= 0 && static_cast<size_t>(src_col_idx_) < input_cols) {
-                const Value& val = chunk->columns[src_col_idx_].getValue(src_row);
-                if (std::holds_alternative<VertexValuePtr>(val))
-                    src_id = (*std::get<VertexValuePtr>(val)).id;
-                else if (std::holds_alternative<VertexRef>(val))
-                    src_id = std::get<VertexRef>(val).id;
-                else if (std::holds_alternative<int64_t>(val))
-                    src_id = static_cast<VertexId>(std::get<int64_t>(val));
-            }
-            row_src_ids[src_row] = src_id;
-        }
-
-        // Reset per chunk; capacity is retained (see the hoisted declarations).
-        edges.clear();
-
-        auto scanOneDirection = [&](VertexId src_id, size_t src_row, Direction scan_dir) -> folly::coro::Task<void> {
-            if (dst_bound_ && !edge_bound_ && !scan_filters.empty() &&
-                std::all_of(scan_filters.begin(), scan_filters.end(),
-                            [](const std::optional<EdgeLabelId>& f) { return f.has_value(); })) {
-                // Correlated chain endpoint: the destination is already known,
-                // so seek the exact `{src}{dir}{label}{neighbor}` entry instead
-                // of scanning every edge of the source and filtering it out.
-                const VertexId bound = columnVertexId(chunk->columns[dst_col_idx_], src_row);
-                if (bound == INVALID_VERTEX_ID)
-                    co_return;
-                for (const auto& label_filter : scan_filters) {
-                    auto edge_gen =
-                        cancellable(store_.scanEdgesExact(src_id, scan_dir, *label_filter, bound, edge_scratch_));
-                    while (auto edge_batch = co_await edge_gen.next()) {
-                        for (const auto& entry : *edge_batch) {
-                            const bool phy_out = (scan_dir == Direction::OUT);
-                            edges.push_back({src_row, entry.neighbor_id, entry.edge_id, entry.edge_label_id, phy_out});
-                        }
-                    }
-                }
+    auto scanOneDirection = [&](VertexId src_id, size_t src_row, Direction scan_dir) -> folly::coro::Task<void> {
+        if (dst_bound_ && !edge_bound_ && !scan_filters.empty() &&
+            std::all_of(scan_filters.begin(), scan_filters.end(),
+                        [](const std::optional<EdgeLabelId>& f) { return f.has_value(); })) {
+            // Correlated chain endpoint: the destination is already known,
+            // so seek the exact `{src}{dir}{label}{neighbor}` entry instead
+            // of scanning every edge of the source and filtering it out.
+            const VertexId bound = columnVertexId(chunk.columns[dst_col_idx_], src_row);
+            if (bound == INVALID_VERTEX_ID)
                 co_return;
-            }
             for (const auto& label_filter : scan_filters) {
-                auto edge_gen = cancellable(store_.scanEdges(src_id, scan_dir, label_filter, edge_scratch_));
+                auto edge_gen =
+                    cancellable(store_.scanEdgesExact(src_id, scan_dir, *label_filter, bound, edge_scratch_));
                 while (auto edge_batch = co_await edge_gen.next()) {
                     for (const auto& entry : *edge_batch) {
-                        if (!edge_label_allowed(entry.edge_label_id))
-                            continue;
-                        if (edge_bound_) {
-                            const Value& eval = chunk->columns[edge_col_idx_].getValue(src_row);
-                            if (edgeIdFromValue(eval) != entry.edge_id)
-                                continue;
-                        }
-                        bool phy_out = (scan_dir == Direction::OUT);
+                        const bool phy_out = (scan_dir == Direction::OUT);
                         edges.push_back({src_row, entry.neighbor_id, entry.edge_id, entry.edge_label_id, phy_out});
                     }
                 }
             }
             co_return;
-        };
-
-        bool batched = false;
-        bool labels_pre_filtered = false;
-        if (dst_bound_ && probe_bound_dst_ && !edge_bound_ && dst_col_idx_ >= 0 && label_filters_.has_value() &&
-            !label_filters_->empty() && direction_ != cypher::RelationshipDirection::UNDIRECTED) {
-            // The correlated destination is usually one vertex per batch with a
-            // modest degree (person's interests / friends), while the source
-            // rows are many (posts' tags). Scan the destination once and probe
-            // the source ids in memory. Destinations over the edge budget fall
-            // back to batch exact seeks inside probeBoundDst.
-            co_await probeBoundDst(*chunk, input_rows, row_src_ids, edges);
-            batched = true;
-        } else if (dst_bound_ && !edge_bound_ && dst_col_idx_ >= 0 && !scan_filters.empty() &&
-                   std::all_of(scan_filters.begin(), scan_filters.end(),
-                               [](const std::optional<EdgeLabelId>& f) { return f.has_value(); })) {
-            // Correlated chain endpoint, batched: every row seeks the exact
-            // `{src}{dir}{label}{neighbor}` entry, but one edge_index cursor and
-            // one IO dispatch serve the whole chunk. The per-row path opens a
-            // cursor and dispatches twice per row (~28 us; c10 spent 556 ms on
-            // 19.5k rows).
-            std::vector<ISyncGraphDataStore::ExactEdgeQuery> queries;
-            std::vector<size_t> query_rows;
-            queries.reserve(input_rows * scan_filters.size() * (split_undirected ? 2 : 1));
-            query_rows.reserve(queries.capacity());
-            auto append_queries = [&](Direction scan_dir) {
-                for (size_t src_row = 0; src_row < input_rows; ++src_row) {
-                    const VertexId src_id = row_src_ids[src_row];
-                    if (src_id == INVALID_VERTEX_ID)
+        }
+        for (const auto& label_filter : scan_filters) {
+            auto edge_gen = cancellable(store_.scanEdges(src_id, scan_dir, label_filter, edge_scratch_));
+            while (auto edge_batch = co_await edge_gen.next()) {
+                for (const auto& entry : *edge_batch) {
+                    if (!edge_label_allowed(entry.edge_label_id))
                         continue;
-                    const VertexId bound = columnVertexId(chunk->columns[dst_col_idx_], src_row);
-                    if (bound == INVALID_VERTEX_ID)
-                        continue;
-                    for (const auto& label_filter : scan_filters) {
-                        queries.push_back({src_id, scan_dir, *label_filter, bound});
-                        query_rows.push_back(src_row);
-                    }
-                }
-            };
-            size_t out_query_count = 0;
-            if (split_undirected) {
-                // Same order as the per-row path: every OUT query first, then
-                // every IN query; the stable sort below restores per-row order.
-                append_queries(Direction::OUT);
-                out_query_count = queries.size();
-                append_queries(Direction::IN);
-            } else {
-                append_queries(dir);
-            }
-            if (!queries.empty()) {
-                auto edge_gen = cancellable(store_.scanEdgesExactBatch(queries));
-                while (auto edge_batch = co_await edge_gen.next()) {
-                    for (const auto& hit : *edge_batch) {
-                        if (hit.query_index >= query_rows.size())
+                    if (edge_bound_) {
+                        const Value& eval = chunk.columns[edge_col_idx_].getValue(src_row);
+                        if (edgeIdFromValue(eval) != entry.edge_id)
                             continue;
-                        const auto& entry = hit.entry;
-                        const bool physical_out =
-                            split_undirected ? hit.query_index < out_query_count : dir == Direction::OUT;
-                        edges.push_back({query_rows[hit.query_index], entry.neighbor_id, entry.edge_id,
-                                         entry.edge_label_id, physical_out});
                     }
+                    bool phy_out = (scan_dir == Direction::OUT);
+                    edges.push_back({src_row, entry.neighbor_id, entry.edge_id, entry.edge_label_id, phy_out});
                 }
             }
-            if (split_undirected && edges.size() > 1) {
-                std::stable_sort(edges.begin(), edges.end(), [](const EdgeEntryScratch& a, const EdgeEntryScratch& b) {
-                    return a.src_row < b.src_row;
-                });
-                // A self-loop is listed by both the OUT and IN adjacency; the
-                // OUT entry is the canonical one (matches the per-row path).
-                std::vector<EdgeEntryScratch> deduped;
-                deduped.reserve(edges.size());
-                size_t row_begin = 0;
-                while (row_begin < edges.size()) {
-                    const size_t row = edges[row_begin].src_row;
-                    size_t row_end = row_begin;
-                    std::unordered_set<EdgeId> out_ids;
-                    for (; row_end < edges.size() && edges[row_end].src_row == row; ++row_end) {
-                        const auto& entry = edges[row_end];
-                        if (entry.physical_out) {
-                            out_ids.insert(entry.edge_id);
-                            deduped.push_back(entry);
-                        } else if (out_ids.find(entry.edge_id) == out_ids.end()) {
-                            deduped.push_back(entry);
-                        }
-                    }
-                    row_begin = row_end;
-                }
-                edges.swap(deduped);
-            }
-            batched = true;
-        } else if (!dst_bound_ && !edge_bound_) {
-            std::vector<VertexId> src_ids;
-            std::unordered_map<VertexId, std::vector<size_t>> rows_of_src;
-            std::unordered_set<VertexId> seen_src;
-            for (size_t src_row = 0; src_row < input_rows; ++src_row) {
+        }
+        co_return;
+    };
+
+    bool batched = false;
+    bool labels_pre_filtered = false;
+    if (dst_bound_ && probe_bound_dst_ && !edge_bound_ && dst_col_idx_ >= 0 && label_filters_.has_value() &&
+        !label_filters_->empty() && direction_ != cypher::RelationshipDirection::UNDIRECTED) {
+        // The correlated destination is usually one vertex per batch with a
+        // modest degree (person's interests / friends), while the source
+        // rows are many (posts' tags). Scan the destination once and probe
+        // the source ids in memory. Destinations over the edge budget fall
+        // back to batch exact seeks inside probeBoundDst.
+        co_await probeBoundDst(chunk, row_begin, row_end, row_src_ids, edges);
+        batched = true;
+    } else if (dst_bound_ && !edge_bound_ && dst_col_idx_ >= 0 && !scan_filters.empty() &&
+               std::all_of(scan_filters.begin(), scan_filters.end(),
+                           [](const std::optional<EdgeLabelId>& f) { return f.has_value(); })) {
+        // Correlated chain endpoint, batched: every row seeks the exact
+        // `{src}{dir}{label}{neighbor}` entry, but one edge_index cursor and
+        // one IO dispatch serve the whole chunk. The per-row path opens a
+        // cursor and dispatches twice per row (~28 us; c10 spent 556 ms on
+        // 19.5k rows).
+        std::vector<ISyncGraphDataStore::ExactEdgeQuery> queries;
+        std::vector<size_t> query_rows;
+        queries.reserve(input_rows * scan_filters.size() * (split_undirected ? 2 : 1));
+        query_rows.reserve(queries.capacity());
+        auto append_queries = [&](Direction scan_dir) {
+            for (size_t src_row = row_begin; src_row < row_end; ++src_row) {
                 const VertexId src_id = row_src_ids[src_row];
-                if (src_id != INVALID_VERTEX_ID) {
-                    rows_of_src[src_id].push_back(src_row);
-                    if (seen_src.insert(src_id).second)
-                        src_ids.push_back(src_id);
+                if (src_id == INVALID_VERTEX_ID)
+                    continue;
+                const VertexId bound = columnVertexId(chunk.columns[dst_col_idx_], src_row);
+                if (bound == INVALID_VERTEX_ID)
+                    continue;
+                for (const auto& label_filter : scan_filters) {
+                    queries.push_back({src_id, scan_dir, *label_filter, bound});
+                    query_rows.push_back(src_row);
                 }
             }
-            if (!src_ids.empty()) {
-                // Direct adjacency scan shared by the uncached path and by the
-                // cache-overflow fallback. Keeping one implementation avoids
-                // divergent row ordering / undirected handling.
-                auto scan_without_cache = [&](const std::vector<VertexId>& sources) -> folly::coro::Task<void> {
-                    for (const auto& label_filter : scan_filters) {
-                        // UNDIRECTED scans OUT and IN separately so each EdgeKey
-                        // keeps the stored physical direction.  Batched, the two
-                        // passes interleave by source only after a stable sort.
-                        const std::array<Direction, 2> dirs =
-                            split_undirected ? std::array<Direction, 2>{Direction::OUT, Direction::IN}
-                                             : std::array<Direction, 2>{dir, dir};
-                        const size_t passes = split_undirected ? 2 : 1;
-                        for (size_t pass = 0; pass < passes; ++pass) {
-                            auto batch_gen = cancellable(store_.scanEdgesBatch(sources, dirs[pass], label_filter));
-                            while (auto batch = co_await batch_gen.next()) {
-                                for (const auto& be : *batch) {
-                                    if (!edge_label_allowed(be.entry.edge_label_id))
-                                        continue;
-                                    auto row_it = rows_of_src.find(be.src_id);
-                                    if (row_it == rows_of_src.end())
-                                        continue;
-                                    const bool phy_out = (dirs[pass] == Direction::OUT);
-                                    // Undirected OUT+IN dual pass: the same
-                                    // self-loop appears in both adjacency
-                                    // lists, so keep only the OUT one.  A
-                                    // directed IN scan must keep it, otherwise
-                                    // `(:A)<--()` misses an A->A edge.
-                                    if (split_undirected && !phy_out && be.entry.neighbor_id == be.src_id)
-                                        continue;
-                                    for (size_t src_row : row_it->second)
-                                        edges.push_back({src_row, be.entry.neighbor_id, be.entry.edge_id,
-                                                         be.entry.edge_label_id, phy_out});
-                                }
+        };
+        size_t out_query_count = 0;
+        if (split_undirected) {
+            // Same order as the per-row path: every OUT query first, then
+            // every IN query; the stable sort below restores per-row order.
+            append_queries(Direction::OUT);
+            out_query_count = queries.size();
+            append_queries(Direction::IN);
+        } else {
+            append_queries(dir);
+        }
+        if (!queries.empty()) {
+            auto edge_gen = cancellable(store_.scanEdgesExactBatch(queries));
+            while (auto edge_batch = co_await edge_gen.next()) {
+                for (const auto& hit : *edge_batch) {
+                    if (hit.query_index >= query_rows.size())
+                        continue;
+                    const auto& entry = hit.entry;
+                    const bool physical_out =
+                        split_undirected ? hit.query_index < out_query_count : dir == Direction::OUT;
+                    edges.push_back({query_rows[hit.query_index], entry.neighbor_id, entry.edge_id, entry.edge_label_id,
+                                     physical_out});
+                }
+            }
+        }
+        if (split_undirected && edges.size() > 1) {
+            std::stable_sort(edges.begin(), edges.end(), [](const EdgeEntryScratch& a, const EdgeEntryScratch& b) {
+                return a.src_row < b.src_row;
+            });
+            // A self-loop is listed by both the OUT and IN adjacency; the
+            // OUT entry is the canonical one (matches the per-row path).
+            std::vector<EdgeEntryScratch> deduped;
+            deduped.reserve(edges.size());
+            size_t row_begin = 0;
+            while (row_begin < edges.size()) {
+                const size_t row = edges[row_begin].src_row;
+                size_t row_end = row_begin;
+                std::unordered_set<EdgeId> out_ids;
+                for (; row_end < edges.size() && edges[row_end].src_row == row; ++row_end) {
+                    const auto& entry = edges[row_end];
+                    if (entry.physical_out) {
+                        out_ids.insert(entry.edge_id);
+                        deduped.push_back(entry);
+                    } else if (out_ids.find(entry.edge_id) == out_ids.end()) {
+                        deduped.push_back(entry);
+                    }
+                }
+                row_begin = row_end;
+            }
+            edges.swap(deduped);
+        }
+        batched = true;
+    } else if (!dst_bound_ && !edge_bound_) {
+        std::vector<VertexId> src_ids;
+        std::unordered_map<VertexId, std::vector<size_t>> rows_of_src;
+        std::unordered_set<VertexId> seen_src;
+        for (size_t src_row = row_begin; src_row < row_end; ++src_row) {
+            const VertexId src_id = row_src_ids[src_row];
+            if (src_id != INVALID_VERTEX_ID) {
+                rows_of_src[src_id].push_back(src_row);
+                if (seen_src.insert(src_id).second)
+                    src_ids.push_back(src_id);
+            }
+        }
+        if (!src_ids.empty()) {
+            // Direct adjacency scan shared by the uncached path and by the
+            // cache-overflow fallback. Keeping one implementation avoids
+            // divergent row ordering / undirected handling.
+            auto scan_without_cache = [&](const std::vector<VertexId>& sources) -> folly::coro::Task<void> {
+                for (const auto& label_filter : scan_filters) {
+                    // UNDIRECTED scans OUT and IN separately so each EdgeKey
+                    // keeps the stored physical direction.  Batched, the two
+                    // passes interleave by source only after a stable sort.
+                    const std::array<Direction, 2> dirs = split_undirected
+                                                              ? std::array<Direction, 2>{Direction::OUT, Direction::IN}
+                                                              : std::array<Direction, 2>{dir, dir};
+                    const size_t passes = split_undirected ? 2 : 1;
+                    for (size_t pass = 0; pass < passes; ++pass) {
+                        auto batch_gen = cancellable(store_.scanEdgesBatch(sources, dirs[pass], label_filter));
+                        while (auto batch = co_await batch_gen.next()) {
+                            for (const auto& be : *batch) {
+                                if (!edge_label_allowed(be.entry.edge_label_id))
+                                    continue;
+                                auto row_it = rows_of_src.find(be.src_id);
+                                if (row_it == rows_of_src.end())
+                                    continue;
+                                const bool phy_out = (dirs[pass] == Direction::OUT);
+                                // Undirected OUT+IN dual pass: the same
+                                // self-loop appears in both adjacency
+                                // lists, so keep only the OUT one.  A
+                                // directed IN scan must keep it, otherwise
+                                // `(:A)<--()` misses an A->A edge.
+                                if (split_undirected && !phy_out && be.entry.neighbor_id == be.src_id)
+                                    continue;
+                                for (size_t src_row : row_it->second)
+                                    edges.push_back({src_row, be.entry.neighbor_id, be.entry.edge_id,
+                                                     be.entry.edge_label_id, phy_out});
                             }
                         }
                     }
-                    if (split_undirected && edges.size() > 1) {
-                        std::stable_sort(
-                            edges.begin(), edges.end(),
-                            [](const EdgeEntryScratch& a, const EdgeEntryScratch& b) { return a.src_row < b.src_row; });
-                    }
-                    co_return;
-                };
+                }
+                if (split_undirected && edges.size() > 1) {
+                    std::stable_sort(
+                        edges.begin(), edges.end(),
+                        [](const EdgeEntryScratch& a, const EdgeEntryScratch& b) { return a.src_row < b.src_row; });
+                }
+                co_return;
+            };
 
-                const bool use_cache = neighbor_cache_enabled_ && !neighbor_cache_disabled_ && !split_undirected;
-                if (!use_cache) {
-                    co_await scan_without_cache(src_ids);
-                } else {
-                    // Correlated (PC) re-execution expands the same anchor once
-                    // per path relationship. Scan only sources not yet cached
-                    // and store entries after dst-label filtering, so a hit
-                    // skips both the edge scan and the label probes. The cache
-                    // is only enabled for read-only statements, so the snapshot
-                    // cannot change under it.
-                    std::vector<VertexId> miss_ids;
-                    miss_ids.reserve(src_ids.size());
-                    for (VertexId src_id : src_ids)
-                        if (neighbor_cache_.find(src_id) == neighbor_cache_.end())
-                            miss_ids.push_back(src_id);
+            const bool use_cache = neighbor_cache_enabled_ && !neighbor_cache_disabled_ && !split_undirected;
+            if (!use_cache) {
+                co_await scan_without_cache(src_ids);
+            } else {
+                // Correlated (PC) re-execution expands the same anchor once
+                // per path relationship. Scan only sources not yet cached
+                // and store entries after dst-label filtering, so a hit
+                // skips both the edge scan and the label probes. The cache
+                // is only enabled for read-only statements, so the snapshot
+                // cannot change under it.
+                std::vector<VertexId> miss_ids;
+                miss_ids.reserve(src_ids.size());
+                for (VertexId src_id : src_ids)
+                    if (neighbor_cache_.find(src_id) == neighbor_cache_.end())
+                        miss_ids.push_back(src_id);
 
-                    std::unordered_map<VertexId, std::vector<CachedNeighbor>> fresh;
-                    fresh.reserve(miss_ids.size());
-                    for (VertexId src_id : miss_ids)
-                        fresh.emplace(src_id, std::vector<CachedNeighbor>{});
+                std::unordered_map<VertexId, std::vector<CachedNeighbor>> fresh;
+                fresh.reserve(miss_ids.size());
+                for (VertexId src_id : miss_ids)
+                    fresh.emplace(src_id, std::vector<CachedNeighbor>{});
 
-                    bool cache_build_overflow = false;
-                    if (!miss_ids.empty()) {
-                        std::unordered_map<VertexId, size_t> miss_index;
-                        miss_index.reserve(miss_ids.size() * 2);
-                        for (size_t i = 0; i < miss_ids.size(); ++i)
-                            miss_index.emplace(miss_ids[i], i);
+                bool cache_build_overflow = false;
+                if (!miss_ids.empty()) {
+                    std::unordered_map<VertexId, size_t> miss_index;
+                    miss_index.reserve(miss_ids.size() * 2);
+                    for (size_t i = 0; i < miss_ids.size(); ++i)
+                        miss_index.emplace(miss_ids[i], i);
 
-                        std::vector<EdgeEntryScratch> miss_edges;
-                        std::vector<size_t> miss_edge_counts(miss_ids.size(), 0);
-                        const size_t per_source_cache_limit = maxCachedEdgesPerSource();
-                        for (const auto& label_filter : scan_filters) {
-                            auto batch_gen = cancellable(store_.scanEdgesBatch(miss_ids, dir, label_filter));
-                            while (auto batch = co_await batch_gen.next()) {
-                                for (const auto& be : *batch) {
-                                    if (!edge_label_allowed(be.entry.edge_label_id))
-                                        continue;
-                                    auto it = miss_index.find(be.src_id);
-                                    if (it == miss_index.end())
-                                        continue;
-                                    // Stop building the cache before a supernode
-                                    // can create a multi-GB fresh vector. The
-                                    // chunk then falls back to a direct scan;
-                                    // correctness does not depend on cache hits.
-                                    const size_t source_index = it->second;
-                                    if (miss_edges.size() >= kMaxCachedEdges ||
-                                        ++miss_edge_counts[source_index] > per_source_cache_limit) {
-                                        cache_build_overflow = true;
-                                        break;
-                                    }
-                                    miss_edges.push_back({source_index, be.entry.neighbor_id, be.entry.edge_id,
-                                                          be.entry.edge_label_id, dir == Direction::OUT});
-                                }
-                                if (cache_build_overflow)
+                    std::vector<EdgeEntryScratch> miss_edges;
+                    std::vector<size_t> miss_edge_counts(miss_ids.size(), 0);
+                    const size_t per_source_cache_limit = maxCachedEdgesPerSource();
+                    for (const auto& label_filter : scan_filters) {
+                        auto batch_gen = cancellable(store_.scanEdgesBatch(miss_ids, dir, label_filter));
+                        while (auto batch = co_await batch_gen.next()) {
+                            for (const auto& be : *batch) {
+                                if (!edge_label_allowed(be.entry.edge_label_id))
+                                    continue;
+                                auto it = miss_index.find(be.src_id);
+                                if (it == miss_index.end())
+                                    continue;
+                                // Stop building the cache before a supernode
+                                // can create a multi-GB fresh vector. The
+                                // chunk then falls back to a direct scan;
+                                // correctness does not depend on cache hits.
+                                const size_t source_index = it->second;
+                                if (miss_edges.size() >= kMaxCachedEdges ||
+                                    ++miss_edge_counts[source_index] > per_source_cache_limit) {
+                                    cache_build_overflow = true;
                                     break;
+                                }
+                                miss_edges.push_back({source_index, be.entry.neighbor_id, be.entry.edge_id,
+                                                      be.entry.edge_label_id, dir == Direction::OUT});
                             }
                             if (cache_build_overflow)
                                 break;
                         }
-
-                        if (cache_build_overflow) {
-                            neighbor_cache_disabled_ = true;
-                            miss_edges.clear();
-                            fresh.clear();
-                            co_await scan_without_cache(src_ids);
-                        } else {
-                            if (!dst_label_ids_.empty() && !miss_edges.empty())
-                                co_await filterDstLabels(miss_edges);
-
-                            for (const auto& e : miss_edges) {
-                                VertexId src_id = miss_ids[e.src_row];
-                                fresh[src_id].push_back({e.dst_id, e.edge_id, e.edge_label_id, e.physical_out});
-                            }
-
-                            size_t fresh_edges = 0;
-                            for (const auto& [_, list] : fresh)
-                                fresh_edges += list.size();
-                            if (neighbor_cache_.size() + fresh.size() > kMaxCachedSources ||
-                                cached_edge_count_ + fresh_edges > kMaxCachedEdges) {
-                                // Stop adding entries once the bound is reached,
-                                // but keep what is already cached for later hits.
-                                neighbor_cache_disabled_ = true;
-                            } else {
-                                cached_edge_count_ += fresh_edges;
-                                for (auto& [src_id, list] : fresh)
-                                    neighbor_cache_.emplace(src_id, std::move(list));
-                            }
-                        }
+                        if (cache_build_overflow)
+                            break;
                     }
 
-                    if (!cache_build_overflow) {
-                        // Reassemble in the same order as the uncached batched
-                        // path: input source order, then per-source scan order,
-                        // then rows. This also handles a chunk whose sources are
-                        // all cache hits (miss_ids empty).
-                        for (VertexId src_id : src_ids) {
-                            auto row_it = rows_of_src.find(src_id);
-                            if (row_it == rows_of_src.end())
-                                continue;
-                            const std::vector<CachedNeighbor>* cached = nullptr;
-                            auto hit = neighbor_cache_.find(src_id);
-                            if (hit != neighbor_cache_.end()) {
-                                cached = &hit->second;
-                                cache_hit_count_.fetch_add(1, std::memory_order_relaxed);
-                            } else {
-                                auto f = fresh.find(src_id);
-                                if (f != fresh.end())
-                                    cached = &f->second;
-                            }
-                            if (!cached)
-                                continue;
-                            for (const auto& e : *cached)
-                                for (size_t src_row : row_it->second)
-                                    edges.push_back({src_row, e.dst_id, e.edge_id, e.edge_label_id, e.physical_out});
-                        }
-                        labels_pre_filtered = true;
-                    }
-                }
-            }
-            batched = true;
-        }
-
-        if (!batched) {
-            for (size_t src_row = 0; src_row < input_rows; ++src_row) {
-                // One input row is one adjacency probe plus property loads, so this is
-                // where a cancelled query should stop rather than finishing the chunk.
-                if (cancelled())
-                    co_return;
-                const VertexId src_id = row_src_ids[src_row];
-                if (src_id == INVALID_VERTEX_ID)
-                    continue;
-
-                if (split_undirected) {
-                    size_t before_out = edges.size();
-                    co_await scanOneDirection(src_id, src_row, Direction::OUT);
-                    size_t before_in = edges.size();
-                    co_await scanOneDirection(src_id, src_row, Direction::IN);
-                    // For self-loops the same edge appears in both OUT and IN
-                    // adjacency. Track edge ids from this row's OUT scan and
-                    // remove IN edges that duplicate them.
-                    std::unordered_set<EdgeId> seen;
-                    for (size_t ei = before_out; ei < before_in; ++ei)
-                        seen.insert(edges[ei].edge_id);
-                    edges.erase(std::remove_if(edges.begin() + static_cast<long>(before_in), edges.end(),
-                                               [&seen](const EdgeEntryScratch& e) {
-                                                   if (seen.count(e.edge_id))
-                                                       return true;
-                                                   seen.insert(e.edge_id);
-                                                   return false;
-                                               }),
-                                edges.end());
-                } else {
-                    for (const auto& label_filter : scan_filters) {
-                        auto edge_gen = cancellable(store_.scanEdges(src_id, dir, label_filter, edge_scratch_));
-                        while (auto edge_batch = co_await edge_gen.next()) {
-                            for (const auto& entry : *edge_batch) {
-                                if (!edge_label_allowed(entry.edge_label_id))
-                                    continue;
-                                if (dst_bound_) {
-                                    if (columnVertexId(chunk->columns[dst_col_idx_], src_row) != entry.neighbor_id)
-                                        continue;
-                                }
-                                if (edge_bound_) {
-                                    const Value& eval = chunk->columns[edge_col_idx_].getValue(src_row);
-                                    if (edgeIdFromValue(eval) != entry.edge_id)
-                                        continue;
-                                }
-                                bool phy_out = (dir == Direction::OUT);
-                                edges.push_back(
-                                    {src_row, entry.neighbor_id, entry.edge_id, entry.edge_label_id, phy_out});
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Apply destination label filters. For large neighbor sets, point
-        // label lookups are the bottleneck (one B-tree seek per neighbor).
-        // A sequential label-forward scan + membership check is much cheaper
-        // for high-degree destinations such as LDBC Message. The neighbour
-        // cache stores already-filtered entries, so it skips this pass.
-        if (!labels_pre_filtered && !edges.empty() && !dst_label_ids_.empty())
-            co_await filterDstLabels(edges);
-
-        // optimizer/analysis may have decided that the destination scalar
-        // property predicates are cheaper to evaluate here than after the
-        // intermediate rows are built. The upper Filter stays, so this is a
-        // redundant pre-filter; the operator only executes the descriptor.
-        if (!edges.empty() && pushed_predicate_ && !pushed_filter_disabled_)
-            co_await applyPushedPredicate(edges);
-
-        if (edges.empty())
-            continue;
-
-        // Build output DataChunk
-        DataChunk output;
-        output.columns.reserve(output_types_.size());
-
-        // Input columns: DICTIONARY sharing child buffer
-        for (size_t c = 0; c < input_cols; ++c) {
-            auto& src_col = chunk->columns[c];
-            if ((src_col.form == VectorForm::FLAT || src_col.form == VectorForm::DICTIONARY) && src_col.buffer) {
-                SelectionVector mapped;
-                mapped.is_identity = false;
-                mapped.indices.reserve(edges.size());
-                for (const auto& e : edges) {
-                    uint32_t physical = static_cast<uint32_t>(e.src_row);
-                    if (src_col.form == VectorForm::DICTIONARY) {
-                        mapped.indices.push_back(src_col.dict_sel[physical]);
+                    if (cache_build_overflow) {
+                        neighbor_cache_disabled_ = true;
+                        miss_edges.clear();
+                        fresh.clear();
+                        co_await scan_without_cache(src_ids);
                     } else {
-                        mapped.indices.push_back(physical);
+                        if (!dst_label_ids_.empty() && !miss_edges.empty())
+                            co_await filterDstLabels(miss_edges);
+
+                        for (const auto& e : miss_edges) {
+                            VertexId src_id = miss_ids[e.src_row];
+                            fresh[src_id].push_back({e.dst_id, e.edge_id, e.edge_label_id, e.physical_out});
+                        }
+
+                        size_t fresh_edges = 0;
+                        for (const auto& [_, list] : fresh)
+                            fresh_edges += list.size();
+                        if (neighbor_cache_.size() + fresh.size() > kMaxCachedSources ||
+                            cached_edge_count_ + fresh_edges > kMaxCachedEdges) {
+                            // Stop adding entries once the bound is reached,
+                            // but keep what is already cached for later hits.
+                            neighbor_cache_disabled_ = true;
+                        } else {
+                            cached_edge_count_ += fresh_edges;
+                            for (auto& [src_id, list] : fresh)
+                                neighbor_cache_.emplace(src_id, std::move(list));
+                        }
                     }
                 }
-                mapped.count = edges.size();
-                output.columns.push_back(Column::dict(src_col.buffer, mapped));
-            } else if (src_col.form == VectorForm::CONSTANT) {
-                output.columns.push_back(Column::constant(src_col.constant_value));
-            } else {
-                output.columns.push_back(Column::flat(src_col.type, edges.size()));
+
+                if (!cache_build_overflow) {
+                    // Reassemble in the same order as the uncached batched
+                    // path: input source order, then per-source scan order,
+                    // then rows. This also handles a chunk whose sources are
+                    // all cache hits (miss_ids empty).
+                    for (VertexId src_id : src_ids) {
+                        auto row_it = rows_of_src.find(src_id);
+                        if (row_it == rows_of_src.end())
+                            continue;
+                        const std::vector<CachedNeighbor>* cached = nullptr;
+                        auto hit = neighbor_cache_.find(src_id);
+                        if (hit != neighbor_cache_.end()) {
+                            cached = &hit->second;
+                            cache_hit_count_.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            auto f = fresh.find(src_id);
+                            if (f != fresh.end())
+                                cached = &f->second;
+                        }
+                        if (!cached)
+                            continue;
+                        for (const auto& e : *cached)
+                            for (size_t src_row : row_it->second)
+                                edges.push_back({src_row, e.dst_id, e.edge_id, e.edge_label_id, e.physical_out});
+                    }
+                    labels_pre_filtered = true;
+                }
             }
         }
-
-        // New columns: FLAT (dst vertex, edge)
-        for (size_t c = input_cols; c < output_types_.size(); ++c) {
-            output.columns.push_back(Column::flat(output_types_[c].kind, edges.size()));
-        }
-
-        // Fill new columns directly into their typed buffers. This used to go
-        // through Value + Column::setValue per edge, which dominated Expand on
-        // c5/c9/c14 (100k+ rows); the topology columns are fixed-layout.
-        const bool append_edge = !edge_bound_ && !edge_var_.empty();
-        const bool append_dst = !dst_bound_ && !dst_var_.empty();
-        const size_t edge_col_idx = input_cols;
-        const size_t dst_col_idx = append_edge ? input_cols + 1 : input_cols;
-
-        VertexRef* dst_data = nullptr;
-        EdgeKey* edge_data = nullptr;
-        if (append_dst)
-            dst_data = output.columns[dst_col_idx].buffer->vertex_ref_data.data();
-        if (append_edge)
-            edge_data = output.columns[edge_col_idx].buffer->edge_key_data.data();
-
-        for (size_t i = 0; i < edges.size(); ++i) {
-            const auto& e = edges[i];
-            if (append_dst)
-                dst_data[i] = VertexRef{e.dst_id};
-            if (append_edge) {
-                const VertexId sid = row_src_ids[e.src_row];
-                // EdgeKey.src_id / dst_id must reflect the physically stored
-                // edge direction so path rendering (`<-[:T]-` vs `-[:T]->`)
-                // is correct for undirected traversals. For Direction::IN
-                // hits during an UNDIRECTED scan, the physical src is the
-                // neighbor and the physical dst is the current vertex.
-                const VertexId physical_src = e.physical_out ? sid : e.dst_id;
-                const VertexId physical_dst = e.physical_out ? e.dst_id : sid;
-                edge_data[i] = EdgeKey{e.edge_id, physical_src, physical_dst, e.edge_label_id};
-            }
-        }
-        output.count = edges.size();
-        co_yield std::move(output);
+        batched = true;
     }
+
+    if (!batched) {
+        for (size_t src_row = row_begin; src_row < row_end; ++src_row) {
+            // One input row is one adjacency probe plus property loads, so this is
+            // where a cancelled query should stop rather than finishing the chunk.
+            if (cancelled())
+                co_return;
+            const VertexId src_id = row_src_ids[src_row];
+            if (src_id == INVALID_VERTEX_ID)
+                continue;
+
+            if (split_undirected) {
+                size_t before_out = edges.size();
+                co_await scanOneDirection(src_id, src_row, Direction::OUT);
+                size_t before_in = edges.size();
+                co_await scanOneDirection(src_id, src_row, Direction::IN);
+                // For self-loops the same edge appears in both OUT and IN
+                // adjacency. Track edge ids from this row's OUT scan and
+                // remove IN edges that duplicate them.
+                std::unordered_set<EdgeId> seen;
+                for (size_t ei = before_out; ei < before_in; ++ei)
+                    seen.insert(edges[ei].edge_id);
+                edges.erase(std::remove_if(edges.begin() + static_cast<long>(before_in), edges.end(),
+                                           [&seen](const EdgeEntryScratch& e) {
+                                               if (seen.count(e.edge_id))
+                                                   return true;
+                                               seen.insert(e.edge_id);
+                                               return false;
+                                           }),
+                            edges.end());
+            } else {
+                for (const auto& label_filter : scan_filters) {
+                    auto edge_gen = cancellable(store_.scanEdges(src_id, dir, label_filter, edge_scratch_));
+                    while (auto edge_batch = co_await edge_gen.next()) {
+                        for (const auto& entry : *edge_batch) {
+                            if (!edge_label_allowed(entry.edge_label_id))
+                                continue;
+                            if (dst_bound_) {
+                                if (columnVertexId(chunk.columns[dst_col_idx_], src_row) != entry.neighbor_id)
+                                    continue;
+                            }
+                            if (edge_bound_) {
+                                const Value& eval = chunk.columns[edge_col_idx_].getValue(src_row);
+                                if (edgeIdFromValue(eval) != entry.edge_id)
+                                    continue;
+                            }
+                            bool phy_out = (dir == Direction::OUT);
+                            edges.push_back({src_row, entry.neighbor_id, entry.edge_id, entry.edge_label_id, phy_out});
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Apply destination label filters. For large neighbor sets, point
+    // label lookups are the bottleneck (one B-tree seek per neighbor).
+    // A sequential label-forward scan + membership check is much cheaper
+    // for high-degree destinations such as LDBC Message. The neighbour
+    // cache stores already-filtered entries, so it skips this pass.
+    if (!labels_pre_filtered && !edges.empty() && !dst_label_ids_.empty())
+        co_await filterDstLabels(edges);
+
+    // optimizer/analysis may have decided that the destination scalar
+    // property predicates are cheaper to evaluate here than after the
+    // intermediate rows are built. The upper Filter stays, so this is a
+    // redundant pre-filter; the operator only executes the descriptor.
+    if (!edges.empty() && pushed_predicate_ && !pushed_filter_disabled_)
+        co_await applyPushedPredicate(edges);
+    co_return;
 }
 
 folly::coro::Task<void> ExpandPhysicalOp::applyPushedPredicate(std::vector<EdgeEntryScratch>& edges) {

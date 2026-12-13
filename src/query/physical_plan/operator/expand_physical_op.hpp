@@ -137,6 +137,22 @@ public:
     static uint64_t probeFallbackCount() noexcept;
     static void resetProbeFallbackCount() noexcept;
 
+    /// Output-row budget (EUGRAPH_EXPAND_OUTPUT_BUDGET). 0 disables the budget
+    /// and restores the legacy one-chunk-per-128-row-slice behaviour.
+    static size_t outputBudget();
+
+    /// Diagnostics for the output budget. Chunks are counted only on the
+    /// budgeted path (budget > 0 and bufferable input columns); legacy runs
+    /// leave them at zero so an A/B test can prove which path ran.
+    static uint64_t outputChunkCount() noexcept;
+    static uint64_t outputBudgetHitCount() noexcept;
+    static uint64_t maxOutputChunkRows() noexcept;
+    /// Queries whose input schema contains STRING columns, or has 8+ pass-
+    /// through columns, fall back to the legacy slicing path because buffering
+    /// such rows would cost more than the chunk amortisation saves.
+    static uint64_t outputBudgetLegacyFallbackCount() noexcept;
+    static void resetOutputBudgetCounts() noexcept;
+
     void setLimitHint(size_t limit) override {
         limit_hint_ = limit_hint_.has_value() ? std::min(*limit_hint_, limit) : limit;
     }
@@ -173,13 +189,46 @@ private:
 
     /// Bounded-destination probe: materialise the bound destination's adjacency
     /// once per batch (cached by destination id) and look up each row's source.
-    /// `row_src_ids` is the chunk's source id per row. Appends one edge per
-    /// matching adjacency entry so multiplicity and EdgeKey orientation match
-    /// the recursive destination-bound seek. Destinations whose degree exceeds
+    /// Rows are processed in `[row_begin, row_end)`; `row_src_ids[row]` is the
+    /// source id of that absolute row. Appends one edge per matching adjacency
+    /// entry so multiplicity and EdgeKey orientation match the recursive
+    /// destination-bound seek. Destinations whose degree exceeds
     /// kMaxProbeEdgesPerSource are left out and seeked exactly instead.
-    folly::coro::Task<void> probeBoundDst(const DataChunk& chunk, size_t input_rows,
+    folly::coro::Task<void> probeBoundDst(const DataChunk& chunk, size_t row_begin, size_t row_end,
                                           const std::vector<VertexId>& row_src_ids,
                                           std::vector<EdgeEntryScratch>& edges);
+
+    /// Expand rows [row_begin, row_end) of `chunk` into `edges`. This is the
+    /// single implementation shared by the legacy slice-at-a-time path and the
+    /// budgeted buffered path; it never touches output chunk boundaries.
+    folly::coro::Task<void> expandInputRange(const DataChunk& chunk, size_t row_begin, size_t row_end,
+                                             const std::vector<VertexId>& row_src_ids,
+                                             std::vector<EdgeEntryScratch>& edges);
+
+    /// Materialise `edge_count` accumulated edges (all resolved against
+    /// `chunk`/`row_src_ids`) as one output DataChunk.
+    DataChunk buildOutputChunk(const DataChunk& chunk, const std::vector<VertexId>& row_src_ids,
+                               const EdgeEntryScratch* edges, size_t edge_count);
+
+    /// Resolve the source vertex id of one input row. Shared by the buffered
+    /// and legacy paths so both interpret VertexValuePtr/VertexRef/int64 alike.
+    VertexId srcIdAt(const DataChunk& chunk, size_t row) const;
+
+    /// Append `slice`'s rows to a flat input buffer. The buffer keeps the
+    /// DICTIONARY sharing of the old path: one flat backing store per buffered
+    /// input chunk, so an output chunk that spans slices still shares a single
+    /// column buffer. `buffer_src_ids` grows in lockstep for EdgeKey rendering.
+    void appendSliceToBuffer(const DataChunk& slice, DataChunk& buffer, std::vector<VertexId>& buffer_src_ids);
+
+    /// Budget 0, a STRING input column, or an 8+-column input schema: run the
+    /// pre-#354 one-slice-per-output-chunk path. Kept separate so the budgeted
+    /// path can be verified against a legacy alternative in the same binary.
+    folly::coro::AsyncGenerator<DataChunk> executeChunkLegacy();
+
+    /// Configured budget, lowered to kTopNBoundaryFlushRows when a dynamic
+    /// Top-N boundary is attached so the boundary still receives frequent
+    /// updates (LIMIT early-stop protection).
+    size_t effectiveOutputBudget() const;
     struct ProbeEdge {
         VertexId neighbor_id;
         EdgeId edge_id;
@@ -228,6 +277,13 @@ private:
 
     std::vector<ISyncGraphDataStore::EdgeIndexEntry> edge_scratch_;
     std::optional<size_t> limit_hint_;
+
+    /// Per-execution budget diagnostics surfaced by PROFILE.
+    size_t configured_output_budget_ = 0;
+    size_t effective_output_budget_ = 0;
+    uint64_t output_chunks_ = 0;
+    uint64_t output_budget_hits_ = 0;
+    size_t max_output_chunk_rows_ = 0;
 
     /// Destination scalar-property pre-filter decided by optimizer/analysis.
     /// Null means the baseline path; the operator never derives eligibility.
@@ -281,6 +337,10 @@ private:
     static std::atomic<uint64_t> label_scan_count_;
     static std::atomic<uint64_t> label_scan_memo_hit_count_;
     static std::atomic<uint64_t> probe_fallback_count_;
+    static std::atomic<uint64_t> output_chunk_count_;
+    static std::atomic<uint64_t> output_budget_hit_count_;
+    static std::atomic<uint64_t> global_max_output_chunk_rows_;
+    static std::atomic<uint64_t> output_budget_legacy_fallback_count_;
 };
 
 } // namespace compute

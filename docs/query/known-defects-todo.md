@@ -5,7 +5,7 @@
 >
 > 来源复盘见 [comprehension-defect-debugging-notes.md](comprehension-defect-debugging-notes.md)。
 >
-> **2026-11-30 状态总览**：
+> **状态总览（更新至 2026-12-12）**：
 >
 > | # | 缺陷 | 状态 |
 > |---|---|---|
@@ -22,6 +22,7 @@
 > | 11 | PROFILE + 并发崩溃 | ✅ 已修复（2026-11-12） |
 > | 12 | `DISTINCT`/`LIMIT` 顺序（#335 根因） | ✅ 已修复（2026-11-29） |
 > | 13 | 零或多跳 VLE lowering 丢谓词 | ✅ 已修复（2026-11-29） |
+| 14 | dynamic-key IndexJoin 缺 source key 列导致规划失败（#345） | ⏳ 待办 |
 >
 > 新会话的待办入口见 [optimizer-next-steps.md](engine/optimizer-next-steps.md) §3。
 
@@ -458,3 +459,32 @@ non-aggregate / `RETURN *` 三条路径与 `bindWith`），以及同文件注释
 c9 则从 ~25.7 s 降到 ~1.7 s（反向重写对 c9 的计划是有害的）。方向选择应作为 optimizer
 规则/代价候选重新实现（保持源侧谓词与索引），见
 `optimizer-next-steps.md` §3 待办。
+
+## 14. dynamic-key IndexJoin 在 source 子树不含 key 列时规划失败 —— 待办（#345）
+
+**现象**：`GenerateIndexJoinRule` 对 dynamic-key 形状选出 `BoundIndexJoinOp`，但
+`PhysicalPlanner::planIndexJoin` 在规划期直接失败，查询与 `EXPLAIN` 都返回
+`IndexJoin: key missing`；不是慢，是查询不可用。
+
+**最小复现**（SF1）：
+
+```cypher
+EXPLAIN MATCH (p:Person)
+WITH p, p.name AS key
+MATCH (p)-[:IS_LOCATED_IN]->(c:City)
+WHERE c.name = key
+RETURN c.name AS n LIMIT 1
+```
+
+第二个变体（目标 label 自己有 `name` 索引）同样失败，说明与“跨 label 借索引”无关。
+
+**根因**：`GenerateIndexJoinRule::substitute` 只要谓词另一侧是 `BoundColumnRef` 就令
+`dynamic_key = true`、`dynamic_key_variable = col->name`，没有校验该列由 chain 的
+source 子树输出；lowering 找不到该列即失败。
+
+**修法方向**：规则在产候选前校验 dynamic key 列在 source 子树 schema 中；否则不产候选，
+退回 generic plan。补两个复现形态的 EXPLAIN/执行回归（理想情况还应验证回退后结果正确）。
+
+**影响面**：正确性/可用性（optimizer 规则），不是性能项；与 R8 dynamic-key fallback 收敛相关。
+
+> GitHub issue: https://github.com/IronsDu/eugraph/issues/345
