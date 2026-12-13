@@ -457,6 +457,11 @@ Set(items=[n.count = n.count + 1])
 - 待办：把写算子内部的旧值/标签读取抽成 `ReadEntityForWrite`（或明确的 DML 内部读
   例外清单），并写入 explain/PROFILE；DML 并发/事务边界测试。
 
+进一步实验：先把 `rels[i]` 投影成独立 Project 列、再让 endpointRef 读该列，
+Project 求值结果仍是 `ListValuePtr`。因此 generic subscript 对 path relationship
+list 的求值本身没有返回元素；旧路径不是走这个表达式，而是路径元素/合成实体专用路径。
+shortestPath endpoint 需要专用 synthesized/PathElement 算子，不能复用普通 subscript。
+
 `endpointRefAt(list, index)` 也失败：把 list/index 拆成两个独立实参后，
 `list.elements[index].value` 仍是 `ListValuePtr`（variant idx=14）。说明
 `relationships(p)` 这条 list 的 element 表示或实参绑定与预期不同，不能靠
