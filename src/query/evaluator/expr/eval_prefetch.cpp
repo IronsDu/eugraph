@@ -1,5 +1,8 @@
 #include "query/evaluator/expression_evaluator.hpp"
 
+#include "common/config/env_vars.hpp"
+#include "common/types/query_error.hpp"
+
 #include "common/types/constants.hpp"
 #include "query/catalog/catalog.hpp"
 #include "query/planner/bound_expression/bound_dynamic_property_ref.hpp"
@@ -182,6 +185,9 @@ folly::coro::Task<void> ExpressionEvaluator::prefetch(const std::vector<const bi
     }
     if (!needed || input.numRows() == 0)
         co_return;
+    if (std::getenv(config::kEnvPrefetchEnforce) != nullptr)
+        throw QueryException(QueryErrorKind::ExecutionFailed,
+                             "PrefetchCoverage: expression still requires the prefetch fallback");
 
     // The cache is additive for the evaluator's lifetime: operators reuse it
     // across rows (and Merge prefetches a synthesized chunk without losing the

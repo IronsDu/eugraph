@@ -41,6 +41,10 @@ inline constexpr const char* kEnvEndpointHoistOff = "EUGRAPH_ENDPOINT_HOIST_OFF"
 /// ProjectionExtract path for `startNode(r).p` / `endNode(r).p`; falls back to
 /// the old prefetch path. Results must be identical.
 inline constexpr const char* kEnvEndpointRefOff = "EUGRAPH_ENDPOINT_REF_OFF";
+/// Coverage gate for the explicit-property-load migration. When set, any
+/// expression that still needs the prefetch fallback throws instead of
+/// silently reading through it. Used by tests/CI before deleting prefetch.
+inline constexpr const char* kEnvPrefetchEnforce = "EUGRAPH_PREFETCH_ENFORCE";
 /// Per-batch row budget for the shared-prefix fork's anchor spool. Exceeding it
 /// fails the query fast instead of silently materialising an unbounded batch.
 inline constexpr const char* kEnvForkSpoolMaxRows = "EUGRAPH_FORK_SPOOL_MAX_ROWS";
