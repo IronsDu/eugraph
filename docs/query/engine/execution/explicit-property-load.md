@@ -648,6 +648,14 @@ flat 和 coalesced 需求，strong PropertyRef 找不到精确 flat slot，残�
 lowering 现在在 flat slot 缺失时复用同一属性名的 coalesced 列；隔离 enforce 下
 `LabelCastReadAlongsidePlainProperty` 已通过。
 
+### PathElement semantics 也不能救 generic subscript
+
+尝试在 shortestPath 输出后插入 `PathElementPropertyReadPhysicalOp`，把
+PathTopology 升级为 semantic PathValue；随后仍用 `endpointRef(rels[i])`。
+结果仍是 `TypeError: InvalidArgumentValue idx=14`（`ListValuePtr`），说明
+`relationships(p)[i]` 的 generic subscript 求值不返回边元素，即使 path 已语义化。
+shortestPath 必须走专用 PathElement/synthesized 算子，不能依赖通用 subscript。
+
 ## 12. 相关文档
 
 - [evaluator.md](evaluator.md)：现有 prefetch 机制、目标不变量和迁移计划。
