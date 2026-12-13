@@ -154,11 +154,16 @@ std::string validateEndpointRefPlans(const PlanContext& ctx) {
                 return "internal error: endpoint ref PE plan missing for slot " + std::to_string(ref_slot);
             const optimizer::PEPlan& pi = it->second;
             bool found = false;
-            for (size_t i = 0; i < pi.prop_order.size() && i < pi.prop_slot_ids.size(); ++i) {
-                if (pi.prop_order[i].first == property.label_id && pi.prop_order[i].second == property.prop_id) {
-                    found = true;
-                    break;
+            if (property.candidates.size() == 1) {
+                const auto& candidate = property.candidates.front();
+                for (size_t i = 0; i < pi.prop_order.size() && i < pi.prop_slot_ids.size(); ++i) {
+                    if (pi.prop_order[i].first == candidate.first && pi.prop_order[i].second == candidate.second) {
+                        found = true;
+                        break;
+                    }
                 }
+            } else {
+                found = pi.coalesce_vertices.find(property.property_name) != pi.coalesce_vertices.end();
             }
             if (!found)
                 return "internal error: endpoint ref property slot missing for " + property.property_name;

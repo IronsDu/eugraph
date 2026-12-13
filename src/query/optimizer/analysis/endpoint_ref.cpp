@@ -9,6 +9,8 @@
 #include "query/planner/bound_expression/bound_property_ref.hpp"
 #include "query/planner/bound_expression/bound_variable_ref.hpp"
 #include "query/planner/logical_plan/operator/bound_filter_op.hpp"
+#include "query/planner/logical_plan/operator/bound_pattern_comprehension_apply_op.hpp"
+#include "query/planner/logical_plan/operator/bound_pattern_comprehension_fork_op.hpp"
 #include "query/planner/logical_plan/operator/bound_project_op.hpp"
 
 #include <functional>
@@ -35,13 +37,7 @@ void noteEndpoint(EndpointRefFact& fact, const EndpointCallInfo& call) {
 }
 
 void addProperty(EndpointRefFact& fact, const EndpointCallInfo& call, const binder::BoundPropertyRef& ref) {
-    // Phase 1 only handles an unambiguous single-label property. Multi-label
-    // weak/coalesce stays on the existing prefetch path until the PE plan can
-    // publish the coalesced slot for an endpoint column.
-    if (ref.candidates.size() != 1)
-        return;
-    const auto& candidate = ref.candidates.front();
-    if (candidate.label_id == INVALID_LABEL_ID)
+    if (ref.candidates.empty() || ref.property_name.empty())
         return;
     for (const auto& existing : fact.properties) {
         if (existing.start == call.start && existing.property_name == ref.property_name)
@@ -50,8 +46,13 @@ void addProperty(EndpointRefFact& fact, const EndpointCallInfo& call, const bind
     EndpointRefPropertyFact property;
     property.start = call.start;
     property.property_name = ref.property_name;
-    property.label_id = candidate.label_id;
-    property.prop_id = candidate.prop_id;
+    for (const auto& candidate : ref.candidates) {
+        if (candidate.label_id == INVALID_LABEL_ID)
+            continue;
+        property.candidates.emplace_back(candidate.label_id, candidate.prop_id);
+    }
+    if (property.candidates.empty())
+        return;
     property.type = binder::BoundType::clone(ref.result_type);
     fact.properties.push_back(std::move(property));
 }
@@ -68,16 +69,17 @@ void addDynamicProperty(EndpointRefFact& fact, const EndpointCallInfo& call, con
     for (const auto& [lid, _] : catalog->allLabels())
         all_labels.insert(lid);
     auto candidates = catalog->lookupPropertyAcrossLabels(all_labels, property_name);
-    // A unique declaring label keeps the property flat and typed. Multi-label
-    // weak resolution stays on the existing prefetch path for now.
-    if (candidates.size() != 1 || candidates.front().first == INVALID_LABEL_ID)
-        return;
     EndpointRefPropertyFact property;
     property.start = call.start;
     property.dynamic = true;
     property.property_name = property_name;
-    property.label_id = candidates.front().first;
-    property.prop_id = candidates.front().second->id;
+    for (const auto& [lid, def] : candidates) {
+        if (lid == INVALID_LABEL_ID || def == nullptr)
+            continue;
+        property.candidates.emplace_back(lid, def->id);
+    }
+    if (property.candidates.empty())
+        return;
     property.type = binder::BoundType::Any();
     fact.properties.push_back(std::move(property));
 }
@@ -118,6 +120,13 @@ bool scanExpression(const binder::BoundExpression& expr, EndpointRefFact& fact, 
 void visit(const binder::BoundLogicalOperator& op,
            std::unordered_map<const binder::BoundLogicalOperator*, EndpointRefFact>& facts,
            const catalog::Catalog* catalog) {
+    // Pattern-comprehension / correlated subplans have their own endpoint-id
+    // hoisting and correlation columns. The generic endpoint projection cannot
+    // publish its PE column across that boundary yet; leave those subplans on
+    // the existing path instead of rewriting them.
+    if (std::holds_alternative<std::unique_ptr<binder::BoundPatternComprehensionApplyOp>>(op) ||
+        std::holds_alternative<std::unique_ptr<binder::BoundPatternComprehensionForkOp>>(op))
+        return;
     if (const auto* filter = std::get_if<std::unique_ptr<binder::BoundFilterOp>>(&op); filter != nullptr && *filter) {
         auto& fact = facts[&op];
         fact.consumer = &op;

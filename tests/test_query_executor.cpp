@@ -12869,6 +12869,40 @@ TEST_F(QueryExecutorTest, EndpointPropertyUsesProjectPlusProjectionExtract) {
         << "endpoint property evaluation must be served by the explicit PE column";
 }
 
+TEST_F(QueryExecutorTest, EndpointPropertyCoalesceAndUserIdSharePath) {
+    // Person/City both declare `name` -> endpoint property uses the same
+    // coalesced PE column as ordinary weak properties. Person declares `id`
+    // as a user property -> `.id` must return 933, not the internal vertex id.
+    blockingWait(async_meta_->addVertexLabelProperties("Person", {{"id", PropertyType::INT64}}));
+    ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name: 'ep1', id: 933})-[:KNOWS]->"
+                                     "(b:Person {name: 'ep2', id: 934})")
+                    .error.empty());
+
+    auto result = execSync(*executor_, "MATCH (a:Person)-[r:KNOWS]->(b:Person) "
+                                       "RETURN startNode(r).name AS n, endNode(r).name AS e");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "ep1");
+    EXPECT_EQ(std::get<std::string>(result.rows[0][1]), "ep2");
+
+    const std::string plan =
+        getExplainPlanText(*executor_, "MATCH (a:Person)-[r:KNOWS]->(b:Person) RETURN startNode(r).name AS n");
+    EXPECT_NE(plan.find("endpointRefStart(r)"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("ProjectionExtract(load=["), std::string::npos) << plan;
+
+    result = execSync(*executor_, "MATCH (a:Person)-[r:KNOWS]->(b:Person) RETURN startNode(r).id AS i");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 933)
+        << "startNode(r).id is a user property access, not the internal vertex id";
+
+    ExpressionEvaluator::resetMissingPrefetchCount();
+    result = execSync(*executor_, "MATCH (a:Person)-[r:KNOWS]->(b:Person) RETURN startNode(r).name AS n");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    EXPECT_EQ(ExpressionEvaluator::missingPrefetchCount(), 0u);
+}
+
 TEST_F(QueryExecutorTest, ShortestPathEndpointDynamicPropertyTriggersPrefetch) {
     ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name: 'dp1'})-[:KNOWS]->"
                                      "(b:Person {name: 'dp2'})-[:KNOWS]->(c:Person {name: 'dp3'})")

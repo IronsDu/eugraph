@@ -117,27 +117,39 @@ PlanOperatorResult wrapEndpointRefPlan(PlanOperatorResult&& child, const optimiz
         if (plan_it == ctx.extraction_info.end())
             continue;
         const optimizer::PEPlan& pi = plan_it->second;
-        binder::SlotId prop_slot = binder::INVALID_SLOT_ID;
-        for (size_t i = 0; i < pi.prop_order.size() && i < pi.prop_slot_ids.size(); ++i) {
-            if (pi.prop_order[i].first == property.label_id && pi.prop_order[i].second == property.prop_id) {
-                prop_slot = pi.prop_slot_ids[i];
-                break;
-            }
-        }
-        if (prop_slot == binder::INVALID_SLOT_ID)
-            continue;
-
         ColumnSpec spec;
-        spec.kind = ColumnSpec::Kind::LoadVertexProp;
         spec.source_col = endpoint.project_col;
-        spec.output_name = "__pe_" + std::to_string(prop_slot);
-        spec.output_type = binder::BoundType::clone(property.type);
-        spec.slot_id = prop_slot;
-        spec.label_id = property.label_id;
-        spec.prop_id = property.prop_id;
+        if (property.candidates.size() == 1) {
+            const auto& candidate = property.candidates.front();
+            binder::SlotId prop_slot = binder::INVALID_SLOT_ID;
+            for (size_t i = 0; i < pi.prop_order.size() && i < pi.prop_slot_ids.size(); ++i) {
+                if (pi.prop_order[i].first == candidate.first && pi.prop_order[i].second == candidate.second) {
+                    prop_slot = pi.prop_slot_ids[i];
+                    break;
+                }
+            }
+            if (prop_slot == binder::INVALID_SLOT_ID)
+                continue;
+            spec.kind = ColumnSpec::Kind::LoadVertexProp;
+            spec.output_name = "__pe_" + std::to_string(prop_slot);
+            spec.output_type = binder::BoundType::clone(property.type);
+            spec.slot_id = prop_slot;
+            spec.label_id = candidate.first;
+            spec.prop_id = candidate.second;
+        } else {
+            auto co = pi.coalesce_vertices.find(property.property_name);
+            if (co == pi.coalesce_vertices.end())
+                continue;
+            spec.kind = ColumnSpec::Kind::LoadVertexPropCoalesce;
+            spec.output_name = "__pe_" + std::to_string(co->second.slot_id);
+            spec.output_type = binder::BoundType::Any();
+            spec.slot_id = co->second.slot_id;
+            spec.coalesce_candidates = property.candidates;
+            spec.property_name = property.property_name;
+        }
         pe_schema.push_back(spec.output_name);
-        pe_types.push_back(binder::BoundType::clone(property.type));
-        pe_layout.append(prop_slot);
+        pe_types.push_back(binder::BoundType::clone(spec.output_type));
+        pe_layout.append(spec.slot_id);
         specs.push_back(std::move(spec));
     }
 

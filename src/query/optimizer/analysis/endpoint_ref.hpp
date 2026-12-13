@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace eugraph {
@@ -29,8 +30,9 @@ struct EndpointRefPropertyFact {
     bool start = true;
     bool dynamic = false;
     std::string property_name;
-    LabelId label_id = INVALID_LABEL_ID;
-    uint16_t prop_id = 0;
+    /// All labels declaring the property. One entry -> flat LoadVertexProp;
+    /// multiple -> LoadVertexPropCoalesce (same as ordinary weak properties).
+    std::vector<std::pair<LabelId, uint16_t>> candidates;
     binder::BoundType type;
 };
 

@@ -29,12 +29,21 @@ bool rewriteExpression(binder::BoundExpression& expr, const EndpointRefPlan& pla
             return false;
         EndpointCallInfo call;
         if (endpointCallInfo((*prop)->object, call) && call.edge_variable == plan.edge_variable) {
-            if (findProperty(plan, call.start, (*prop)->property_name) != nullptr) {
+            if (const auto* fact = findProperty(plan, call.start, (*prop)->property_name); fact != nullptr) {
                 binder::SlotId slot = call.start ? plan.start_ref_slot : plan.end_ref_slot;
                 const std::string& name = call.start ? plan.start_ref_name : plan.end_ref_name;
                 if (slot != binder::INVALID_SLOT_ID) {
                     (*prop)->object =
                         binder::BoundExpression(binder::BoundColumnRef(0, binder::BoundType::VertexRef(), name, slot));
+                    (*prop)->candidates.clear();
+                    for (const auto& candidate : fact->candidates) {
+                        binder::BoundPropertyRef::ResolvedProperty resolved;
+                        resolved.label_id = candidate.first;
+                        resolved.prop_id = candidate.second;
+                        resolved.type = binder::BoundType::clone(fact->type);
+                        (*prop)->candidates.push_back(std::move(resolved));
+                    }
+                    (*prop)->result_type = binder::BoundType::clone(fact->type);
                     return true;
                 }
             }
@@ -55,11 +64,13 @@ bool rewriteExpression(binder::BoundExpression& expr, const EndpointRefPlan& pla
                         binder::BoundExpression(binder::BoundColumnRef(0, binder::BoundType::VertexRef(), name, slot));
                     prop->property_name = fact->property_name;
                     prop->result_type = binder::BoundType::clone(fact->type);
-                    binder::BoundPropertyRef::ResolvedProperty candidate;
-                    candidate.label_id = fact->label_id;
-                    candidate.prop_id = fact->prop_id;
-                    candidate.type = binder::BoundType::clone(fact->type);
-                    prop->candidates.push_back(std::move(candidate));
+                    for (const auto& candidate : fact->candidates) {
+                        binder::BoundPropertyRef::ResolvedProperty resolved;
+                        resolved.label_id = candidate.first;
+                        resolved.prop_id = candidate.second;
+                        resolved.type = binder::BoundType::clone(fact->type);
+                        prop->candidates.push_back(std::move(resolved));
+                    }
                     expr = binder::BoundExpression(std::move(prop));
                     return true;
                 }
