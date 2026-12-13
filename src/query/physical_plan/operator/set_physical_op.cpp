@@ -58,7 +58,6 @@ folly::coro::AsyncGenerator<DataChunk> SetPhysicalOp::executeChunk() {
         // Pre-evaluate all value expressions for this chunk.
         std::vector<std::vector<Value>> value_results(items_.size());
         ExpressionEvaluator evaluator(eval_ctx_);
-        co_await evaluator.prefetch(prefetch_exprs, *chunk, "Set");
         for (size_t idx = 0; idx < items_.size(); ++idx) {
             if (items_[idx].value.has_value()) {
                 auto col = Column::flat(binder::BoundTypeKind::ANY, n);
