@@ -628,7 +628,9 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
   对象列，不再因 `count(post)` 之类的裸参数扫描整列）；新增
   `PrefetchSkipsBareAggregateArguments` 与 `PrefetchEnforceAllowsSynthesizedEndpoints`
   回归测试。
-- **读路径 prefetch 调用尚未删除**：scoped synthesized fallback 仍使用 prefetch。
+- **读路径 prefetch 调用已基本删除**：Aggregate/Sort/TopN/Unwind/VLE/Foreach 的
+  `prefetch()` 调用已移除；仅 `Filter` / `Project` 保留调用，用于 scoped synthesized
+  entity fallback。全量默认与 enforce 测试均 773/773 通过。
 
 ## 12. 相关文档
 
