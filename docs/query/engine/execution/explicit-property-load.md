@@ -442,9 +442,9 @@ Set(items=[n.count = n.count + 1])
 同一 edge 的多个消费者共享 endpoint 列，顶层 Project 复用下层 PE，不再重复加载。
 测试：Aggregate/Sort/TopN/Unwind 的 EXPLAIN、结果、`missingPrefetchCount==0`。
 
-**Phase 3b（待办）**：
-- 把 VLE/Expand inline 表达式的外层变量需求加入 demand，由 PE 提前物化；
-- Foreach 等剩余读消费者；
+**Phase 3b（部分实现）**：
+- 已接入 VLE inline `edge_prop_filter_exprs` 和 Foreach `list_expr` 的 endpoint 属性；
+- 待办：pattern comprehension/correlated subplan、path elements、动态属性；
 - 在 coverage 完整后删除 Filter/Project/Aggregate/Sort/TopN/Unwind/VLE/Expand 的
   `prefetch()` 调用；
 - 测试：这些算子的 `wtSearchNear==0`；EXPLAIN 中所有属性读取都有 load 节点。
@@ -576,8 +576,8 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
 - 已覆盖 Filter/Project、late-materialization Project、匿名端点；
 - 单测：`EndpointRef`/`EndpointId` 拓扑读取，Filter/Project 的 EXPLAIN 形状与结果，
   multi-label coalesce，`startNode(r).id` 用户属性语义；
-- Phase 3 已接入 Aggregate/Sort/TopN/Unwind 消费者，并在同一 edge 的多个消费者间共享 endpoint 列；
-- 全量 `optimizer_tests` 238、`query_executor_tests` 769 通过；受影响 TCK 子集
+- Phase 3 已接入 Aggregate/Sort/TopN/Unwind/Foreach 消费者与 VLE inline 表达式，并在同一 edge 的多个消费者间共享 endpoint 列；
+- 全量 `optimizer_tests` 238、`query_executor_tests` 770 通过；受影响 TCK 子集
   76/76 scenarios、342/342 steps；SF0.1 21 条与 baseline 21/21 行值一致。
 - 实现 PR：[#384](https://github.com/IronsDu/eugraph/pull/384)。
 
@@ -586,10 +586,11 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
 - 属性名在 catalog 中不存在（运行期才创建的 label/property）时仍回退旧 prefetch；
 - pattern comprehension / correlated subplan 内部仍走既有 endpoint hoist/prefetch；
   这些子计划的 correlation 列与 PE 布局尚未统一；
-- Foreach / Set/Merge/Delete/Create 等写消费者仍走内部 prefetch，Phase 4 处理；
+- Set/Merge/Delete/Create 等写消费者仍走内部 prefetch，Phase 4 处理；
 - 路径元素 `rels[i]`/`nodes(p)[i]` 仍走 `PathElementPropertyRead`，不混入 endpoint
   投影；
-- 动态 `n[$key]` 仍走旧 prefetch，Phase 2b 处理。
+- 动态 `n[$key]` 仍走旧 prefetch，Phase 2b 处理；
+- **读路径 prefetch 调用尚未删除**：需要先完成 coverage 校验与上述剩余路径。
 
 ## 12. 相关文档
 
