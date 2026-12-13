@@ -21,7 +21,7 @@
 │  │                    Compute Layer (计算线程池)                           │  │
 │  │                   (CPUThreadPoolExecutor)                              │  │
 │  │                                                                       │  │
-│  │  Cypher Parser → Binder → PhysicalPlanner (planBound) → Execute │  │
+│  │  Parser → Binder → Optimizer(CBO) → PhysicalPlanner → Execute         │  │
 │  │                                                                       │  │
 │  │  依赖: IAsyncGraphDataStore, IAsyncGraphMetaStore                     │  │
 │  │  不依赖任何 sync 接口                                                  │  │
@@ -115,7 +115,7 @@
 | 类 | 文件 | 职责 |
 |----|------|------|
 | `QueryExecutor` | `query/executor/` | 查询编排（parse → plan → execute），事务管理 |
-| `PhysicalPlanner` | `query/physical_plan/physical_planner.hpp` | 逻辑计划 → 物理算子，每种算子有独立 planning 方法 |
+| `PhysicalPlanner` | `src/query/physical_plan/planner/physical_planner.hpp` | 只把 ChosenPlan/descriptor lowering 为物理算子；每种算子有独立 planning 方法 |
 | `PhysicalOperator` | `query/physical_plan/physical_operator_base.hpp` | 物理算子抽象基类（火山模型 pull-based 迭代器） |
 | 13 种物理算子 | `query/physical_plan/operator/*.hpp` | AllNodeScan/LabelScan/IndexScan/Expand/Filter/Project/Aggregate/Sort/Skip/Limit/Distinct/CreateNode/CreateEdge |
 | `LogicalOperator` | `query/logical_plan/logical_operator_fwd.hpp` | variant typedef（前向声明 + unique_ptr 打破循环依赖） |

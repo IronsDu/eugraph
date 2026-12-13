@@ -2,7 +2,8 @@
 
 > 状态：当前。最后核验：2026-12-13，main `07c82af9`。
 
-> [当前实现] 参见 [README.md](../../README.md) 返回文档导航
+> 命令示例假设 `build/release` 在 `PATH`；在仓库内直接运行请用 `./build/release/eugraph-*`。
+
 
 ---
 
@@ -105,4 +106,4 @@ Bye!
 
 ## 架构参考
 
-设计文档见 server-shell-design.md。
+设计文档见 Git 历史。

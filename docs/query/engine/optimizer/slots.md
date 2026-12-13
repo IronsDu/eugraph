@@ -2,6 +2,8 @@
 
 > 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
 > 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
+> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
+> 本页内容：用户 Slot 归属（P1.1）、Shadowed-name slot 身份与 PE/VLE 布局契约。
 
 
 ## 用户 Slot 归属（P1.1）
@@ -11,9 +13,9 @@
 > 本文按"每个概念只有一个归属"重写。R12-1/R12-2 后 extraction 已拆分为
 > `plan_data`/`slot_resolution`/`requirement_collection`/`pe_plan_builder`/
 > `materialization_boundary`/`slot_lowering` 等文件，文中链接已指向拆分后的对应实现。
-> 关联：[optimizer-next-steps.md](roadmap.md) §3 P1.1、
-> [module-responsibilities.md](../module-responsibilities.md)、slot-id-design.md、
-> [pattern-join-planner-design.md](pattern-join.md) §4.4。
+> 关联：[roadmap.md](roadmap.md) §3 P1.1、
+> [module-responsibilities.md](../module-responsibilities.md)、历史记录（Git 历史）、
+> [pattern-join.md](pattern-join.md) §4.4。
 
 ### 1. alias slot 为什么存在：它回答两个被混在一起的问题
 
@@ -229,7 +231,7 @@ WITH 路径（[:3180-3186](../../../../src/query/planner/binder/bind_return.cpp#
 ### 9. 非目标
 
 - 不改 PE/enforcer 边界（P2）；
-- 不把 V2–V5（physical-planner-residue-audit.md §1.1）混入；
+- 不把 V2–V5（历史审计记录，见 Git 历史）混入；
 - 不把 `Schema`（`std::vector<std::string>`）槽位化——那是另一个独立议题；
 - 不改 memo hash/eq 字段集合。
 
@@ -294,8 +296,8 @@ WITH 路径（[:3180-3186](../../../../src/query/planner/binder/bind_return.cpp#
 
 > 状态：2026-12-03，`perf/c12-index-anchored-or`。本文记录 c12 index-anchored OR split
 > 启用前必须修好的跨层契约：**变量身份是 Binder SlotId，名字只是 presentation**。
-> 相关：`pattern-join-planner-design.md` §4.4、`late-materialization-design.md`、
-> `optimizer-architecture.md`、Issue #350。
+> 相关：`pattern-join.md` §4.4、`projection.md`、
+> `cascades.md`、Issue #350。
 
 ### 1. 问题
 

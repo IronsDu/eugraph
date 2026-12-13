@@ -2,6 +2,8 @@
 
 > 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
 > 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
+> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
+> 本页内容：Pattern Join Planner 与作用域 Slot 重构。
 
 
 ## Pattern Join Planner 与作用域 Slot 重构
@@ -418,7 +420,7 @@ DPL 接入：
 的输入/输出 layout、demand 归属、lowering 的 scope-resolved PEPlan 查找均按 SlotId
 工作。名字歧义时 `planForName(name)` 不得回退到全局 last-write 表（会拿到另一个同名
 绑定的计划）。完整契约、规则成本描述符与 c12 验收见
-[shadowed-name-slot-identity-design.md](slots.md)。
+[slots.md](slots.md)。
 
 #### 4.5 `PhysicalCrossRefResolver`（保留并封装）
 

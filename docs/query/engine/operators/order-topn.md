@@ -2,6 +2,8 @@
 
 > 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
 > 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
+> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
+> 本页内容：Top-N 算子（ORDER BY + LIMIT）、Index-ordered scan / 流式有序扫描。
 
 
 ## Top-N 算子（ORDER BY + LIMIT）
@@ -224,7 +226,7 @@ Top-N 与 LIMIT 边界延迟物化的交互。
 ### 9. P9(a) 运行时边界值下推（v1：Expand + 第一 sort key）
 
 > 状态：2026-12-10，分支 `perf/topn-dynamic-boundary`。设计目标与取舍见
-> [optimizer-next-steps.md](../optimizer/roadmap.md) §3.2；实现只覆盖 c9/c2 形状。
+> [roadmap.md](../optimizer/roadmap.md) §3.2；实现只覆盖 c9/c2 形状。
 
 #### 9.1 形状与归属
 
@@ -300,7 +302,7 @@ v1 是保守的第一个落点；下面的差距不是正确性问题，而是**
 > `scanVerticesByIndex*` 只返回 VertexId。PE/Filter 边界在 key 物化之后，最多省
 > TopN/Filter 的 3–12%，不能省 PE 属性读（79–88%）。因此 **a2b v1 不做**；
 > raw scan 需要 storage 暴露 key（a2b-2，T2）或 a4 的有序索引/早停。
-> 详细测量见 [optimizer-next-steps.md](../optimizer/roadmap.md) §3.2 的 a2b 记录。
+> 详细测量见 [roadmap.md](../optimizer/roadmap.md) §3.2 的 a2b 记录。
 
 **推荐的长期形态**（不是现在就要做）：
 
@@ -324,7 +326,7 @@ TopN requirement: {first_key, direction, capacity}
 > disabled=0，TopN updates=13。c9 ON/OFF 复测 813.4/1083.4ms（−24.9%），c2 27.6/28.2ms
 > （噪声内）。
 
-这些待办已按依赖顺序写入 [optimizer-next-steps.md](../optimizer/roadmap.md) §3.2
+这些待办已按依赖顺序写入 [roadmap.md](../optimizer/roadmap.md) §3.2
 （P9a-2a/2b/3/4/5/6/7/8）。v1 的验收不依赖它们：当前 descriptor 不改变计划，
 21/21 语义、同机 A/B、EXPLAIN/开关都已覆盖。
 

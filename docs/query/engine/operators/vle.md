@@ -2,16 +2,18 @@
 
 > 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
 > 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
+> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
+> 本页内容：VLE 方向/锚点的 Cascades 规则化、c9 order-driven early stop（case study）。
 
 
 ## VLE 方向/锚点的 Cascades 规则化
 
 > 状态：2026-12-13，PR #370 已合并；Phase 1（基础）已实现；
 > Phase 2（OR 谓词拆分组合）、Phase 3（path/edge 反转、统计）另开。
-> 相关：[optimizer-next-steps.md](../optimizer/roadmap.md) §3 R1、
-> physical-planner-residue-audit.md §2.4、
+> 相关：[roadmap.md](../optimizer/roadmap.md) §3 R1、
+> 历史记录（Git 历史）、
 > [known-defects-todo.md](../../known-defects-todo.md) §13、
-> [shadowed-name-slot-identity-design.md](../optimizer/slots.md)。
+> [slots.md](../optimizer/slots.md)。
 
 ### 1. 问题
 
@@ -200,11 +202,11 @@ Probe 规则额外要求：Filter 的 top-level AND 合取中至少有一个
 
 ### 9. 与现有文档的关系
 
-- `optimizer-next-steps.md` R1：本文是其设计展开；Phase 1 完成后更新状态，
+- `roadmap.md` R1：本文是其设计展开；Phase 1 完成后更新状态，
   Phase 2 完成后关闭 R1；
-- `physical-planner-residue-audit.md` §2.4 记录的"删除 physical 反向重写"：本文是该
+- `Git 历史` §2.4 记录的"删除 physical 反向重写"：本文是该
   决策的规则化落地；
-- `shadowed-name-slot-identity-design.md` §2.5：继续使用 rule-owned hint 的既有候选，
+- `slots.md` §2.5：继续使用 rule-owned hint 的既有候选，
   本文新候选不使用 hint，待 Phase 2 统一；
 - `module-responsibilities.md`：方向/锚点归属 optimizer，physical 只 lowering。
 
@@ -217,14 +219,14 @@ Probe 规则额外要求：Filter 的 top-level AND 合取中至少有一个
 > c9 默认仍走旧计划（SF1 825.68ms）；显式创建后同一构建为 17.23ms
 >（对 neo4j 30.12×；同二进制 A/B 826.29 → 17.50ms，约 47×），SF0.1 47.14 → 5.56ms
 >（5.06×）。该索引是可选优化，见 §13。
-> 关联：[topn-operator.md](order-topn.md) §9.1.2、
-> [optimizer-next-steps.md](../optimizer/roadmap.md) §3.2（P9 a4）、P8 index-ordered scan。
+> 关联：[order-topn.md](order-topn.md) §9.1.2、
+> [roadmap.md](../optimizer/roadmap.md) §3.2（P9 a4）、P8 index-ordered scan。
 >
 > 这是计划级改动：改变访问路径/join/早停，必须走 **Memo rule + candidate + cost**，
 > 不能作为 post-hoc descriptor。
 
 > **2026-12-11 更新**：索引方向（ASC/DESC）设计已确定，见
-> [index-direction-design.md](index-access.md)。a4 采用**正向混合索引**
+> [index-access.md](index-access.md)。a4 采用**正向混合索引**
 > `(creationDate DESC, id ASC)` + full-order streaming TopN；不再需要 reverse cursor
 > 或 partial-order TopN 的 tie 特判。索引能力在一个独立的索引 PR 完成；
 > CBO/order provider 与 a4 的 friend lookup/rule/cost 在后续阶段。本文中 reverse
@@ -329,7 +331,7 @@ TopN(keys=[creationDate DESC, id ASC], limit=20, offset=0, streaming/early stop)
 
 - friend_set：仍然来自 c9 的 VLE + `collect(DISTINCT friend)`（2,089），构建 hash；
 - 查询侧使用**正向** `(creationDate DESC, id ASC)` 混合方向索引（索引方向设计见
-  [index-direction-design.md](index-access.md)），正向扫描即产出完整顺序；
+  [index-access.md](index-access.md)），正向扫描即产出完整顺序；
 - 对每个候选 message，查其 `HAS_CREATOR` creator；若 creator 在 friend_set：
   - 把 message + creator 送入 TopN；creator 即 c9 的 friend；
   - 否则丢弃；
@@ -352,10 +354,10 @@ a4 的主方案。本 Phase 0 数据在 B 上只有 1 条 message，tie 风险�
 
 #### 5.1 P8：index direction + order provider
 
-索引层先支持逐 accessor `ASC/DESC`（[index-direction-design.md](index-access.md)）；
+索引层先支持逐 accessor `ASC/DESC`（[index-access.md](index-access.md)）；
 `(creationDate DESC, id ASC)` 是一个**正向**索引，不需要 reverse cursor。
 
-优化器阶段（**已实现**，见 index-direction-design.md §11.3）：
+优化器阶段（**已实现**，见 index-access.md §11.3）：
 
 - `indexProvidedOrder` 读取 accessor 方向，`PhysProp.order_keys`/`provided_order`
   能表达 `(creationDate DESC, id ASC)`（已实现，收敛为 analysis 单实现）；

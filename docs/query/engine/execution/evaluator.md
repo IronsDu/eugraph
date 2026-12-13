@@ -2,13 +2,14 @@
 
 > 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
 > 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
+> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
+> 本页内容：Prefetch 设计、临时对象复用与分配优化、表达式求值不发起 IO。
 
 
 ## Prefetch 设计
 
 > 状态：当前。最后核验：2026-12-13，main `07c82af9`。
 
-> [当前实现] 参见 [README.md](../../README.md) 返回文档导航
 
 ### 1. 问题
 
@@ -355,12 +356,12 @@ DuckDB 的向量化执行里，以下模式和本设计同构（本次核对了
 ### 8. 后续
 
 1. ~~Aggregate typed 路径~~：已落地（chunk 级 typed 参数列 + `AggregateInput` 行视图 +
-   captureless 回调），见 [aggregate-typed-execution-design.md](../operators/aggregate.md)。
+   captureless 回调），见 [aggregate.md](../operators/aggregate.md)。
 2. ~~存储 scan callback 去 `std::function`~~：已落地（`folly::FunctionRef`），见
-   scan-callback-design.md。
+   Git 历史。
 3. ~~typed 比较 kernel 补全~~：已落地（INT64/DOUBLE EQ/NEQ、BOOL 三值 AND/OR/XOR、
    STRING EQ/NEQ 快路径、`__edge_unique` 原生 kernel），见
-   value-copy-audit.md。
+   Git 历史。
 4. ~~join/apply 的 typed 相关列与结果平移~~：已落地（`CorrelatedSource::setRowFromChunk`
    + 结果列 `copyValueFrom`）。
 5. **typed GROUP BY key / Sort/Materialize 的 Row 物化**：Aggregate 每行构造 `Row` key；
@@ -369,7 +370,7 @@ DuckDB 的向量化执行里，以下模式和本设计同构（本次核对了
    自动向量化；不写 intrinsics。
 7. **intra-query 并行**：morsel-driven；高风险，另行设计。
 
-完整审计、代码位置与 LDBC 证据见 value-copy-audit.md 与
+完整审计、代码位置与 LDBC 证据见 Git 历史 与
 [comparison §3.10](../../../benchmark/ldbc-snb-sf0.1-comparison.md)。
 
 

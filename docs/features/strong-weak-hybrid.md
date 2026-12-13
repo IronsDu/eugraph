@@ -6,7 +6,7 @@
 > 通用多标签语义（一个节点可有多个标签、`labels(n)`、标签集合操作）遵循 Neo4j/Cypher，
 > 本文不重复介绍，只描述 EuGraph 特有的「属性按标签分列 + 弱空间」部分。
 > 引擎实现细节（MERGE 执行算法、计划形状）见
-> [merge-clause-design.md](../query/engine/operators/misc-operators.md)、[docs/README.md](../README.md)。
+> [misc-operators.md](../query/engine/operators/misc-operators.md)、[docs/README.md](../README.md)。
 
 ## 1. 为什么是混合模式
 

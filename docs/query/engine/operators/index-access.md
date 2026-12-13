@@ -2,6 +2,8 @@
 
 > 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
 > 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
+> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
+> 本页内容：索引方向（ASC/DESC）、IndexProbe operator and rule split、Dynamic IndexJoin：单次 Source 消费。
 
 
 ## 索引方向（ASC/DESC）
@@ -10,8 +12,8 @@
 > 优化器/CBO 与 c9/LDBC 优化另开阶段。暂无用户/历史数据，不做兼容与迁移。
 > 实现决策见 §11.1，验证记录见 §11.2。
 >
-> 关联：[c9-order-driven-design.md](vle.md)、
-> [optimizer-next-steps.md](../optimizer/roadmap.md) P8/P9。
+> 关联：[vle.md](vle.md)、
+> [roadmap.md](../optimizer/roadmap.md) P8/P9。
 
 ### 0. 决策摘要
 

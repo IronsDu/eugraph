@@ -139,9 +139,9 @@ physical: 只实例化 bound-dst Expand / 已标注的 probe
 - **前缀索引**：`STARTS WITH` 必须走 `IndexableCondition → chooseIndexScan → ScanMode::PREFIX`
   （单列/复合末位/复合首列），不要退化成 LabelScan+Filter；只有全部谓词被索引消费时才丢 Filter。
 - **VLE 方向**：lowering 不得把“从目的 label 反向开始”作为优化重写（会替换子树、丢源侧谓词）；
-  方向选择属于 optimizer 规则（见 `optimizer-next-steps.md` §3 R1）。
+  方向选择属于 optimizer 规则（见 `roadmap.md` §3 R1）。
 - **UNION slot 身份**：分支 BindContext 必须延续全局 `SlotAllocator`（`VariableId = SlotId`），
-  否则跨分支 slot 冲突会让按槽取值错位（`pattern-join-planner-design.md` §4.4 第 11 条）。
+  否则跨分支 slot 冲突会让按槽取值错位（`pattern-join.md` §4.4 第 11 条）。
 
 ### 策略属性（HashJoin build 侧 / shortestPath batch）
 

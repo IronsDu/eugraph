@@ -50,7 +50,7 @@
 ### 1.3 非目标
 
 - 不改 Cypher `CREATE` / `MERGE` 语义（`CREATE` 仍分配新 VID，不查主键）；
-- ~~主键索引接入查询规划器~~ —— **已纳入本次范围**（主键就是普通索引，`tryBoundIndexScan` 直接可用，无需额外工作）；
+- ~~主键索引接入查询规划器~~ —— **已纳入本次范围**（主键就是普通索引，optimizer 的 IndexProbe/IndexScan 规则直接可用，无需额外工作）；
 - 规划器**跨标签**复用索引（如用 `(n:place)` 的索引服务 `MATCH (n:city {id:5})`）不在本次范围；
 - 不改 KV 编码（不新增表，完全复用 `vidx_*`）；
 - 不做「点边交错流式装载」与「增量补边」（主键化使其可行，但作为后续独立任务）；
@@ -111,7 +111,7 @@
 |---|---|---|
 | 端点解析点查 | 自己实现 | `scanVerticesByIndexId(index_id, {pk_value})`（[i_async_graph_data_store.hpp](../../../src/storage/data/i_async_graph_data_store.hpp#L172)） |
 | 唯一性检查 | 自己做 | `checkUniqueConstraint` + `insertVertexIndexEntriesChecked`（[vertex_index_maintenance.hpp](../../../src/query/physical_plan/operator/vertex_index_maintenance.hpp#L207-L220)） |
-| 查询加速 `MATCH (n:Person {id: $x})` | 接入规划器 = 另一个任务 | **免费**：`tryBoundIndexScan` 只认 `LabelDef.indexes`（[physical_planner.cpp](../../../src/query/physical_plan/planner/physical_planner.cpp#L1023-L1053)） |
+| 查询加速 `MATCH (n:Person {id: $x})` | 接入规划器 = 另一个任务 | **免费**：optimizer 的 IndexProbe/IndexScan 规则只认 `LabelDef.indexes`（见 [index-access.md](../../query/engine/operators/index-access.md)） |
 | 删除 / 改属性时的维护 | 要自己接 | 现有 `collectVertexIndexEntries` / `deleteVertexIndexEntries` 已覆盖全部标签与弱 accessor |
 
 **问题二**：既然主键就是索引，还需要 `LabelDef.pk_prop_ids` 吗？**保留，但只作为「哪个属性是主键」的声明**（不再是存储结构）：
@@ -610,7 +610,7 @@ CREATE UNIQUE INDEX idx_{label}_{pk1}_{pk2}..._unique FOR (n:{label}) ON (n.{pk1
 
 - 索引名含全部主键列名；若拼接后过长（超过 63 字节）则退化为 `idx_{label}_pk{index_id}_unique` 并在日志里给出实际名字（避免平台长度限制导致静默改名）；
 - 复合键的**唯一性语义**与单列一致：`checkUniqueConstraint(table, values_vector)` 对整元组判重，所以 `(tenant=1,id=5)` 与 `(tenant=2,id=5)` 是两个不同顶点，互不冲突；
-- 查询侧同样免费获得加速：`MATCH (n:User {tenant: $t, id: $i})` 由 `tryBoundIndexScan` 按 accessor 顺序匹配（前缀列缺失时只能用到前 k 列，与普通复合索引一致）。
+- 查询侧同样免费获得加速：`MATCH (n:User {tenant: $t, id: $i})` 由 optimizer 的 IndexProbe/IndexScan 规则按 accessor 顺序匹配（前缀列缺失时只能用到前 k 列，与普通复合索引一致）。
 
 **边端点**：`PkRef.keys` 是 `list<PkKey>`，复合键即多个元素，顺序必须与顶点声明一致（§4 决定 2）。loader 侧按该文件点声明的主键列顺序逐列取值与解析。
 
@@ -644,7 +644,7 @@ service EuGraphService {
 
 ### 6.2 写入路径：批量导入必须维护索引（机制改造）
 
-**这是本次改动最关键的机制事实**：现状 `batchInsertVertices` **不维护索引**。它走的是 `SyncGraphDataStore::insertVertex`（[sync_graph_data_store.cpp](../../../src/storage/data/sync_graph_data_store.cpp#L280-L312)），只写 `vertex_existence` / `vertex_data`（标签 + 属性）/ `label_fwd`，索引条目由查询写路径的算子单独维护（[create_node_physical_op.cpp](../../../src/query/physical_plan/operator/create_node_physical_op.cpp#L375)、[set_physical_op.cpp](../../../src/query/physical_plan/operator/set_physical_op.cpp#L296-L297) 等）。
+**这是本次改动最关键的机制事实**：现状 `batchInsertVertices` **不维护索引**。它走的是 `SyncGraphDataStore::insertVertex`（[sync_graph_data_store.cpp](../../../src/storage/data/sync_graph_data_store.cpp#L280-L312)），只写 `vertex_existence` / `vertex_data`（标签 + 属性）/ `label_fwd`，索引条目由查询写路径的算子单独维护（[create_node_physical_op.cpp](../../../src/query/physical_plan/operator/create_node_physical_op.cpp#L155)、[set_physical_op.cpp](../../../src/query/physical_plan/operator/set_physical_op.cpp#L296-L297) 等）。
 
 后果：**主键索引在装载期是空的**，只有 `CREATE INDEX` 的回填才会把它填上；而且任何"装完之后再批量导入"的数据都不会进索引（索引会静默变脏）。既然我们要靠索引解析端点、并希望它与查询共用一套机制，这条必须修：
 

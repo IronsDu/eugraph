@@ -2,6 +2,10 @@
 
 > 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
 > 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
+> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
+> 本页内容：固定路径 count 融合、MERGE Clause、Correlated EXISTS probe。
+> 这三个算子不属于主访问路径（Expand/PE/IndexProbe/TopN）；放在同一页便于查找，
+> 但各自的语义/不变量仍按节独立维护。
 
 
 ## 固定路径 count 融合
@@ -530,6 +534,6 @@ binder 的逻辑计划，不是物理层的硬编码。
   SemiJoin；
 - P3 后做成本化并评估首命中较晚的数据分布；
 - Q1 后续性能（probe 批量化/目标 label 成员缓存、VLE top-N）记入
-  [optimizer-next-steps.md](../optimizer/roadmap.md) §3 **P7**；
+  [roadmap.md](../optimizer/roadmap.md) §3 **P7**；
 - Q2 的 `__fwd_*` 内部列宽度收敛记入 R12-3（Q2 本身 1.7ms，不是性能问题）；
 - 相关执行细节（批量 probe、label 批查）属于后续性能项，不改变本文的边界。

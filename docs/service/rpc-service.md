@@ -2,7 +2,6 @@
 
 > 状态：当前。最后核验：2026-12-13，main `07c82af9`。
 
-> [当前实现] 参见 [README.md](../README.md) 返回文档导航
 
 EuGraph 使用 fbthrift 作为 RPC 框架，定义在 `proto/eugraph.thrift`。服务端 `EuGraphHandler` 实现 Thrift 接口，客户端 `EuGraphRpcClient` 封装连接与调用。
 

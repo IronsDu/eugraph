@@ -2,7 +2,7 @@
 
 > 状态：当前。最后核验：2026-12-13，main `07c82af9`。
 
-> 最新测量：2026-12-12（`feature/c9-order-driven-join` release 构建：PR #377 的方向感知选路
+> 最新测量：2026-12-12（测量分支 `feature/c9-order-driven-join`，已合并入 main；release 构建：PR #377 的方向感知选路
 > + Phase 3 ordered probe join 与流式早停；两引擎同轮交错重测，5 轮全量预热 +
 > warmup 3 + 15 轮计时取 min；eugraph/neo4j 均为本轮数据）；
 > 固定参数：`personId=933`、`person1Id=933, person2Id=1129`、`messageId=3`。
@@ -219,7 +219,7 @@
 ## 2026-12-02 c14 shared-prefix fork A/B
 
 实现背景见
-[pattern-comprehension-shared-prefix-design.md](../query/engine/operators/pattern-comprehension.md)
+[pattern-comprehension.md](../query/engine/operators/pattern-comprehension.md)
 §13。同一 release 二进制、同一 SF1 数据目录（`eugraph-data-sf1`，graph `sf1`），
 `--compute-threads 8 --storage-io-threads 4 --wt-cache-size-mb 4096 --wt-txn-sync none`；
 c14 参数 person1Id=933 / person2Id=1129；每次 warmup 3 + iters 5，3 轮交错
@@ -403,4 +403,4 @@ p50 **8.06 ms**。该 query 不在官方 21 条文件里，属于本设计的回
   方案 847.4 / 920.3 / 744.2 / 570.9。c5 另一次 128k 测量为 909.5 MB，与 1024 的
   904.3 MB 处于同一测量噪声带。
 - 设计/预算档位/回退见
-  [expand-output-budget.md](../query/engine/operators/expand.md)。
+  [expand.md](../query/engine/operators/expand.md)。

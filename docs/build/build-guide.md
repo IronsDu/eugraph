@@ -2,7 +2,6 @@
 
 > 状态：当前。最后核验：2026-12-13，main `07c82af9`。
 
-> [当前实现] 参见 [README.md](../README.md) 返回文档导航
 
 ## 1. 前置条件
 
@@ -64,7 +63,7 @@ cmake --build --preset=debug
 [server 使用指南 §存储调度模式](../program/usage/server.md)。`BEGIN/COMMIT/ROLLBACK` 不受该选项影响，
 始终使用 storage IO 池（commit 的 fsync 不能占用查询 slot）。
 
-### 3.3 手动 CMake 配置
+### 3.4 手动 CMake 配置
 
 如果不使用 preset：
 
@@ -75,7 +74,7 @@ cmake -B build -S . \
 cmake --build build
 ```
 
-### 3.4 内存分配器（默认 tcmalloc）
+### 3.5 内存分配器（默认 tcmalloc）
 
 Release/Debug 构建默认链接 **tcmalloc（gperftools）** 作为进程分配器（CMake 选项
 `EUGRAPH_WITH_TCMALLOC`，默认 `ON`）：并发查询执行是分配密集的，glibc malloc 在低并发下
@@ -97,7 +96,7 @@ Release/Debug 构建默认链接 **tcmalloc（gperftools）** 作为进程分配
 4 线程下收益随并发升高（与分配器竞争一致），但远小于“去掉 compute→IO hop”的收益
 （并发扩展的完整分析见 `perf/concurrency-diagnostics` 分支的 benchmark 文档）。
 
-### 3.5 macOS（arm64）
+### 3.6 macOS（arm64）
 
 macOS 支持是**增量路径**：Linux 继续使用原有 `ports/` overlay 与默认 triplet，行为不变；
 macOS 使用 `macos-debug` / `macos-release` preset，额外叠加 `ports/macos/` overlay 与

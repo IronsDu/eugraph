@@ -2,6 +2,8 @@
 
 > 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
 > 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
+> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
+> 本页内容：EXPLAIN 计划树设计、EXPLAIN 语义元信息。
 
 
 ## EXPLAIN 计划树设计
@@ -247,7 +249,7 @@ after:  "__" 0 次，[internal] 39 次，edge_uniqueness 15 次
 
 - `edge_uniqueness` 是真实 Filter；
 - `ReexecuteSource` 是真实执行路径，且是 P1 shared-source 债务
-  （见 [optimizer-next-steps](../optimizer/roadmap.md) P1）。
+  （见 [roadmap.md](../optimizer/roadmap.md) P1）。
 
 ### 5. 扩展方式
 

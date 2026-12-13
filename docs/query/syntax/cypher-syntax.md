@@ -2,7 +2,6 @@
 
 > 状态：当前。最后核验：2026-12-13，main `07c82af9`。
 
-> [当前实现] 参见 [README.md](../../README.md) 返回文档导航
 
 本文档描述 EuGraph 当前支持的 Cypher 语法。已知未支持能力集中在第三节，按实测的 neo4j 差异维护。
 
@@ -504,14 +503,15 @@ FOREACH`）；需要逐元素 MATCH 时用 `UNWIND`。
 | `nodes(path)` | 返回路径中的顶点列表 |
 | `relationships(path)` | 返回路径中的边列表 |
 | `length(path)` | 返回路径长度（边数） |
-| `datetime(map\|string)` | 构造带时区的日期时间（string） |
-| `date(map\|string)` | 构造日期（string） |
-| `time(map\|string)` | 构造带时区的时间（string） |
-| `localdatetime(map\|string)` | 构造本地日期时间（string） |
-| `localtime(map\|string)` | 构造本地时间（string） |
-| `duration(map\|string)` | 构造 ISO 8601 时间段（string） |
+| `datetime(map\|string)` | 构造带时区的 DateTime |
+| `date(map\|string)` | 构造日期（内部用 DateTime 表示） |
+| `time(map\|string)` | 构造带时区的 Time |
+| `localdatetime(map\|string)` | 构造本地 DateTime |
+| `localtime(map\|string)` | 构造本地 Time |
+| `duration(map\|string)` | 构造 ISO 8601 Duration |
 
-**限制**：时间日期构造函数返回 STRING 类型。成员访问器（`.year`、`.month` 等）、比较运算、算术运算尚未实现（Phase 2）。
+**类型**：构造函数返回时间类型（DateTime/Time/Duration），不是字符串。成员访问器（`.year`、`.month` 等）
+尚未实现；比较/算术语义见 [temporal.md](../engine/execution/temporal.md)。
 
 ---
 

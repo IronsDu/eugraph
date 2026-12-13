@@ -2,6 +2,8 @@
 
 > 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
 > 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
+> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
+> 本页内容：ProjectionExtract 按需属性物化、Late Materialization、延迟目标标签过滤。
 
 
 ## ProjectionExtract 按需属性物化
@@ -436,7 +438,7 @@ rows after LIMIT, without duplicating policy decisions in the physical planner.
   sub-plans, not an Apply right side, so they are walked with
   `pc_statement=false`. This lets the branch labels PE be materialised above the
   anchor's endpoint Filter (c14: 152,440 → 426 rows, −158 ms); see
-  [pattern-comprehension-shared-prefix-design.md](pattern-comprehension.md) §13.5.
+  [pattern-comprehension.md](pattern-comprehension.md) §13.5.
 - `physical_plan`: lowers the chosen plan only; it looks each boundary up and
   must not recompute demand (the former `computeDeferredSlots` /
   `computeFilterDeferredSlots` fallbacks and their context flags are gone).
@@ -444,7 +446,7 @@ rows after LIMIT, without duplicating policy decisions in the physical planner.
 
 > 边界位置（要不要在某个边界延迟）是 demand 的确定性推论（LIMIT/Filter 只减行、延迟
 > weakly better），因此当前由 extraction 统一计算；把它升级为 PhysProp/enforcer 让 CBO
-> 做成本判断是后续项（`optimizer-next-steps.md` §3 P2）。
+> 做成本判断是后续项（`roadmap.md` §3 P2）。
 
 ### Data flow
 
@@ -596,7 +598,7 @@ Correctness coverage: `QueryExecutorTest.ListComprehensionPatternPredicateAcross
 `tests/tck/features-eugraph/correlated-endpoint-and-size-list-regressions.feature`
 (14 scenarios whose expected rows were produced by neo4j SF1; includes two tags on
 one element, `head`, and a second UNWIND over the collected list). See
-correlated-endpoint-set-probe.md for the
+Git 历史 for the
 companion endpoint work.
 
 ### Correlated right-side PE suppression (2026-12-07)
@@ -759,7 +761,7 @@ batchGetVertexCoalescePropertiesAndLabels(const std::vector<VertexId>& vids,
 - 该改动不触碰 KV 编码/Thrift，兼容面小；
 - 与 PC 邻居缓存、prefetch 快路径互不依赖；
 - 若要进一步消除 c5 的 89k 次 per-edge seek，仍需 planner 半连接/反向展开（见
-  ldbc-plan-quality-analysis.md §5）。
+  历史记录见 Git 历史）。
 
 ### 8. 实现与实测（2026-11-02）
 

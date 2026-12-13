@@ -2,18 +2,20 @@
 
 > 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
 > 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
+> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
+> 本页内容：Cascades 优化器、Optimizer 架构与 Columbia 迁移。
 
 
 ## Cascades 优化器
 
 > 相关模块：Optimizer、Binder、PhysicalPlanner、QueryExecutor
 > 源码：`src/query/optimizer/`
-> 分层与 Columbia 迁移审计：见 [optimizer-architecture.md](cascades.md)
+> 分层与 Columbia 迁移审计：见本文后半部分
 >
 > **2026-11-30 状态**：CBO 已默认启用（`extractChosen` 成功即执行 chosen plan，RBO 只作
 > fallback）；文末“CBO standalone 未启用”是 2026 年中的历史状态。全对象 Enricher 的
 > alias/整对象问题已由“`need_entire` 只在查询输出链声明”从根因解决（不再需要
-> Enricher→RBO gate，见 `optimizer-next-steps.md` §1 与 Issue #338 的 c14 讨论）。
+> Enricher→RBO gate，见 `roadmap.md` §1 与 Issue #338 的 c14 讨论）。
 
 ---
 
@@ -535,7 +537,7 @@ CBO 扩展需要增加 `E_GROUP` Task（探索子 Group 的所有等价表达式
 - ⚠️ CM — 当前单值 Cost，Columbia 有 CPU/IO/mem 多维常量。要更精确 cost 时再补。
 - ⚠️ ITEM::FindLogProp — 表达式级 selectivity 估算缺失，当前用默认常量。要精确 Filter 选择率时再补。
 
-**结论**：优化器框架主体与 Columbia 对齐，但后续核对发现若干正确性差距（Filter 穿透 LIMIT/SKIP、mergeGroups 哈希未重建、ApplyRule Last 收尾缺失、hash/eq 漏字段、多变量 materialization 需求传播与 Enricher 链错误）。这些问题的清单、根因、进度与验证用例统一记录在 columbia-alignment-roadmap.md，本节历史结论以该路线图为准。`wcol.cpp`（Windows GUI）、`supp.cpp`（hash 工具）、`expr.cpp`（EXPR 树节点）属于 Columbia 内部实现细节，已被 eugraph 用 std::unordered_map / BoundLogicalOperator 内嵌树替代，无需对齐。
+**结论**：优化器框架主体与 Columbia 对齐，但后续核对发现若干正确性差距（Filter 穿透 LIMIT/SKIP、mergeGroups 哈希未重建、ApplyRule Last 收尾缺失、hash/eq 漏字段、多变量 materialization 需求传播与 Enricher 链错误）。这些问题的清单、根因、进度与验证用例统一记录在 Git 历史，本节历史结论以该路线图为准。`wcol.cpp`（Windows GUI）、`supp.cpp`（hash 工具）、`expr.cpp`（EXPR 树节点）属于 Columbia 内部实现细节，已被 eugraph 用 std::unordered_map / BoundLogicalOperator 内嵌树替代，无需对齐。
 
 **测试覆盖**（`tests/test_optimizer.cpp`，61 例）：
 - 数据结构 / 行为单元测试 46 例（Memo / FilterPushdown / MemoContentHash / CBOPlumbing / LogProp / CostModel / ImplRule / ChosenPlan）
@@ -576,7 +578,7 @@ CBO 扩展需要增加 `E_GROUP` Task（探索子 Group 的所有等价表达式
 
 > 状态：当前（框架契约）。最后核验：2026-12-13，main `07c82af9`。
 > 本文记录 layer contract、目录布局与 Columbia 迁移缺口；详细规则框架见
-> [cascades-optimizer.md](cascades.md)。
+> 详见本文“Optimizer 架构与 Columbia 迁移”一节。
 
 ### 1. Layer contract
 

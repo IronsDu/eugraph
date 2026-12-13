@@ -2,6 +2,8 @@
 
 > 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。
 > 本页由该主题此前的多篇设计记录合并而成；历史推导见 Git 历史与相关 PR。
+> 各节保留原设计记录的日期/状态；当前状态以页首“当前”与代码为准。
+> 本页内容：共享前缀 fork 设计。
 
 
 ## 共享前缀 fork 设计
@@ -9,7 +11,7 @@
 Status: **2026-12-02 已实现（optimizer 候选 + fork IR + physical lowering）**；c14 SF1
 同机 A/B 与 ≤600 ms 目标仍待 Phase 3 测量（见 §13）。本文是 c14（LDBC complex-14）性能
 优化的实施依据，替代“恢复历史短 anchor fork”的方案。历史背景见
-pattern-comprehension-anchor-sharing.md、
+历史记录（Git 历史）、
 [Issue #338](https://github.com/IronsDu/eugraph/issues/338)。
 
 ### 1. 结论
@@ -270,7 +272,7 @@ Expand(dstLabels={L})  ≈  Expand(dstLabels=union/all) + Filter(label(target) �
 - SF1 同机交错 A/B（main vs 分支，warmup 3 + 5 轮 min），c14 ≤600ms、12 行不变；
 - 29 条 EXPLAIN：c14 出现 fork，其余 28 条逐字不变；
 - `optimizer_tests`、`query_executor_tests`、ctest、受影响 TCK 子集、check-format；
-- 更新本文状态、`optimizer-next-steps.md` R3、benchmark 表。
+- 更新本文状态、`roadmap.md` R3、benchmark 表。
 
 基线测试数（main `101f117d`）：optimizer 188/188、query_executor 703/703、
 ctest 1750（1749 passed + 1 skipped）；新增测试后数量会增加。

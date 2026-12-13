@@ -4,6 +4,17 @@
 > 这里是知识入口：先按任务路由到当前文档。历史设计/一次性排查不再作为
 > docs 目录维护，需要时通过 Git 历史与相关 PR 查阅。
 
+EuGraph 是一个单机图数据库：C++20 + WiredTiger，支持 openCypher、Bolt 协议和内置
+Web Console；查询引擎采用 Cascades 优化器 + Pull-based 协程算子。
+
+## 第一次来
+
+1. 看 [architecture/system-architecture.md](architecture/system-architecture.md) 了解分层；
+2. 按 [build/build-guide.md](build/build-guide.md) 构建；
+3. 按 [program/usage/server.md](program/usage/server.md) 启动 server，用
+   [program/usage/shell.md](program/usage/shell.md) 或 Web Console 连接；
+4. 想看查询引擎内部，从 [query/engine/README.md](query/engine/README.md) 进入。
+
 ## 先读
 
 | 场景 | 文档 |
@@ -51,7 +62,7 @@
 
 - **当前**：描述 main 上的实现；接口/行为变化时同 PR 更新。
 - **设计（未实现）**：写明前置条件/验收；实现后并入当前主题；历史记录通过 Git 历史/PR 查阅。
-- **历史**：只用于复盘，不保证代码路径/数字正确；不进入主路由。
+- 完整文档清单见 [INDEX.md](INDEX.md)（自动生成）。
 - 每个目录的 `README.md` 是该目录的入口；新文档必须被某个目录 README 链接。
 - 提交前可跑 `python3 scripts/check_docs.py --strict --write-index`：检查链接/失效代码路径/
   状态头，并生成 [INDEX.md](INDEX.md)。

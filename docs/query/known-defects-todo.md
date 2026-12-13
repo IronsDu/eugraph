@@ -3,7 +3,7 @@
 > 排查 complex-10 正确性缺陷过程中**顺带确认**、但与 complex-10 **无关**的既有缺陷。
 > 每条都附最小复现或代码位置，可直接开工。
 >
-> 来源复盘见 comprehension-defect-debugging-notes.md。
+> 来源复盘见 Git 历史。
 >
 > **状态总览（更新至 2026-12-12）**：
 >
@@ -24,7 +24,7 @@
 > | 13 | 零或多跳 VLE lowering 丢谓词 | ✅ 已修复（2026-11-29） |
 | 14 | dynamic-key IndexJoin 缺 source key 列导致规划失败（#345） | ⏳ 待办 |
 >
-> 新会话的待办入口见 [optimizer-next-steps.md](engine/optimizer/roadmap.md) §3。
+> 新会话的待办入口见 [roadmap.md](engine/optimizer/roadmap.md) §3。
 
 ## 1. 反向关系模式不匹配 —— 已修复/不再复现（2026-11-29 验证）
 
@@ -458,7 +458,7 @@ non-aggregate / `RETURN *` 三条路径与 `bindWith`），以及同文件注释
 **影响与后续**：c12（Q12）在本机从 ~165 ms 变为 ~415 ms（该反向重写原本是它的优化），
 c9 则从 ~25.7 s 降到 ~1.7 s（反向重写对 c9 的计划是有害的）。方向选择应作为 optimizer
 规则/代价候选重新实现（保持源侧谓词与索引），见
-`optimizer-next-steps.md` §3 待办。
+`roadmap.md` §3 待办。
 
 ## 14. dynamic-key IndexJoin 在 source 子树不含 key 列时规划失败 —— 待办（#345）
 
