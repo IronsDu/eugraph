@@ -599,12 +599,12 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
   投影；
 - 动态 `n[$key]` 仍走旧 prefetch，Phase 2b 处理；
 - **读路径 prefetch 调用尚未删除**：`EUGRAPH_PREFETCH_ENFORCE=1` 下 `query_executor_tests`
-  从 6 个降到 **5 个**用例失败：
-  - `Aggregate` bare：`forum#<internal>.name`、`friend#<internal>.id`；
+  从 6 个降到 **3 个**用例失败：
   - `Filter` synthesized entities ×2（pattern comprehension/reduce）；
   - `Project` synthesized entities ×1（shortestPath endpoint）。
-  `david#<internal>.name`（With7）已修复：prefetch 不再把“ConstructVertex 产出的、
-  labels 已发布但 properties 为空”的完整对象当作裸顶点重读。
+  已修复：With7 的 david.name（ConstructVertex 空属性不再当裸顶点），以及
+  OptionalMatch/Complex12 的 Aggregate bare（prefetch 只扫描属性/标签访问真正观察的
+  对象列，不再因 `count(post)` 之类的裸参数扫描整列）。
   需要先补这些 coverage；DML/Merge 的已构造对象不再误报。
 
 ## 12. 相关文档
