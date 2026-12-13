@@ -171,28 +171,10 @@ std::string validateEndpointRefPlans(const PlanContext& ctx) {
         (void)consumer;
         for (const auto& property : plan.properties) {
             const binder::SlotId ref_slot = property.start ? plan.start_ref_slot : plan.end_ref_slot;
-            auto it = ctx.extraction_info.find(ref_slot);
-            if (it == ctx.extraction_info.end())
-                return "internal error: endpoint ref PE plan missing for slot " + std::to_string(ref_slot);
-            const optimizer::PEPlan& pi = it->second;
-            bool found = false;
-            if (property.candidates.size() == 1) {
-                const auto& candidate = property.candidates.front();
-                for (size_t i = 0; i < pi.prop_order.size() && i < pi.prop_slot_ids.size(); ++i) {
-                    if (pi.prop_order[i].first == candidate.first && pi.prop_order[i].second == candidate.second) {
-                        found = true;
-                        break;
-                    }
-                }
-            } else {
-                found = pi.coalesce_vertices.find(property.property_name) != pi.coalesce_vertices.end();
-            }
-            if (!found)
-                return "internal error: endpoint ref property slot missing for " + property.property_name +
-                       " (ref_slot=" + std::to_string(ref_slot) +
-                       ", candidates=" + std::to_string(property.candidates.size()) +
-                       ", pe_props=" + std::to_string(pi.prop_order.size()) +
-                       ", pe_coalesce=" + std::to_string(pi.coalesce_vertices.size()) + ")";
+            if (ref_slot == binder::INVALID_SLOT_ID || property.prop_slot == binder::INVALID_SLOT_ID)
+                return "internal error: endpoint ref column missing for " + property.property_name +
+                       " (ref_slot=" + std::to_string(ref_slot) + ", prop_slot=" + std::to_string(property.prop_slot) +
+                       ")";
         }
     }
     return {};

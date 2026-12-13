@@ -37,30 +37,13 @@ namespace {
 
 bool endpointSlotsAvailable(const PlanOperatorResult& child, const optimizer::EndpointRefPlan& plan,
                             const PlanContext& ctx) {
+    (void)ctx;
     for (const auto& property : plan.properties) {
         const binder::SlotId ref_slot = property.start ? plan.start_ref_slot : plan.end_ref_slot;
         if (ref_slot == binder::INVALID_SLOT_ID || child.slot_layout.getColumnIndex(ref_slot) < 0)
             return false;
-        auto it = ctx.extraction_info.find(ref_slot);
-        if (it == ctx.extraction_info.end())
+        if (property.prop_slot == binder::INVALID_SLOT_ID || child.slot_layout.getColumnIndex(property.prop_slot) < 0)
             return false;
-        const optimizer::PEPlan& pi = it->second;
-        if (property.candidates.size() == 1) {
-            const auto& candidate = property.candidates.front();
-            binder::SlotId prop_slot = binder::INVALID_SLOT_ID;
-            for (size_t i = 0; i < pi.prop_order.size() && i < pi.prop_slot_ids.size(); ++i) {
-                if (pi.prop_order[i].first == candidate.first && pi.prop_order[i].second == candidate.second) {
-                    prop_slot = pi.prop_slot_ids[i];
-                    break;
-                }
-            }
-            if (prop_slot == binder::INVALID_SLOT_ID || child.slot_layout.getColumnIndex(prop_slot) < 0)
-                return false;
-        } else {
-            auto co = pi.coalesce_vertices.find(property.property_name);
-            if (co == pi.coalesce_vertices.end() || child.slot_layout.getColumnIndex(co->second.slot_id) < 0)
-                return false;
-        }
     }
     return true;
 }
@@ -158,39 +141,21 @@ PlanOperatorResult wrapEndpointRefPlan(PlanOperatorResult&& child, const optimiz
 
     for (const auto& property : plan.properties) {
         const EndpointColumn& endpoint = property.start ? start_ref : end_ref;
-        if (endpoint.slot == binder::INVALID_SLOT_ID)
+        if (endpoint.slot == binder::INVALID_SLOT_ID || property.prop_slot == binder::INVALID_SLOT_ID)
             continue;
-        auto plan_it = ctx.extraction_info.find(endpoint.slot);
-        if (plan_it == ctx.extraction_info.end())
-            continue;
-        const optimizer::PEPlan& pi = plan_it->second;
         ColumnSpec spec;
         spec.source_col = endpoint.project_col;
+        spec.slot_id = property.prop_slot;
+        spec.output_name = "__endpoint_prop_" + std::to_string(property.prop_slot);
         if (property.candidates.size() == 1) {
             const auto& candidate = property.candidates.front();
-            binder::SlotId prop_slot = binder::INVALID_SLOT_ID;
-            for (size_t i = 0; i < pi.prop_order.size() && i < pi.prop_slot_ids.size(); ++i) {
-                if (pi.prop_order[i].first == candidate.first && pi.prop_order[i].second == candidate.second) {
-                    prop_slot = pi.prop_slot_ids[i];
-                    break;
-                }
-            }
-            if (prop_slot == binder::INVALID_SLOT_ID)
-                continue;
             spec.kind = ColumnSpec::Kind::LoadVertexProp;
-            spec.output_name = "__pe_" + std::to_string(prop_slot);
             spec.output_type = binder::BoundType::clone(property.type);
-            spec.slot_id = prop_slot;
             spec.label_id = candidate.first;
             spec.prop_id = candidate.second;
         } else {
-            auto co = pi.coalesce_vertices.find(property.property_name);
-            if (co == pi.coalesce_vertices.end())
-                continue;
             spec.kind = ColumnSpec::Kind::LoadVertexPropCoalesce;
-            spec.output_name = "__pe_" + std::to_string(co->second.slot_id);
             spec.output_type = binder::BoundType::Any();
-            spec.slot_id = co->second.slot_id;
             spec.coalesce_candidates = property.candidates;
             spec.property_name = property.property_name;
         }

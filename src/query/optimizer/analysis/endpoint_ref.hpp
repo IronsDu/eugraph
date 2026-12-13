@@ -34,6 +34,9 @@ struct EndpointRefPropertyFact {
     /// multiple -> LoadVertexPropCoalesce (same as ordinary weak properties).
     std::vector<std::pair<LabelId, uint16_t>> candidates;
     binder::BoundType type;
+    /// Output column allocated by the endpoint pass itself (not the generic
+    /// PE builder), so the load works across correlated-subplan boundaries.
+    binder::SlotId prop_slot = binder::INVALID_SLOT_ID;
 };
 
 /// Endpoint references in one consumer's expressions.

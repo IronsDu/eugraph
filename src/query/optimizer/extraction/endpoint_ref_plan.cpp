@@ -36,20 +36,10 @@ bool rewriteExpression(binder::BoundExpression& expr, const EndpointRefPlan& pla
         EndpointCallInfo call;
         if (endpointCallInfo((*prop)->object, call) && call.edge_variable == plan.edge_variable) {
             if (const auto* fact = findProperty(plan, call.start, (*prop)->property_name); fact != nullptr) {
-                binder::SlotId slot = call.start ? plan.start_ref_slot : plan.end_ref_slot;
-                const std::string& name = call.start ? plan.start_ref_name : plan.end_ref_name;
-                if (slot != binder::INVALID_SLOT_ID) {
-                    (*prop)->object =
-                        binder::BoundExpression(binder::BoundColumnRef(0, binder::BoundType::VertexRef(), name, slot));
-                    (*prop)->candidates.clear();
-                    for (const auto& candidate : fact->candidates) {
-                        binder::BoundPropertyRef::ResolvedProperty resolved;
-                        resolved.label_id = candidate.first;
-                        resolved.prop_id = candidate.second;
-                        resolved.type = binder::BoundType::clone(fact->type);
-                        (*prop)->candidates.push_back(std::move(resolved));
-                    }
-                    (*prop)->result_type = binder::BoundType::clone(fact->type);
+                if (fact->prop_slot != binder::INVALID_SLOT_ID) {
+                    expr = binder::BoundExpression(
+                        binder::BoundColumnRef(0, binder::BoundType::clone(fact->type),
+                                               "__endpoint_prop_" + std::to_string(fact->prop_slot), fact->prop_slot));
                     return true;
                 }
             }
@@ -62,22 +52,10 @@ bool rewriteExpression(binder::BoundExpression& expr, const EndpointRefPlan& pla
         EndpointCallInfo call;
         if (endpointCallInfo((*dyn)->object, call) && call.edge_variable == plan.edge_variable) {
             if (const auto* fact = findProperty(plan, call.start, (*dyn)->property); fact != nullptr) {
-                binder::SlotId slot = call.start ? plan.start_ref_slot : plan.end_ref_slot;
-                const std::string& name = call.start ? plan.start_ref_name : plan.end_ref_name;
-                if (slot != binder::INVALID_SLOT_ID) {
-                    auto prop = std::make_unique<binder::BoundPropertyRef>();
-                    prop->object =
-                        binder::BoundExpression(binder::BoundColumnRef(0, binder::BoundType::VertexRef(), name, slot));
-                    prop->property_name = fact->property_name;
-                    prop->result_type = binder::BoundType::clone(fact->type);
-                    for (const auto& candidate : fact->candidates) {
-                        binder::BoundPropertyRef::ResolvedProperty resolved;
-                        resolved.label_id = candidate.first;
-                        resolved.prop_id = candidate.second;
-                        resolved.type = binder::BoundType::clone(fact->type);
-                        prop->candidates.push_back(std::move(resolved));
-                    }
-                    expr = binder::BoundExpression(std::move(prop));
+                if (fact->prop_slot != binder::INVALID_SLOT_ID) {
+                    expr = binder::BoundExpression(
+                        binder::BoundColumnRef(0, binder::BoundType::clone(fact->type),
+                                               "__endpoint_prop_" + std::to_string(fact->prop_slot), fact->prop_slot));
                     return true;
                 }
             }
@@ -142,6 +120,7 @@ EndpointRefPlans buildEndpointRefPlans(std::vector<EndpointRefFact> facts, binde
     // property; sharing the slot lets the lower PE column flow through and
     // avoids a second Project/PE pair.
     std::map<std::string, std::pair<binder::SlotId, std::string>> ref_slots;
+    std::map<std::string, binder::SlotId> prop_slots;
     auto refKey = [](const EndpointRefFact& fact, bool start) {
         return fact.edge_variable + "#" + std::to_string(fact.edge_slot) + (start ? ":S" : ":E");
     };
@@ -154,6 +133,13 @@ EndpointRefPlans buildEndpointRefPlans(std::vector<EndpointRefFact> facts, binde
         plan.edge_slot = fact.edge_slot;
         plan.edge_type = std::move(fact.edge_type);
         plan.properties = std::move(fact.properties);
+        for (auto& property : plan.properties) {
+            const std::string key = refKey(fact, property.start) + "." + property.property_name;
+            auto& slot = prop_slots[key];
+            if (slot == binder::INVALID_SLOT_ID)
+                slot = alloc.nextInternal();
+            property.prop_slot = slot;
+        }
 
         bool need_start_ref = false;
         bool need_end_ref = false;
