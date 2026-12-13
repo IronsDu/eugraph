@@ -33,6 +33,14 @@ size_t appendProjectItem(std::vector<ProjectPhysicalOp::ProjectItem>& items, Sch
 
 } // namespace
 
+PlanOperatorResult maybeWrapEndpointRef(PlanOperatorResult&& child, const binder::BoundLogicalOperator& op,
+                                        IAsyncGraphDataStore& store, PlanContext& ctx) {
+    auto plan_it = ctx.endpoint_ref_plans.find(&op);
+    if (plan_it == ctx.endpoint_ref_plans.end())
+        return std::move(child);
+    return wrapEndpointRefPlan(std::move(child), plan_it->second, store, ctx);
+}
+
 PlanOperatorResult wrapEndpointRefPlan(PlanOperatorResult&& child, const optimizer::EndpointRefPlan& plan,
                                        IAsyncGraphDataStore& store, PlanContext& ctx) {
     // The endpoint projection needs the edge column from the child. The binder

@@ -8,10 +8,13 @@
 #include "query/planner/bound_expression/bound_function_call.hpp"
 #include "query/planner/bound_expression/bound_property_ref.hpp"
 #include "query/planner/bound_expression/bound_variable_ref.hpp"
+#include "query/planner/logical_plan/operator/bound_aggregate_op.hpp"
 #include "query/planner/logical_plan/operator/bound_filter_op.hpp"
 #include "query/planner/logical_plan/operator/bound_pattern_comprehension_apply_op.hpp"
 #include "query/planner/logical_plan/operator/bound_pattern_comprehension_fork_op.hpp"
 #include "query/planner/logical_plan/operator/bound_project_op.hpp"
+#include "query/planner/logical_plan/operator/bound_sort_op.hpp"
+#include "query/planner/logical_plan/operator/bound_unwind_op.hpp"
 
 #include <functional>
 #include <unordered_map>
@@ -137,6 +140,26 @@ void visit(const binder::BoundLogicalOperator& op,
         fact.consumer = &op;
         for (const auto& item : (*project)->items)
             scanExpression(item.expr, fact, catalog);
+    } else if (const auto* aggregate = std::get_if<std::unique_ptr<binder::BoundAggregateOp>>(&op);
+               aggregate != nullptr && *aggregate) {
+        auto& fact = facts[&op];
+        fact.consumer = &op;
+        for (const auto& key : (*aggregate)->group_keys)
+            scanExpression(key, fact, catalog);
+        for (const auto& agg : (*aggregate)->aggregates) {
+            for (const auto& arg : agg.arguments)
+                scanExpression(arg, fact, catalog);
+        }
+    } else if (const auto* sort = std::get_if<std::unique_ptr<binder::BoundSortOp>>(&op); sort != nullptr && *sort) {
+        auto& fact = facts[&op];
+        fact.consumer = &op;
+        for (const auto& item : (*sort)->items)
+            scanExpression(item.expr, fact, catalog);
+    } else if (const auto* unwind = std::get_if<std::unique_ptr<binder::BoundUnwindOp>>(&op);
+               unwind != nullptr && *unwind) {
+        auto& fact = facts[&op];
+        fact.consumer = &op;
+        scanExpression((*unwind)->list_expr, fact, catalog);
     }
     forEachLogicalChild(op, [&](const binder::BoundLogicalOperator& child) { visit(child, facts, catalog); });
 }

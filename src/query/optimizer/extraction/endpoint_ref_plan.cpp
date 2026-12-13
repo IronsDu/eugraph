@@ -5,8 +5,11 @@
 #include "query/planner/bound_expression/bound_dynamic_property_ref.hpp"
 #include "query/planner/bound_expression/bound_expression_walk.hpp"
 #include "query/planner/bound_expression/bound_property_ref.hpp"
+#include "query/planner/logical_plan/operator/bound_aggregate_op.hpp"
 #include "query/planner/logical_plan/operator/bound_filter_op.hpp"
 #include "query/planner/logical_plan/operator/bound_project_op.hpp"
+#include "query/planner/logical_plan/operator/bound_sort_op.hpp"
+#include "query/planner/logical_plan/operator/bound_unwind_op.hpp"
 
 #include <utility>
 
@@ -97,6 +100,20 @@ void visit(binder::BoundLogicalOperator& op, const EndpointRefPlans& plans) {
                    project != nullptr && *project) {
             for (auto& item : (*project)->items)
                 rewriteExpression(item.expr, plan);
+        } else if (auto* aggregate = std::get_if<std::unique_ptr<binder::BoundAggregateOp>>(&op);
+                   aggregate != nullptr && *aggregate) {
+            for (auto& key : (*aggregate)->group_keys)
+                rewriteExpression(key, plan);
+            for (auto& agg : (*aggregate)->aggregates) {
+                for (auto& arg : agg.arguments)
+                    rewriteExpression(arg, plan);
+            }
+        } else if (auto* sort = std::get_if<std::unique_ptr<binder::BoundSortOp>>(&op); sort != nullptr && *sort) {
+            for (auto& item : (*sort)->items)
+                rewriteExpression(item.expr, plan);
+        } else if (auto* unwind = std::get_if<std::unique_ptr<binder::BoundUnwindOp>>(&op);
+                   unwind != nullptr && *unwind) {
+            rewriteExpression((*unwind)->list_expr, plan);
         }
     }
     forEachLogicalChild(op, [&](binder::BoundLogicalOperator& child) { visit(child, plans); });

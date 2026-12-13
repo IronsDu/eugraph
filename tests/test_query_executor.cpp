@@ -12869,6 +12869,49 @@ TEST_F(QueryExecutorTest, EndpointPropertyUsesProjectPlusProjectionExtract) {
         << "endpoint property evaluation must be served by the explicit PE column";
 }
 
+TEST_F(QueryExecutorTest, EndpointPropertiesInAggregateSortTopNAndUnwind) {
+    blockingWait(async_meta_->addVertexLabelProperties("Person", {{"epName", PropertyType::STRING}}));
+    ASSERT_TRUE(
+        execSync(*executor_, "CREATE (a:Person {epName: 'es1'})-[:KNOWS]->(b:Person {epName: 'es2'})").error.empty());
+
+    auto result = execSync(*executor_, "MATCH (a:Person)-[r:KNOWS]->(b:Person) "
+                                       "RETURN count(DISTINCT startNode(r).epName) AS c");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 1);
+
+    result = execSync(*executor_, "MATCH (a:Person)-[r:KNOWS]->(b:Person) "
+                                  "RETURN startNode(r).epName AS n ORDER BY n");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "es1");
+
+    result = execSync(*executor_, "MATCH (a:Person)-[r:KNOWS]->(b:Person) "
+                                  "RETURN startNode(r).epName AS n ORDER BY n LIMIT 1");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "es1");
+
+    result = execSync(*executor_, "MATCH (a:Person)-[r:KNOWS]->(b:Person) "
+                                  "UNWIND [startNode(r).epName, endNode(r).epName] AS n RETURN n ORDER BY n");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "es1");
+    EXPECT_EQ(std::get<std::string>(result.rows[1][0]), "es2");
+
+    const std::string plan = getExplainPlanText(
+        *executor_, "MATCH (a:Person)-[r:KNOWS]->(b:Person) RETURN count(DISTINCT startNode(r).epName) AS c");
+    EXPECT_NE(plan.find("endpointRefStart(r)"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("ProjectionExtract(load=["), std::string::npos) << plan;
+
+    ExpressionEvaluator::resetMissingPrefetchCount();
+    result = execSync(*executor_, "MATCH (a:Person)-[r:KNOWS]->(b:Person) "
+                                  "RETURN min(startNode(r).epName) AS m");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    EXPECT_EQ(ExpressionEvaluator::missingPrefetchCount(), 0u)
+        << "aggregate endpoint property evaluation must be served by the explicit PE column";
+}
+
 TEST_F(QueryExecutorTest, EndpointPropertyCoalesceAndUserIdSharePath) {
     // Person/City both declare `name` -> endpoint property uses the same
     // coalesced PE column as ordinary weak properties. Person declares `id`

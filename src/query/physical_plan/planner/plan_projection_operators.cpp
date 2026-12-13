@@ -72,9 +72,7 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
-                if (auto plan_it = ctx.endpoint_ref_plans.find(&op); plan_it != ctx.endpoint_ref_plans.end()) {
-                    cr = wrapEndpointRefPlan(std::move(cr), plan_it->second, store, ctx);
-                }
+                cr = maybeWrapEndpointRef(std::move(cr), op, store, ctx);
 
                 // A filter directly above a CrossProduct may be a
                 // cross-scope equality filter whose anonymous right refs
@@ -105,9 +103,7 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                 // Endpoint references in Project items are materialised below
                 // the Project: Project(endpoint VertexRef) -> PE(load=[p]).
                 auto cr = extractChildResult(std::move(child_result));
-                if (auto plan_it = ctx.endpoint_ref_plans.find(&op); plan_it != ctx.endpoint_ref_plans.end()) {
-                    cr = wrapEndpointRefPlan(std::move(cr), plan_it->second, store, ctx);
-                }
+                cr = maybeWrapEndpointRef(std::move(cr), op, store, ctx);
                 // Note: we deliberately do NOT run dispatchProjectionExtract
                 // after Project. Pre-Project PE already appended Construct /
                 // property columns against the topology source; Project's
@@ -142,6 +138,7 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
+                cr = maybeWrapEndpointRef(std::move(cr), op, store, ctx);
                 auto child_op = std::move(cr.op);
 
                 std::vector<AggregatePhysicalOp::GroupKey> group_keys;
@@ -233,6 +230,7 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
+                cr = maybeWrapEndpointRef(std::move(cr), op, store, ctx);
 
                 // ChosenPlan says the child already produces the requested
                 // order (index cursor order): no heap/full sort is needed.
@@ -353,10 +351,7 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                         }
                         auto lm_result = materializeDeferredAfterLimit(std::move(cr), ctx, limit_deferred, store);
                         auto lm_cr = extractChildResult(std::move(lm_result));
-                        if (auto plan_it = ctx.endpoint_ref_plans.find(&v.child);
-                            plan_it != ctx.endpoint_ref_plans.end()) {
-                            lm_cr = wrapEndpointRefPlan(std::move(lm_cr), plan_it->second, store, ctx);
-                        }
+                        lm_cr = maybeWrapEndpointRef(std::move(lm_cr), v.child, store, ctx);
                         return planProjectOperator(project, std::move(lm_cr), ctx);
                     }
                 }
@@ -428,6 +423,7 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
+                cr = maybeWrapEndpointRef(std::move(cr), op, store, ctx);
                 auto child_op = std::move(cr.op);
                 auto child_schema = std::move(cr.output_schema);
                 auto output_types = std::move(cr.output_types);
