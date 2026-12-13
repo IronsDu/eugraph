@@ -35,6 +35,13 @@ static bool toPV(const Value& v, PropertyValue& out) {
     }
     return false;
 }
+/// Walk down the Filter's child through Expand/Project/Filter/Distinct and
+/// collect the Expand chain. `source` is the direct child group of the
+/// innermost Expand: that group is the IndexJoin's left input, so any
+/// Project/Filter/Distinct below the last Expand (where dynamic key columns may
+/// be computed) must stay inside the source subtree. Descending past them used
+/// to select the base scan and lose columns such as `WITH p, p.name AS key`
+/// (#345).
 static bool chainDbg(Memo& memo, GroupId gid, std::vector<binder::BoundIndexJoinOp::EdgeStep>& chain, GroupId& source,
                      std::unordered_set<GroupId>& seen) {
     if (!seen.insert(gid).second)
@@ -51,19 +58,25 @@ static bool chainDbg(Memo& memo, GroupId gid, std::vector<binder::BoundIndexJoin
             st.direction = (*e)->direction;
             st.dst_label_ids = (*e)->dst_label_ids;
             chain.push_back(std::move(st));
-            if (!ge.child_groups.empty() && chainDbg(memo, ge.child_groups[0], chain, source, seen))
+            if (ge.child_groups.empty()) {
+                chain.pop_back();
+                continue;
+            }
+            GroupId child_source = INVALID_GROUP_ID;
+            if (chainDbg(memo, ge.child_groups[0], chain, child_source, seen)) {
+                source = child_source;
                 return true;
-            chain.pop_back();
+            }
+            // No deeper Expand: this is the innermost step. Its direct child
+            // (even when it is a Project/Filter/Distinct) is the source subtree.
+            source = ge.child_groups[0];
+            return true;
         } else if (std::holds_alternative<std::unique_ptr<binder::BoundProjectOp>>(ge.op) ||
                    std::holds_alternative<std::unique_ptr<binder::BoundFilterOp>>(ge.op) ||
                    std::holds_alternative<std::unique_ptr<binder::BoundDistinctOp>>(ge.op)) {
             if (!ge.child_groups.empty() && chainDbg(memo, ge.child_groups[0], chain, source, seen))
                 return true;
         }
-    }
-    if (!chain.empty()) {
-        source = gid;
-        return true;
     }
     return false;
 }
@@ -207,6 +220,21 @@ std::vector<std::unique_ptr<GroupExpr>> GenerateIndexJoinRule::substitute(GroupE
     // source rows themselves (IndexScanValues per key), which is exactly what no
     // other rule can express. See physical-planner-residue-audit J8.
     if (!out->dynamic_key)
+        return {};
+    if (source == INVALID_GROUP_ID)
+        return {};
+    // Lowering binds both the chain source variable and the dynamic key from
+    // the left input schema. A Project/Filter/Distinct above the base scan may
+    // compute the key, so reject (and let the generic forward plan run) when
+    // either column is not actually produced by the selected source subtree.
+    // Without this guard planIndexJoin fails the whole statement with
+    // "IndexJoin: key missing" (#345).
+    const LogProp& source_lp = memo.getGroup(source).getLogProp(memo, memo.getCatalog());
+    auto source_has = [&](const std::string& variable) {
+        return std::any_of(source_lp.columns.begin(), source_lp.columns.end(),
+                           [&](const ColumnInfo& column) { return column.variable == variable; });
+    };
+    if (!source_has(out->source_variable) || !source_has(out->dynamic_key_variable))
         return {};
 
     uint32_t idx = 0;
