@@ -136,6 +136,28 @@ namespace {
 /// P9a: create the shared runtime boundary states from the optimizer analysis.
 /// Called after `analyzeExpandStrategy` on the same materialized tree, so the
 /// TopN/Expand pointers the lowering sees are the keys used here.
+void dumpPEPlans(const PlanContext& ctx) {
+    if (std::getenv(config::kEnvDplDebug) == nullptr)
+        return;
+    for (const auto& [slot, pi] : ctx.extraction_info) {
+        std::string props;
+        for (size_t i = 0; i < pi.prop_order.size() && i < pi.prop_slot_ids.size(); ++i) {
+            if (i)
+                props += ",";
+            props += std::to_string(pi.prop_order[i].first) + "." + std::to_string(pi.prop_order[i].second) + "->" +
+                     std::to_string(pi.prop_slot_ids[i]);
+        }
+        std::string coalesce;
+        for (const auto& [name, co] : pi.coalesce_vertices) {
+            if (!coalesce.empty())
+                coalesce += ",";
+            coalesce += name + "->" + std::to_string(co.slot_id);
+        }
+        spdlog::info("[PE] slot={} src={} obj={} props=[{}] coalesce=[{}]", slot, pi.source_slot_id, pi.object_slot_id,
+                     props, coalesce);
+    }
+}
+
 bool endpointRefEnabled() {
     static const bool disabled = std::getenv(config::kEnvEndpointRefOff) != nullptr;
     return !disabled;
@@ -250,6 +272,7 @@ PhysicalPlanner::planBound(binder::BoundLogicalPlan& bound_plan, IAsyncGraphData
     ctx.split_pe_plans = optimizer::buildExtractionPlans(
         ctx.requirements, source_types, optimizer::analyzePlan(bound_plan.root).property, ctx.slot_allocator);
     ctx.extraction_info = ctx.split_pe_plans.all;
+    dumpPEPlans(ctx);
     if (auto error = validateEndpointRefPlans(ctx); !error.empty())
         return error;
 
@@ -335,6 +358,7 @@ PhysicalPlanner::planChosen(const optimizer::ChosenPlan& chosen, IAsyncGraphData
     ctx.split_pe_plans = optimizer::buildExtractionPlans(
         ctx.requirements, source_types, optimizer::analyzePlan(materialized).property, ctx.slot_allocator);
     ctx.extraction_info = ctx.split_pe_plans.all;
+    dumpPEPlans(ctx);
     if (auto error = validateEndpointRefPlans(ctx); !error.empty())
         return error;
     lowering::lowerAliasPassthrough(materialized, ctx.extraction_info, ctx.var_slots, ctx.alias_map,
