@@ -457,6 +457,11 @@ Set(items=[n.count = n.count + 1])
 - 待办：把写算子内部的旧值/标签读取抽成 `ReadEntityForWrite`（或明确的 DML 内部读
   例外清单），并写入 explain/PROFILE；DML 并发/事务边界测试。
 
+`endpointRefAt(list, index)` 也失败：把 list/index 拆成两个独立实参后，
+`list.elements[index].value` 仍是 `ListValuePtr`（variant idx=14）。说明
+`relationships(p)` 这条 list 的 element 表示或实参绑定与预期不同，不能靠
+函数层直接索引解决；需要先确认 `rels` 的实际列表示（或先 Project 出 element 列）。
+
 ### shortestPath endpoint 的已知阻塞
 
 `startNode(rels[0]).name` 目前仍走旧路径。实测把 subscript 作为 `endpointRef`
