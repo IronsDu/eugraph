@@ -188,7 +188,11 @@ std::string validateEndpointRefPlans(const PlanContext& ctx) {
                 found = pi.coalesce_vertices.find(property.property_name) != pi.coalesce_vertices.end();
             }
             if (!found)
-                return "internal error: endpoint ref property slot missing for " + property.property_name;
+                return "internal error: endpoint ref property slot missing for " + property.property_name +
+                       " (ref_slot=" + std::to_string(ref_slot) +
+                       ", candidates=" + std::to_string(property.candidates.size()) +
+                       ", pe_props=" + std::to_string(pi.prop_order.size()) +
+                       ", pe_coalesce=" + std::to_string(pi.coalesce_vertices.size()) + ")";
         }
     }
     return {};
