@@ -11,6 +11,7 @@
 #include "query/planner/logical_plan/operator/bound_sort_op.hpp"
 #include "query/planner/logical_plan/operator/bound_unwind_op.hpp"
 
+#include <map>
 #include <utility>
 
 namespace eugraph {
@@ -123,6 +124,14 @@ void visit(binder::BoundLogicalOperator& op, const EndpointRefPlans& plans) {
 
 EndpointRefPlans buildEndpointRefPlans(std::vector<EndpointRefFact> facts, binder::SlotAllocator& alloc) {
     EndpointRefPlans plans;
+    // Reuse one endpoint column per (edge binding, endpoint) across consumers.
+    // A Sort and its parent Project commonly reference the same endpoint
+    // property; sharing the slot lets the lower PE column flow through and
+    // avoids a second Project/PE pair.
+    std::map<std::string, std::pair<binder::SlotId, std::string>> ref_slots;
+    auto refKey = [](const EndpointRefFact& fact, bool start) {
+        return fact.edge_variable + "#" + std::to_string(fact.edge_slot) + (start ? ":S" : ":E");
+    };
     for (auto& fact : facts) {
         if (fact.consumer == nullptr || !fact.valid)
             continue;
@@ -142,12 +151,22 @@ EndpointRefPlans buildEndpointRefPlans(std::vector<EndpointRefFact> facts, binde
                 need_end_ref = true;
         }
         if (need_start_ref) {
-            plan.start_ref_slot = alloc.nextInternal();
-            plan.start_ref_name = "__endpoint_start_ref_" + std::to_string(plan.start_ref_slot);
+            auto& entry = ref_slots[refKey(fact, true)];
+            if (entry.first == binder::INVALID_SLOT_ID) {
+                entry.first = alloc.nextInternal();
+                entry.second = "__endpoint_start_ref_" + std::to_string(entry.first);
+            }
+            plan.start_ref_slot = entry.first;
+            plan.start_ref_name = entry.second;
         }
         if (need_end_ref) {
-            plan.end_ref_slot = alloc.nextInternal();
-            plan.end_ref_name = "__endpoint_end_ref_" + std::to_string(plan.end_ref_slot);
+            auto& entry = ref_slots[refKey(fact, false)];
+            if (entry.first == binder::INVALID_SLOT_ID) {
+                entry.first = alloc.nextInternal();
+                entry.second = "__endpoint_end_ref_" + std::to_string(entry.first);
+            }
+            plan.end_ref_slot = entry.first;
+            plan.end_ref_name = entry.second;
         }
         plans.emplace(plan.consumer, std::move(plan));
     }

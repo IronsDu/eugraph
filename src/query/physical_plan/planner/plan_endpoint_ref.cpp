@@ -33,10 +33,49 @@ size_t appendProjectItem(std::vector<ProjectPhysicalOp::ProjectItem>& items, Sch
 
 } // namespace
 
+namespace {
+
+bool endpointSlotsAvailable(const PlanOperatorResult& child, const optimizer::EndpointRefPlan& plan,
+                            const PlanContext& ctx) {
+    for (const auto& property : plan.properties) {
+        const binder::SlotId ref_slot = property.start ? plan.start_ref_slot : plan.end_ref_slot;
+        if (ref_slot == binder::INVALID_SLOT_ID || child.slot_layout.getColumnIndex(ref_slot) < 0)
+            return false;
+        auto it = ctx.extraction_info.find(ref_slot);
+        if (it == ctx.extraction_info.end())
+            return false;
+        const optimizer::PEPlan& pi = it->second;
+        if (property.candidates.size() == 1) {
+            const auto& candidate = property.candidates.front();
+            binder::SlotId prop_slot = binder::INVALID_SLOT_ID;
+            for (size_t i = 0; i < pi.prop_order.size() && i < pi.prop_slot_ids.size(); ++i) {
+                if (pi.prop_order[i].first == candidate.first && pi.prop_order[i].second == candidate.second) {
+                    prop_slot = pi.prop_slot_ids[i];
+                    break;
+                }
+            }
+            if (prop_slot == binder::INVALID_SLOT_ID || child.slot_layout.getColumnIndex(prop_slot) < 0)
+                return false;
+        } else {
+            auto co = pi.coalesce_vertices.find(property.property_name);
+            if (co == pi.coalesce_vertices.end() || child.slot_layout.getColumnIndex(co->second.slot_id) < 0)
+                return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 PlanOperatorResult maybeWrapEndpointRef(PlanOperatorResult&& child, const binder::BoundLogicalOperator& op,
                                         IAsyncGraphDataStore& store, PlanContext& ctx) {
     auto plan_it = ctx.endpoint_ref_plans.find(&op);
     if (plan_it == ctx.endpoint_ref_plans.end())
+        return std::move(child);
+    // The endpoint columns may already be published by a lower consumer's PE
+    // (Sort/TopN pass child columns through). Reusing them keeps one explicit
+    // load instead of duplicating Project+PE above every consumer.
+    if (endpointSlotsAvailable(child, plan_it->second, ctx))
         return std::move(child);
     return wrapEndpointRefPlan(std::move(child), plan_it->second, store, ctx);
 }
