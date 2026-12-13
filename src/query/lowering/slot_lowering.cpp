@@ -341,6 +341,15 @@ void rewriteOp(binder::BoundLogicalOperator& op, const PEPlans& plans, const Slo
                         for (auto& arg : agg.arguments)
                             rewriteExpr(arg, plans, resolver);
                 }
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundVarLenExpandOp>>) {
+                if (v) {
+                    for (auto& [_, exprs] : v->edge_prop_filter_exprs) {
+                        for (auto& entry : exprs) {
+                            if (entry.second)
+                                rewriteExpr(*entry.second, plans, resolver);
+                        }
+                    }
+                }
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundUnwindOp>>) {
                 if (v)
                     rewriteExpr(v->list_expr, plans, resolver);
