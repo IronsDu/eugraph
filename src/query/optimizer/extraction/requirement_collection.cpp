@@ -214,6 +214,21 @@ void collectExprReqs(const binder::BoundExpression& expr, PlanRequirements& reqs
                 else if (auto* cref = std::get_if<binder::BoundColumnRef>(&ptr->object))
                     is_edge = (cref->type.kind == binder::BoundTypeKind::EDGE);
                 auto& vr = reqs[canon];
+                // A property that only exists in the weak space has no declared
+                // label home; its value can still be present under __anon__ on
+                // any row. Flat per-label columns cannot resolve that home, so
+                // materialise the vertex and let the evaluator pick it.
+                bool weak_only = !ptr->candidates.empty();
+                for (const auto& cand : ptr->candidates) {
+                    if (cand.label_id != anonLabelId) {
+                        weak_only = false;
+                        break;
+                    }
+                }
+                if (weak_only) {
+                    vr.need_whole_vertex = true;
+                    return;
+                }
                 if (is_edge) {
                     // Multi-candidate edge property access (e.g. r.x where r's
                     // label is ambiguous across >1 edge labels): cannot resolve
