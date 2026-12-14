@@ -1,5 +1,6 @@
 #include "query/physical_plan/operator/aggregate_physical_op.hpp"
 
+#include "query/dataset/memory_size.hpp"
 #include "query/dataset/row.hpp"
 #include "query/evaluator/expression_evaluator.hpp"
 #include "query/physical_plan/operator/aggregate_distinct_set.hpp"
@@ -79,6 +80,7 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
     struct GroupState {
         std::vector<std::unique_ptr<function::AggStateBase>> agg_states;
         std::vector<AggregateDistinctSet> distinct_sets;
+        uint64_t dynamic_bytes = 0;
     };
 
     // Aggregate arguments are evaluated once per chunk into typed Columns.
@@ -90,6 +92,18 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
     };
 
     const bool has_aggregates = !aggregates_.empty();
+    bool has_dynamic_memory = false;
+    bool has_distinct_sets = false;
+    for (const auto& agg : aggregates_) {
+        if (agg.func_def && agg.func_def->agg_state_memory)
+            has_dynamic_memory = true;
+        if (agg.distinct)
+            has_distinct_sets = true;
+    }
+    constexpr uint64_t kGroupFixedOverhead = 128;
+    constexpr uint64_t kAggregateFixedOverhead = 96;
+    const uint64_t group_fixed_bytes =
+        kGroupFixedOverhead + static_cast<uint64_t>(aggregates_.size()) * kAggregateFixedOverhead;
 
     // Argument storage is fixed by the bound expression types: typed for
     // concrete scalars, ANY otherwise. DISTINCT key sets follow the first
@@ -159,6 +173,7 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
     // Pointers into the node-based unordered_map stay valid across rehash;
     // output does not need to re-hash/re-compare nested list/path keys.
     std::vector<GroupState*> group_states;
+    MemoryReservation memory(memoryTracker(), 0, MemoryClass::OperatorState);
 
     // Global aggregation (no GROUP BY) has exactly one group. Keeping it out of
     // the hash map removes a Row construction + lookup from every input row.
@@ -173,6 +188,24 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
             state.agg_states.push_back(agg.func_def && agg.func_def->agg_init ? agg.func_def->agg_init() : nullptr);
             state.distinct_sets.emplace_back(distinct_kinds[i]);
         }
+    };
+
+    auto refresh_group_memory = [&](GroupState& state) {
+        if (!has_dynamic_memory && !has_distinct_sets)
+            return;
+        uint64_t current = 0;
+        for (size_t i = 0; i < aggregates_.size(); ++i) {
+            const auto& agg = aggregates_[i];
+            if (agg.func_def && agg.func_def->agg_state_memory && state.agg_states[i])
+                current += agg.func_def->agg_state_memory(*state.agg_states[i]);
+            if (agg.distinct)
+                current += state.distinct_sets[i].memoryBytes();
+        }
+        if (current > state.dynamic_bytes)
+            memory.grow(current - state.dynamic_bytes);
+        else if (current < state.dynamic_bytes)
+            memory.shrink(state.dynamic_bytes - current);
+        state.dynamic_bytes = current;
     };
 
     auto update_row = [&](GroupState& state, size_t row) {
@@ -203,6 +236,7 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
                                            row};
             agg.func_def->agg_update(*state.agg_states[i], input);
         }
+        refresh_group_memory(state);
     };
 
     auto child_gen = cancellable(child_->executeChunkTraced());
@@ -248,6 +282,7 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
             if (!has_single_group) {
                 init_group(single_group);
                 has_single_group = true;
+                memory.grow(group_fixed_bytes);
             }
             for (size_t i = 0; i < aggregates_.size(); ++i) {
                 if (!batch_update[i] || !single_group.agg_states[i])
@@ -278,6 +313,7 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
                     *single_group.agg_states[i],
                     std::span<const Column* const>(plan.arg_views.data(), plan.arg_views.size()), rows);
             }
+            refresh_group_memory(single_group);
         }
 
         if (!needs_row_updates && group_keys_.empty())
@@ -296,6 +332,8 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
 
             auto it = groups.find(key);
             if (it == groups.end()) {
+                const uint64_t key_bytes = estimateRowBytes(key);
+                memory.grow(key_bytes * 2 + group_fixed_bytes);
                 GroupState gs;
                 init_group(gs);
                 it = groups.emplace(std::move(key), std::move(gs)).first;

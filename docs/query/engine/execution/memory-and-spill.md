@@ -1,6 +1,7 @@
 # 内存预算与磁盘溢写（MemoryTracker + Spill）
 
-> 状态：设计（未实现）。P10 设计草案，待开发者评审后分阶段实现。
+> 状态：部分实现（阶段 0）。JSON 配置、MemoryTracker 层级/预算、默认预算与目标算子
+> 记账、PROFILE 内存字段已实现；spill（阶段 1+）尚未实现。
 > 本文内容：统一内存记账/预算、磁盘溢写基础设施、Sort / HashJoin / HashAggregate /
 > Distinct / DynamicIndexJoin 的溢写路线、观测和验收。
 > 关联：[optimizer-roadmap.md](../../../development/optimizer-roadmap.md) P10、
@@ -10,6 +11,11 @@
 > [order-topn.md](../operators/order-topn.md)、
 > [profile.md](profile.md)、
 > [configuration.md](../../../program/design/configuration.md)。
+
+> 阶段 0 已实现：`MemoryTracker` / `MemoryReservation`、查询/进程两级预算、
+> Sort/Aggregate/Distinct/HashJoin/DynamicIndexJoin 的大状态记账、默认 1 GiB / 4 GiB /
+> 8 GiB 配置、PROFILE 内存字段（C++ profile + Bolt/Web eugraph 扩展）。spill 的
+> requested/granted 管理器、临时文件与编解码属于阶段 1+，尚未实现。
 
 ## 0. 决策摘要
 
@@ -265,6 +271,9 @@ public:
 
 ### 4.3 Spill 预算：requested vs granted
 
+> 阶段 0 只实现 §4.2 的硬上限与各算子的显式 `MemoryReservation`；本节属于阶段 1+
+> 的 spill 预算设计，尚未落地。
+
 - 每个可 spill 算子向 query 的 `SpillMemoryManager` 注册一个 spill 状态：
   `requested` = 当前输入若全部放内存所需的字节；`granted` = 当前允许驻留的字节。
   算子保证内存驻留不超过 `granted`；超过时按 §6 的算法 spill，直到降回。
@@ -500,6 +509,10 @@ O(input) 临时字节，破坏当前流式聚合的核心优势。仅在没有�
   `requested`/`granted` 及调整次数；
 - 已写/已读 spill 字节、run 数、分区数、spill 失败/回退次数；
 - 语句汇总的查询峰值、全局峰值和当前限额。
+
+阶段 0 已在 C++ `ProfileNode`/`QueryProfile` 与 Bolt 的 `eugraph` 扩展中输出这些字段；
+Thrift/shell 的 `ProfileNode`/`QueryProfile` IDL optional 字段尚未新增，需单独修改
+`proto/eugraph.thrift` 并重新生成后再覆盖。
 
 错误消息和日志至少包含：算子名、请求/当前/上限字节、是语句还是全局预算、
 spill 是否已开启、临时目录路径（不记录数据内容）。`EXPLAIN` 不增加“一定 spill”

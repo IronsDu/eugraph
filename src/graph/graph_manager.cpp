@@ -21,12 +21,14 @@ GraphManager::~GraphManager() {
 }
 
 bool GraphManager::init(const std::string& data_dir, int io_threads, int compute_threads, int checkpoint_interval_sec,
-                        const std::string& data_wt_config) {
+                        const std::string& data_wt_config, const QueryMemoryConfig& memory) {
     data_dir_ = data_dir;
     io_threads_ = io_threads;
     compute_threads_ = compute_threads;
     checkpoint_interval_sec_ = checkpoint_interval_sec;
     data_wt_config_ = data_wt_config;
+    query_memory_ = memory;
+    global_memory_tracker_ = std::make_shared<compute::MemoryTracker>("process", memory.global_limit_bytes);
 
     auto t0 = std::chrono::steady_clock::now();
 
@@ -467,6 +469,8 @@ std::unique_ptr<GraphInstance> GraphManager::openGraphInstanceUnchecked(uint32_t
     compute::QueryExecutor::Config executor_config;
     executor_config.compute_threads = compute_threads_;
     executor_config.compute_pool = compute_pool_;
+    executor_config.memory = query_memory_;
+    executor_config.global_memory_tracker = global_memory_tracker_;
     instance->executor = std::make_unique<compute::QueryExecutor>(*instance->async_data, *instance->async_meta,
                                                                   *instance->session_pool, executor_config);
     instance->executor->setIndexRegistry(instance->index_registry.get());

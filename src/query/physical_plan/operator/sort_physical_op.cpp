@@ -1,5 +1,6 @@
 #include "query/physical_plan/operator/sort_physical_op.hpp"
 #include "common/types/temporal_value.hpp"
+#include "query/dataset/memory_size.hpp"
 #include "query/dataset/row.hpp"
 #include "query/evaluator/columnar_kernels.hpp"
 #include "query/evaluator/expression_evaluator.hpp"
@@ -34,6 +35,7 @@ folly::coro::AsyncGenerator<DataChunk> SortPhysicalOp::executeChunk() {
     std::vector<DataChunk> chunks;
     std::vector<std::vector<Column>> chunk_keys;
     std::vector<std::pair<size_t, size_t>> refs;
+    MemoryReservation memory(memoryTracker(), 0, MemoryClass::OperatorState);
 
     auto rowLess = [&](const Row& a, const Row& b) {
         for (size_t i = 0; i < n_keys; ++i) {
@@ -68,14 +70,18 @@ folly::coro::AsyncGenerator<DataChunk> SortPhysicalOp::executeChunk() {
                     row.push_back(chunk->getValue(c, r));
                 for (size_t k = 0; k < n_keys; ++k)
                     row.push_back(key_cols[k].getValue(r));
+                memory.grow(estimateRowBytes(row));
                 all_rows.push_back(std::move(row));
             }
             continue;
         }
 
+        const uint64_t chunk_bytes = estimateDataChunkBytes(*chunk);
+        const uint64_t key_bytes = estimateColumnsBytes(key_cols);
         const size_t ci = chunks.size();
         chunks.push_back(std::move(*chunk));
         chunk_keys.push_back(std::move(key_cols));
+        memory.grow(chunk_bytes + key_bytes + static_cast<uint64_t>(n) * sizeof(std::pair<size_t, size_t>));
         for (size_t r = 0; r < n; ++r)
             refs.emplace_back(ci, r);
     }
@@ -125,6 +131,7 @@ folly::coro::AsyncGenerator<DataChunk> SortPhysicalOp::executeChunk() {
         co_return;
 
     std::vector<size_t> indices(all_rows.size());
+    memory.grow(static_cast<uint64_t>(indices.size()) * sizeof(size_t));
     std::iota(indices.begin(), indices.end(), 0);
     std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) { return rowLess(all_rows[a], all_rows[b]); });
 

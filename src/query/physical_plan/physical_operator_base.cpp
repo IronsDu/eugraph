@@ -127,6 +127,7 @@ folly::coro::AsyncGenerator<DataChunk> PhysicalOperator::executeChunkTracedImpl(
     // destroyed record across threads (#310).
     if (!trace_record_)
         trace_record_ = query_ctx_->addOpTrace(toString(), query_ctx_->currentOpTrace());
+    ensureMemoryTracker();
     std::shared_ptr<StorageOpCounters> const node_counters = trace_record_->counters;
     OpTraceRecord* const self = trace_record_.get();
     StorageProfileState* const state = query_ctx_->profileState();

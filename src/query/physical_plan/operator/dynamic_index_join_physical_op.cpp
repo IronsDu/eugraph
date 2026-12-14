@@ -1,5 +1,6 @@
 #include "query/physical_plan/operator/dynamic_index_join_physical_op.hpp"
 
+#include "query/dataset/memory_size.hpp"
 #include "query/dataset/row_identity.hpp"
 
 #include <stdexcept>
@@ -66,6 +67,10 @@ folly::coro::AsyncGenerator<DataChunk> DynamicIndexJoinPhysicalOp::executeChunk(
     std::unordered_map<Key, std::vector<std::vector<Value>>, RowHash> source_rows;
     std::unordered_set<Key, RowHash> seen_keys;
     std::vector<PropertyValue> index_values;
+    MemoryReservation memory(memoryTracker(), 0, MemoryClass::OperatorState);
+    constexpr uint64_t kSourceMapKeyOverhead = 64;
+    constexpr uint64_t kSourceRowOverhead = 32;
+    constexpr uint64_t kKeySetEntryOverhead = 48;
     size_t build_rows = 0;
 
     // Single pass over source: build join payload and collect distinct index keys.
@@ -80,11 +85,18 @@ folly::coro::AsyncGenerator<DataChunk> DynamicIndexJoinPhysicalOp::executeChunk(
             if (max_build_rows_ > 0 && build_rows >= max_build_rows_)
                 throw std::runtime_error("DynamicIndexJoin source exceeded memory row budget (" +
                                          std::to_string(max_build_rows_) + ")");
+            const RowDigest source_key = digestOf(join_value);
+            const uint64_t source_key_bytes = estimateDigestBytes(source_key);
             std::vector<Value> payload;
             payload.reserve(source_schema_.size());
             for (size_t c = 0; c < source_schema_.size(); ++c)
                 payload.push_back(chunk->getValue(c, row));
-            source_rows[digestOf(join_value)].push_back(std::move(payload));
+            const uint64_t payload_bytes = estimateRowBytes(payload);
+            auto [source_it, inserted_source] = source_rows.try_emplace(source_key);
+            if (inserted_source)
+                memory.grow(source_key_bytes + kSourceMapKeyOverhead);
+            memory.grow(payload_bytes + kSourceRowOverhead);
+            source_it->second.push_back(std::move(payload));
             ++build_rows;
 
             const Value dynamic_key = chunk->getValue(dynamic_key_col_, row);
@@ -92,8 +104,12 @@ folly::coro::AsyncGenerator<DataChunk> DynamicIndexJoinPhysicalOp::executeChunk(
             if (!pv)
                 continue;
             Key key = digestOf(dynamic_key);
-            if (seen_keys.insert(std::move(key)).second)
+            const uint64_t key_bytes = estimateDigestBytes(key);
+            if (seen_keys.insert(std::move(key)).second) {
+                memory.grow(key_bytes + kKeySetEntryOverhead);
+                memory.grow(estimatePropertyValueBytes(*pv) + 8);
                 index_values.push_back(std::move(*pv));
+            }
         }
     }
 

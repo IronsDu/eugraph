@@ -306,6 +306,7 @@ add_library(eugraph_query_engine STATIC
     src/query/evaluator/expr/eval_slice.cpp
     src/query/evaluator/expr/eval_list_comprehension.cpp
     src/query/evaluator/expr/eval_reduce.cpp
+    src/query/physical_plan/memory/memory_tracker.cpp
     src/query/physical_plan/operator/edge_index_scan_physical_op.cpp
     src/query/physical_plan/operator/projection_extract_physical_op.cpp
     src/query/physical_plan/operator/late_materialize_physical_op.cpp
@@ -594,6 +595,24 @@ target_link_libraries(eugraph_shell_lib PUBLIC
 
 # ==================== Server + Shell executables ====================
 
+add_library(eugraph_server_config STATIC
+    src/program/server/server_config.cpp
+)
+
+target_include_directories(eugraph_server_config PUBLIC
+    "${PROJECT_SOURCE_DIR}/src"
+)
+
+target_link_libraries(eugraph_server_config PUBLIC
+    taywee::args
+    nlohmann_json::nlohmann_json
+    spdlog::spdlog
+)
+
+if(EUGRAPH_ENABLE_WEB_CONSOLE)
+    target_compile_definitions(eugraph_server_config PRIVATE EUGRAPH_ENABLE_WEB_CONSOLE=1)
+endif()
+
 add_executable(eugraph-server
     src/program/server/eugraph_server_main.cpp
 )
@@ -605,6 +624,7 @@ target_include_directories(eugraph-server PRIVATE
 
 target_link_libraries(eugraph-server PRIVATE
     taywee::args
+    eugraph_server_config
     eugraph_shell_lib
     eugraph_bolt
     eugraph_query_engine
@@ -815,6 +835,7 @@ if(EUGRAPH_BUILD_TESTS)
     target_link_libraries(query_executor_tests PRIVATE
         eugraph_query_engine
         eugraph_metadata
+        eugraph_server_config
         Folly::folly
         Folly::folly_deps
         GTest::gtest
@@ -824,6 +845,43 @@ if(EUGRAPH_BUILD_TESTS)
 
     add_dependencies(query_executor_tests wiredtiger_ext)
     gtest_add_tests(TARGET query_executor_tests)
+
+    # Server startup configuration: JSON schema, env/cli precedence and validation.
+    add_executable(server_config_tests
+        tests/test_server_config.cpp
+    )
+
+    target_include_directories(server_config_tests PRIVATE
+        "${PROJECT_SOURCE_DIR}/src"
+    )
+
+    target_link_libraries(server_config_tests PRIVATE
+        eugraph_server_config
+        GTest::gtest
+        GTest::gtest_main
+        spdlog::spdlog
+    )
+
+    gtest_add_tests(TARGET server_config_tests)
+
+    # MemoryTracker accounting primitive (no storage/WiredTiger needed).
+    add_executable(memory_tracker_tests
+        tests/test_memory_tracker.cpp
+    )
+
+    target_include_directories(memory_tracker_tests PRIVATE
+        "${PROJECT_SOURCE_DIR}/src"
+    )
+
+    target_link_libraries(memory_tracker_tests PRIVATE
+        eugraph_query_engine
+        Folly::folly
+        Folly::folly_deps
+        GTest::gtest
+        GTest::gtest_main
+    )
+
+    gtest_add_tests(TARGET memory_tracker_tests)
 
     # Exercise the opt-in [io-trace] statement log path (StreamContext destructor,
     # dispatch counter/summary). The normal gtest run keeps EUGRAPH_IO_TRACE unset.

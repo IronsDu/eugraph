@@ -20,6 +20,7 @@
 #include "query/planner/bound_expression/bound_binary_op.hpp"
 #include "query/planner/bound_expression/bound_function_call.hpp"
 #include "query/planner/bound_expression/bound_list.hpp"
+#include "program/server/server_config.hpp"
 #include "query/planner/bound_expression/bound_literal.hpp"
 #include "query/planner/bound_expression/bound_property_ref.hpp"
 #include "storage/data/async_graph_data_store.hpp"
@@ -33,6 +34,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <folly/coro/BlockingWait.h>
 #include <limits>
 #include <set>
@@ -138,6 +140,13 @@ protected:
         sync_data_->close();
         sync_meta_->close();
         std::filesystem::remove_all(db_path_);
+    }
+
+    void recreateExecutorWithQueryMemory(uint64_t query_limit_bytes) {
+        QueryExecutor::Config config;
+        config.memory.query_limit_bytes = query_limit_bytes;
+        executor_ = std::make_unique<QueryExecutor>(*async_data_, *async_meta_, *session_pool_, config);
+        executor_->setSchemaGenerationTracker(schema_generations_);
     }
 
     // Helper: insert test vertices
@@ -3395,6 +3404,13 @@ protected:
         sync_data_->close();
         sync_meta_->close();
         std::filesystem::remove_all(db_path_);
+    }
+
+    void recreateExecutorWithQueryMemory(uint64_t query_limit_bytes) {
+        QueryExecutor::Config config;
+        config.memory.query_limit_bytes = query_limit_bytes;
+        executor_ = std::make_unique<QueryExecutor>(*async_data_, *async_meta_, *session_pool_, config);
+        executor_->setSchemaGenerationTracker(std::make_shared<SchemaGenerationTracker>());
     }
 
     void insertPersonData() {
@@ -14590,4 +14606,158 @@ TEST_F(QueryExecutorTest, TopNDynamicBoundaryKeepsResultsAndAttaches) {
     auto loose_result = execSync(*executor_, loose);
     ASSERT_TRUE(loose_result.error.empty()) << loose_result.error;
     EXPECT_EQ(loose_result.rows.size(), 4000u);
+}
+
+// ============================================================
+// Memory budgets (P10 phase 0)
+// ============================================================
+
+TEST_F(QueryExecutorTest, QueryMemoryBudgetRejectsSortOverBudget) {
+    insertTestVertices();
+    const std::string query = "MATCH (n:Person) RETURN n.name AS name ORDER BY name";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("Sort"), std::string::npos) << plan;
+
+    recreateExecutorWithQueryMemory(8);
+    auto result = execSync(*executor_, query);
+    ASSERT_FALSE(result.error.empty());
+    EXPECT_NE(result.error.find("MemoryLimitExceeded"), std::string::npos) << result.error;
+    EXPECT_NE(result.error.find("Sort"), std::string::npos) << result.error;
+}
+
+TEST_F(QueryExecutorTest, QueryMemoryBudgetAllowsSortWithinBudget) {
+    insertTestVertices();
+    recreateExecutorWithQueryMemory(1u << 20);
+    auto result = execSync(*executor_, "MATCH (n:Person) RETURN n.name AS name ORDER BY name");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 5u);
+    for (size_t i = 0; i < result.rows.size(); ++i) {
+        ASSERT_TRUE(std::holds_alternative<std::string>(result.rows[i][0]));
+        EXPECT_EQ(std::get<std::string>(result.rows[i][0]), "name" + std::to_string(i + 1));
+    }
+}
+
+TEST_F(QueryExecutorTest, QueryMemoryBudgetRejectsDistinctOverBudget) {
+    insertTestVertices();
+    const std::string query = "MATCH (n:Person) RETURN DISTINCT n.name AS name";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("Distinct"), std::string::npos) << plan;
+
+    recreateExecutorWithQueryMemory(8);
+    auto result = execSync(*executor_, query);
+    ASSERT_FALSE(result.error.empty());
+    EXPECT_NE(result.error.find("MemoryLimitExceeded"), std::string::npos) << result.error;
+    EXPECT_NE(result.error.find("Distinct"), std::string::npos) << result.error;
+}
+
+TEST_F(QueryExecutorTest, QueryMemoryBudgetRejectsHashJoinOverBudget) {
+    ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name:'same'}), (b:Person {name:'same'}), "
+                                     "(c:Person {name:'other'})")
+                    .error.empty());
+    async_meta_->setLabelVertexCount(PERSON_LABEL, 3);
+    const std::string query = "MATCH (a:Person), (b:Person) WHERE a.name = b.name RETURN a.name AS name";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+
+    recreateExecutorWithQueryMemory(8);
+    auto result = execSync(*executor_, query);
+    ASSERT_FALSE(result.error.empty());
+    EXPECT_NE(result.error.find("MemoryLimitExceeded"), std::string::npos) << result.error;
+    EXPECT_NE(result.error.find("HashJoin"), std::string::npos) << result.error;
+}
+
+TEST_F(QueryExecutorTest, QueryMemoryLimitFromJsonConfigIsEnforced) {
+    ScopedEnvVar query_env("EUGRAPH_QUERY_MEMORY_BYTES", "");
+    ScopedEnvVar global_env("EUGRAPH_GLOBAL_QUERY_MEMORY_BYTES", "");
+    ScopedEnvVar spill_env("EUGRAPH_SPILL_MAX_BYTES", "");
+    ScopedEnvVar spill_dir_env("EUGRAPH_SPILL_DIR", "");
+    ScopedEnvVar spill_off_env("EUGRAPH_SPILL_OFF", "");
+    insertTestVertices();
+
+    const std::string config_path = db_path_ + "/query-memory.json";
+    {
+        std::ofstream out(config_path);
+        out << R"({"version": 1, "query": {"memory": {"limit": "8B"}}})";
+    }
+    std::string program = "eugraph-server";
+    std::string config_flag = "--config";
+    std::string file = config_path;
+    char* argv[] = {program.data(), config_flag.data(), file.data(), nullptr};
+    auto parsed = server::parseServerConfig(3, argv);
+    ASSERT_TRUE(parsed.error.empty()) << parsed.error;
+    ASSERT_EQ(parsed.config.query_memory.query_limit_bytes, 8u);
+
+    QueryExecutor::Config config;
+    config.memory = parsed.config.query_memory;
+    executor_ = std::make_unique<QueryExecutor>(*async_data_, *async_meta_, *session_pool_, config);
+    executor_->setSchemaGenerationTracker(schema_generations_);
+    auto result = execSync(*executor_, "MATCH (n:Person) RETURN n.name AS name ORDER BY name");
+    ASSERT_FALSE(result.error.empty());
+    EXPECT_NE(result.error.find("MemoryLimitExceeded"), std::string::npos) << result.error;
+    EXPECT_NE(result.error.find("Sort"), std::string::npos) << result.error;
+}
+
+TEST_F(QueryExecutorTest, ProfileReportsMemoryPeakAndLimits) {
+    insertTestVertices();
+    auto ctx = blockingWait(
+        executor_->prepareStream("PROFILE MATCH (n:Person) RETURN n.name AS name ORDER BY name"));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+
+    size_t rows = 0;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto chunk = co_await ctx->gen.next())
+            rows += chunk->numRows();
+    }));
+    EXPECT_EQ(rows, 5u);
+
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    EXPECT_GT(profile.query_memory_peak_bytes, 0u);
+    EXPECT_EQ(profile.query_memory_limit_bytes, uint64_t{1} << 30);
+    EXPECT_GT(profile.global_memory_peak_bytes, 0u);
+    EXPECT_EQ(profile.global_memory_limit_bytes, uint64_t{4} << 30);
+
+    bool saw_sort_memory = false;
+    std::function<void(const ProfileNode&)> walk = [&](const ProfileNode& node) {
+        if (node.operator_type == "Sort" && node.memory_peak_bytes > 0)
+            saw_sort_memory = true;
+        for (const auto& child : node.children)
+            walk(*child);
+    };
+    ASSERT_FALSE(profile.roots.empty());
+    for (const auto& root : profile.roots)
+        walk(*root);
+    EXPECT_TRUE(saw_sort_memory);
+}
+
+TEST_F(QueryExecutorAggTest, QueryMemoryBudgetRejectsCollectGrowth) {
+    insertPersonData();
+    const std::string query = "MATCH (n:Person) RETURN collect(n.age) AS ages";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("Aggregate"), std::string::npos) << plan;
+
+    recreateExecutorWithQueryMemory(300);
+    auto result = execSync(*executor_, query);
+    ASSERT_FALSE(result.error.empty());
+    EXPECT_NE(result.error.find("MemoryLimitExceeded"), std::string::npos) << result.error;
+    EXPECT_NE(result.error.find("Aggregate"), std::string::npos) << result.error;
+}
+
+TEST_F(QueryExecutorAggTest, QueryMemoryBudgetRejectsDistinctAggregateGrowth) {
+    insertPersonData();
+    recreateExecutorWithQueryMemory(300);
+    auto result = execSync(*executor_, "MATCH (n:Person) RETURN count(DISTINCT n.city) AS cities");
+    ASSERT_FALSE(result.error.empty());
+    EXPECT_NE(result.error.find("MemoryLimitExceeded"), std::string::npos) << result.error;
+    EXPECT_NE(result.error.find("Aggregate"), std::string::npos) << result.error;
+}
+
+TEST_F(QueryExecutorAggTest, QueryMemoryBudgetRejectsGroupMapGrowth) {
+    insertPersonData();
+    recreateExecutorWithQueryMemory(500);
+    auto result = execSync(*executor_, "MATCH (n:Person) RETURN n.city AS city, count(*) AS cnt");
+    ASSERT_FALSE(result.error.empty());
+    EXPECT_NE(result.error.find("MemoryLimitExceeded"), std::string::npos) << result.error;
+    EXPECT_NE(result.error.find("Aggregate"), std::string::npos) << result.error;
 }

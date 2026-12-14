@@ -1,12 +1,16 @@
 # 服务配置与 JSON 配置文件设计
 
-> 状态：设计（未实现）。
+> 状态：部分实现（阶段 0：JSON 配置、优先级、校验与 P10 内存/spill 配置字段已实现）。
 > 本文内容：`eugraph-server` 的 JSON 配置文件、CLI/环境变量优先级、严格校验，以及
 > P10 内存/溢写配置的映射。
 > 关联：[server.md](../usage/server.md)、
 > [memory-and-spill.md](../../query/engine/execution/memory-and-spill.md)、
 > [environment-variables.md](../../reference/environment-variables.md)、
 > [loader-design.md](loader-design.md)。
+
+> 阶段 0 已落地 `ServerConfig`、`--config`、JSON 校验、CLI/env/JSON 优先级，以及
+> `query.memory` / `query.spill` 字段解析；`query.spill.*` 目前只解析、校验并透传，
+> 实际 spill 落盘在阶段 1+。
 
 ## 0. 决策摘要
 
@@ -214,24 +218,25 @@ eugraph-server: invalid config '/etc/eugraph/server.json': server.comput_threads
 - `query.spill.max_bytes_per_query` 是单语句同时存在的 spill 临时文件字节峰值
   （磁盘占用），不是累计写入量；累计写入/读取只作为 PROFILE 统计。
 - 这些配置在启动时冻结并传入 `GraphManager` / `QueryExecutor`；不支持运行中修改。
-- 变量名在实现时需同步到 `env_vars.hpp` 与
+- `EUGRAPH_QUERY_MEMORY_BYTES` / `EUGRAPH_GLOBAL_QUERY_MEMORY_BYTES` /
+  `EUGRAPH_SPILL_DIR` / `EUGRAPH_SPILL_MAX_BYTES` / `EUGRAPH_SPILL_OFF` 已接入
+  `server_config.cpp` 的启动读取，并同步到
   [environment-variables.md](../../reference/environment-variables.md)；服务使用文档
-  [server.md](../usage/server.md) 增加 `--config` 和示例。
+  [server.md](../usage/server.md) 已补充 `--config` 和示例。
 
-## 5. 归属与实现建议
+## 5. 归属与实现
 
-- `ServerConfig`、默认值、JSON schema、CLI/env 合并从 `eugraph_server_main.cpp`
-  拆到独立的 server 配置模块（规划：`src/program/server/server_config.*`），使解析
-  和校验可以在不启动服务端的单测里覆盖。
-- 可复用的 JSON 读取、严格字段遍历、size 解析放在通用配置辅助模块
-  （规划：`src/common/config/json_config.*`），loader/shell 以后可以复用；v1 只有
-  server 接入。
-- `eugraph-server` 目标需要链接已存在的 `nlohmann_json::nlohmann_json`
+- `ServerConfig`、默认值、JSON schema、CLI/env 合并已从 `eugraph_server_main.cpp`
+  拆到 `src/program/server/server_config.hpp` 与 `server_config.cpp`
+  （`eugraph_server_config` 静态库），
+  解析和校验可以在不启动服务端的 `server_config_tests` 中覆盖。
+- JSON 读取、严格字段遍历、size 解析目前是 `server_config.cpp` 内部的静态 helper；
+  等 loader/shell 需要复用时再抽出通用模块，不为了未来使用提前增加公共接口。
+- `eugraph_server_config` 链接已存在的 `nlohmann_json::nlohmann_json`
   （仓库现有依赖；不是新增第三方）。
 - `main` 只保留：解析 CLI / 读取配置 / 校验 / 打印生效值 / 调用 `GraphManager`。
-  配置校验必须发生在打开数据库、创建 `GraphManager`、创建线程池和监听端口之前。
-- 错误统一走 `spdlog::error` 并返回非 0；不要用异常文本当唯一接口，也不要在错误
-  消息里打印整个配置文件。
+  配置校验发生在打开数据库、创建 `GraphManager`、创建线程池和监听端口之前。
+- 错误统一走 `spdlog::error` 并返回非 0；不把整个配置文件内容写进错误消息。
 
 ## 6. 测试矩阵
 
@@ -246,14 +251,13 @@ eugraph-server: invalid config '/etc/eugraph/server.json': server.comput_threads
 - 环境变量：新预算变量的合法性、`EUGRAPH_SPILL_OFF=1` 只影响 spill、旧变量行为不变；
 - `--config`/CLI 帮助文本、启动日志的有效值（不泄露文件内容）。
 
-## 7. 待确认问题（建议方案已写在正文）
+## 7. 已采用的实现取舍
 
-1. **v1 范围**：一次覆盖全部 `eugraph-server` 启动参数并承接 P10 内存/spill
-   （推荐），还是只先加 `query.memory` / `query.spill`；
-2. **`version` 与 `_comment`**：`version` 必填为 1、允许 `_comment`（推荐），
-   还是省略版本以简化手写配置；
-3. **默认查找**：只接受显式 `--config`、不自动搜索默认路径（推荐），还是增加
-   默认配置文件位置；
-4. **相对路径基准**：JSON 路径相对配置文件目录（推荐），还是统一相对进程 CWD；
-5. **预算 CLI flags**：P10 预算项 v1 只通过 JSON/env 配置（推荐），还是同时加
-   对应的 server CLI 参数。
+1. v1 覆盖全部 `eugraph-server` 启动参数，并承接 P10 内存/spill 配置字段；
+2. `version` 必填为 1，允许 `_comment`（字符串或字符串数组）；
+3. 只接受显式 `--config`，不自动搜索默认配置文件位置；
+4. JSON 中的相对路径相对配置文件目录解析，CLI/env 路径相对进程当前目录；
+5. P10 预算项 v1 只通过 JSON/env 配置，不新增 CLI flags（现有 server flag 仍可覆盖
+   JSON 中对应字段）；
+6. spill 落盘尚未实现：`query.spill.*` 只解析、校验并透传，阶段 1 实现后才会产生
+   实际落盘行为。

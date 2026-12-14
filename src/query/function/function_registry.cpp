@@ -1037,6 +1037,19 @@ Value finalizePercentileContState(const AggStateBase& s) {
     return static_cast<const aggregate::PercentileContState&>(s).finalize();
 }
 
+uint64_t memoryMinState(const AggStateBase& s) {
+    return static_cast<const aggregate::MinState&>(s).memoryBytes();
+}
+uint64_t memoryMaxState(const AggStateBase& s) {
+    return static_cast<const aggregate::MaxState&>(s).memoryBytes();
+}
+uint64_t memoryCollectState(const AggStateBase& s) {
+    return static_cast<const aggregate::CollectState&>(s).memoryBytes();
+}
+uint64_t memoryPercentileState(const AggStateBase& s) {
+    return static_cast<const aggregate::PercentileStateBase&>(s).memoryBytes();
+}
+
 } // namespace
 
 void FunctionRegistry::registerAggregateBuiltins() {
@@ -1044,7 +1057,7 @@ void FunctionRegistry::registerAggregateBuiltins() {
 
     auto add = [this](std::string name, std::vector<binder::BoundType> args, BoundType ret, bool variadic,
                       bool keeps_nulls, AggInitFn init, AggUpdateFn update, AggFinalizeFn finalize,
-                      AggUpdateBatchFn update_batch = nullptr) {
+                      AggStateMemoryFn state_memory = nullptr, AggUpdateBatchFn update_batch = nullptr) {
         FunctionDef def;
         def.name = std::move(name);
         def.arg_types = std::move(args);
@@ -1055,6 +1068,7 @@ void FunctionRegistry::registerAggregateBuiltins() {
         def.agg_init = init;
         def.agg_update = update;
         def.agg_finalize = finalize;
+        def.agg_state_memory = state_memory;
         def.agg_update_batch = update_batch;
         functions_[def.name].push_back(std::move(def));
     };
@@ -1072,20 +1086,20 @@ void FunctionRegistry::registerAggregateBuiltins() {
     add("avg", {BoundType::Double()}, BoundType::Double(), false, false, &initAvgState, &updateAvgState,
         &finalizeAvgState);
 
-    add("min", {}, BoundType::Any(), true, false, &initMinState, &updateMinState, &finalizeMinState);
-    add("max", {}, BoundType::Any(), true, false, &initMaxState, &updateMaxState, &finalizeMaxState);
+    add("min", {}, BoundType::Any(), true, false, &initMinState, &updateMinState, &finalizeMinState, &memoryMinState);
+    add("max", {}, BoundType::Any(), true, false, &initMaxState, &updateMaxState, &finalizeMaxState, &memoryMaxState);
     add("collect", {}, BoundType::List(BoundType::Any()), true, false, &initCollectState, &updateCollectState,
-        &finalizeCollectState, &updateCollectBatchState);
+        &finalizeCollectState, &memoryCollectState, &updateCollectBatchState);
 
     add("percentileDisc", {BoundType::Double(), BoundType::Double()}, BoundType::Double(), false, false,
-        &initPercentileDiscState, &updatePercentileDiscState, &finalizePercentileDiscState);
+        &initPercentileDiscState, &updatePercentileDiscState, &finalizePercentileDiscState, &memoryPercentileState);
     add("percentileDisc", {BoundType::Int64(), BoundType::Double()}, BoundType::Int64(), false, false,
-        &initPercentileDiscState, &updatePercentileDiscState, &finalizePercentileDiscState);
+        &initPercentileDiscState, &updatePercentileDiscState, &finalizePercentileDiscState, &memoryPercentileState);
 
     add("percentileCont", {BoundType::Double(), BoundType::Double()}, BoundType::Double(), false, false,
-        &initPercentileContState, &updatePercentileContState, &finalizePercentileContState);
+        &initPercentileContState, &updatePercentileContState, &finalizePercentileContState, &memoryPercentileState);
     add("percentileCont", {BoundType::Int64(), BoundType::Double()}, BoundType::Double(), false, false,
-        &initPercentileContState, &updatePercentileContState, &finalizePercentileContState);
+        &initPercentileContState, &updatePercentileContState, &finalizePercentileContState, &memoryPercentileState);
 }
 
 void FunctionRegistry::registerFunction(FunctionDef def) {

@@ -103,6 +103,8 @@ PackMap profileEugraphNode(const compute::ProfileNode& node) {
     map.emplace("wtSearchNear", ps(static_cast<int64_t>(node.wt_search_near)));
     map.emplace("prefetchHits", ps(static_cast<int64_t>(node.prefetch_hits)));
     map.emplace("prefetchMisses", ps(static_cast<int64_t>(node.prefetch_misses)));
+    map.emplace("memPeakBytes", ps(static_cast<int64_t>(node.memory_peak_bytes)));
+    map.emplace("memLimitHits", ps(static_cast<int64_t>(node.memory_limit_hits)));
     return map;
 }
 
@@ -137,6 +139,10 @@ PackValue profileNodeToValue(const compute::ProfileNode& node, const compute::Qu
         eugraph.emplace("totalScanRows", ps(static_cast<int64_t>(summary->scan_rows)));
         eugraph.emplace("totalPrefetchHits", ps(static_cast<int64_t>(summary->prefetch_hits)));
         eugraph.emplace("totalPrefetchMisses", ps(static_cast<int64_t>(summary->prefetch_misses)));
+        eugraph.emplace("queryMemPeakBytes", ps(static_cast<int64_t>(summary->query_memory_peak_bytes)));
+        eugraph.emplace("queryMemLimitBytes", ps(static_cast<int64_t>(summary->query_memory_limit_bytes)));
+        eugraph.emplace("globalMemPeakBytes", ps(static_cast<int64_t>(summary->global_memory_peak_bytes)));
+        eugraph.emplace("globalMemLimitBytes", ps(static_cast<int64_t>(summary->global_memory_limit_bytes)));
     }
     args.emplace("eugraph", psMap(std::move(eugraph)));
     map.emplace("args", psMap(std::move(args)));
@@ -170,6 +176,10 @@ PackMap profileSummaryEugraph(const compute::QueryProfile& profile) {
     map.emplace("ioDispatches", ps(static_cast<int64_t>(profile.io_dispatches)));
     map.emplace("prefetchHits", ps(static_cast<int64_t>(profile.prefetch_hits)));
     map.emplace("prefetchMisses", ps(static_cast<int64_t>(profile.prefetch_misses)));
+    map.emplace("queryMemPeakBytes", ps(static_cast<int64_t>(profile.query_memory_peak_bytes)));
+    map.emplace("queryMemLimitBytes", ps(static_cast<int64_t>(profile.query_memory_limit_bytes)));
+    map.emplace("globalMemPeakBytes", ps(static_cast<int64_t>(profile.global_memory_peak_bytes)));
+    map.emplace("globalMemLimitBytes", ps(static_cast<int64_t>(profile.global_memory_limit_bytes)));
     return map;
 }
 

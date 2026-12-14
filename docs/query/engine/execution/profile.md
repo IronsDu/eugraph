@@ -74,6 +74,8 @@ QueryProfile
   ├─ rows / chunks
   ├─ aggregates: db_hits, io_dispatches, wt_search, wt_search_near,
   │              prefetch_hits, prefetch_misses
+  ├─ query_memory_peak_bytes / query_memory_limit_bytes
+  ├─ global_memory_peak_bytes / global_memory_limit_bytes
   └─ roots: ProfileNode[]
 
 ProfileNode
@@ -88,6 +90,7 @@ ProfileNode
   ├─ prefetch_hits / prefetch_misses
   ├─ self_time_ms / inclusive_time_ms
   ├─ self_cpu_ms / inclusive_cpu_ms
+  ├─ memory_peak_bytes / memory_limit_hits
   └─ children[]
 ```
 
@@ -106,6 +109,10 @@ ProfileNode
 | `self_time_ms` | `steady_clock` 分段 | 扣除直接子算子 inclusive 后的时间 |
 | `inclusive_time_ms` | `steady_clock` 分段 | 该算子自己的执行区间，包含子算子 |
 | `self_cpu_ms` / `inclusive_cpu_ms` | `CLOCK_THREAD_CPUTIME_ID` | 线程 CPU 时间；跨线程恢复时只统计同线程区间（沿用现有逻辑） |
+| `memory_peak_bytes` | 算子级 `MemoryTracker` | 该算子显式计费状态的字节峰值；未接入算子的节点为 0 |
+| `memory_limit_hits` | 算子级 `MemoryTracker` | 该算子的预算预留失败次数 |
+| `query_memory_peak_bytes` / `query_memory_limit_bytes` | 语句级 `MemoryTracker` | 语句工作集峰值与硬上限（0 表示无限） |
+| `global_memory_peak_bytes` / `global_memory_limit_bytes` | 进程级 `MemoryTracker` | 进程工作集峰值与硬上限；同一进程多图共享 |
 
 **归属规则（关键）**：`io_dispatches` / `wt_search` 归属到**发起该存储调用的算子**，
 而不是它所在的父算子。实现上使用现有的
@@ -284,7 +291,12 @@ struct StorageOpCounters {
   `args`/标准字段，因此 Web Console 从 `arguments.eugraph.*` 读取；cypher-shell 的
   `Other` 列也显示这个嵌套 map，便于阅读。根节点的 `args.eugraph` 保留根算子指标，
   并额外提供 `totalIoDispatches`/`totalWtSearch*`/`totalDbHits` 等语句级汇总，
-  Web 卡片使用 `total*`；
+  Web 卡片使用 `total*`；阶段 0 起每节点还提供 `memPeakBytes`/`memLimitHits`，
+  根 summary 提供 `queryMemPeakBytes`/`queryMemLimitBytes`/`globalMemPeakBytes`/
+  `globalMemLimitBytes`；
+- Thrift `ProfileNode` / `QueryProfile` IDL 尚未增加内存字段的 optional 定义；
+  如需在 shell/Thrift 输出中展示，需要修改 `proto/eugraph.thrift` 并按
+  [build-guide.md](../../../build/build-guide.md) 重新生成；
 - 不伪造 `pageCacheHits/Misses`；若后续能从 WT 拿到，再按 neo4j 字段补；
 - `time` 使用整数毫秒（Java `ProfiledPlan.time()` 为 `long`）；精确时间在
   `eugraph.selfTimeMs/inclusiveTimeMs`；

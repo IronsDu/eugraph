@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/concurrency/graph_usage_gate.hpp"
+#include "common/config/query_memory_config.hpp"
 #include "common/types/graph_types.hpp"
 #include "query/executor/query_executor.hpp"
 #include "storage/catalog/catalog_store.hpp"
@@ -88,7 +89,8 @@ public:
     GraphManager& operator=(const GraphManager&) = delete;
 
     bool init(const std::string& data_dir, int io_threads, int compute_threads,
-              int checkpoint_interval_sec = kDefaultCheckpointIntervalSec, const std::string& data_wt_config = "");
+              int checkpoint_interval_sec = kDefaultCheckpointIntervalSec, const std::string& data_wt_config = "",
+              const QueryMemoryConfig& memory = QueryMemoryConfig{});
     void shutdown();
 
     /// Shared query-compute pool (one for the whole process): Bolt session
@@ -121,6 +123,8 @@ private:
     int compute_threads_ = 4;
     int checkpoint_interval_sec_ = kDefaultCheckpointIntervalSec;
     std::string data_wt_config_;
+    QueryMemoryConfig query_memory_;
+    std::shared_ptr<compute::MemoryTracker> global_memory_tracker_;
     std::shared_ptr<IoScheduler> io_scheduler_;
     std::shared_ptr<folly::CPUThreadPoolExecutor> compute_pool_;
 

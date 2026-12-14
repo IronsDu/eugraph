@@ -1,6 +1,7 @@
 #pragma once
 
 #include "query/dataset/row.hpp"
+#include "query/dataset/memory_size.hpp"
 #include "query/evaluator/columnar_kernels.hpp"
 #include "query/function/function_def.hpp"
 
@@ -33,6 +34,9 @@ template <bool IsMin> struct MinMaxState : AggStateBase {
     }
     Value finalize() const {
         return best;
+    }
+    uint64_t memoryBytes() const {
+        return compute::estimateValuePayloadBytes(best, 4);
     }
     void reset() {
         best = Value{};

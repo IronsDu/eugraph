@@ -20,6 +20,7 @@ eugraph-server --thrift-port 9090 --data-dir ./eugraph-data --compute-threads 4
 | `--web-port` | 7475 | 内嵌 Web Console 端口；`0` 表示禁用；Bolt 禁用时自动关闭 |
 | `--web-bind` | 127.0.0.1 | Web Console 绑定地址（当前仅 IPv4） |
 | `--web-allowed-origin` | （空） | 额外允许的浏览器 WebSocket Origin，可重复 |
+| `--config` | （不读取） | JSON 配置文件路径（version 1）；优先级为显式 CLI > 环境变量 > JSON > 内置默认，见下文 |
 | `--data-dir, -d` | `./eugraph-data` | 数据存储目录 |
 | `--compute-threads` | 4 | 查询计算线程数（进程共享 `CPUThreadPoolExecutor`）；Bolt session 与 Thrift 查询的解析/计划/算子执行都在此池 |
 | `--storage-io-threads` | 4 | 存储 IO 线程数（`IoScheduler` 的 IO 线程池） |
@@ -29,8 +30,28 @@ eugraph-server --thrift-port 9090 --data-dir ./eugraph-data --compute-threads 4
 | `--wt-evict-threads-max` | 4 | WiredTiger 最大 eviction 线程数 |
 | `--wt-txn-sync` | fsync | WiredTiger commit 同步策略：`fsync` 或 `none` |
 
-JSON 配置文件（`--config`、P10 查询内存/spill 配置、CLI/env/JSON 优先级）的设计见
-[configuration.md](../design/configuration.md)（设计未实现；实现后本节补充用法）。
+### JSON 配置文件
+
+`eugraph-server --config ./eugraph.json` 读取 JSON 配置；不传 `--config` 不读取文件。
+优先级：**显式 CLI 参数 > 环境变量 > JSON 配置文件 > 内置默认值**。JSON 中的相对
+路径相对配置文件所在目录解析，CLI/env 路径相对进程当前目录。未知字段/错误类型/
+非法值会在启动前报错。
+
+```json
+{
+  "version": 1,
+  "server": { "data_dir": "./eugraph-data", "compute_threads": 8 },
+  "query": {
+    "memory": { "limit": "1GiB", "global_limit": "4GiB" },
+    "spill": { "enabled": true, "max_bytes_per_query": "8GiB" }
+  }
+}
+```
+
+完整字段、size 语法和校验规则见 [configuration.md](../design/configuration.md)。
+默认查询内存预算为单语句 1 GiB、进程全局 4 GiB；阶段 0 已生效（超预算返回
+`MemoryLimitExceeded`）。`query.spill.*` 当前会被解析/校验并透传，实际溢写落盘
+尚未实现；详见 [memory-and-spill.md](../../query/engine/execution/memory-and-spill.md)。
 
 `--compute-threads` 控制查询计算线程池；`--storage-io-threads` 与 `--thrift-io-threads` 分别控制存储 IO 池和 Thrift IO/handler 池（均默认 4）。数据文件分别在 `{data_dir}/data` 和 `{data_dir}/meta`。
 

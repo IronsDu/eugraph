@@ -64,6 +64,9 @@ std::shared_ptr<folly::CPUThreadPoolExecutor> makeDefaultComputePool(size_t thre
 QueryExecutor::QueryExecutor(AsyncGraphDataStore& async_data, IAsyncGraphMetaStore& async_meta,
                              SessionPool& session_pool, Config config)
     : async_data_(async_data), async_meta_(async_meta), config_(config),
+      global_memory_tracker_(config.global_memory_tracker
+                                 ? std::move(config.global_memory_tracker)
+                                 : std::make_shared<MemoryTracker>("process", config.memory.global_limit_bytes)),
       compute_pool_(config.compute_pool ? std::move(config.compute_pool)
                                         : makeDefaultComputePool(config.compute_threads)),
       session_pool_(session_pool) {}
@@ -258,7 +261,9 @@ QueryExecutor::prepareStream(const std::string& cypher_query, const std::unorder
     // cancellation flag, later deadlines/budgets) belongs. Operators hold it through
     // a shared_ptr, and the store stays unaware of it -- cancellation is observed on
     // the operator side, where upstream chunks are consumed.
-    auto query_ctx = std::make_shared<QueryContext>(std::move(cancel), is_profile);
+    auto query_memory =
+        std::make_shared<MemoryTracker>("query", config_.memory.query_limit_bytes, global_memory_tracker_);
+    auto query_ctx = std::make_shared<QueryContext>(std::move(cancel), is_profile, std::move(query_memory));
     ctx->query_context = query_ctx;
     // 显式事务分支：会话已由 BEGIN 开启，这里只构造绑定门面；自动提交分支已在上面构造。
     if (!ctx->query_store)

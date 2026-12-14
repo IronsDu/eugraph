@@ -28,6 +28,8 @@ struct ProfileNode {
     uint64_t io_dispatches = 0;
     uint64_t prefetch_hits = 0;
     uint64_t prefetch_misses = 0;
+    uint64_t memory_peak_bytes = 0;
+    uint64_t memory_limit_hits = 0;
 
     uint64_t inclusive_wall_ns = 0;
     uint64_t inclusive_cpu_ns = 0;
@@ -52,6 +54,10 @@ struct QueryProfile {
     uint64_t io_dispatches = 0;
     uint64_t prefetch_hits = 0;
     uint64_t prefetch_misses = 0;
+    uint64_t query_memory_peak_bytes = 0;
+    uint64_t query_memory_limit_bytes = 0;
+    uint64_t global_memory_peak_bytes = 0;
+    uint64_t global_memory_limit_bytes = 0;
 
     std::vector<std::shared_ptr<ProfileNode>> roots;
 };

@@ -1,5 +1,7 @@
 #include "query/physical_plan/operator/hash_join_physical_op.hpp"
 
+#include "query/dataset/memory_size.hpp"
+
 #include <stdexcept>
 
 namespace eugraph {
@@ -77,6 +79,9 @@ folly::coro::AsyncGenerator<DataChunk> HashJoinPhysicalOp::executeChunk() {
     const auto& probe_key_cols = build_left_ ? right_key_cols_ : left_key_cols_;
 
     std::unordered_map<Key, std::vector<std::vector<Value>>, KeyHash, KeyEq> hash_table;
+    MemoryReservation memory(memoryTracker(), 0, MemoryClass::OperatorState);
+    constexpr uint64_t kHashMapKeyOverhead = 64;
+    constexpr uint64_t kHashMapRowOverhead = 32;
     size_t build_rows = 0;
     {
         auto build_gen = cancellable(build.executeChunkTraced());
@@ -96,11 +101,17 @@ folly::coro::AsyncGenerator<DataChunk> HashJoinPhysicalOp::executeChunk() {
                 // Cypher: null = null is null, not true; null keys never join.
                 if (hasNullKey(key))
                     continue;
+                const uint64_t key_bytes = estimateRowBytes(key);
                 std::vector<Value> vals;
                 vals.reserve(build_cols);
                 for (size_t c = 0; c < build_cols; ++c)
                     vals.push_back(chunk->getValue(c, row));
-                hash_table[std::move(key)].push_back(std::move(vals));
+                const uint64_t row_bytes = estimateRowBytes(vals);
+                auto [it, inserted] = hash_table.try_emplace(std::move(key));
+                if (inserted)
+                    memory.grow(key_bytes + kHashMapKeyOverhead);
+                memory.grow(row_bytes + kHashMapRowOverhead);
+                it->second.push_back(std::move(vals));
                 ++build_rows;
             }
         }

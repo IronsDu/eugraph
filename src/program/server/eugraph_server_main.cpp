@@ -1,5 +1,6 @@
 #include "common/thread/numa_thread_factory.hpp"
 #include "graph/graph_manager.hpp"
+#include "program/server/server_config.hpp"
 #include "service/bolt/bolt_server.hpp"
 #include "service/bolt/ws_origin.hpp"
 #include "service/graph_service.hpp"
@@ -11,8 +12,6 @@
 #endif
 
 #include <thrift/lib/cpp2/server/ThriftServer.h>
-
-#include <args.hxx>
 
 #include <folly/init/Init.h>
 #include <spdlog/spdlog.h>
@@ -32,87 +31,6 @@
 
 using namespace eugraph;
 using namespace eugraph::compute;
-
-struct ServerConfig {
-    int thrift_port = 9090;
-    int bolt_port = 7687;
-    std::string data_dir = "./eugraph-data";
-    int compute_threads = 4;
-    int storage_io_threads = 4;
-    int thrift_io_threads = 4;
-    int bolt_io_threads = 1;
-    int wt_cache_size_mb = 256;
-    int wt_evict_threads_max = 4;
-    std::string wt_txn_sync = "fsync";
-#ifdef EUGRAPH_ENABLE_WEB_CONSOLE
-    int web_port = 7475;
-#else
-    int web_port = 0;
-#endif
-    std::string web_bind = "127.0.0.1";
-    std::vector<std::string> web_allowed_origins;
-};
-
-static ServerConfig parseArgs(int argc, char* argv[]) {
-    ServerConfig config;
-    args::ArgumentParser parser("EuGraph server.");
-    parser.helpParams.addDefault = true;
-    args::HelpFlag help(parser, "help", "Show this help menu", {'h', "help"});
-    args::ValueFlag<int> thrift_port(parser, "port", "Thrift RPC port", {"thrift-port"}, config.thrift_port);
-    args::ValueFlag<int> bolt_port(parser, "port", "Bolt protocol port; 0 disables Bolt", {"bolt-port"},
-                                   config.bolt_port);
-    args::ValueFlag<std::string> data_dir(parser, "path", "Data directory", {'d', "data-dir"}, config.data_dir);
-    args::ValueFlag<int> compute_threads(parser, "n", "Query compute threads", {"compute-threads"},
-                                         config.compute_threads);
-    args::ValueFlag<int> storage_io_threads(parser, "n", "Storage IO threads", {"storage-io-threads"},
-                                            config.storage_io_threads);
-    args::ValueFlag<int> thrift_io_threads(parser, "n", "Thrift IO and handler executor threads", {"thrift-io-threads"},
-                                           config.thrift_io_threads);
-    args::ValueFlag<int> bolt_io_threads(parser, "n", "Bolt EventBase threads", {"bolt-io-threads"},
-                                         config.bolt_io_threads);
-    args::ValueFlag<int> wt_cache_size_mb(parser, "n", "WiredTiger data cache size in MB", {"wt-cache-size-mb"},
-                                          config.wt_cache_size_mb);
-    args::ValueFlag<int> wt_evict_threads_max(parser, "n", "WiredTiger max eviction threads", {"wt-evict-threads-max"},
-                                              config.wt_evict_threads_max);
-    args::ValueFlag<std::string> wt_txn_sync(parser, "mode", "WiredTiger commit sync: fsync|none", {"wt-txn-sync"},
-                                             config.wt_txn_sync);
-    args::ValueFlag<int> web_port(parser, "port", "Web console HTTP port (default 7475); 0 disables", {"web-port"},
-                                  config.web_port);
-    args::ValueFlag<std::string> web_bind(parser, "addr", "Web console bind address (IPv4)", {"web-bind"},
-                                          config.web_bind);
-    args::ValueFlagList<std::string> web_allowed_origin(
-        parser, "origin", "Additional allowed WebSocket Origin (repeatable)", {"web-allowed-origin"});
-
-    try {
-        parser.ParseCLI(argc, argv);
-    } catch (const args::Help&) {
-        std::cout << parser;
-        std::exit(0);
-    } catch (const args::ParseError& e) {
-        std::cerr << e.what() << '\n';
-        std::cerr << parser;
-        std::exit(1);
-    } catch (const args::ValidationError& e) {
-        std::cerr << e.what() << '\n';
-        std::cerr << parser;
-        std::exit(1);
-    }
-
-    config.thrift_port = args::get(thrift_port);
-    config.bolt_port = args::get(bolt_port);
-    config.data_dir = args::get(data_dir);
-    config.compute_threads = args::get(compute_threads);
-    config.storage_io_threads = args::get(storage_io_threads);
-    config.thrift_io_threads = args::get(thrift_io_threads);
-    config.bolt_io_threads = args::get(bolt_io_threads);
-    config.wt_cache_size_mb = args::get(wt_cache_size_mb);
-    config.wt_evict_threads_max = args::get(wt_evict_threads_max);
-    config.wt_txn_sync = args::get(wt_txn_sync);
-    config.web_port = args::get(web_port);
-    config.web_bind = args::get(web_bind);
-    config.web_allowed_origins = args::get(web_allowed_origin);
-    return config;
-}
 
 namespace {
 
@@ -155,60 +73,41 @@ void raiseThreadStackLimit(size_t desired_mb = 32) {
 
 int main(int argc, char* argv[]) {
     raiseThreadStackLimit();
-    auto config = parseArgs(argc, argv);
+    spdlog::set_pattern("[%Y-%m-%d %H:%M:%S.%e] [thread %t] [%l] %v");
+
+    auto parsed = server::parseServerConfig(argc, argv);
+    if (parsed.help_requested) {
+        std::cout << parsed.help_text;
+        return 0;
+    }
+    if (!parsed.error.empty()) {
+        spdlog::error("{}", parsed.error);
+        return 1;
+    }
+    auto config = std::move(parsed.config);
     int folly_argc = 1;
     folly::Init init(&folly_argc, &argv);
 
-    spdlog::set_pattern("[%Y-%m-%d %H:%M:%S.%e] [thread %t] [%l] %v");
-
-    if (config.compute_threads <= 0 || config.storage_io_threads <= 0 || config.thrift_io_threads <= 0 ||
-        config.bolt_io_threads <= 0) {
-        spdlog::error("--compute-threads/--storage-io-threads/--thrift-io-threads/--bolt-io-threads must be positive");
-        return 1;
-    }
-    if (config.wt_cache_size_mb <= 0 || config.wt_evict_threads_max <= 0) {
-        spdlog::error("--wt-cache-size-mb and --wt-evict-threads-max must be positive");
-        return 1;
-    }
-    if (config.web_port < 0 || config.web_port > 65535) {
-        spdlog::error("--web-port must be between 0 and 65535");
-        return 1;
-    }
-    if (config.web_port > 0 && config.bolt_port <= 0) {
-        // The console talks to Bolt; a Thrift-only deployment (notably the TCK)
-        // must keep working without an explicit --web-port 0.
-        spdlog::warn("Bolt is disabled (--bolt-port 0); web console is disabled as well");
-        config.web_port = 0;
-    }
-#ifndef EUGRAPH_ENABLE_WEB_CONSOLE
-    if (config.web_port > 0) {
-        spdlog::error("this eugraph-server was built without the web console; reconfigure with "
-                      "-DEUGRAPH_ENABLE_WEB_CONSOLE=ON or pass --web-port 0");
-        return 1;
-    }
-#endif
-
-    std::string txn_sync_cfg;
-    if (config.wt_txn_sync == "none") {
-        txn_sync_cfg = "transaction_sync=(enabled=false)";
-    } else if (config.wt_txn_sync == "fsync") {
-        txn_sync_cfg = "transaction_sync=(enabled=true,method=fsync)";
-    } else {
-        spdlog::error("--wt-txn-sync must be either 'fsync' or 'none'");
-        return 1;
-    }
+    const std::string txn_sync_cfg =
+        config.wt_txn_sync == "none" ? "transaction_sync=(enabled=false)" : "transaction_sync=(enabled=true,method=fsync)";
 
     std::string data_wt_config = fmt::format("cache_size={}MB,eviction=(threads_max={}),{}", config.wt_cache_size_mb,
                                              config.wt_evict_threads_max, txn_sync_cfg);
 
     spdlog::info("Starting EuGraph server...");
+    if (!parsed.config_file.empty())
+        spdlog::info("  Config file: {}", parsed.config_file);
     spdlog::info("  Thrift RPC port: {}", config.thrift_port);
     spdlog::info("  Data dir: {}", config.data_dir);
     spdlog::info("  WiredTiger data config: {}", data_wt_config);
+    spdlog::info("  Query memory: limit={} bytes global={} bytes spill_max={} bytes spill_enabled={} spill_dir={}",
+                 config.query_memory.query_limit_bytes, config.query_memory.global_limit_bytes,
+                 config.query_memory.spill_max_bytes, config.query_memory.spill_enabled,
+                 config.query_memory.spill_dir);
 
     auto graph_manager = std::make_shared<GraphManager>();
     if (!graph_manager->init(config.data_dir, config.storage_io_threads, config.compute_threads,
-                             GraphManager::kDefaultCheckpointIntervalSec, data_wt_config)) {
+                             GraphManager::kDefaultCheckpointIntervalSec, data_wt_config, config.query_memory)) {
         spdlog::error("Failed to initialize graph manager");
         return 1;
     }
