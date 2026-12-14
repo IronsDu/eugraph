@@ -56,7 +56,7 @@
 | [service/rpc-service.md](service/rpc-service.md) | RPC 服务层设计 | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
 | [service/thrift-thread-model.md](service/thrift-thread-model.md) | Thrift 线程模型：计算 / 网络 / 存储 IO 分离 | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
 | [service/web-console.md](service/web-console.md) | 内嵌 Web Console | 当前实现状态：内嵌 HTTP 资产 + Bolt-over-WebSocket 控制台。 |
-| [storage/ddl.md](storage/ddl.md) | DDL（数据定义语言）设计 | **当前实现状态**：`ISyncGraphDataStore` 已实现 `dropLabel`/`dropEdgeLabel` 的**物理清理 + 删表**：先通过 `label_fwd`/`etype` 枚举受影响的顶点或边，删除 `vertex_data` / `edge_index` 中对应记录，再 drop per-label 表。handler 层尚未暴露这些操作。列操作（增/删/改）均未实现。 |
+| [storage/ddl.md](storage/ddl.md) | Schema DDL 设计（标签 / 关系类型 / 属性） | 状态：**设计（未实现）**。最后核验：2026-12-14。 |
 | [storage/index_design.md](storage/index_design.md) | 二级索引设计 | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
 | [storage/interfaces.md](storage/interfaces.md) | 接口设计 | 状态：当前（接口摘要）。最后核验：2026-12-13，main `07c82af9`。 |
 | [storage/kv-encoding.md](storage/kv-encoding.md) | KV 编码设计 | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |

@@ -28,6 +28,7 @@ EuGraph 是一个单机图数据库：C++20 + WiredTiger，支持 openCypher、B
 | 任务 | 先读 | 关键源码 |
 |---|---|---|
 | 添加/修改 Cypher 语法 | [query/syntax/cypher-syntax.md](query/syntax/cypher-syntax.md)、[query/syntax/cypher-parser-design.md](query/syntax/cypher-parser-design.md) | `src/query/parser/`、`planner/` |
+| Schema DDL（建标签/关系、加删属性） | [storage/ddl.md](storage/ddl.md)、[query/syntax/cypher-syntax.md](query/syntax/cypher-syntax.md) | `src/query/parser/`、`src/storage/meta/`、`src/query/executor/` |
 | 添加查询算子 | [query/engine/README.md](query/engine/README.md)、[query/engine/query-engine-design.md](query/engine/query-engine-design.md) | `src/query/physical_plan/` |
 | 优化器规则/CBO/属性/统计 | [query/engine/optimizer/README.md](query/engine/optimizer/README.md) | `src/query/optimizer/` |
 | slot 身份/pattern join/PE 布局 | [query/engine/optimizer/slots.md](query/engine/optimizer/slots.md)、[pattern-join.md](query/engine/optimizer/pattern-join.md) | `src/query/optimizer/`、`src/query/lowering/` |

@@ -11,7 +11,7 @@
 | [online-index-build-design.md](online-index-build-design.md) | 在线索引构建 v2、变更表、构建闸门 |
 | [online-index-build-test-plan.md](online-index-build-test-plan.md) | 在线索引构建测试矩阵 |
 | [metadata-service-design.md](metadata-service-design.md) | AsyncGraphMetaStore、GraphSchema、索引元数据 |
-| [ddl.md](ddl.md) | DROP/列变更等 DDL 设计与实现状态 |
+| [ddl.md](ddl.md) | Schema DDL 设计：CREATE LABEL/RELATIONSHIP、异步 ADD/DROP PROPERTY、歧义/类型校验、tombstone |
 | [multi-graph.md](multi-graph.md) | 多图隔离、Catalog、GraphManager |
 
 `scan-callback`（`folly::FunctionRef` 化）的约束已并入 [interfaces.md](interfaces.md) §13。
