@@ -307,6 +307,9 @@ add_library(eugraph_query_engine STATIC
     src/query/evaluator/expr/eval_list_comprehension.cpp
     src/query/evaluator/expr/eval_reduce.cpp
     src/query/physical_plan/memory/memory_tracker.cpp
+    src/query/physical_plan/spill/spill_context.cpp
+    src/query/physical_plan/spill/spill_records.cpp
+    src/query/physical_plan/spill/runtime_value_codec.cpp
     src/query/physical_plan/operator/edge_index_scan_physical_op.cpp
     src/query/physical_plan/operator/projection_extract_physical_op.cpp
     src/query/physical_plan/operator/late_materialize_physical_op.cpp
@@ -882,6 +885,25 @@ if(EUGRAPH_BUILD_TESTS)
     )
 
     gtest_add_tests(TARGET memory_tracker_tests)
+
+    # Spill codec / SpillContext / record framing tests.
+    add_executable(spill_tests
+        tests/test_spill.cpp
+    )
+
+    target_include_directories(spill_tests PRIVATE
+        "${PROJECT_SOURCE_DIR}/src"
+    )
+
+    target_link_libraries(spill_tests PRIVATE
+        eugraph_query_engine
+        Folly::folly
+        Folly::folly_deps
+        GTest::gtest
+        GTest::gtest_main
+    )
+
+    gtest_add_tests(TARGET spill_tests)
 
     # Exercise the opt-in [io-trace] statement log path (StreamContext destructor,
     # dispatch counter/summary). The normal gtest run keeps EUGRAPH_IO_TRACE unset.

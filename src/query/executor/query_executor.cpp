@@ -263,7 +263,13 @@ QueryExecutor::prepareStream(const std::string& cypher_query, const std::unorder
     // the operator side, where upstream chunks are consumed.
     auto query_memory =
         std::make_shared<MemoryTracker>("query", config_.memory.query_limit_bytes, global_memory_tracker_);
-    auto query_ctx = std::make_shared<QueryContext>(std::move(cancel), is_profile, std::move(query_memory));
+    std::shared_ptr<SpillContext> spill;
+    if (config_.memory.spill_enabled && !config_.memory.spill_dir.empty()) {
+        spill = std::make_shared<SpillContext>(config_.memory.spill_dir, config_.memory.spill_max_bytes,
+                                               &async_data_.ioScheduler());
+    }
+    auto query_ctx =
+        std::make_shared<QueryContext>(std::move(cancel), is_profile, std::move(query_memory), std::move(spill));
     ctx->query_context = query_ctx;
     // 显式事务分支：会话已由 BEGIN 开启，这里只构造绑定门面；自动提交分支已在上面构造。
     if (!ctx->query_store)

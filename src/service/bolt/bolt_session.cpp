@@ -143,6 +143,10 @@ PackValue profileNodeToValue(const compute::ProfileNode& node, const compute::Qu
         eugraph.emplace("queryMemLimitBytes", ps(static_cast<int64_t>(summary->query_memory_limit_bytes)));
         eugraph.emplace("globalMemPeakBytes", ps(static_cast<int64_t>(summary->global_memory_peak_bytes)));
         eugraph.emplace("globalMemLimitBytes", ps(static_cast<int64_t>(summary->global_memory_limit_bytes)));
+        eugraph.emplace("spillFiles", ps(static_cast<int64_t>(summary->spill_files)));
+        eugraph.emplace("spillWriteBytes", ps(static_cast<int64_t>(summary->spill_write_bytes)));
+        eugraph.emplace("spillReadBytes", ps(static_cast<int64_t>(summary->spill_read_bytes)));
+        eugraph.emplace("spillPeakBytes", ps(static_cast<int64_t>(summary->spill_peak_bytes)));
     }
     args.emplace("eugraph", psMap(std::move(eugraph)));
     map.emplace("args", psMap(std::move(args)));
@@ -180,6 +184,10 @@ PackMap profileSummaryEugraph(const compute::QueryProfile& profile) {
     map.emplace("queryMemLimitBytes", ps(static_cast<int64_t>(profile.query_memory_limit_bytes)));
     map.emplace("globalMemPeakBytes", ps(static_cast<int64_t>(profile.global_memory_peak_bytes)));
     map.emplace("globalMemLimitBytes", ps(static_cast<int64_t>(profile.global_memory_limit_bytes)));
+    map.emplace("spillFiles", ps(static_cast<int64_t>(profile.spill_files)));
+    map.emplace("spillWriteBytes", ps(static_cast<int64_t>(profile.spill_write_bytes)));
+    map.emplace("spillReadBytes", ps(static_cast<int64_t>(profile.spill_read_bytes)));
+    map.emplace("spillPeakBytes", ps(static_cast<int64_t>(profile.spill_peak_bytes)));
     return map;
 }
 

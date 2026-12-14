@@ -58,6 +58,10 @@ struct QueryProfile {
     uint64_t query_memory_limit_bytes = 0;
     uint64_t global_memory_peak_bytes = 0;
     uint64_t global_memory_limit_bytes = 0;
+    uint64_t spill_files = 0;
+    uint64_t spill_write_bytes = 0;
+    uint64_t spill_read_bytes = 0;
+    uint64_t spill_peak_bytes = 0;
 
     std::vector<std::shared_ptr<ProfileNode>> roots;
 };

@@ -76,6 +76,7 @@ QueryProfile
   │              prefetch_hits, prefetch_misses
   ├─ query_memory_peak_bytes / query_memory_limit_bytes
   ├─ global_memory_peak_bytes / global_memory_limit_bytes
+  ├─ spill_files / spill_write_bytes / spill_read_bytes / spill_peak_bytes
   └─ roots: ProfileNode[]
 
 ProfileNode
@@ -113,6 +114,9 @@ ProfileNode
 | `memory_limit_hits` | 算子级 `MemoryTracker` | 该算子的预算预留失败次数 |
 | `query_memory_peak_bytes` / `query_memory_limit_bytes` | 语句级 `MemoryTracker` | 语句工作集峰值与硬上限（0 表示无限） |
 | `global_memory_peak_bytes` / `global_memory_limit_bytes` | 进程级 `MemoryTracker` | 进程工作集峰值与硬上限；同一进程多图共享 |
+| `spill_files` | 语句 `SpillContext` | 本语句创建的 spill 临时文件数（当前为 Sort run 数） |
+| `spill_write_bytes` / `spill_read_bytes` | 语句 `SpillContext` | 本语句累计写入/读回的 spill 字节数，含文件头与记录 |
+| `spill_peak_bytes` | 语句 `SpillContext` | 本语句同时存在的 spill 临时文件字节峰值 |
 
 **归属规则（关键）**：`io_dispatches` / `wt_search` 归属到**发起该存储调用的算子**，
 而不是它所在的父算子。实现上使用现有的
@@ -293,7 +297,8 @@ struct StorageOpCounters {
   并额外提供 `totalIoDispatches`/`totalWtSearch*`/`totalDbHits` 等语句级汇总，
   Web 卡片使用 `total*`；阶段 0 起每节点还提供 `memPeakBytes`/`memLimitHits`，
   根 summary 提供 `queryMemPeakBytes`/`queryMemLimitBytes`/`globalMemPeakBytes`/
-  `globalMemLimitBytes`；
+  `globalMemLimitBytes`；阶段 1 起 root summary 还提供 `spillFiles`/`spillWriteBytes`/
+  `spillReadBytes`/`spillPeakBytes`；
 - Thrift `ProfileNode` / `QueryProfile` IDL 尚未增加内存字段的 optional 定义；
   如需在 shell/Thrift 输出中展示，需要修改 `proto/eugraph.thrift` 并按
   [build-guide.md](../../../build/build-guide.md) 重新生成；

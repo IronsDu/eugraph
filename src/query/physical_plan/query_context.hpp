@@ -2,6 +2,7 @@
 
 #include "common/config/env_vars.hpp"
 #include "query/physical_plan/memory/memory_tracker.hpp"
+#include "query/physical_plan/spill/spill_context.hpp"
 #include "query/profile/query_profile.hpp"
 #include "storage/storage_op_metrics.hpp"
 
@@ -70,9 +71,10 @@ struct OpTraceRecord {
 class QueryContext {
 public:
     explicit QueryContext(QueryCancel cancel = nullptr, bool profile = false,
-                          std::shared_ptr<MemoryTracker> memory = nullptr)
+                          std::shared_ptr<MemoryTracker> memory = nullptr,
+                          std::shared_ptr<SpillContext> spill = nullptr)
         : cancel_(std::move(cancel)), op_trace_(enabledFromEnv(config::kEnvOpTrace)), profile_(profile),
-          op_trace_log_(op_trace_), memory_(std::move(memory)) {
+          op_trace_log_(op_trace_), memory_(std::move(memory)), spill_(std::move(spill)) {
         if (profile_)
             statement_counters_ = std::make_shared<StorageOpCounters>();
         // Storage calls issued between a traced operator's resume and suspend
@@ -111,6 +113,10 @@ public:
         if (!memory_)
             return nullptr;
         return std::make_shared<MemoryTracker>(label, 0, memory_);
+    }
+
+    const std::shared_ptr<SpillContext>& spillContext() const noexcept {
+        return spill_;
     }
 
     /// Per-statement "current operator counters" slot (see StorageProfileState).
@@ -174,6 +180,7 @@ private:
     OpTraceRecord* current_op_trace_ = nullptr;
     std::vector<std::shared_ptr<OpTraceRecord>> op_trace_records_;
     std::shared_ptr<MemoryTracker> memory_;
+    std::shared_ptr<SpillContext> spill_;
 };
 
 inline QueryProfile QueryContext::buildProfile(uint64_t planning_ns, uint64_t execution_ns, uint64_t commit_ns) const {
@@ -267,6 +274,12 @@ inline QueryProfile QueryContext::buildProfile(uint64_t planning_ns, uint64_t ex
             profile.global_memory_peak_bytes = parent->peak();
             profile.global_memory_limit_bytes = parent->limit();
         }
+    }
+    if (spill_) {
+        profile.spill_files = spill_->filesCreated();
+        profile.spill_write_bytes = spill_->totalWrittenBytes();
+        profile.spill_read_bytes = spill_->totalReadBytes();
+        profile.spill_peak_bytes = spill_->peakBytes();
     }
     return profile;
 }

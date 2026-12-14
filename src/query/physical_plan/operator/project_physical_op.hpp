@@ -31,6 +31,11 @@ public:
     std::vector<const PhysicalOperator*> children() const override {
         return {child_.get()};
     }
+    /// Projection preserves row count (one output row per input row), so an
+    /// ancestor LIMIT may push its hint through to the child.
+    bool supportsLimitPushdown() const override {
+        return true;
+    }
     const std::vector<ProjectItem>& items() const {
         return items_;
     }

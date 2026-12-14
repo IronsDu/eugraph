@@ -53,9 +53,9 @@
 | `EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS` | 1000000 | 查询规划 | 通用 HashJoin 构建侧最大估算行数；0=禁用 HashJoin | 超限回退 CrossProduct+Filter；运行期超限报错避免 OOM |
 | `EUGRAPH_QUERY_MEMORY_BYTES` | 1073741824（1 GiB） | 启动时（server 配置，覆盖 JSON `query.memory.limit`） | 单语句已接入算子工作集的硬上限；整数字节或 size 字符串（如 `1GiB`）；0=不限 | 阶段 0 已接入 Sort/Aggregate/Distinct/HashJoin/DynamicIndexJoin；超限报 `MemoryLimitExceeded` |
 | `EUGRAPH_GLOBAL_QUERY_MEMORY_BYTES` | 4294967296（4 GiB） | 启动时（server 配置，覆盖 JSON `query.memory.global_limit`） | 进程内全部语句合计的工作集硬上限；0=不限 | 多图共享；超限报 `MemoryLimitExceeded` |
-| `EUGRAPH_SPILL_DIR` | `<data_dir>/spill` | 启动时（server 配置，覆盖 JSON `query.spill.dir`） | spill 临时文件根目录 | 阶段 0 只解析/透传，尚未落盘 |
-| `EUGRAPH_SPILL_MAX_BYTES` | 8589934592（8 GiB） | 启动时（server 配置，覆盖 JSON `query.spill.max_bytes_per_query`） | 单语句 spill 临时文件峰值上限；0=不限 | 阶段 0 只解析/透传，尚未落盘 |
-| `EUGRAPH_SPILL_OFF` | 未设置 | 启动时（server 配置） | 值为 `1` 时禁用 spill；`0`/未设置保持 JSON 配置 | 阶段 0 只解析；spill 落盘实现后生效 |
+| `EUGRAPH_SPILL_DIR` | `<data_dir>/spill` | 启动时（server 配置，覆盖 JSON `query.spill.dir`） | spill 临时文件根目录 | Sort 全量排序已使用；临时文件按语句清理 |
+| `EUGRAPH_SPILL_MAX_BYTES` | 8589934592（8 GiB） | 启动时（server 配置，覆盖 JSON `query.spill.max_bytes_per_query`） | 单语句 spill 临时文件峰值上限；0=不限 | Sort 已使用；超峰值报 `MemoryLimitExceeded` |
+| `EUGRAPH_SPILL_OFF` | 未设置 | 启动时（server 配置） | 值为 `1` 时禁用 spill；`0`/未设置保持 JSON 配置 | Sort 已生效；关闭后超预算报 `MemoryLimitExceeded` |
 | `EUGRAPH_PATH_COUNT_CACHE_MAX_ENTRIES` | 1,048,576 | PathCount 执行 | 每个 PathCount 算子的 `VertexId -> outdegree` 缓存上限；0 禁用缓存 | 超限后不再插入，改为重新计算 degree；结果不变 |
 | `EUGRAPH_NUMA_BIND` | 关闭 | 线程创建（启动时） | 值为 `1` 时启用 NUMA 绑定 | 单 NUMA 节点上是 no-op；绑定失败有日志 |
 

@@ -273,7 +273,8 @@ AsyncGenerator<DataChunk>
 
 2. **Sort/Aggregate 是阻断算子**：无界数据集会导致 OOM；阶段 0 已接入
    `MemoryTracker` 硬预算（默认单语句 1 GiB、进程 4 GiB，超限报 `MemoryLimitExceeded`），
-   spill 落盘仍是后续阶段（设计见 [memory-and-spill.md](memory-and-spill.md)）。
+   阶段 1 的 Sort 全量排序已支持外部归并，运行期 LIMIT 使用有界窗口堆；
+   Aggregate 的 spill 仍是后续阶段（设计见 [memory-and-spill.md](memory-and-spill.md)）。
 
 3. **全量物化**：调用方若 drain 整个 generator 到内存后才 commit，大结果集内存压力大。
 

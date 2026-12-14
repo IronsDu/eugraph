@@ -21,7 +21,7 @@
 | [development/known-defects.md](development/known-defects.md) | 已知缺陷待办 | **状态总览（更新至 2026-12-12）**： |
 | [development/optimizer-roadmap.md](development/optimizer-roadmap.md) | Optimizer / Access Path 路线图 | 状态：当前（合并文档）。最后核验：2026-12-13，main `07c82af9`。 |
 | [features/strong-weak-hybrid.md](features/strong-weak-hybrid.md) | 强/弱混合属性模式 | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
-| [program/design/configuration.md](program/design/configuration.md) | 服务配置与 JSON 配置文件设计 | 状态：部分实现（阶段 0：JSON 配置、优先级、校验与 P10 内存/spill 配置字段已实现）。 |
+| [program/design/configuration.md](program/design/configuration.md) | 服务配置与 JSON 配置文件设计 | 状态：部分实现（阶段 0 + 阶段 1 Sort：JSON 配置、优先级、校验、内存预算与 Sort spill 已实现）。 |
 | [program/design/loader-design.md](program/design/loader-design.md) | Loader 设计 | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
 | [program/usage/loader.md](program/usage/loader.md) | CSV Loader 使用指南 | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
 | [program/usage/server.md](program/usage/server.md) | Server 使用指南 | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
@@ -30,7 +30,7 @@
 | [query/engine/execution/evaluator.md](query/engine/execution/evaluator.md) | 表达式求值 / Evaluator | 状态：当前设计。 |
 | [query/engine/execution/execution-model.md](query/engine/execution/execution-model.md) | 运行时执行模型 | 状态：当前设计。 |
 | [query/engine/execution/explicit-property-load.md](query/engine/execution/explicit-property-load.md) | 表达式求值零 IO：显式属性加载设计（Issue #275） | 状态：部分实现；当前处于“收尾 / 回归隔离”阶段（2026-12-14）。 |
-| [query/engine/execution/memory-and-spill.md](query/engine/execution/memory-and-spill.md) | 内存预算与磁盘溢写（MemoryTracker + Spill） | 状态：部分实现（阶段 0）。JSON 配置、MemoryTracker 层级/预算、默认预算与目标算子 |
+| [query/engine/execution/memory-and-spill.md](query/engine/execution/memory-and-spill.md) | 内存预算与磁盘溢写（MemoryTracker + Spill） | 状态：部分实现（阶段 0 + 阶段 1 Sort）。JSON 配置、MemoryTracker 层级/预算、默认预算与 |
 | [query/engine/execution/profile.md](query/engine/execution/profile.md) | PROFILE 设计 | 状态：当前设计。 |
 | [query/engine/execution/temporal.md](query/engine/execution/temporal.md) | 时间语义 | 状态：当前设计。 |
 | [query/engine/execution/transactions.md](query/engine/execution/transactions.md) | 事务模型 | 状态：当前设计。 |

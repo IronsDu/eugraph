@@ -38,6 +38,12 @@ public:
     AsyncGraphDataStore(ISyncGraphDataStore& store, IoScheduler& io, GraphSession& session)
         : store_(store), io_(io), session_(session) {}
 
+    /// Spill/file IO can reuse the statement's IO scheduler without routing
+    /// through storage transaction state.
+    IoScheduler& ioScheduler() noexcept {
+        return io_;
+    }
+
     /// 为某条语句构造一个轻量、绑定该会话的实例（返回值，不堆分配）✓
     [[nodiscard]] AsyncGraphDataStore for_session(GraphSession& session) const {
         AsyncGraphDataStore store(store_, io_, session);

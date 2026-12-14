@@ -6,6 +6,7 @@
 #include "common/types/temporal_value.hpp"
 #include "query/dataset/row_identity.hpp"
 
+#include "program/server/server_config.hpp"
 #include "query/evaluator/expression_evaluator.hpp"
 #include "query/executor/query_executor.hpp"
 #include "query/physical_plan/explain/explain.hpp"
@@ -20,7 +21,6 @@
 #include "query/planner/bound_expression/bound_binary_op.hpp"
 #include "query/planner/bound_expression/bound_function_call.hpp"
 #include "query/planner/bound_expression/bound_list.hpp"
-#include "program/server/server_config.hpp"
 #include "query/planner/bound_expression/bound_literal.hpp"
 #include "query/planner/bound_expression/bound_property_ref.hpp"
 #include "storage/data/async_graph_data_store.hpp"
@@ -34,8 +34,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <folly/coro/BlockingWait.h>
+#include <fstream>
 #include <limits>
 #include <set>
 #include <sstream>
@@ -142,11 +142,27 @@ protected:
         std::filesystem::remove_all(db_path_);
     }
 
-    void recreateExecutorWithQueryMemory(uint64_t query_limit_bytes) {
+    void recreateExecutorWithMemoryConfig(const QueryMemoryConfig& memory) {
         QueryExecutor::Config config;
-        config.memory.query_limit_bytes = query_limit_bytes;
+        config.memory = memory;
         executor_ = std::make_unique<QueryExecutor>(*async_data_, *async_meta_, *session_pool_, config);
         executor_->setSchemaGenerationTracker(schema_generations_);
+    }
+
+    void recreateExecutorWithQueryMemory(uint64_t query_limit_bytes) {
+        QueryMemoryConfig memory;
+        memory.query_limit_bytes = query_limit_bytes;
+        recreateExecutorWithMemoryConfig(memory);
+    }
+
+    void insertManyPeople(size_t count) {
+        auto txn = sync_data_->beginTransaction();
+        for (size_t i = count; i > 0; --i) {
+            Properties props{PropertyValue(std::string("p") + std::to_string(i))};
+            std::vector<std::pair<LabelId, Properties>> label_props = {{PERSON_LABEL, std::move(props)}};
+            ASSERT_TRUE(sync_data_->insertVertex(txn, static_cast<VertexId>(i), label_props));
+        }
+        ASSERT_TRUE(sync_data_->commitTransaction(txn));
     }
 
     // Helper: insert test vertices
@@ -14699,8 +14715,7 @@ TEST_F(QueryExecutorTest, QueryMemoryLimitFromJsonConfigIsEnforced) {
 
 TEST_F(QueryExecutorTest, ProfileReportsMemoryPeakAndLimits) {
     insertTestVertices();
-    auto ctx = blockingWait(
-        executor_->prepareStream("PROFILE MATCH (n:Person) RETURN n.name AS name ORDER BY name"));
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE MATCH (n:Person) RETURN n.name AS name ORDER BY name"));
     ASSERT_TRUE(ctx->error.empty()) << ctx->error;
     ASSERT_TRUE(ctx->profile_requested);
     ctx->startProfileExecution();
@@ -14760,4 +14775,112 @@ TEST_F(QueryExecutorAggTest, QueryMemoryBudgetRejectsGroupMapGrowth) {
     ASSERT_FALSE(result.error.empty());
     EXPECT_NE(result.error.find("MemoryLimitExceeded"), std::string::npos) << result.error;
     EXPECT_NE(result.error.find("Aggregate"), std::string::npos) << result.error;
+}
+
+// ============================================================
+// Spill (P10 phase 1, Sort)
+// ============================================================
+
+TEST_F(QueryExecutorTest, QuerySpillSortFromJsonConfigProducesCorrectRowsAndCleansFiles) {
+    ScopedEnvVar query_env("EUGRAPH_QUERY_MEMORY_BYTES", "");
+    ScopedEnvVar global_env("EUGRAPH_GLOBAL_QUERY_MEMORY_BYTES", "");
+    ScopedEnvVar spill_env("EUGRAPH_SPILL_DIR", "");
+    ScopedEnvVar spill_max_env("EUGRAPH_SPILL_MAX_BYTES", "");
+    ScopedEnvVar spill_off_env("EUGRAPH_SPILL_OFF", "");
+    insertManyPeople(100);
+
+    const std::string config_path = db_path_ + "/spill-config.json";
+    {
+        std::ofstream out(config_path);
+        out << R"({
+          "version": 1,
+          "query": {
+            "memory": {"limit": "4KiB", "global_limit": "32MiB"},
+            "spill": {"enabled": true, "dir": "spill", "max_bytes_per_query": "16MiB"}
+          }
+        })";
+    }
+    std::string program = "eugraph-server";
+    std::string config_flag = "--config";
+    std::string file = config_path;
+    char* argv[] = {program.data(), config_flag.data(), file.data(), nullptr};
+    auto parsed = server::parseServerConfig(3, argv);
+    ASSERT_TRUE(parsed.error.empty()) << parsed.error;
+    ASSERT_TRUE(parsed.config.query_memory.spill_enabled);
+    ASSERT_EQ(parsed.config.query_memory.query_limit_bytes, 4u * 1024u);
+    const std::filesystem::path spill_root(parsed.config.query_memory.spill_dir);
+    EXPECT_EQ(spill_root.lexically_normal(), (std::filesystem::path(db_path_) / "spill").lexically_normal());
+
+    recreateExecutorWithMemoryConfig(parsed.config.query_memory);
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE MATCH (n:Person) RETURN n.name AS name ORDER BY name"));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+
+    std::vector<std::string> names;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto chunk = co_await ctx->gen.next()) {
+            for (size_t r = 0; r < chunk->numRows(); ++r) {
+                const Value value = chunk->getValue(0, r);
+                if (std::holds_alternative<std::string>(value))
+                    names.push_back(std::get<std::string>(value));
+            }
+        }
+    }));
+    ASSERT_EQ(names.size(), 100u);
+    std::vector<std::string> expected;
+    expected.reserve(100);
+    for (int i = 1; i <= 100; ++i)
+        expected.push_back("p" + std::to_string(i));
+    std::sort(expected.begin(), expected.end());
+    EXPECT_EQ(names, expected);
+
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    EXPECT_GT(profile.spill_files, 0u);
+    EXPECT_GT(profile.spill_write_bytes, 0u);
+    EXPECT_GT(profile.spill_read_bytes, 0u);
+    ctx.reset();
+
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "spill query directory was not cleaned";
+}
+
+TEST_F(QueryExecutorTest, QuerySpillDisabledStillFailsWithMemoryLimit) {
+    insertManyPeople(100);
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 4u * 1024u;
+    memory.spill_enabled = false;
+    memory.spill_dir = db_path_ + "/spill-disabled";
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto result = execSync(*executor_, "MATCH (n:Person) RETURN n.name AS name ORDER BY name");
+    ASSERT_FALSE(result.error.empty());
+    EXPECT_NE(result.error.find("MemoryLimitExceeded"), std::string::npos) << result.error;
+    EXPECT_NE(result.error.find("Sort"), std::string::npos) << result.error;
+}
+
+TEST_F(QueryExecutorTest, ParameterizedLimitSortRetainsOnlyWindowUnderMemoryBudget) {
+    insertManyPeople(100);
+    recreateExecutorWithQueryMemory(4096);
+    const std::unordered_map<std::string, Value> params{{"n", Value(static_cast<int64_t>(5))}};
+    const std::string query = "MATCH (n:Person) RETURN n.name AS name ORDER BY name LIMIT $n";
+    auto explained = execSyncParams(*executor_, "EXPLAIN " + query, params);
+    ASSERT_TRUE(explained.error.empty()) << explained.error;
+    std::string plan;
+    for (const auto& row : explained.rows) {
+        if (!row.empty() && std::holds_alternative<std::string>(row[0]))
+            plan += std::get<std::string>(row[0]) + "\n";
+    }
+    EXPECT_NE(plan.find("Sort("), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("TopN("), std::string::npos) << plan;
+
+    auto result = execSyncParams(*executor_, query, params);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 5u);
+    std::vector<std::string> expected;
+    for (int i = 1; i <= 100; ++i)
+        expected.push_back("p" + std::to_string(i));
+    std::sort(expected.begin(), expected.end());
+    for (size_t i = 0; i < 5; ++i)
+        EXPECT_EQ(std::get<std::string>(result.rows[i][0]), expected[i]);
 }

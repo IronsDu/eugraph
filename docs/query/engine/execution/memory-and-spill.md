@@ -1,7 +1,9 @@
 # 内存预算与磁盘溢写（MemoryTracker + Spill）
 
-> 状态：部分实现（阶段 0）。JSON 配置、MemoryTracker 层级/预算、默认预算与目标算子
-> 记账、PROFILE 内存字段已实现；spill（阶段 1+）尚未实现。
+> 状态：部分实现（阶段 0 + 阶段 1 Sort）。JSON 配置、MemoryTracker 层级/预算、默认预算与
+> 目标算子记账、PROFILE 内存字段、Sort 全量排序的外部归并与运行期 LIMIT 有界堆已实现；
+> HashJoin / Aggregate / Distinct / DynamicIndexJoin 的 spill 与 requested/granted
+> spill 预算管理器仍待办。
 > 本文内容：统一内存记账/预算、磁盘溢写基础设施、Sort / HashJoin / HashAggregate /
 > Distinct / DynamicIndexJoin 的溢写路线、观测和验收。
 > 关联：[optimizer-roadmap.md](../../../development/optimizer-roadmap.md) P10、
@@ -14,8 +16,14 @@
 
 > 阶段 0 已实现：`MemoryTracker` / `MemoryReservation`、查询/进程两级预算、
 > Sort/Aggregate/Distinct/HashJoin/DynamicIndexJoin 的大状态记账、默认 1 GiB / 4 GiB /
-> 8 GiB 配置、PROFILE 内存字段（C++ profile + Bolt/Web eugraph 扩展）。spill 的
-> requested/granted 管理器、临时文件与编解码属于阶段 1+，尚未实现。
+> 8 GiB 配置、PROFILE 内存字段（C++ profile + Bolt/Web eugraph 扩展）。
+>
+> 阶段 1 已实现：`SpillContext` / `SpillFile`（按语句目录、配额、RAII 清理、异步 IO）、
+> 覆盖全部运行时 `Value` alternative 的 `RuntimeValueCodec`、长度前缀记录读写、
+> Sort 全量排序的 run 写出与 k 路归并，以及运行期 LIMIT 的窗口有界堆；
+> `QueryProfile` / Bolt summary 增加 spill 汇总字段。requested/granted 的
+> `SpillMemoryManager`、通用 `SpillableRowStore` / `ExternalSorter` 抽象、
+> 启动时遗留 spill 目录清理及其余算子的 spill 尚未实现。
 
 ## 0. 决策摘要
 
@@ -271,8 +279,9 @@ public:
 
 ### 4.3 Spill 预算：requested vs granted
 
-> 阶段 0 只实现 §4.2 的硬上限与各算子的显式 `MemoryReservation`；本节属于阶段 1+
-> 的 spill 预算设计，尚未落地。
+> 当前仍只实现 §4.2 的硬上限与各算子的显式 `MemoryReservation`；Sort 首版 spill
+> 由 `MemoryReservation::tryGrow` 失败触发。本节 requested/granted 的
+> `SpillMemoryManager` 尚未落地。
 
 - 每个可 spill 算子向 query 的 `SpillMemoryManager` 注册一个 spill 状态：
   `requested` = 当前输入若全部放内存所需的字节；`granted` = 当前允许驻留的字节。
@@ -346,10 +355,11 @@ Spill 不是 OS 换页/swap，也不是把整条查询 dump 到磁盘：算子�
 
 ### 5.1 目录与文件生命周期
 
-- 每条语句在 spill root 下拥有独立子目录（例如 `q-<单调序号>/`），所有文件属于
+- 每条语句在 spill root 下拥有独立子目录（当前实现为 `q-<pid>-<sequence>/`），所有文件属于
   这条语句。文件句柄和文件对象只由该语句的 `SpillContext`/算子持有。
 - 正常释放、提前 `LIMIT`、客户端断连、取消、异常、磁盘满：析构/清理路径删除
-  语句目录。启动时由 `GraphManager` 清理 spill root 下遗留的语句目录（默认
+  语句目录。当前已覆盖文件/上下文析构路径；启动时由 `GraphManager` 清理 spill root
+  下遗留的语句目录尚未实现（默认
   `<data_dir>/spill`，默认假设一个 data dir 只由一个 server 进程使用）。
 - `EUGRAPH_SPILL_DIR` 指定共享目录时，文档必须明确它需要运维保证不与其他活跃
   server 混用；实现不尝试跨进程协调。
@@ -366,7 +376,8 @@ Spill 不是 OS 换页/swap，也不是把整条查询 dump 到磁盘：算子�
   §10.3。
 - 文件 IO 不能阻塞 compute worker：由 `SpillContext` 通过异步/独立文件 IO 执行器
   调度（v1 可复用现有 IO 调度能力或进程内小文件池），算子 `co_await` 结果；
-  写/读按 chunk 或 record batch 缓冲，禁止逐行 syscall。
+  写/读按 chunk 或 record batch 缓冲，禁止逐行 syscall。当前实现复用现有
+  `IoScheduler` 的存储 IO 池（`dispatchOnIoPool`），写/读使用 64 KiB 缓冲。
 
 ### 5.2 序列化
 
@@ -385,17 +396,20 @@ Spill 不是 OS 换页/swap，也不是把整条查询 dump 到磁盘：算子�
   读回。若后续加 checksum，属于内部格式版本演进。
 - 编解码 round-trip 测试必须覆盖所有 Value alternative、嵌套容器、null 和表示
   差异；这是 spill 正确性的第一道门。
+- 当前实现：run 文件有固定头（magic/version/num_cols/num_keys），记录为 u32 长度前缀 +
+  Value tag/payload；`RuntimeValueCodec`、`SpillRecordWriter` / `SpillRecordReader`
+  已完成，暂未加 checksum。
 
 ### 5.3 公共构建块
 
-- `SpillFile`：RAII 临时文件；write/read/flush/close/remove，负责配额记账和
-  短读/IO 错误。
-- `SpillableRowStore`：采用 [index-access.md:587](../operators/index-access.md#L587)
-  已提出的接口形态（append(partition, chunk)、finalize、scan(partition)、
-  spill(partition)、spilled(partition)）；纯内存实现与磁盘实现可替换。HashJoin
-  分区、Distinct 分区、DynamicIndexJoin 都复用它，不各写一套。
-- `ExternalSorter`：内存 run → 有序 run 文件 → k 路归并；`Sort` 直接用它，
-  `HashAggregate` 若选 sort-based 方案也复用它（见 §6.4 的方案取舍）。
+- 已实现：`SpillFile` / `SpillContext`（RAII 临时文件、按语句目录、配额记账、
+  异步 write/read 与短读/IO 错误）、`RuntimeValueCodec`、`SpillRecordWriter` /
+  `SpillRecordReader`。Sort 在算子内完成 run 写出与 k 路归并。
+- 尚未实现：`SpillableRowStore` 的通用接口（采用
+  [index-access.md:587](../operators/index-access.md#L587) 已提出的形态：
+  append(partition, chunk)、finalize、scan(partition)、spill(partition)、
+  spilled(partition)），以及可复用的 `ExternalSorter` 抽象。HashJoin 分区、
+  Distinct 分区、DynamicIndexJoin 的 source 行 store 在后续阶段落地时再抽共用实现。
 - 所有构建块只做执行期临时数据，不创建 WT 表、不参与事务提交；语句结束后
   文件删除，不影响数据库快照/回滚语义。
 
@@ -403,6 +417,10 @@ Spill 不是 OS 换页/swap，也不是把整条查询 dump 到磁盘：算子�
 
 ### 6.1 Sort
 
+- **当前实现**：运行期 LIMIT 使用 `O(window)` 行的有界最大堆；`Project` 允许
+  Limit hint 穿透，`Sort` 吸收 hint 且不会把 hint 继续传给输入侧（Sort 必须消费
+  全部输入）。全量 Sort 以 `tryGrow` 失败触发当前 run 落盘，EOF 后 k 路归并；
+  排序仍使用同一 comparator（`cypherCompareValues`、ASC/DESC、NULL 规则）。
 - **运行期 LIMIT 路径先修正为真正有界**：`SortPhysicalOp` 的 `limit_hint_`
   只应保留 `LIMIT` 窗口（如涉及 `SKIP`，共享 TopN 的窗口定义）。不能继续保留
   全部 `chunks`。可共享 TopN 的候选/堆实现，或使用 `O(window)` 行的有界堆；
@@ -510,8 +528,12 @@ O(input) 临时字节，破坏当前流式聚合的核心优势。仅在没有�
 - 已写/已读 spill 字节、run 数、分区数、spill 失败/回退次数；
 - 语句汇总的查询峰值、全局峰值和当前限额。
 
-阶段 0 已在 C++ `ProfileNode`/`QueryProfile` 与 Bolt 的 `eugraph` 扩展中输出这些字段；
-Thrift/shell 的 `ProfileNode`/`QueryProfile` IDL optional 字段尚未新增，需单独修改
+阶段 0 已在 C++ `ProfileNode`/`QueryProfile` 与 Bolt 的 `eugraph` 扩展中输出算子内存
+峰值/限额命中与语句/全局内存字段；阶段 1 又在 `QueryProfile` 与 Bolt root summary
+增加 `spill_files` / `spill_write_bytes` / `spill_read_bytes` / `spill_peak_bytes`
+（Bolt：`spillFiles` / `spillWriteBytes` / `spillReadBytes` / `spillPeakBytes`）。
+算子级 spill 字节/run 数与 requested/granted 统计尚未输出；Thrift/shell 的
+`ProfileNode`/`QueryProfile` IDL optional 字段尚未新增，需单独修改
 `proto/eugraph.thrift` 并重新生成后再覆盖。
 
 错误消息和日志至少包含：算子名、请求/当前/上限字节、是语句还是全局预算、
@@ -543,6 +565,12 @@ spill 是否已开启、临时目录路径（不记录数据内容）。`EXPLAIN
 | 2 HashJoin + DynamicIndexJoin | Grace Hash Join + 分区/倾斜边界；DynamicIndexJoin 的 source 行 store；按评审确认 dynamic key 集合的 spill 范围 | 分区与强制 spill 结果一致；source 执行一次；`build_left` 等策略仍由 descriptor 透传；旧 `max_build_rows` 语义有迁移文档和测试 |
 | 3 HashAggregate + Distinct | Aggregate 状态序列化/合并接口、group 分区 spill；Distinct 分区去重；组内 collect/DISTINCT 输出边界 | 高 group 基数强制 spill 结果一致；低基数查询不因 spill 退化；collect/单行无界时明确错误或按上限策略；测试覆盖状态 encode/decode/merge |
 | 4 收口与兼容 | 旧 row 预算的交接与迁移收口、全局 spill 监控（如需）、LDBC 21 条语义对照、受影响 TCK 子集、性能 A/B、配置与使用文档定稿 | 旧预算迁移有文档和测试；默认配置受保护；`EUGRAPH_SPILL_OFF` / 显式 0 回退可执行；所有未执行项如实记录 |
+
+阶段 1 当前已落地的范围：`SpillContext` / `SpillFile`、`RuntimeValueCodec`、
+`SpillRecordWriter` / `SpillRecordReader`、Sort 全量外部归并、运行期 LIMIT 有界堆、
+Sort 的配置触发 spill 正确性/清理测试，以及 PROFILE 的语句级 spill 汇总。阶段 1
+尚未落地的项：`SpillMemoryManager` 的 requested/granted 管理、通用
+`SpillableRowStore` / `ExternalSorter`、启动时遗留目录清理、其他算子 spill。
 
 每一阶段独立提交/评审和回退；默认预算（1 GiB / 4 GiB / 8 GiB）已在阶段 0 固化，
 后续不再有“把默认值从 0 切到有限值”的独立阶段。阶段 0 在未接 spill 前，超预算会
