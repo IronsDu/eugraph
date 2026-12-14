@@ -53,7 +53,24 @@ SET rollback + 文档”，而不是把未验证的 prefetch 删除一起合并�
 - **PR 的 ASan TCK required check 通过**；
 - 全量 TCK / ASan 以 CI 为准，不把“本地 release 通过”当作删除 prefetch 的证明。
 
-### 0.6 后续独立 PR
+### 0.6 bisect 结果（2026-12-14）
+
+本地 release 精确复现 9 个失败 scenario / 18 个失败 step，按顺序回退后得到：
+
+| 回退 | 失败数 | 结论 |
+|---|---:|---|
+| 起点 HEAD | 9 | shortestPath ×6、Sort ×2、WithWhere ×1 |
+| `1367eacf`（删除 6 类读算子 prefetch） | 9 | 不是主因，但为安全仍回退 |
+| `c837598b`（shortestPath 专用算子） | 9 | 不是主因，从本次交付撤回 |
+| `8c74fe4a`（prefetch 只扫描被观察列） | 5 | 修复 shortestPath nodes/length 4 个失败 |
+| `22d31211` + `527170c9`（weak / LabelCast） | 2 | 修复 Sort、WithWhere 3 个失败 |
+| 列表推导内跳过 endpoint rewrite | **0** | 修复 relationships(p) endpoint 2 个失败 |
+
+最终受影响 TCK 子集：**100/100 scenarios，450/450 steps**。
+本次交付因此只保留 endpoint 显式加载及其消费接入，恢复 prefetch fallback；
+不再交付 prefetch 删除、precise-column、weak/LabelCast、shortestPath 专用算子。
+
+### 0.7 后续独立 PR
 
 1. 逐算子删除 prefetch：先证明该算子的全部消费形状有显式列，再删除；
 2. pattern comprehension Apply 的 correlation-aware 载入；
