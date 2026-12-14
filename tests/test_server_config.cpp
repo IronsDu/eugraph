@@ -112,8 +112,7 @@ TEST_F(ServerConfigTest, JsonOverridesDefaultsAndResolvesRelativePaths) {
     })");
     auto parsed = parse({"eugraph-server", "--config", file});
     ASSERT_TRUE(parsed.error.empty()) << parsed.error;
-    EXPECT_EQ(parsed.config.data_dir,
-              (dir_ / "../data-dir").lexically_normal().string());
+    EXPECT_EQ(parsed.config.data_dir, (dir_ / "../data-dir").lexically_normal().string());
     EXPECT_EQ(parsed.config.thrift_port, 9191);
     EXPECT_EQ(parsed.config.compute_threads, 2);
     EXPECT_EQ(parsed.config.wt_cache_size_mb, 300);
@@ -123,8 +122,7 @@ TEST_F(ServerConfigTest, JsonOverridesDefaultsAndResolvesRelativePaths) {
     EXPECT_EQ(parsed.config.query_memory.global_limit_bytes, 6 * kGiB);
     EXPECT_EQ(parsed.config.query_memory.spill_max_bytes, 9 * kGiB);
     EXPECT_FALSE(parsed.config.query_memory.spill_enabled);
-    EXPECT_EQ(parsed.config.query_memory.spill_dir,
-              (dir_ / "tmp/spill").lexically_normal().string());
+    EXPECT_EQ(parsed.config.query_memory.spill_dir, (dir_ / "tmp/spill").lexically_normal().string());
 }
 
 TEST_F(ServerConfigTest, PrecedenceIsCliOverEnvOverJsonOverDefaults) {
@@ -136,9 +134,9 @@ TEST_F(ServerConfigTest, PrecedenceIsCliOverEnvOverJsonOverDefaults) {
     setenv("EUGRAPH_QUERY_MEMORY_BYTES", "3GiB", 1);
     auto parsed = parse({"eugraph-server", "--config", file, "--compute-threads", "8", "--thrift-port", "9292"});
     ASSERT_TRUE(parsed.error.empty()) << parsed.error;
-    EXPECT_EQ(parsed.config.compute_threads, 8); // explicit CLI
-    EXPECT_EQ(parsed.config.thrift_port, 9292);  // explicit CLI
-    EXPECT_EQ(parsed.config.query_memory.query_limit_bytes, 3 * kGiB); // env over JSON
+    EXPECT_EQ(parsed.config.compute_threads, 8);                        // explicit CLI
+    EXPECT_EQ(parsed.config.thrift_port, 9292);                         // explicit CLI
+    EXPECT_EQ(parsed.config.query_memory.query_limit_bytes, 3 * kGiB);  // env over JSON
     EXPECT_EQ(parsed.config.query_memory.global_limit_bytes, 4 * kGiB); // untouched default
 }
 

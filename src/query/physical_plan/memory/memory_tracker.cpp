@@ -52,8 +52,7 @@ bool MemoryTracker::tryReserveLocal(uint64_t bytes) noexcept {
 
 void MemoryTracker::notePeak(uint64_t current) noexcept {
     uint64_t peak = peak_.load(std::memory_order_relaxed);
-    while (current > peak && !peak_.compare_exchange_weak(peak, current, std::memory_order_relaxed)) {
-    }
+    while (current > peak && !peak_.compare_exchange_weak(peak, current, std::memory_order_relaxed)) {}
 }
 
 void MemoryTracker::releaseLocal(uint64_t bytes, MemoryClass kind) noexcept {
@@ -136,8 +135,8 @@ std::string MemoryTracker::describeLimitFailure(uint64_t requested_bytes) const 
     std::ostringstream message;
     message << "MemoryLimitExceeded: " << label_ << " requested " << requested_bytes << " bytes";
     if (limiter != nullptr) {
-        message << "; " << limiter->label_ << " memory limit " << limiter->limit_ << " bytes (used "
-                << limiter->used() << " bytes)";
+        message << "; " << limiter->label_ << " memory limit " << limiter->limit_ << " bytes (used " << limiter->used()
+                << " bytes)";
     } else {
         message << "; memory budget exhausted";
     }

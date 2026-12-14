@@ -87,8 +87,11 @@ bool parseSizeString(std::string_view text, uint64_t& out, std::string& error) {
         uint64_t multiplier;
     };
     static constexpr Suffix kSuffixes[] = {
-        {"TiB", uint64_t{1} << 40}, {"GiB", uint64_t{1} << 30}, {"MiB", uint64_t{1} << 20},
-        {"KiB", uint64_t{1} << 10}, {"B", 1},
+        {"TiB", uint64_t{1} << 40},
+        {"GiB", uint64_t{1} << 30},
+        {"MiB", uint64_t{1} << 20},
+        {"KiB", uint64_t{1} << 10},
+        {"B", 1},
     };
 
     std::string_view digits = text;
@@ -194,8 +197,7 @@ std::string resolveConfigPath(const std::filesystem::path& config_dir, const std
     return path.lexically_normal().string();
 }
 
-bool applyJsonConfig(const json& root, const std::filesystem::path& config_dir, ServerConfig& cfg,
-                     std::string& error) {
+bool applyJsonConfig(const json& root, const std::filesystem::path& config_dir, ServerConfig& cfg, std::string& error) {
     if (!root.is_object()) {
         error = "root must be an object";
         return false;
@@ -253,9 +255,8 @@ bool applyJsonConfig(const json& root, const std::filesystem::path& config_dir, 
             }
             if (!checkAllowedKeys(wt, {"cache_size_mb", "evict_threads_max", "txn_sync"}, "server.wt", error))
                 return false;
-            if (wt.contains("cache_size_mb") &&
-                !parseJsonInt(wt["cache_size_mb"], "server.wt.cache_size_mb", 1, 100000000, cfg.wt_cache_size_mb,
-                              error))
+            if (wt.contains("cache_size_mb") && !parseJsonInt(wt["cache_size_mb"], "server.wt.cache_size_mb", 1,
+                                                              100000000, cfg.wt_cache_size_mb, error))
                 return false;
             if (wt.contains("evict_threads_max") &&
                 !parseJsonInt(wt["evict_threads_max"], "server.wt.evict_threads_max", 1, 100000000,
@@ -274,8 +275,7 @@ bool applyJsonConfig(const json& root, const std::filesystem::path& config_dir, 
             }
             if (!checkAllowedKeys(web, {"port", "bind", "allowed_origins"}, "server.web", error))
                 return false;
-            if (web.contains("port") &&
-                !parseJsonInt(web["port"], "server.web.port", 0, 65535, cfg.web_port, error))
+            if (web.contains("port") && !parseJsonInt(web["port"], "server.web.port", 0, 65535, cfg.web_port, error))
                 return false;
             if (web.contains("bind") && !parseJsonString(web["bind"], "server.web.bind", cfg.web_bind, error))
                 return false;
@@ -320,9 +320,8 @@ bool applyJsonConfig(const json& root, const std::filesystem::path& config_dir, 
             if (memory.contains("limit") &&
                 !parseJsonSize(memory["limit"], "query.memory.limit", cfg.query_memory.query_limit_bytes, error))
                 return false;
-            if (memory.contains("global_limit") &&
-                !parseJsonSize(memory["global_limit"], "query.memory.global_limit",
-                               cfg.query_memory.global_limit_bytes, error))
+            if (memory.contains("global_limit") && !parseJsonSize(memory["global_limit"], "query.memory.global_limit",
+                                                                  cfg.query_memory.global_limit_bytes, error))
                 return false;
         }
 
@@ -469,20 +468,19 @@ ServerConfigParseResult parseServerConfig(int argc, char* argv[]) {
     args::ValueFlag<int> thrift_port(parser, "port", "Thrift RPC port", {"thrift-port"}, result.config.thrift_port);
     args::ValueFlag<int> bolt_port(parser, "port", "Bolt protocol port; 0 disables Bolt", {"bolt-port"},
                                    result.config.bolt_port);
-    args::ValueFlag<std::string> data_dir(parser, "path", "Data directory", {'d', "data-dir"},
-                                          result.config.data_dir);
+    args::ValueFlag<std::string> data_dir(parser, "path", "Data directory", {'d', "data-dir"}, result.config.data_dir);
     args::ValueFlag<int> compute_threads(parser, "n", "Query compute threads", {"compute-threads"},
                                          result.config.compute_threads);
     args::ValueFlag<int> storage_io_threads(parser, "n", "Storage IO threads", {"storage-io-threads"},
                                             result.config.storage_io_threads);
     args::ValueFlag<int> thrift_io_threads(parser, "n", "Thrift IO and handler executor threads", {"thrift-io-threads"},
-                                          result.config.thrift_io_threads);
+                                           result.config.thrift_io_threads);
     args::ValueFlag<int> bolt_io_threads(parser, "n", "Bolt EventBase threads", {"bolt-io-threads"},
                                          result.config.bolt_io_threads);
     args::ValueFlag<int> wt_cache_size_mb(parser, "n", "WiredTiger data cache size in MB", {"wt-cache-size-mb"},
                                           result.config.wt_cache_size_mb);
-    args::ValueFlag<int> wt_evict_threads_max(parser, "n", "WiredTiger max eviction threads",
-                                              {"wt-evict-threads-max"}, result.config.wt_evict_threads_max);
+    args::ValueFlag<int> wt_evict_threads_max(parser, "n", "WiredTiger max eviction threads", {"wt-evict-threads-max"},
+                                              result.config.wt_evict_threads_max);
     args::ValueFlag<std::string> wt_txn_sync(parser, "mode", "WiredTiger commit sync: fsync|none", {"wt-txn-sync"},
                                              result.config.wt_txn_sync);
     args::ValueFlag<int> web_port(parser, "port", "Web console HTTP port; 0 disables", {"web-port"},

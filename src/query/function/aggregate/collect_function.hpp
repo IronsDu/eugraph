@@ -46,8 +46,7 @@ struct CollectState : AggStateBase {
             elements.emplace_back();
             elements.back().value = col.getBool(row);
             return;
-        default:
-        {
+        default: {
             Value value = col.getValue(row);
             payload_bytes_ += compute::estimateValuePayloadBytes(value, 4);
             elements.push_back(ValueStorage{std::move(value)});

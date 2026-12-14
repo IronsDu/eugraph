@@ -104,8 +104,7 @@ public:
             return true;
         }
         Value value = col.getValue(row);
-        const uint64_t entry_bytes =
-            sizeof(Value) + compute::estimateValuePayloadBytes(value, 4) + kEntryOverhead;
+        const uint64_t entry_bytes = sizeof(Value) + compute::estimateValuePayloadBytes(value, 4) + kEntryOverhead;
         if (!std::get<GenericSet>(set_).insert(std::move(value)).second)
             return false;
         bytes_ += entry_bytes;

@@ -88,8 +88,8 @@ int main(int argc, char* argv[]) {
     int folly_argc = 1;
     folly::Init init(&folly_argc, &argv);
 
-    const std::string txn_sync_cfg =
-        config.wt_txn_sync == "none" ? "transaction_sync=(enabled=false)" : "transaction_sync=(enabled=true,method=fsync)";
+    const std::string txn_sync_cfg = config.wt_txn_sync == "none" ? "transaction_sync=(enabled=false)"
+                                                                  : "transaction_sync=(enabled=true,method=fsync)";
 
     std::string data_wt_config = fmt::format("cache_size={}MB,eviction=(threads_max={}),{}", config.wt_cache_size_mb,
                                              config.wt_evict_threads_max, txn_sync_cfg);
@@ -102,8 +102,7 @@ int main(int argc, char* argv[]) {
     spdlog::info("  WiredTiger data config: {}", data_wt_config);
     spdlog::info("  Query memory: limit={} bytes global={} bytes spill_max={} bytes spill_enabled={} spill_dir={}",
                  config.query_memory.query_limit_bytes, config.query_memory.global_limit_bytes,
-                 config.query_memory.spill_max_bytes, config.query_memory.spill_enabled,
-                 config.query_memory.spill_dir);
+                 config.query_memory.spill_max_bytes, config.query_memory.spill_enabled, config.query_memory.spill_dir);
 
     auto graph_manager = std::make_shared<GraphManager>();
     if (!graph_manager->init(config.data_dir, config.storage_io_threads, config.compute_threads,

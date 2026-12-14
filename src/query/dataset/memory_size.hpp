@@ -46,8 +46,7 @@ inline uint64_t estimatePropertyValuePayload(const PropertyValue& value, int dep
             using T = std::decay_t<decltype(item)>;
             if constexpr (std::is_same_v<T, std::string>) {
                 return item.capacity();
-            } else if constexpr (std::is_same_v<T, std::vector<int64_t>> ||
-                                 std::is_same_v<T, std::vector<double>> ||
+            } else if constexpr (std::is_same_v<T, std::vector<int64_t>> || std::is_same_v<T, std::vector<double>> ||
                                  std::is_same_v<T, std::vector<uint8_t>> ||
                                  std::is_same_v<T, std::vector<DateTimeValue>> ||
                                  std::is_same_v<T, std::vector<TimeValue>> ||
@@ -94,8 +93,8 @@ inline uint64_t estimateValuePayloadBytes(const Value& value, int depth) {
             return 0;
         uint64_t total = sizeof(VertexValue);
         total = add(total, mul((*vertex)->properties.bucket_count(), sizeof(void*)));
-        total = add(total, mul((*vertex)->properties.size(),
-                               sizeof(std::pair<const LabelId, Properties>) + sizeof(void*)));
+        total =
+            add(total, mul((*vertex)->properties.size(), sizeof(std::pair<const LabelId, Properties>) + sizeof(void*)));
         for (const auto& [label, properties] : (*vertex)->properties)
             total = add(total, estimatePropertiesBytes(properties, depth));
         if ((*vertex)->labels)
