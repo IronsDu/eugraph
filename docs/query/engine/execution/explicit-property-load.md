@@ -436,6 +436,15 @@ Set(items=[n.count = n.count + 1])
 输出 ANY 列；覆盖路径元素动态属性。测试：NULL key、属性歧义、批量去重；
 开关 `EUGRAPH_DYNAMIC_PROPERTY_LOAD_OFF=1`。
 
+### synthesized endpoint 专用算子
+
+`SynthesizedEndpointReadPhysicalOp` 直接对 list 列 + index 表达式求值，索引出
+EdgeKey/EdgeValue，再批量加载 endpoint 顶点属性，不再经过通用 function-arg /
+subscript。shortestPath 的 `startNode(rels[i]).p` / `endNode(rels[size-1]).p`
+已走该算子；`ShortestPathEndpointPropertiesTriggerPrefetch` 在 enforce 下通过。
+修复点：endpoint fact 必须按 start/end 分别保存 list/index（此前只记录第一次调用，
+导致 endNode spec 丢失）。
+
 ### Phase 3：其它读消费者 / 清理读路径 prefetch
 
 **Phase 3a（已实现）**：Aggregate/Sort/TopN/Unwind 消费者接入 endpoint 投影；
