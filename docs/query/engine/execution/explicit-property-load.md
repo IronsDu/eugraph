@@ -465,6 +465,15 @@ subscript。shortestPath 的 `startNode(rels[i]).p` / `endNode(rels[size-1]).p`
   `prefetch()` 调用；
 - 测试：这些算子的 `wtSearchNear==0`；EXPLAIN 中所有属性读取都有 load 节点。
 
+### Phase 4 内部读分类（当前）
+
+- SET：rollback 旧值已改为读取物化 whole vertex（partial 才回落存储）。
+- MERGE：`getVertexProperties` 是 **match candidate** 的属性过滤（scan/index
+  candidate），不是可替换的 rollback 读；需要独立 match-read descriptor。
+- DELETE：incident-edge / constraint / index-entry 读取属于删除语义本身，
+  需要 `ReadEntityForWrite` 才能显式化。
+- CREATE：无旧值读。
+
 ### Phase 4：写路径
 
 - **已实现**：SET/MERGE/DELETE/CREATE 的 `ExpressionEvaluator::prefetch` 调用已移除；
