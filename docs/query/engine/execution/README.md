@@ -11,5 +11,6 @@
 | [temporal.md](temporal.md) | 时间类型/运算语义（对齐 neo4j） |
 | [evaluator.md](evaluator.md) | 表达式求值、prefetch、临时对象复用、表达式 IO 边界 |
 | [explicit-property-load.md](explicit-property-load.md) | 表达式求值零 IO；显式属性/端点/动态属性加载算子与迁移计划（Issue #275） |
+| [memory-and-spill.md](memory-and-spill.md) | P10 内存预算、MemoryTracker、磁盘溢写设计与分阶段路线（设计未实现） |
 
 返回：[engine/README.md](../README.md)。

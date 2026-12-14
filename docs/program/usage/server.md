@@ -29,6 +29,9 @@ eugraph-server --thrift-port 9090 --data-dir ./eugraph-data --compute-threads 4
 | `--wt-evict-threads-max` | 4 | WiredTiger 最大 eviction 线程数 |
 | `--wt-txn-sync` | fsync | WiredTiger commit 同步策略：`fsync` 或 `none` |
 
+JSON 配置文件（`--config`、P10 查询内存/spill 配置、CLI/env/JSON 优先级）的设计见
+[configuration.md](../design/configuration.md)（设计未实现；实现后本节补充用法）。
+
 `--compute-threads` 控制查询计算线程池；`--storage-io-threads` 与 `--thrift-io-threads` 分别控制存储 IO 池和 Thrift IO/handler 池（均默认 4）。数据文件分别在 `{data_dir}/data` 和 `{data_dir}/meta`。
 
 ### 存储调度模式（`EUGRAPH_STORAGE_DISPATCH_MODE` / `EUGRAPH_IO_MODE`）
