@@ -520,7 +520,7 @@ Set(items=[n.count = n.count + 1])
 right 输出布局与 correlation/list 列位置有固定契约，追加 endpoint 列会改变
 branch/list 归属。Apply/Fork 仍保留 skip；不能直接复用 shortestPath 的算子。
 
-### synthesized endpoint 专用算子
+### synthesized endpoint 专用算子（实验，已从本次交付撤回）
 
 `SynthesizedEndpointReadPhysicalOp` 直接对 list 列 + index 表达式求值，索引出
 EdgeKey/EdgeValue，再批量加载 endpoint 顶点属性，不再经过通用 function-arg /
@@ -723,29 +723,25 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
 - 路径元素 `rels[i]`/`nodes(p)[i]` 仍走 `PathElementPropertyRead`，不混入 endpoint
   投影；
 - 动态 `n[$key]` 仍走旧 prefetch，Phase 2b 处理；
-- **enforce 门禁在测试中默认开启**：`query_executor_tests` 773/773 通过；所有
-  static bare-vertex 路径都被显式列覆盖，仅 `startNode/endNode` synthesized entity
-  （pattern comprehension/reduce、shortestPath）保留为显式、文档化的 scoped fallback。
-- 已修复：With7 的 david.name（ConstructVertex 空属性不再当裸顶点）；
-  OptionalMatch/Complex12 的 Aggregate bare；LabelCast 与 weak-only 属性；
-  Aggregate bare 的列选择；新增 `PrefetchSkipsBareAggregateArguments` 与
-  `PrefetchEnforceAllowsSynthesizedEndpoints` 回归测试。
-- **读路径 prefetch 调用已基本删除**：Aggregate/Sort/TopN/Unwind/VLE/Foreach 的
-  `prefetch()` 调用已移除；仅 `Filter` / `Project` 保留调用，用于 scoped synthesized
-  entity fallback。全量默认与 enforce 测试均 773/773 通过。
-- 实验确认：移除 Filter/Project 的 `prefetch()` 后只剩 10 个 synthesized 测试失败，
-  static 读取已全部覆盖。
+- **本次交付不删除读路径 prefetch**：TCK bisect 证明此前删除 Aggregate/Sort/TopN/
+  Unwind/VLE/Foreach 的 `prefetch()` 会留下未覆盖形状；这些删除已从本次交付撤回，
+  prefetch fallback 保留。删除工作转入后续独立 PR。
+- `EUGRAPH_PREFETCH_ENFORCE` 保持 **opt-in**；测试二进制不再默认 enforce。
+  weak-only / LabelCast 的 coverage 实验已撤回，静态缺口仍在，不能宣称全绿。
+- 本次保留：endpoint 显式加载及消费接入、endpoint 列共享、SET rollback、
+  `EUGRAPH_ENDPOINT_REF_OFF` kill switch，以及 list comprehension 内的 endpoint
+  rewrite skip（TCK path-element 形状回退到 prefetch）。
 - 进一步尝试 `prefetchSynthesized`（只跑 dry-pass）仍失败 10 个 synthesized 测试：
   dry-pass 不能替代完整 prefetch 的缓存/标签准备。该实现已回退；Filter/Project
   继续使用完整 prefetch，直到专用 PathElement/synthesized 算子落地。
 
-### weak-only 属性的修复
+### weak-only 属性的修复（实验，已撤回）
 
 仅存在于 `__anon__` 的 weak 属性（如 undeclared `nickname`）现在在 requirement
 阶段标记 `need_whole_vertex`，由 home 解析取值；隔离 enforce 下
 `CreateUndeclaredPropertyGoesToWeakSpace` 已通过。
 
-### LabelCast 的修复
+### LabelCast 的修复（实验，已撤回）
 
 `MATCH (n:Person) RETURN n.firstName, n::Person.firstName` 之前同一对象同时有
 flat 和 coalesced 需求，strong PropertyRef 找不到精确 flat slot，残留成裸 ref。
