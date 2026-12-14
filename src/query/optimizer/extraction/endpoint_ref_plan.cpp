@@ -132,10 +132,6 @@ EndpointRefPlans buildEndpointRefPlans(std::vector<EndpointRefFact> facts, binde
         plan.edge_variable = std::move(fact.edge_variable);
         plan.edge_slot = fact.edge_slot;
         plan.edge_type = std::move(fact.edge_type);
-        plan.start_list_expr = std::move(fact.start_list_expr);
-        plan.start_index_expr = std::move(fact.start_index_expr);
-        plan.end_list_expr = std::move(fact.end_list_expr);
-        plan.end_index_expr = std::move(fact.end_index_expr);
         plan.properties = std::move(fact.properties);
         for (auto& property : plan.properties) {
             const std::string key = refKey(fact, property.start) + "." + property.property_name;

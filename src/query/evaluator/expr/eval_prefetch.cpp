@@ -309,53 +309,20 @@ folly::coro::Task<void> ExpressionEvaluator::prefetch(const std::vector<const bi
     // per branch, purely to evaluate one endpoint comparison).
     std::unordered_set<uint32_t> referenced_columns;
     {
-        // Only columns whose *graph data* the expression actually observes:
-        // the object of a property/dynamic access, a label cast, or a
-        // labels()/type()/properties()/startNode()/endNode() argument.
-        // A bare `count(post)` argument must not drag the whole vertex into
-        // the prefetch set just because a sibling expression reads forum.name.
-        std::function<void(const binder::BoundExpression&)> collect_entity_columns =
-            [&](const binder::BoundExpression& expr) {
-                if (auto* cref = std::get_if<binder::BoundColumnRef>(&expr))
-                    referenced_columns.insert(cref->column_index);
-                binder::forEachSubExpr(expr, collect_entity_columns);
-                if (auto* p = std::get_if<std::unique_ptr<binder::BoundPropertyRef>>(&expr)) {
-                    if (*p)
-                        collect_entity_columns((*p)->object);
-                } else if (auto* d = std::get_if<std::unique_ptr<binder::BoundDynamicPropertyRef>>(&expr)) {
-                    if (*d)
-                        collect_entity_columns((*d)->object);
-                } else if (auto* c = std::get_if<std::unique_ptr<binder::BoundLabelCast>>(&expr)) {
-                    if (*c)
-                        collect_entity_columns((*c)->object);
-                }
-            };
         std::function<void(const binder::BoundExpression&)> collect = [&](const binder::BoundExpression& expr) {
+            if (auto* cref = std::get_if<binder::BoundColumnRef>(&expr))
+                referenced_columns.insert(cref->column_index);
+            binder::forEachSubExpr(expr, collect);
             if (auto* p = std::get_if<std::unique_ptr<binder::BoundPropertyRef>>(&expr)) {
                 if (*p)
-                    collect_entity_columns((*p)->object);
-                return;
-            }
-            if (auto* d = std::get_if<std::unique_ptr<binder::BoundDynamicPropertyRef>>(&expr)) {
+                    collect((*p)->object);
+            } else if (auto* d = std::get_if<std::unique_ptr<binder::BoundDynamicPropertyRef>>(&expr)) {
                 if (*d)
-                    collect_entity_columns((*d)->object);
-                return;
-            }
-            if (auto* c = std::get_if<std::unique_ptr<binder::BoundLabelCast>>(&expr)) {
+                    collect((*d)->object);
+            } else if (auto* c = std::get_if<std::unique_ptr<binder::BoundLabelCast>>(&expr)) {
                 if (*c)
-                    collect_entity_columns((*c)->object);
-                return;
+                    collect((*c)->object);
             }
-            if (auto* fn = std::get_if<std::unique_ptr<binder::BoundFunctionCall>>(&expr); fn && *fn) {
-                const std::string name = (*fn)->func_def ? (*fn)->func_def->name : "";
-                if (name == "labels" || name == "type" || name == "properties" || name == "keys" ||
-                    name == "startNode" || name == "endNode") {
-                    for (const auto& arg : (*fn)->args)
-                        collect_entity_columns(arg);
-                    return;
-                }
-            }
-            binder::forEachSubExpr(expr, collect);
         };
         for (const auto* expr : exprs)
             if (expr)

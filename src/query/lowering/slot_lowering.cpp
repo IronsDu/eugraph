@@ -194,16 +194,6 @@ bool rewriteExpr(binder::BoundExpression& expr, const PEPlans& plans, const Slot
                         }
                     }
                 }
-                // The same object may also be demanded by a weak/coalesced
-                // access (e.g. `n.name` + `n::Person.name`). Reuse the
-                // coalesced column when the exact flat slot is absent.
-                if (!is_edge) {
-                    auto co = pi->coalesce_vertices.find(val->property_name);
-                    if (co != pi->coalesce_vertices.end()) {
-                        expr = binder::BoundColumnRef{0, co->second.type, var, co->second.slot_id};
-                        return true;
-                    }
-                }
                 return false;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundDynamicPropertyRef>>) {
                 if (!val)

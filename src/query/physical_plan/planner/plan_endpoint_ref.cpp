@@ -2,7 +2,6 @@
 
 #include "query/function/scalar/endpoint_ref_function.hpp"
 #include "query/physical_plan/operator/project_physical_op.hpp"
-#include "query/physical_plan/operator/synthesized_endpoint_read_physical_op.hpp"
 #include "query/planner/bound_expression/bound_column_ref.hpp"
 #include "query/planner/bound_expression/bound_function_call.hpp"
 
@@ -51,64 +50,17 @@ bool endpointSlotsAvailable(const PlanOperatorResult& child, const optimizer::En
 
 } // namespace
 
-PlanOperatorResult wrapSynthesizedEndpointPlan(PlanOperatorResult&& child_result,
-                                               const optimizer::EndpointRefPlan& plan, IAsyncGraphDataStore& store,
-                                               PlanContext& ctx) {
-    std::vector<SynthesizedEndpointReadPhysicalOp::Spec> specs;
-    for (const auto& property : plan.properties) {
-        const auto& list_expr = property.start ? plan.start_list_expr : plan.end_list_expr;
-        const auto& index_expr = property.start ? plan.start_index_expr : plan.end_index_expr;
-        if (list_expr == nullptr || index_expr == nullptr || property.prop_slot == binder::INVALID_SLOT_ID)
-            continue;
-        SynthesizedEndpointReadPhysicalOp::Spec spec;
-        spec.list_expr = optimizer::cloneBoundExpression(*list_expr);
-        spec.index_expr = optimizer::cloneBoundExpression(*index_expr);
-        spec.start = property.start;
-        spec.candidates = property.candidates;
-        spec.property_name = property.property_name;
-        spec.output_type =
-            property.candidates.size() == 1 ? binder::BoundType::clone(property.type) : binder::BoundType::Any();
-        spec.output_slot = property.prop_slot;
-        spec.output_name = "__synthesized_endpoint_" + std::to_string(property.prop_slot);
-        specs.push_back(std::move(spec));
-    }
-    if (specs.empty())
-        return std::move(child_result);
-
-    Schema output_schema = child_result.output_schema;
-    std::vector<binder::BoundType> output_types = child_result.output_types;
-    TupleSlotLayout output_layout = child_result.slot_layout;
-    for (const auto& spec : specs) {
-        output_schema.push_back(spec.output_name);
-        output_types.push_back(binder::BoundType::clone(spec.output_type));
-        output_layout.append(spec.output_slot);
-    }
-
-    auto op = std::make_unique<SynthesizedEndpointReadPhysicalOp>(
-        std::move(specs), store, child_result.output_schema, child_result.output_types, child_result.slot_layout,
-        output_schema, output_types, output_layout, std::move(child_result.op));
-    op->setEvalContext(ctx.eval_ctx);
-    op->setOutputSchema(output_schema, output_types);
-    op->setSlotLayout(output_layout);
-    op->compileExpressions(child_result.slot_layout);
-    return PlanOperatorResult{std::move(op), std::move(output_schema), std::move(output_types),
-                              std::move(output_layout)};
-}
-
 PlanOperatorResult maybeWrapEndpointRef(PlanOperatorResult&& child, const binder::BoundLogicalOperator& op,
                                         IAsyncGraphDataStore& store, PlanContext& ctx) {
     auto plan_it = ctx.endpoint_ref_plans.find(&op);
     if (plan_it == ctx.endpoint_ref_plans.end())
         return std::move(child);
-    const auto& plan = plan_it->second;
-    if (plan.start_list_expr || plan.end_list_expr)
-        return wrapSynthesizedEndpointPlan(std::move(child), plan, store, ctx);
     // The endpoint columns may already be published by a lower consumer's PE
     // (Sort/TopN pass child columns through). Reusing them keeps one explicit
     // load instead of duplicating Project+PE above every consumer.
-    if (endpointSlotsAvailable(child, plan, ctx))
+    if (endpointSlotsAvailable(child, plan_it->second, ctx))
         return std::move(child);
-    return wrapEndpointRefPlan(std::move(child), plan, store, ctx);
+    return wrapEndpointRefPlan(std::move(child), plan_it->second, store, ctx);
 }
 
 PlanOperatorResult wrapEndpointRefPlan(PlanOperatorResult&& child, const optimizer::EndpointRefPlan& plan,
