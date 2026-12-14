@@ -12958,6 +12958,35 @@ TEST_F(QueryExecutorTest, PrefetchSkipsBareAggregateArguments) {
     EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 1);
 }
 
+TEST_F(QueryExecutorTest, CoveredSortAndEndpointDoNotPrefetchIo) {
+    blockingWait(async_meta_->addVertexLabelProperties("Person", {{"epName", PropertyType::STRING}}));
+    ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name: 'p1', epName: 'x'})-[:KNOWS]->"
+                                     "(b:Person {name: 'p2', epName: 'y'})")
+                    .error.empty());
+
+    ExpressionEvaluator::resetPrefetchIoCounters();
+    auto sorted = execSync(*executor_, "MATCH (n:Person) RETURN n.name AS name ORDER BY name");
+    ASSERT_TRUE(sorted.error.empty()) << sorted.error;
+    EXPECT_EQ(ExpressionEvaluator::prefetchIoDispatches(), 0u)
+        << "covered Sort keys must not trigger hidden prefetch IO";
+    EXPECT_EQ(ExpressionEvaluator::prefetchVertexLoads(), 0u);
+
+    ExpressionEvaluator::resetPrefetchIoCounters();
+    auto endpoint = execSync(*executor_, "MATCH (a:Person)-[r:KNOWS]->(b:Person) "
+                                         "WHERE startNode(r).epName = 'x' RETURN count(*) AS c");
+    ASSERT_TRUE(endpoint.error.empty()) << endpoint.error;
+    EXPECT_EQ(ExpressionEvaluator::prefetchIoDispatches(), 0u)
+        << "endpoint predicate is a ProjectionExtract column, not prefetch IO";
+    EXPECT_EQ(ExpressionEvaluator::prefetchVertexLoads(), 0u);
+
+    ExpressionEvaluator::resetPrefetchIoCounters();
+    auto aggregated = execSync(*executor_, "MATCH (n:Person) RETURN min(n.name) AS m");
+    ASSERT_TRUE(aggregated.error.empty()) << aggregated.error;
+    EXPECT_EQ(ExpressionEvaluator::prefetchIoDispatches(), 0u)
+        << "covered Aggregate arguments must not trigger hidden prefetch IO";
+    EXPECT_EQ(ExpressionEvaluator::prefetchVertexLoads(), 0u);
+}
+
 TEST_F(QueryExecutorTest, EndpointPropertyInForeachList) {
     blockingWait(async_meta_->addVertexLabelProperties("Person", {{"epName", PropertyType::STRING}}));
     ASSERT_TRUE(

@@ -68,6 +68,13 @@ public:
     static uint64_t missingPrefetchCount() noexcept;
     static void resetMissingPrefetchCount() noexcept;
 
+    /// Diagnostics for the explicit-load migration: how many storage batches
+    /// and vertex ids prefetch() actually issued. A covered query should report
+    /// 0 here after its operator's prefetch() call is removed.
+    static uint64_t prefetchIoDispatches() noexcept;
+    static uint64_t prefetchVertexLoads() noexcept;
+    static void resetPrefetchIoCounters() noexcept;
+
     /// Reset per-chunk state between two DataChunks when the evaluator is
     /// reused by an operator. Does not free the scratch/temp-column pools.
     void resetForChunk();
@@ -215,6 +222,8 @@ private:
     void evalReduce(const binder::BoundReduceExpr& reduce, const DataChunk& input, Column& result, size_t count);
 
     inline static std::atomic<uint64_t> missing_prefetch_count_{0};
+    inline static std::atomic<uint64_t> prefetch_io_dispatches_{0};
+    inline static std::atomic<uint64_t> prefetch_vertex_loads_{0};
 };
 
 } // namespace compute

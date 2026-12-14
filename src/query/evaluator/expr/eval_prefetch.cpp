@@ -142,6 +142,19 @@ void ExpressionEvaluator::resetMissingPrefetchCount() noexcept {
     missing_prefetch_count_.store(0, std::memory_order_relaxed);
 }
 
+uint64_t ExpressionEvaluator::prefetchIoDispatches() noexcept {
+    return prefetch_io_dispatches_.load(std::memory_order_relaxed);
+}
+
+uint64_t ExpressionEvaluator::prefetchVertexLoads() noexcept {
+    return prefetch_vertex_loads_.load(std::memory_order_relaxed);
+}
+
+void ExpressionEvaluator::resetPrefetchIoCounters() noexcept {
+    prefetch_io_dispatches_.store(0, std::memory_order_relaxed);
+    prefetch_vertex_loads_.store(0, std::memory_order_relaxed);
+}
+
 const LabelDef* ExpressionEvaluator::findLabelDef(LabelId label_id) const {
     if (eval_ctx_.label_defs) {
         auto it = eval_ctx_.label_defs->find(label_id);
@@ -208,6 +221,8 @@ folly::coro::Task<void> ExpressionEvaluator::loadVertexDataAndDefs(const std::ve
     }
     if (missing.empty())
         co_return;
+    prefetch_io_dispatches_.fetch_add(1, std::memory_order_relaxed);
+    prefetch_vertex_loads_.fetch_add(missing.size(), std::memory_order_relaxed);
     auto batch = co_await eval_ctx_.store->batchGetVertexData(missing);
     prefetched_vertex_data_.reserve(prefetched_vertex_data_.size() + missing.size());
     for (size_t i = 0; i < missing.size(); ++i) {
