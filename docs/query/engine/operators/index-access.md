@@ -608,6 +608,10 @@ public:
 
 先提供纯内存实现，替换当前 `unordered_map<RowDigest, vector<vector<Value>>>`。
 
+> 当前状态：通用 `SpillableRowStore` 已在
+> `src/query/physical_plan/spill/spillable_row_store.*` 落地（内存/磁盘分区接口），
+> 但 DynamicIndexJoin 尚未接入；接入属于后续阶段，不改变该算子的计划形状。
+
 #### 阶段 3：按 join key 分区
 
 ```text

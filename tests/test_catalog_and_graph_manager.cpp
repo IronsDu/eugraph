@@ -185,6 +185,20 @@ TEST_F(GraphManagerTest, InitCreatesDefaultGraph) {
     gm.shutdown();
 }
 
+TEST_F(GraphManagerTest, StartupCleansStaleSpillDirectories) {
+    const std::string spill_dir = db_path_ + "/spill";
+    std::filesystem::create_directories(spill_dir + "/q-stale/nested");
+    std::filesystem::create_directories(spill_dir + "/keep");
+    QueryMemoryConfig memory;
+    memory.spill_dir = spill_dir;
+
+    GraphManager gm;
+    ASSERT_TRUE(gm.init(db_path_, 2, 2, GraphManager::kDefaultCheckpointIntervalSec, "", memory));
+    EXPECT_FALSE(std::filesystem::exists(spill_dir + "/q-stale"));
+    EXPECT_TRUE(std::filesystem::exists(spill_dir + "/keep"));
+    gm.shutdown();
+}
+
 TEST_F(GraphManagerTest, CreateGraph) {
     GraphManager gm;
     ASSERT_TRUE(gm.init(db_path_, 2, 2));

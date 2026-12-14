@@ -3,9 +3,13 @@
 #include "common/types/query_error.hpp"
 #include "common/types/temporal_value.hpp"
 #include "query/dataset/row.hpp"
+#include "query/physical_plan/memory/memory_tracker.hpp"
+#include "query/physical_plan/spill/external_sorter.hpp"
 #include "query/physical_plan/spill/runtime_value_codec.hpp"
 #include "query/physical_plan/spill/spill_context.hpp"
+#include "query/physical_plan/spill/spill_memory_manager.hpp"
 #include "query/physical_plan/spill/spill_records.hpp"
+#include "query/physical_plan/spill/spillable_row_store.hpp"
 
 #include <folly/coro/BlockingWait.h>
 
@@ -35,6 +39,26 @@ void expectRoundTrip(const Value& value) {
     const Value decoded = RuntimeValueCodec::decodeValue(encoded);
     EXPECT_EQ(decoded.index(), value.index());
     EXPECT_EQ(RuntimeValueCodec::encodeValue(decoded), encoded);
+}
+
+std::vector<Row> scanStore(SpillableRowStore& store, size_t partition) {
+    std::vector<Row> rows;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        auto gen = store.scan(partition);
+        while (auto row = co_await gen.next())
+            rows.push_back(std::move(*row));
+    }));
+    return rows;
+}
+
+std::vector<Row> mergeSorter(ExternalSorter& sorter) {
+    std::vector<Row> rows;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        auto gen = sorter.mergeRuns();
+        while (auto row = co_await gen.next())
+            rows.push_back(std::move(*row));
+    }));
+    return rows;
 }
 
 } // namespace
@@ -195,5 +219,146 @@ TEST(SpillRecordsTest, WritesAndReadsLengthPrefixedRecords) {
         EXPECT_EQ(record, "second-record");
         EXPECT_FALSE(blockingWait(reader.next(record)));
     }
+    std::filesystem::remove_all(dir);
+}
+
+TEST(SpillMemoryManagerTest, AllocatesFairSharesAndCountsActualOnce) {
+    auto query = std::make_shared<MemoryTracker>("query", 1000);
+    auto manager = SpillMemoryManager::create(query.get());
+    auto first = manager->createState();
+    auto second = manager->createState();
+
+    first->setRequested(800);
+    second->setRequested(800);
+    EXPECT_EQ(first->granted(), 500u);
+    EXPECT_EQ(second->granted(), 500u);
+
+    first->setRequested(200);
+    EXPECT_EQ(first->granted(), 200u);
+    EXPECT_EQ(second->granted(), 800u);
+
+    // Actual bytes are already in the MemoryTracker. The manager must not
+    // subtract them twice when computing the grant pool.
+    ASSERT_TRUE(query->tryReserve(300));
+    first->setActual(300);
+    first->setRequested(800);
+    EXPECT_EQ(first->granted(), 500u);
+    EXPECT_EQ(second->granted(), 500u);
+
+    query->release(300);
+    first->setActual(0);
+    second.reset();
+    first->setRequested(700);
+    EXPECT_EQ(first->granted(), 700u);
+}
+
+TEST(SpillMemoryManagerTest, RespectsAncestorBudgetsAndOtherQueries) {
+    auto global = std::make_shared<MemoryTracker>("process", 600);
+    auto query = std::make_shared<MemoryTracker>("query", 1000, global);
+    auto manager = SpillMemoryManager::create(query.get());
+    auto state = manager->createState();
+
+    state->setRequested(1000);
+    EXPECT_EQ(state->granted(), 600u);
+
+    auto other_query = std::make_shared<MemoryTracker>("other-query", 1000, global);
+    ASSERT_TRUE(other_query->tryReserve(200));
+    state->setRequested(1000);
+    EXPECT_EQ(state->granted(), 400u);
+
+    // This query's own actual bytes are part of the ancestor usage and are
+    // added back exactly once.
+    ASSERT_TRUE(query->tryReserve(300));
+    state->setActual(300);
+    state->setRequested(1000);
+    EXPECT_EQ(state->granted(), 400u);
+}
+
+TEST(ExternalSorterTest, SpillsRunsAndMergesInComparatorOrder) {
+    const auto dir = makeTempDir("sorter");
+    {
+        IoScheduler io(1);
+        auto context = std::make_shared<SpillContext>(dir.string(), 0, &io);
+        ExternalSorter sorter(context, 2, 1, [](const Row& a, const Row& b) {
+            return std::get<int64_t>(a[2]) < std::get<int64_t>(b[2]);
+        });
+        auto makeRow = [](int64_t key) {
+            Row row;
+            row.push_back(Value(std::string("payload")));
+            row.push_back(Value(key));
+            row.push_back(Value(key));
+            return row;
+        };
+
+        std::vector<Row> run1{makeRow(4), makeRow(1)};
+        std::vector<Row> run2{makeRow(3), makeRow(2)};
+        blockingWait(sorter.spillRun(run1));
+        blockingWait(sorter.spillRun(run2));
+        EXPECT_TRUE(run1.empty());
+        EXPECT_TRUE(run2.empty());
+        EXPECT_EQ(sorter.runCount(), 2u);
+        EXPECT_GT(sorter.writeBytes(), 0u);
+
+        const auto merged = mergeSorter(sorter);
+        ASSERT_EQ(merged.size(), 4u);
+        for (size_t i = 0; i < merged.size(); ++i)
+            EXPECT_EQ(std::get<int64_t>(merged[i][2]), static_cast<int64_t>(i + 1));
+        EXPECT_GT(sorter.readBytes(), 0u);
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST(SpillableRowStoreTest, AppendsScansAndSpillsPartition) {
+    const auto dir = makeTempDir("rowstore");
+    {
+        IoScheduler io(1);
+        auto context = std::make_shared<SpillContext>(dir.string(), 0, &io);
+        auto store = std::make_unique<SpillableRowStore>(context);
+
+        DataChunk chunk;
+        chunk.count = 2;
+        Column names = Column::flat(binder::BoundTypeKind::ANY, 2);
+        names.setValue(0, Value(std::string("a")));
+        names.setValue(1, Value(std::string("b")));
+        Column ids = Column::flat(binder::BoundTypeKind::ANY, 2);
+        ids.setValue(0, Value(int64_t{1}));
+        ids.setValue(1, Value(int64_t{2}));
+        chunk.columns.push_back(std::move(names));
+        chunk.columns.push_back(std::move(ids));
+
+        store->append(0, chunk);
+        store->finalize();
+        auto memory_rows = scanStore(*store, 0);
+        ASSERT_EQ(memory_rows.size(), 2u);
+        EXPECT_EQ(std::get<std::string>(memory_rows[0][0]), "a");
+        EXPECT_EQ(std::get<int64_t>(memory_rows[1][1]), 2);
+        EXPECT_GT(store->inMemoryBytes(), 0u);
+
+        blockingWait(store->spill(0));
+        EXPECT_TRUE(store->spilled(0));
+        EXPECT_FALSE(store->spilled(1));
+        EXPECT_EQ(store->inMemoryBytes(), 0u);
+        auto disk_rows = scanStore(*store, 0);
+        ASSERT_EQ(disk_rows.size(), memory_rows.size());
+        for (size_t r = 0; r < disk_rows.size(); ++r)
+            EXPECT_EQ(RuntimeValueCodec::encodeRow(disk_rows[r]), RuntimeValueCodec::encodeRow(memory_rows[r]));
+
+        EXPECT_THROW(store->append(0, chunk), QueryException);
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST(SpillCleanupTest, RemovesOnlyStaleQueryDirectories) {
+    const auto dir = makeTempDir("cleanup");
+    std::filesystem::create_directories(dir / "q-1" / "nested");
+    std::filesystem::create_directories(dir / "q-2");
+    std::filesystem::create_directories(dir / "keep");
+    const auto stats = cleanupStaleSpillDirectories(dir.string());
+    EXPECT_EQ(stats.removed_directories, 2u);
+    EXPECT_EQ(stats.failed_entries, 0u);
+    EXPECT_FALSE(std::filesystem::exists(dir / "q-1"));
+    EXPECT_FALSE(std::filesystem::exists(dir / "q-2"));
+    EXPECT_TRUE(std::filesystem::exists(dir / "keep"));
+    EXPECT_EQ(cleanupStaleSpillDirectories((dir / "missing").string()).removed_directories, 0u);
     std::filesystem::remove_all(dir);
 }

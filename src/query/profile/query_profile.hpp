@@ -30,6 +30,9 @@ struct ProfileNode {
     uint64_t prefetch_misses = 0;
     uint64_t memory_peak_bytes = 0;
     uint64_t memory_limit_hits = 0;
+    uint64_t spill_files = 0;
+    uint64_t spill_write_bytes = 0;
+    uint64_t spill_read_bytes = 0;
 
     uint64_t inclusive_wall_ns = 0;
     uint64_t inclusive_cpu_ns = 0;

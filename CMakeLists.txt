@@ -308,8 +308,11 @@ add_library(eugraph_query_engine STATIC
     src/query/evaluator/expr/eval_reduce.cpp
     src/query/physical_plan/memory/memory_tracker.cpp
     src/query/physical_plan/spill/spill_context.cpp
+    src/query/physical_plan/spill/spill_memory_manager.cpp
     src/query/physical_plan/spill/spill_records.cpp
     src/query/physical_plan/spill/runtime_value_codec.cpp
+    src/query/physical_plan/spill/external_sorter.cpp
+    src/query/physical_plan/spill/spillable_row_store.cpp
     src/query/physical_plan/operator/edge_index_scan_physical_op.cpp
     src/query/physical_plan/operator/projection_extract_physical_op.cpp
     src/query/physical_plan/operator/late_materialize_physical_op.cpp

@@ -14839,6 +14839,17 @@ TEST_F(QueryExecutorTest, QuerySpillSortFromJsonConfigProducesCorrectRowsAndClea
     EXPECT_GT(profile.spill_files, 0u);
     EXPECT_GT(profile.spill_write_bytes, 0u);
     EXPECT_GT(profile.spill_read_bytes, 0u);
+    bool saw_sort_spill = false;
+    std::function<void(const ProfileNode&)> walk = [&](const ProfileNode& node) {
+        if (node.operator_type == "Sort" && node.spill_files > 0 && node.spill_write_bytes > 0 &&
+            node.spill_read_bytes > 0)
+            saw_sort_spill = true;
+        for (const auto& child : node.children)
+            walk(*child);
+    };
+    for (const auto& root : profile.roots)
+        walk(*root);
+    EXPECT_TRUE(saw_sort_spill);
     ctx.reset();
 
     if (std::filesystem::exists(spill_root))
@@ -14883,4 +14894,43 @@ TEST_F(QueryExecutorTest, ParameterizedLimitSortRetainsOnlyWindowUnderMemoryBudg
     std::sort(expected.begin(), expected.end());
     for (size_t i = 0; i < 5; ++i)
         EXPECT_EQ(std::get<std::string>(result.rows[i][0]), expected[i]);
+}
+
+TEST_F(QueryExecutorTest, SpillQuotaFailureCleansTemporaryFiles) {
+    insertManyPeople(100);
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 4u * 1024u;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-quota-failure";
+    memory.spill_max_bytes = 64;
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto result = execSync(*executor_, "MATCH (n:Person) RETURN n.name AS name ORDER BY name");
+    ASSERT_FALSE(result.error.empty());
+    EXPECT_NE(result.error.find("MemoryLimitExceeded"), std::string::npos) << result.error;
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "failed query left spill files behind";
+}
+
+TEST_F(QueryExecutorTest, EarlyTerminationCleansSortSpillFiles) {
+    insertManyPeople(100);
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 4u * 1024u;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-early-stop";
+    memory.spill_max_bytes = 16u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto ctx = blockingWait(executor_->prepareStream("MATCH (n:Person) RETURN n.name AS name ORDER BY name"));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    auto first = blockingWait(ctx->gen.next());
+    ASSERT_TRUE(first.has_value());
+    const std::filesystem::path spill_root(memory.spill_dir);
+    EXPECT_TRUE(std::filesystem::exists(spill_root));
+    EXPECT_FALSE(std::filesystem::is_empty(spill_root)) << "sort should have generated spill files";
+
+    ctx.reset();
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "early termination left spill files behind";
 }

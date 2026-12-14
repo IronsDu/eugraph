@@ -92,6 +92,7 @@ ProfileNode
   ├─ self_time_ms / inclusive_time_ms
   ├─ self_cpu_ms / inclusive_cpu_ms
   ├─ memory_peak_bytes / memory_limit_hits
+  ├─ spill_files / spill_write_bytes / spill_read_bytes
   └─ children[]
 ```
 
@@ -112,6 +113,8 @@ ProfileNode
 | `self_cpu_ms` / `inclusive_cpu_ms` | `CLOCK_THREAD_CPUTIME_ID` | 线程 CPU 时间；跨线程恢复时只统计同线程区间（沿用现有逻辑） |
 | `memory_peak_bytes` | 算子级 `MemoryTracker` | 该算子显式计费状态的字节峰值；未接入算子的节点为 0 |
 | `memory_limit_hits` | 算子级 `MemoryTracker` | 该算子的预算预留失败次数 |
+| `spill_files` | 算子级 spill 统计 | 该算子产生的 spill run 文件数（当前 Sort） |
+| `spill_write_bytes` / `spill_read_bytes` | 算子级 spill 统计 | 该算子累计写入/读回的 spill 字节数；未 spill 的算子为 0 |
 | `query_memory_peak_bytes` / `query_memory_limit_bytes` | 语句级 `MemoryTracker` | 语句工作集峰值与硬上限（0 表示无限） |
 | `global_memory_peak_bytes` / `global_memory_limit_bytes` | 进程级 `MemoryTracker` | 进程工作集峰值与硬上限；同一进程多图共享 |
 | `spill_files` | 语句 `SpillContext` | 本语句创建的 spill 临时文件数（当前为 Sort run 数） |
@@ -297,8 +300,11 @@ struct StorageOpCounters {
   并额外提供 `totalIoDispatches`/`totalWtSearch*`/`totalDbHits` 等语句级汇总，
   Web 卡片使用 `total*`；阶段 0 起每节点还提供 `memPeakBytes`/`memLimitHits`，
   根 summary 提供 `queryMemPeakBytes`/`queryMemLimitBytes`/`globalMemPeakBytes`/
-  `globalMemLimitBytes`；阶段 1 起 root summary 还提供 `spillFiles`/`spillWriteBytes`/
-  `spillReadBytes`/`spillPeakBytes`；
+  `globalMemLimitBytes`；阶段 1 起 root summary 还提供 `querySpillFiles`/
+  `querySpillWriteBytes`/`querySpillReadBytes`/`querySpillPeakBytes`，每节点
+  `args.eugraph` 还提供 `spillFiles`/`spillWriteBytes`/`spillReadBytes`；最终
+  SUCCESS 顶层 `eugraph` 摘要使用 `spillFiles`/`spillWriteBytes`/`spillReadBytes`/
+  `spillPeakBytes`；
 - Thrift `ProfileNode` / `QueryProfile` IDL 尚未增加内存字段的 optional 定义；
   如需在 shell/Thrift 输出中展示，需要修改 `proto/eugraph.thrift` 并按
   [build-guide.md](../../../build/build-guide.md) 重新生成；

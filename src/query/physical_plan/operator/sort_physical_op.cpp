@@ -5,12 +5,11 @@
 #include "query/dataset/row.hpp"
 #include "query/evaluator/columnar_kernels.hpp"
 #include "query/evaluator/expression_evaluator.hpp"
-#include "query/physical_plan/spill/runtime_value_codec.hpp"
-#include "query/physical_plan/spill/spill_context.hpp"
-#include "query/physical_plan/spill/spill_records.hpp"
+#include "query/physical_plan/spill/external_sorter.hpp"
+#include "query/physical_plan/spill/spill_memory_manager.hpp"
 
 #include <algorithm>
-#include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -21,42 +20,10 @@ namespace compute {
 
 namespace {
 
-constexpr size_t kSortRunHeaderSize = 16;
-constexpr char kSortRunMagic[4] = {'E', 'G', 'S', 'R'};
-
-std::string makeSortRunHeader(uint32_t num_cols, uint32_t num_keys) {
-    std::string header(kSortRunHeaderSize, '\0');
-    std::memcpy(header.data(), kSortRunMagic, sizeof(kSortRunMagic));
-    const uint32_t version = 1;
-    std::memcpy(header.data() + 4, &version, sizeof(version));
-    std::memcpy(header.data() + 8, &num_cols, sizeof(num_cols));
-    std::memcpy(header.data() + 12, &num_keys, sizeof(num_keys));
-    return header;
-}
-
-void verifySortRunHeader(std::string_view header, uint32_t expected_cols, uint32_t expected_keys) {
-    if (header.size() != kSortRunHeaderSize || std::memcmp(header.data(), kSortRunMagic, sizeof(kSortRunMagic)) != 0)
-        throw QueryException(QueryErrorKind::ExecutionFailed, "SpillIoError: invalid sort run header");
-    uint32_t version = 0;
-    uint32_t num_cols = 0;
-    uint32_t num_keys = 0;
-    std::memcpy(&version, header.data() + 4, sizeof(version));
-    std::memcpy(&num_cols, header.data() + 8, sizeof(num_cols));
-    std::memcpy(&num_keys, header.data() + 12, sizeof(num_keys));
-    if (version != 1 || num_cols != expected_cols || num_keys != expected_keys)
-        throw QueryException(QueryErrorKind::ExecutionFailed, "SpillIoError: sort run schema mismatch");
-}
-
-folly::coro::Task<std::shared_ptr<SpillFile>>
-writeSortRun(const std::shared_ptr<SpillContext>& spill, std::vector<Row>& rows, uint32_t num_cols, uint32_t num_keys) {
-    auto file = spill->createFile("sort-run");
-    co_await spill->append(*file, makeSortRunHeader(num_cols, num_keys));
-    SpillRecordWriter writer(spill, file);
-    for (const auto& row : rows)
-        co_await writer.append(RuntimeValueCodec::encodeRow(row));
-    co_await writer.flush();
-    std::vector<Row>().swap(rows);
-    co_return file;
+[[noreturn]] void throwSortReservationTooSmall(uint64_t granted, uint64_t row_bytes) {
+    throw QueryException(QueryErrorKind::ExecutionFailed, "MemoryLimitExceeded: Sort spill reservation " +
+                                                              std::to_string(granted) + " bytes cannot fit a row of " +
+                                                              std::to_string(row_bytes) + " bytes");
 }
 
 } // namespace
@@ -70,11 +37,19 @@ folly::coro::AsyncGenerator<DataChunk> SortPhysicalOp::executeChunk() {
     auto child_gen = cancellable(child_->executeChunkTraced());
     ExpressionEvaluator evaluator(eval_ctx_);
     MemoryReservation memory(memoryTracker(), 0, MemoryClass::OperatorState);
-    std::shared_ptr<SpillContext> spill = queryContext() ? queryContext()->spillContext() : nullptr;
+
+    const auto query_ctx = queryContext();
+    const std::shared_ptr<SpillContext> spill = query_ctx ? query_ctx->spillContext() : nullptr;
+    const std::shared_ptr<SpillMemoryManager> spill_manager = query_ctx ? query_ctx->spillMemoryManager() : nullptr;
+    std::unique_ptr<ExternalSorter> sorter;
+    std::unique_ptr<SpillMemoryState> spill_state;
+    uint64_t requested_bytes = 0;
+    uint64_t reported_files = 0;
+    uint64_t reported_write_bytes = 0;
+    uint64_t reported_read_bytes = 0;
 
     std::vector<Row> all_rows;
     std::vector<Row> top_rows;
-    std::vector<std::shared_ptr<SpillFile>> spill_runs;
 
     auto rowLess = [&](const Row& a, const Row& b) {
         for (size_t i = 0; i < n_keys; ++i) {
@@ -86,6 +61,18 @@ folly::coro::AsyncGenerator<DataChunk> SortPhysicalOp::executeChunk() {
             return sort_items_[i].ascending ? (cmp < 0) : (cmp > 0);
         }
         return false;
+    };
+
+    auto reportSpillStats = [&]() {
+        if (!sorter)
+            return;
+        const uint64_t files = sorter->runCount();
+        const uint64_t write_bytes = sorter->writeBytes();
+        const uint64_t read_bytes = sorter->readBytes();
+        recordSpillStats(files - reported_files, write_bytes - reported_write_bytes, read_bytes - reported_read_bytes);
+        reported_files = files;
+        reported_write_bytes = write_bytes;
+        reported_read_bytes = read_bytes;
     };
 
     auto makeRow = [&](const DataChunk& chunk, const std::vector<Column>& key_cols, size_t row) {
@@ -148,25 +135,56 @@ folly::coro::AsyncGenerator<DataChunk> SortPhysicalOp::executeChunk() {
             continue;
         }
 
+        if (!sorter && spill) {
+            sorter = std::make_unique<ExternalSorter>(spill, static_cast<uint32_t>(num_cols),
+                                                      static_cast<uint32_t>(n_keys), rowLess);
+            if (spill_manager)
+                spill_state = spill_manager->createState();
+        }
+
         for (size_t r = 0; r < n; ++r) {
             Row row = makeRow(*chunk, key_cols, r);
             const uint64_t row_bytes = estimateRowBytes(row);
-            if (!memory.tryGrow(row_bytes)) {
-                // The run's rows must be externalized before the new row can
-                // be admitted. Without a spill context (disabled or no
-                // directory), report the normal memory-limit error.
-                if (!spill || all_rows.empty()) {
-                    memory.grow(row_bytes);
-                } else {
-                    std::sort(all_rows.begin(), all_rows.end(), rowLess);
-                    auto file = co_await writeSortRun(spill, all_rows, static_cast<uint32_t>(num_cols),
-                                                      static_cast<uint32_t>(n_keys));
-                    spill_runs.push_back(std::move(file));
-                    memory.reset();
-                    if (!memory.tryGrow(row_bytes))
-                        memory.grow(row_bytes);
-                }
+            if (spill_state) {
+                requested_bytes = row_bytes > std::numeric_limits<uint64_t>::max() - requested_bytes
+                                      ? std::numeric_limits<uint64_t>::max()
+                                      : requested_bytes + row_bytes;
+                spill_state->setRequested(requested_bytes);
             }
+            const bool over_grant = spill_state && spill_state->actual() + row_bytes > spill_state->granted();
+            if (!over_grant && memory.tryGrow(row_bytes)) {
+                if (spill_state)
+                    spill_state->setActual(memory.bytes());
+                all_rows.push_back(std::move(row));
+                continue;
+            }
+
+            // The current run must be externalized before the new row can be
+            // admitted. Without a sorter (spill disabled / no spill context) or
+            // with no rows to externalize, fall back to the hard budget.
+            if (!sorter || all_rows.empty()) {
+                if (over_grant && spill_state)
+                    throwSortReservationTooSmall(spill_state->granted(), row_bytes);
+                memory.grow(row_bytes);
+                if (spill_state)
+                    spill_state->setActual(memory.bytes());
+                all_rows.push_back(std::move(row));
+                continue;
+            }
+
+            co_await sorter->spillRun(all_rows);
+            reportSpillStats();
+            memory.reset();
+            if (spill_state) {
+                spill_state->setActual(0);
+                spill_state->setRequested(requested_bytes);
+                if (spill_state->granted() < row_bytes)
+                    throwSortReservationTooSmall(spill_state->granted(), row_bytes);
+            }
+            if (!memory.tryGrow(row_bytes))
+                memory.grow(row_bytes);
+            if (spill_state)
+                spill_state->setActual(memory.bytes());
             all_rows.push_back(std::move(row));
         }
     }
@@ -193,7 +211,7 @@ folly::coro::AsyncGenerator<DataChunk> SortPhysicalOp::executeChunk() {
         co_return;
     }
 
-    if (spill_runs.empty()) {
+    if (!sorter || sorter->runCount() == 0) {
         if (all_rows.empty())
             co_return;
         std::sort(all_rows.begin(), all_rows.end(), rowLess);
@@ -216,41 +234,19 @@ folly::coro::AsyncGenerator<DataChunk> SortPhysicalOp::executeChunk() {
     }
 
     if (!all_rows.empty()) {
-        std::sort(all_rows.begin(), all_rows.end(), rowLess);
-        auto file =
-            co_await writeSortRun(spill, all_rows, static_cast<uint32_t>(num_cols), static_cast<uint32_t>(n_keys));
-        spill_runs.push_back(std::move(file));
+        co_await sorter->spillRun(all_rows);
+        reportSpillStats();
         memory.reset();
+        if (spill_state)
+            spill_state->setActual(0);
     }
 
-    const size_t expected_cells = num_cols + n_keys;
-    std::vector<std::unique_ptr<SpillRecordReader>> readers;
-    std::vector<Row> current_rows;
-    std::vector<size_t> heap;
-    auto heap_less = [&](size_t a, size_t b) { return rowLess(current_rows[b], current_rows[a]); };
-
-    for (const auto& file : spill_runs) {
-        std::string header = co_await spill->readAt(*file, 0, kSortRunHeaderSize);
-        verifySortRunHeader(header, static_cast<uint32_t>(num_cols), static_cast<uint32_t>(n_keys));
-        readers.push_back(std::make_unique<SpillRecordReader>(spill, file, kSortRunHeaderSize));
-        current_rows.emplace_back();
-        std::string record;
-        if (co_await readers.back()->next(record)) {
-            current_rows.back() = RuntimeValueCodec::decodeRow(record, expected_cells);
-            heap.push_back(readers.size() - 1);
-        }
-    }
-    std::make_heap(heap.begin(), heap.end(), heap_less);
-
+    auto merged = sorter->mergeRuns();
     DataChunk output = makeOutputChunk();
     size_t row_idx = 0;
-    while (!heap.empty()) {
-        std::pop_heap(heap.begin(), heap.end(), heap_less);
-        const size_t run = heap.back();
-        heap.pop_back();
-        const Row& row = current_rows[run];
-        for (size_t c = 0; c < num_cols && c < row.size(); ++c)
-            output.columns[c].setValue(row_idx, row[c]);
+    while (auto row = co_await merged.next()) {
+        for (size_t c = 0; c < num_cols && c < row->size(); ++c)
+            output.columns[c].setValue(row_idx, (*row)[c]);
         ++row_idx;
         ++output.count;
         if (row_idx >= DataChunk::DEFAULT_CAPACITY) {
@@ -258,22 +254,10 @@ folly::coro::AsyncGenerator<DataChunk> SortPhysicalOp::executeChunk() {
             output = makeOutputChunk();
             row_idx = 0;
         }
-
-        std::string record;
-        if (co_await readers[run]->next(record)) {
-            current_rows[run] = RuntimeValueCodec::decodeRow(record, expected_cells);
-            heap.push_back(run);
-            std::push_heap(heap.begin(), heap.end(), heap_less);
-        } else {
-            readers[run].reset();
-            current_rows[run] = Row{};
-        }
     }
     if (output.count > 0)
         co_yield std::move(output);
-
-    readers.clear();
-    spill_runs.clear();
+    reportSpillStats();
 }
 
 } // namespace compute

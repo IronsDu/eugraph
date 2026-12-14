@@ -60,6 +60,7 @@ folly::coro::Task<bool> SpillRecordReader::refill() {
         co_return false;
     }
     file_offset_ += chunk.size();
+    bytes_read_ += chunk.size();
     buffer_.append(chunk);
     co_return true;
 }

@@ -36,6 +36,10 @@ public:
     /// truncated/corrupt records throw QueryException(ExecutionFailed, ...).
     folly::coro::Task<bool> next(std::string& record);
 
+    uint64_t bytesRead() const noexcept {
+        return bytes_read_;
+    }
+
 private:
     folly::coro::Task<bool> ensure(size_t bytes);
     folly::coro::Task<bool> refill();
@@ -45,6 +49,7 @@ private:
     std::string buffer_;
     size_t pos_ = 0;
     uint64_t file_offset_ = 0;
+    uint64_t bytes_read_ = 0;
     bool eof_ = false;
 };
 

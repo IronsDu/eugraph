@@ -218,6 +218,8 @@ eugraph-server: invalid config '/etc/eugraph/server.json': server.comput_threads
 - `query.spill.max_bytes_per_query` 是单语句同时存在的 spill 临时文件字节峰值
   （磁盘占用），不是累计写入量；累计写入/读取只作为 PROFILE 统计。
 - 这些配置在启动时冻结并传入 `GraphManager` / `QueryExecutor`；不支持运行中修改。
+- 服务启动时清理 `query.spill.dir` 下遗留的 `q-*` 真实目录（不跟随 symlink、不删除
+  其他文件）；清理失败记录告警但不阻止启动，后续 spill 仍按运行期 IO/配额错误处理。
 - `EUGRAPH_QUERY_MEMORY_BYTES` / `EUGRAPH_GLOBAL_QUERY_MEMORY_BYTES` /
   `EUGRAPH_SPILL_DIR` / `EUGRAPH_SPILL_MAX_BYTES` / `EUGRAPH_SPILL_OFF` 已接入
   `server_config.cpp` 的启动读取，并同步到

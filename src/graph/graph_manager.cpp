@@ -1,6 +1,7 @@
 #include "graph/graph_manager.hpp"
 
 #include "common/thread/numa_thread_factory.hpp"
+#include "query/physical_plan/spill/spill_context.hpp"
 #include "storage/index/index_runtime_factory.hpp"
 
 #include <folly/coro/BlockingWait.h>
@@ -37,6 +38,15 @@ bool GraphManager::init(const std::string& data_dir, int io_threads, int compute
     if (ec) {
         spdlog::error("Failed to create data directory: {}", ec.message());
         return false;
+    }
+    if (!memory.spill_dir.empty()) {
+        const auto cleanup = compute::cleanupStaleSpillDirectories(memory.spill_dir);
+        if (cleanup.removed_directories > 0)
+            spdlog::info("Removed {} stale spill director{} from {}", cleanup.removed_directories,
+                         cleanup.removed_directories == 1 ? "y" : "ies", memory.spill_dir);
+        if (cleanup.failed_entries > 0)
+            spdlog::warn("Failed to clean {} spill director{} in {}", cleanup.failed_entries,
+                         cleanup.failed_entries == 1 ? "y" : "ies", memory.spill_dir);
     }
 
     spdlog::info("Opening catalog...");

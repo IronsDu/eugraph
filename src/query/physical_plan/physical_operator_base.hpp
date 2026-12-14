@@ -164,6 +164,16 @@ protected:
         return memory_tracker_.get();
     }
 
+    /// Add this operator's spill deltas to its PROFILE record (no-op without
+    /// PROFILE/op-trace, so hot loops pay one null check at report points).
+    void recordSpillStats(uint64_t files, uint64_t write_bytes, uint64_t read_bytes) noexcept {
+        if (!trace_record_)
+            return;
+        trace_record_->spill_files += files;
+        trace_record_->spill_write_bytes += write_bytes;
+        trace_record_->spill_read_bytes += read_bytes;
+    }
+
 private:
     void ensureMemoryTracker() {
         if (memory_tracker_ || !query_ctx_ || !query_ctx_->memory())

@@ -52,7 +52,8 @@ eugraph-server --thrift-port 9090 --data-dir ./eugraph-data --compute-threads 4
 默认查询内存预算为单语句 1 GiB、进程全局 4 GiB；阶段 0 已生效（超预算返回
 `MemoryLimitExceeded`）。`query.spill.*` 已接到 Sort 全量排序的溢写与归并；
 HashJoin / Aggregate / Distinct / DynamicIndexJoin 等其他算子暂未溢写。详见
-[memory-and-spill.md](../../query/engine/execution/memory-and-spill.md)。
+[memory-and-spill.md](../../query/engine/execution/memory-and-spill.md)。服务启动时会
+清理 spill 根目录下遗留的 `q-*` 语句目录。
 
 `--compute-threads` 控制查询计算线程池；`--storage-io-threads` 与 `--thrift-io-threads` 分别控制存储 IO 池和 Thrift IO/handler 池（均默认 4）。数据文件分别在 `{data_dir}/data` 和 `{data_dir}/meta`。
 

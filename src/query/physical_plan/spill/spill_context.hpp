@@ -44,6 +44,16 @@ private:
     uint64_t size_ = 0;
 };
 
+struct SpillCleanupStats {
+    uint64_t removed_directories = 0;
+    uint64_t failed_entries = 0;
+};
+
+/// Startup cleanup of statement directories left behind by an interrupted
+/// server. Only direct children named `q-*` that are real directories (not
+/// symlinks) are removed; other entries are left untouched.
+SpillCleanupStats cleanupStaleSpillDirectories(const std::string& root_dir);
+
 /// Per-statement spill directory, file registry, quota and IO routing.
 ///
 /// The directory is created lazily on the first file. All writes/reads go

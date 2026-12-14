@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <sstream>
+#include <vector>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -161,6 +162,57 @@ folly::coro::Task<std::string> SpillContext::readAt(const SpillFile& file, uint6
     }
     total_read_bytes_ += result.size();
     co_return result;
+}
+
+SpillCleanupStats cleanupStaleSpillDirectories(const std::string& root_dir) {
+    SpillCleanupStats stats;
+    if (root_dir.empty())
+        return stats;
+    std::error_code ec;
+    if (!std::filesystem::exists(root_dir, ec)) {
+        if (ec)
+            stats.failed_entries = 1;
+        return stats;
+    }
+    if (!std::filesystem::is_directory(root_dir, ec) || ec) {
+        stats.failed_entries = 1;
+        return stats;
+    }
+
+    std::vector<std::filesystem::path> candidates;
+    std::filesystem::directory_iterator it(root_dir, std::filesystem::directory_options::skip_permission_denied, ec);
+    if (ec) {
+        stats.failed_entries = 1;
+        return stats;
+    }
+    const std::filesystem::directory_iterator end;
+    while (it != end) {
+        const auto& entry = *it;
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("q-", 0) == 0) {
+            std::error_code status_ec;
+            const auto status = entry.symlink_status(status_ec);
+            if (status_ec)
+                ++stats.failed_entries;
+            else if (std::filesystem::is_directory(status))
+                candidates.push_back(entry.path());
+        }
+        it.increment(ec);
+        if (ec) {
+            ++stats.failed_entries;
+            break;
+        }
+    }
+
+    for (const auto& path : candidates) {
+        std::error_code remove_ec;
+        std::filesystem::remove_all(path, remove_ec);
+        if (remove_ec)
+            ++stats.failed_entries;
+        else
+            ++stats.removed_directories;
+    }
+    return stats;
 }
 
 } // namespace compute

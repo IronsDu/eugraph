@@ -3,6 +3,7 @@
 #include "common/config/env_vars.hpp"
 #include "query/physical_plan/memory/memory_tracker.hpp"
 #include "query/physical_plan/spill/spill_context.hpp"
+#include "query/physical_plan/spill/spill_memory_manager.hpp"
 #include "query/profile/query_profile.hpp"
 #include "storage/storage_op_metrics.hpp"
 
@@ -55,6 +56,9 @@ struct OpTraceRecord {
     uint64_t cpu_ns = 0;
     OpTraceRecord* parent = nullptr;
     uint32_t depth = 0;
+    uint64_t spill_files = 0;
+    uint64_t spill_write_bytes = 0;
+    uint64_t spill_read_bytes = 0;
     /// Per-operator storage counters. Only allocated when PROFILE is enabled;
     /// aggregate points at the statement-level counters.
     std::shared_ptr<StorageOpCounters> counters;
@@ -81,6 +85,8 @@ public:
         // are charged here; the statement's AsyncGraphDataStore reads it per
         // dispatch (#310).
         profile_state_ = std::make_shared<StorageProfileState>();
+        if (memory_ && spill_)
+            spill_memory_manager_ = SpillMemoryManager::create(memory_.get());
     }
 
     /// Operator-level trace is opt-in: disabled means executeChunkTraced() returns
@@ -117,6 +123,10 @@ public:
 
     const std::shared_ptr<SpillContext>& spillContext() const noexcept {
         return spill_;
+    }
+
+    const std::shared_ptr<SpillMemoryManager>& spillMemoryManager() const noexcept {
+        return spill_memory_manager_;
     }
 
     /// Per-statement "current operator counters" slot (see StorageProfileState).
@@ -181,6 +191,7 @@ private:
     std::vector<std::shared_ptr<OpTraceRecord>> op_trace_records_;
     std::shared_ptr<MemoryTracker> memory_;
     std::shared_ptr<SpillContext> spill_;
+    std::shared_ptr<SpillMemoryManager> spill_memory_manager_;
 };
 
 inline QueryProfile QueryContext::buildProfile(uint64_t planning_ns, uint64_t execution_ns, uint64_t commit_ns) const {
@@ -214,6 +225,9 @@ inline QueryProfile QueryContext::buildProfile(uint64_t planning_ns, uint64_t ex
             node->memory_peak_bytes = record->memory_tracker->peak();
             node->memory_limit_hits = record->memory_tracker->limitHits();
         }
+        node->spill_files = record->spill_files;
+        node->spill_write_bytes = record->spill_write_bytes;
+        node->spill_read_bytes = record->spill_read_bytes;
         nodes.emplace(record.get(), node);
         if (record->parent) {
             auto parent_it = nodes.find(record->parent);
