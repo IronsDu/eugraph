@@ -1,6 +1,66 @@
 # 表达式求值零 IO：显式属性加载设计（Issue #275）
 
-> 状态：设计（未实现）。
+> 状态：部分实现；当前处于“收尾 / 回归隔离”阶段（2026-12-14）。
+
+## 0. 当前收尾计划（2026-12-14，待执行）
+
+### 0.1 背景
+
+PR #384（`feature/endpoint-ref-projection`）的单测与 release TCK 子集通过，但
+CI 的 **Address Sanitizer (TCK)** 相对 main 出现 **9 个 scenario / 18 个 step**
+回归（run `49188845036`）。失败包含 shortestPath、WITH WHERE、Sort 等形状。
+在 bisect 完成前，**不得把 #384 转 ready 或合并**。
+
+### 0.2 收尾目标
+
+产出一个 **ASan TCK 绿**的 scoped PR，交付“显式 endpoint 加载 + 已验证修复 +
+SET rollback + 文档”，而不是把未验证的 prefetch 删除一起合并。
+
+### 0.3 bisect 顺序（按嫌疑从高到低）
+
+1. `1367eacf refactor(executor): drop prefetch from covered read operators`
+   - 回退 Aggregate/Sort/TopN/Unwind/VLE/Foreach 的 prefetch 删除；
+   - 保留 Filter/Project fallback；
+   - 重跑失败 TCK feature（WithWhere7、shortestPath、relationship direction、
+     Sort expression）与单测。
+2. 若仍回归，隔离 `c837598b feat(physical): add synthesized endpoint read operator`
+   - 回退该 commit 或临时关闭 endpoint subscript 路径；
+   - 确认 shortestPath 失败是否由该算子引入。
+3. 若仍回归，隔离 `22d31211`（weak-only whole vertex）与 `527170c9`
+   （LabelCast coalesce fallback）。
+4. 若以上都不解决，按失败 scenario 二分 main..HEAD，不允许继续叠加补丁。
+
+### 0.4 交付范围（green 后）
+
+保留：
+- endpoint pass 的 facts/slot/PE 归属与显式 `Project+PE`；
+- endpoint 属性消费者接入与列共享；
+- SET rollback 从物化 whole vertex 读取；
+- 仅在 TCK 绿时保留 LabelCast / weak-only / shortestPath 算子；
+- coverage gate 与回归测试；
+- 本文档与已知限制。
+
+暂不交付（另开 follow-up）：
+- 6 类读算子的 prefetch 删除；
+- pattern comprehension Apply 的 synthesized 扩展；
+- Phase 4 MERGE/DELETE 内部读；
+- Phase 5 删除 prefetch/dry-pass 机制。
+
+### 0.5 合并门禁
+
+- 全量 `query_executor_tests`、`optimizer_tests`、格式检查；
+- 受影响 TCK feature 子集本地通过；
+- **PR 的 ASan TCK required check 通过**；
+- 全量 TCK / ASan 以 CI 为准，不把“本地 release 通过”当作删除 prefetch 的证明。
+
+### 0.6 后续独立 PR
+
+1. 逐算子删除 prefetch：先证明该算子的全部消费形状有显式列，再删除；
+2. pattern comprehension Apply 的 correlation-aware 载入；
+3. Phase 4 `ReadEntityForWrite` / match-read descriptor（MERGE、DELETE）；
+4. Phase 5 删除 prefetch/dry-pass 机制与一般化 coverage validator。
+
+
 > 关联：[Issue #275](https://github.com/IronsDu/eugraph/issues/275)、
 > [evaluator.md](evaluator.md#表达式求值不发起-io)、
 > [projection.md](../operators/projection.md)、
