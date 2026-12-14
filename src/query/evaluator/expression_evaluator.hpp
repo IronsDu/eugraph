@@ -59,13 +59,21 @@ public:
     /// so it never blocks a compute thread on IO.
     ///
     /// No-op when none of the expressions contains a property reference.
-    folly::coro::Task<void> prefetch(const std::vector<const binder::BoundExpression*>& exprs, const DataChunk& input);
+    folly::coro::Task<void> prefetch(const std::vector<const binder::BoundExpression*>& exprs, const DataChunk& input,
+                                     std::string_view owner = "?");
 
     /// Diagnostics: property accesses that hit a bare vertex absent from the
     /// prefetch cache. Must stay 0 in tests/TCK; a non-zero value means an
     /// operator forgot to prefetch (the access then yields NULL, never IO).
     static uint64_t missingPrefetchCount() noexcept;
     static void resetMissingPrefetchCount() noexcept;
+
+    /// Diagnostics for the explicit-load migration: how many storage batches
+    /// and vertex ids prefetch() actually issued. A covered query should report
+    /// 0 here after its operator's prefetch() call is removed.
+    static uint64_t prefetchIoDispatches() noexcept;
+    static uint64_t prefetchVertexLoads() noexcept;
+    static void resetPrefetchIoCounters() noexcept;
 
     /// Reset per-chunk state between two DataChunks when the evaluator is
     /// reused by an operator. Does not free the scratch/temp-column pools.
@@ -214,6 +222,8 @@ private:
     void evalReduce(const binder::BoundReduceExpr& reduce, const DataChunk& input, Column& result, size_t count);
 
     inline static std::atomic<uint64_t> missing_prefetch_count_{0};
+    inline static std::atomic<uint64_t> prefetch_io_dispatches_{0};
+    inline static std::atomic<uint64_t> prefetch_vertex_loads_{0};
 };
 
 } // namespace compute

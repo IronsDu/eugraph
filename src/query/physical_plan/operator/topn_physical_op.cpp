@@ -81,10 +81,6 @@ folly::coro::AsyncGenerator<DataChunk> TopNPhysicalOp::executeChunk() {
     }
 
     ExpressionEvaluator evaluator(eval_ctx_);
-    std::vector<const binder::BoundExpression*> prefetch_exprs;
-    prefetch_exprs.reserve(n_keys);
-    for (const auto& item : sort_items_)
-        prefetch_exprs.push_back(&item.expr);
 
     // `better(a, b)` is the sort order: true when a sorts before b. Used as a
     // std::heap comparator, the heap top is therefore the worst candidate.
@@ -112,7 +108,6 @@ folly::coro::AsyncGenerator<DataChunk> TopNPhysicalOp::executeChunk() {
         num_cols = shared_chunk->numColumns();
 
         evaluator.resetForChunk();
-        co_await evaluator.prefetch(prefetch_exprs, *shared_chunk);
         std::vector<Column> key_cols(n_keys);
         for (size_t k = 0; k < n_keys; ++k) {
             key_cols[k] = Column::flat(binder::BoundTypeKind::ANY, n);

@@ -59,6 +59,7 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
+                cr = maybeWrapEndpointRef(std::move(cr), op, store, ctx);
                 auto child_op = std::move(cr.op);
                 auto child_schema = std::move(cr.output_schema);
                 auto output_types = std::move(cr.output_types);
@@ -184,6 +185,8 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                 if (std::holds_alternative<std::string>(child_result))
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
+                if (!v.anchor_at_destination)
+                    cr = maybeWrapEndpointRef(std::move(cr), op, store, ctx);
                 auto child_op = std::move(cr.op);
                 auto child_schema = std::move(cr.output_schema);
                 auto output_types = std::move(cr.output_types);

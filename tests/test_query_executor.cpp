@@ -12838,6 +12838,209 @@ TEST_F(QueryExecutorTest, StartNodePropertyWithoutEndpointColumnPrefetches) {
         << "startNode/endNode property access was not covered by the prefetch dry pass";
 }
 
+TEST_F(QueryExecutorTest, EndpointPropertyUsesProjectPlusProjectionExtract) {
+    // A property declared on exactly one label: Phase 1 resolves it at plan
+    // time. Multi-label weak properties (e.g. Person/City.name) stay on the old
+    // prefetch path until Phase 2's dynamic load operator.
+    blockingWait(async_meta_->addVertexLabelProperties("Person", {{"epName", PropertyType::STRING}}));
+    ASSERT_TRUE(
+        execSync(*executor_, "CREATE (a:Person {epName: 'ep1'})-[:KNOWS]->(b:Person {epName: 'ep2'})").error.empty());
+
+    const std::string query =
+        "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE startNode(r).epName = 'ep1' RETURN count(*) AS c";
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 1);
+
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("endpointRefStart(r)"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("ProjectionExtract(load=["), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Filter(predicate=(startNode(r).epName"), std::string::npos)
+        << "the endpoint property must be rewritten to the projected endpoint column:\n"
+        << plan;
+
+    ExpressionEvaluator::resetMissingPrefetchCount();
+    result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    EXPECT_EQ(ExpressionEvaluator::missingPrefetchCount(), 0u)
+        << "endpoint property evaluation must be served by the explicit PE column";
+}
+
+TEST_F(QueryExecutorTest, EndpointPropertiesInAggregateSortTopNAndUnwind) {
+    blockingWait(async_meta_->addVertexLabelProperties("Person", {{"epName", PropertyType::STRING}}));
+    ASSERT_TRUE(
+        execSync(*executor_, "CREATE (a:Person {epName: 'es1'})-[:KNOWS]->(b:Person {epName: 'es2'})").error.empty());
+
+    auto result = execSync(*executor_, "MATCH (a:Person)-[r:KNOWS]->(b:Person) "
+                                       "RETURN count(DISTINCT startNode(r).epName) AS c");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 1);
+
+    result = execSync(*executor_, "MATCH (a:Person)-[r:KNOWS]->(b:Person) "
+                                  "RETURN startNode(r).epName AS n ORDER BY n");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "es1");
+
+    result = execSync(*executor_, "MATCH (a:Person)-[r:KNOWS]->(b:Person) "
+                                  "RETURN startNode(r).epName AS n ORDER BY n LIMIT 1");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "es1");
+
+    result = execSync(*executor_, "MATCH (a:Person)-[r:KNOWS]->(b:Person) "
+                                  "UNWIND [startNode(r).epName, endNode(r).epName] AS n RETURN n ORDER BY n");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "es1");
+    EXPECT_EQ(std::get<std::string>(result.rows[1][0]), "es2");
+
+    const std::string plan = getExplainPlanText(
+        *executor_, "MATCH (a:Person)-[r:KNOWS]->(b:Person) RETURN count(DISTINCT startNode(r).epName) AS c");
+    EXPECT_NE(plan.find("endpointRefStart(r)"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("ProjectionExtract(load=["), std::string::npos) << plan;
+
+    ExpressionEvaluator::resetMissingPrefetchCount();
+    result = execSync(*executor_, "MATCH (a:Person)-[r:KNOWS]->(b:Person) "
+                                  "RETURN min(startNode(r).epName) AS m");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    EXPECT_EQ(ExpressionEvaluator::missingPrefetchCount(), 0u)
+        << "aggregate endpoint property evaluation must be served by the explicit PE column";
+}
+
+TEST_F(QueryExecutorTest, PrefetchEnforceAllowsExplicitEndpointLoads) {
+    blockingWait(async_meta_->addVertexLabelProperties("Person", {{"epName", PropertyType::STRING}}));
+    ASSERT_TRUE(
+        execSync(*executor_, "CREATE (a:Person {epName: 'pe1'})-[:KNOWS]->(b:Person {epName: 'pe2'})").error.empty());
+
+    ScopedEnvVar enforce("EUGRAPH_PREFETCH_ENFORCE", "1");
+    auto result = execSync(*executor_, "MATCH (a:Person)-[r:KNOWS]->(b:Person) "
+                                       "WHERE startNode(r).epName = 'pe1' RETURN count(*) AS c");
+    EXPECT_TRUE(result.error.empty()) << "explicit endpoint load must not need the prefetch fallback: " << result.error;
+}
+
+TEST_F(QueryExecutorTest, PrefetchEnforceAllowsSynthesizedEndpoints) {
+    ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name: 'se1'})-[:KNOWS]->"
+                                     "(b:Person {name: 'se2'})-[:KNOWS]->(c:Person {name: 'se3'})")
+                    .error.empty());
+
+    ScopedEnvVar enforce("EUGRAPH_PREFETCH_ENFORCE", "1");
+    // startNode/endNode on a path relationship list is the documented scoped
+    // fallback until a dedicated PathElement operator lands; it must still
+    // produce correct values with the gate enabled.
+    auto result = execSync(*executor_, "MATCH p = shortestPath((a:Person {name: 'se1'})-[:KNOWS*1..3]-"
+                                       "(c:Person {name: 'se3'})) "
+                                       "WITH p, relationships(p) AS rels "
+                                       "RETURN startNode(rels[0]).name AS s, "
+                                       "       endNode(rels[size(rels) - 1]).name AS e");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "se1");
+    EXPECT_EQ(std::get<std::string>(result.rows[0][1]), "se3");
+}
+
+TEST_F(QueryExecutorTest, PrefetchSkipsBareAggregateArguments) {
+    blockingWait(async_meta_->addVertexLabelProperties("Person", {{"epName", PropertyType::STRING}}));
+    ASSERT_TRUE(
+        execSync(*executor_, "CREATE (a:Person {epName: 'pf1'})-[:KNOWS]->(b:Person {epName: 'pf2'})").error.empty());
+
+    ScopedEnvVar enforce("EUGRAPH_PREFETCH_ENFORCE", "1");
+    // count(b) must not drag the bare b vertex into prefetch just because the
+    // sibling aggregate reads a.epName.
+    auto result = execSync(*executor_, "MATCH (a:Person)-[:KNOWS]->(b:Person) "
+                                       "RETURN count(b) AS c, min(a.epName) AS m");
+    EXPECT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 1);
+}
+
+TEST_F(QueryExecutorTest, CoveredSortAndEndpointDoNotPrefetchIo) {
+    blockingWait(async_meta_->addVertexLabelProperties("Person", {{"epName", PropertyType::STRING}}));
+    ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name: 'p1', epName: 'x'})-[:KNOWS]->"
+                                     "(b:Person {name: 'p2', epName: 'y'})")
+                    .error.empty());
+
+    ExpressionEvaluator::resetPrefetchIoCounters();
+    auto sorted = execSync(*executor_, "MATCH (n:Person) RETURN n.name AS name ORDER BY name");
+    ASSERT_TRUE(sorted.error.empty()) << sorted.error;
+    EXPECT_EQ(ExpressionEvaluator::prefetchIoDispatches(), 0u)
+        << "covered Sort keys must not trigger hidden prefetch IO";
+    EXPECT_EQ(ExpressionEvaluator::prefetchVertexLoads(), 0u);
+
+    ExpressionEvaluator::resetPrefetchIoCounters();
+    auto endpoint = execSync(*executor_, "MATCH (a:Person)-[r:KNOWS]->(b:Person) "
+                                         "WHERE startNode(r).epName = 'x' RETURN count(*) AS c");
+    ASSERT_TRUE(endpoint.error.empty()) << endpoint.error;
+    EXPECT_EQ(ExpressionEvaluator::prefetchIoDispatches(), 0u)
+        << "endpoint predicate is a ProjectionExtract column, not prefetch IO";
+    EXPECT_EQ(ExpressionEvaluator::prefetchVertexLoads(), 0u);
+
+    ExpressionEvaluator::resetPrefetchIoCounters();
+    auto aggregated = execSync(*executor_, "MATCH (n:Person) RETURN min(n.name) AS m");
+    ASSERT_TRUE(aggregated.error.empty()) << aggregated.error;
+    EXPECT_EQ(ExpressionEvaluator::prefetchIoDispatches(), 0u)
+        << "covered Aggregate arguments must not trigger hidden prefetch IO";
+    EXPECT_EQ(ExpressionEvaluator::prefetchVertexLoads(), 0u);
+}
+
+TEST_F(QueryExecutorTest, EndpointPropertyInForeachList) {
+    blockingWait(async_meta_->addVertexLabelProperties("Person", {{"epName", PropertyType::STRING}}));
+    ASSERT_TRUE(
+        execSync(*executor_, "CREATE (a:Person {epName: 'fe1'})-[:KNOWS]->(b:Person {epName: 'fe2'})").error.empty());
+
+    const std::string query = "MATCH (a:Person)-[r:KNOWS]->(b:Person) "
+                              "FOREACH (x IN [startNode(r).epName] | CREATE (:FE_T {v: x}))";
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+
+    result = execSync(*executor_, "MATCH (n:FE_T) RETURN n.v AS v");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "fe1");
+
+    const std::string plan = getExplainPlanText(*executor_, query);
+    EXPECT_NE(plan.find("endpointRefStart(r)"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("ProjectionExtract(load=["), std::string::npos) << plan;
+}
+
+TEST_F(QueryExecutorTest, EndpointPropertyCoalesceAndUserIdSharePath) {
+    // Person/City both declare `name` -> endpoint property uses the same
+    // coalesced PE column as ordinary weak properties. Person declares `id`
+    // as a user property -> `.id` must return 933, not the internal vertex id.
+    blockingWait(async_meta_->addVertexLabelProperties("Person", {{"id", PropertyType::INT64}}));
+    ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name: 'ep1', id: 933})-[:KNOWS]->"
+                                     "(b:Person {name: 'ep2', id: 934})")
+                    .error.empty());
+
+    auto result = execSync(*executor_, "MATCH (a:Person)-[r:KNOWS]->(b:Person) "
+                                       "RETURN startNode(r).name AS n, endNode(r).name AS e");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "ep1");
+    EXPECT_EQ(std::get<std::string>(result.rows[0][1]), "ep2");
+
+    const std::string plan =
+        getExplainPlanText(*executor_, "MATCH (a:Person)-[r:KNOWS]->(b:Person) RETURN startNode(r).name AS n");
+    EXPECT_NE(plan.find("endpointRefStart(r)"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("ProjectionExtract(load=["), std::string::npos) << plan;
+
+    result = execSync(*executor_, "MATCH (a:Person)-[r:KNOWS]->(b:Person) RETURN startNode(r).id AS i");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 933)
+        << "startNode(r).id is a user property access, not the internal vertex id";
+
+    ExpressionEvaluator::resetMissingPrefetchCount();
+    result = execSync(*executor_, "MATCH (a:Person)-[r:KNOWS]->(b:Person) RETURN startNode(r).name AS n");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    EXPECT_EQ(ExpressionEvaluator::missingPrefetchCount(), 0u);
+}
+
 TEST_F(QueryExecutorTest, ShortestPathEndpointDynamicPropertyTriggersPrefetch) {
     ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name: 'dp1'})-[:KNOWS]->"
                                      "(b:Person {name: 'dp2'})-[:KNOWS]->(c:Person {name: 'dp3'})")

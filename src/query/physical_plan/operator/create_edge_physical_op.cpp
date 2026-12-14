@@ -204,7 +204,6 @@ folly::coro::AsyncGenerator<DataChunk> CreateEdgePhysicalOp::executeChunk() {
             (void)pid;
             prefetch_exprs.push_back(&expr);
         }
-        co_await evaluator.prefetch(prefetch_exprs, *chunk);
 
         for (size_t row = 0; row < chunk->count; ++row) {
             VertexId src = extractVidFromColumn(chunk->columns[src_col_idx_], row);

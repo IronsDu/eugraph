@@ -109,7 +109,6 @@ folly::coro::AsyncGenerator<DataChunk> DeletePhysicalOp::executeChunk() {
 
     while (auto chunk = co_await child_gen.next()) {
         size_t n = chunk->numRows();
-        co_await evaluator.prefetch(prefetch_exprs, *chunk);
         std::unordered_set<VertexId> checked_vertices;
         std::unordered_set<EdgeId> deleted_edges;
 

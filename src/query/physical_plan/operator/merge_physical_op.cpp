@@ -881,7 +881,6 @@ folly::coro::Task<void> MergePhysicalOp::executeSetItems(const std::vector<SetPh
         Value val;
         if (item.value) {
             std::vector<const binder::BoundExpression*> item_expr{&*item.value};
-            co_await evaluator.prefetch(item_expr, merged_chunk);
             val = evaluateExpr(evaluator, *item.value, &merged_chunk, 0);
         }
         switch (item.kind) {
@@ -1247,7 +1246,6 @@ folly::coro::AsyncGenerator<DataChunk> MergePhysicalOp::executeChunk() {
 
     auto child_gen = cancellable(child_->executeChunkTraced());
     while (auto chunk = co_await child_gen.next()) {
-        co_await evaluator.prefetch(prefetch_exprs, *chunk);
         for (size_t row = 0; row < chunk->count; ++row) {
             bool start_created = false;
             bool end_created = false;

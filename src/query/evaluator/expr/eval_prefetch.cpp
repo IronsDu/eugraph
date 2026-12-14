@@ -1,10 +1,16 @@
 #include "query/evaluator/expression_evaluator.hpp"
 
+#include "common/config/env_vars.hpp"
+#include "common/types/query_error.hpp"
+
 #include "common/types/constants.hpp"
 #include "query/catalog/catalog.hpp"
+#include "query/planner/bound_expression/bound_column_ref.hpp"
 #include "query/planner/bound_expression/bound_dynamic_property_ref.hpp"
 #include "query/planner/bound_expression/bound_expression_walk.hpp"
+#include "query/planner/bound_expression/bound_function_call.hpp"
 #include "query/planner/bound_expression/bound_property_ref.hpp"
+#include "query/planner/bound_expression/bound_variable_ref.hpp"
 #include "storage/data/i_async_graph_data_store.hpp"
 #include "storage/meta/i_async_graph_meta_store.hpp"
 
@@ -72,6 +78,51 @@ bool maySynthesizeRec(const binder::BoundExpression& expr) {
     return found;
 }
 
+std::string describePrefetchGap(const binder::BoundExpression& expr);
+
+std::string objectLabel(const binder::BoundExpression& expr) {
+    if (const auto* cref = std::get_if<binder::BoundColumnRef>(&expr))
+        return cref->name + "#" + std::to_string(cref->slot_id) + "@" + std::to_string(cref->column_index);
+    if (const auto* vref = std::get_if<binder::BoundVariableRef>(&expr))
+        return vref->name;
+    if (const auto* fn = std::get_if<std::unique_ptr<binder::BoundFunctionCall>>(&expr); fn && *fn) {
+        const std::string name = (*fn)->func_def ? (*fn)->func_def->name : "?";
+        std::string args;
+        for (size_t i = 0; i < (*fn)->args.size(); ++i) {
+            if (i)
+                args += ",";
+            args += objectLabel((*fn)->args[i]);
+        }
+        return name + "(" + args + ")";
+    }
+    return "?";
+}
+
+void collectPrefetchGap(const binder::BoundExpression& expr, std::string& out) {
+    if (const auto* prop = std::get_if<std::unique_ptr<binder::BoundPropertyRef>>(&expr); prop && *prop) {
+        if (out.empty())
+            out = objectLabel((*prop)->object) + "." + (*prop)->property_name;
+        collectPrefetchGap((*prop)->object, out);
+        return;
+    }
+    if (const auto* dyn = std::get_if<std::unique_ptr<binder::BoundDynamicPropertyRef>>(&expr); dyn && *dyn) {
+        if (out.empty())
+            out = objectLabel((*dyn)->object) + "[" + (*dyn)->property + "]";
+        collectPrefetchGap((*dyn)->object, out);
+        return;
+    }
+    binder::forEachSubExpr(expr, [&](const binder::BoundExpression& child) {
+        if (out.empty())
+            collectPrefetchGap(child, out);
+    });
+}
+
+std::string describePrefetchGap(const binder::BoundExpression& expr) {
+    std::string out;
+    collectPrefetchGap(expr, out);
+    return out.empty() ? "<unknown>" : out;
+}
+
 } // namespace
 
 bool ExpressionEvaluator::expressionMaySynthesizeEntity(const binder::BoundExpression& expr) {
@@ -89,6 +140,19 @@ uint64_t ExpressionEvaluator::missingPrefetchCount() noexcept {
 
 void ExpressionEvaluator::resetMissingPrefetchCount() noexcept {
     missing_prefetch_count_.store(0, std::memory_order_relaxed);
+}
+
+uint64_t ExpressionEvaluator::prefetchIoDispatches() noexcept {
+    return prefetch_io_dispatches_.load(std::memory_order_relaxed);
+}
+
+uint64_t ExpressionEvaluator::prefetchVertexLoads() noexcept {
+    return prefetch_vertex_loads_.load(std::memory_order_relaxed);
+}
+
+void ExpressionEvaluator::resetPrefetchIoCounters() noexcept {
+    prefetch_io_dispatches_.store(0, std::memory_order_relaxed);
+    prefetch_vertex_loads_.store(0, std::memory_order_relaxed);
 }
 
 const LabelDef* ExpressionEvaluator::findLabelDef(LabelId label_id) const {
@@ -157,6 +221,8 @@ folly::coro::Task<void> ExpressionEvaluator::loadVertexDataAndDefs(const std::ve
     }
     if (missing.empty())
         co_return;
+    prefetch_io_dispatches_.fetch_add(1, std::memory_order_relaxed);
+    prefetch_vertex_loads_.fetch_add(missing.size(), std::memory_order_relaxed);
     auto batch = co_await eval_ctx_.store->batchGetVertexData(missing);
     prefetched_vertex_data_.reserve(prefetched_vertex_data_.size() + missing.size());
     for (size_t i = 0; i < missing.size(); ++i) {
@@ -170,7 +236,7 @@ folly::coro::Task<void> ExpressionEvaluator::loadVertexDataAndDefs(const std::ve
 }
 
 folly::coro::Task<void> ExpressionEvaluator::prefetch(const std::vector<const binder::BoundExpression*>& exprs,
-                                                      const DataChunk& input) {
+                                                      const DataChunk& input, std::string_view owner) {
     bool needs_dynamic = false;
     bool needed = false;
     for (const auto* expr : exprs) {
@@ -328,7 +394,7 @@ folly::coro::Task<void> ExpressionEvaluator::prefetch(const std::vector<const bi
                     if (!vertex || (is_nullable && col.isNull(r)))
                         continue;
                     note_labels(*vertex);
-                    if (vertex->properties.empty() && seen.insert(vertex->id).second)
+                    if (!vertex->labels.has_value() && vertex->properties.empty() && seen.insert(vertex->id).second)
                         ids.push_back(vertex->id);
                 }
                 continue;
@@ -382,6 +448,10 @@ folly::coro::Task<void> ExpressionEvaluator::prefetch(const std::vector<const bi
         }
     }
 
+    if (!ids.empty() && std::getenv(config::kEnvPrefetchEnforce) != nullptr)
+        throw QueryException(QueryErrorKind::ExecutionFailed, "PrefetchCoverage: " + std::string(owner) +
+                                                                  " still requires prefetch for bare vertices (" +
+                                                                  describePrefetchGap(*exprs.front()) + ")");
     co_await loadVertexDataAndDefs(ids);
     for (VertexId id : ids) {
         auto it = prefetched_vertex_data_.find(id);
@@ -416,6 +486,11 @@ folly::coro::Task<void> ExpressionEvaluator::prefetch(const std::vector<const bi
             prefetching_ = false;
             if (prefetch_pending_ids_.empty())
                 break;
+            // Synthesized entities (startNode/endNode on a path/list element)
+            // still use the scoped fallback until a dedicated PathElement /
+            // synthesized-entity operator exists. The coverage gate enforces
+            // every static bare-vertex path; this exception is documented and
+            // counted, not silent.
             std::vector<VertexId> pending;
             pending.swap(prefetch_pending_ids_);
             co_await loadVertexDataAndDefs(pending);

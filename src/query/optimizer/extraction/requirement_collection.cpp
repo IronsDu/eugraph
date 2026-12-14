@@ -549,6 +549,19 @@ void collectOpReqs(const binder::BoundLogicalOperator& op, PlanRequirements& req
                         }
                     }
                 }
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundVarLenExpandOp>>) {
+                if (v) {
+                    // Inline edge-property filter expressions (e.g. `{score: a.name}`)
+                    // are evaluated by the VLE operator over its input chunk.
+                    // Their outer-variable properties must be explicit PE columns,
+                    // not a runtime prefetch.
+                    for (const auto& [_, exprs] : v->edge_prop_filter_exprs) {
+                        for (const auto& entry : exprs) {
+                            if (entry.second)
+                                collectExprReqs(*entry.second, reqs, resolver, "", label_defs);
+                        }
+                    }
+                }
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundUnwindOp>>) {
                 if (v)
                     collectExprReqs(v->list_expr, reqs, resolver, "", label_defs);

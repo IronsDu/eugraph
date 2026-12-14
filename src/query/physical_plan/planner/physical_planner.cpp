@@ -2,7 +2,9 @@
 
 #include "query/lowering/endpoint_hoist_lowering.hpp"
 #include "query/optimizer/analysis/endpoint_hoist.hpp"
+#include "query/optimizer/analysis/endpoint_ref.hpp"
 #include "query/optimizer/extraction/endpoint_hoist_plan.hpp"
+#include "query/optimizer/extraction/endpoint_ref_plan.hpp"
 
 #include "common/config/env_vars.hpp"
 #include "common/types/graph_types.hpp"
@@ -134,6 +136,50 @@ namespace {
 /// P9a: create the shared runtime boundary states from the optimizer analysis.
 /// Called after `analyzeExpandStrategy` on the same materialized tree, so the
 /// TopN/Expand pointers the lowering sees are the keys used here.
+void dumpPEPlans(const PlanContext& ctx) {
+    if (std::getenv(config::kEnvDplDebug) == nullptr)
+        return;
+    for (const auto& [slot, pi] : ctx.extraction_info) {
+        std::string props;
+        for (size_t i = 0; i < pi.prop_order.size() && i < pi.prop_slot_ids.size(); ++i) {
+            if (i)
+                props += ",";
+            props += std::to_string(pi.prop_order[i].first) + "." + std::to_string(pi.prop_order[i].second) + "->" +
+                     std::to_string(pi.prop_slot_ids[i]);
+        }
+        std::string coalesce;
+        for (const auto& [name, co] : pi.coalesce_vertices) {
+            if (!coalesce.empty())
+                coalesce += ",";
+            coalesce += name + "->" + std::to_string(co.slot_id);
+        }
+        spdlog::info("[PE] slot={} src={} obj={} props=[{}] coalesce=[{}]", slot, pi.source_slot_id, pi.object_slot_id,
+                     props, coalesce);
+    }
+}
+
+bool endpointRefEnabled() {
+    static const bool disabled = std::getenv(config::kEnvEndpointRefOff) != nullptr;
+    return !disabled;
+}
+
+/// Every endpoint property rewritten by the endpoint-ref pass must have a PE
+/// plan for its endpoint column. Missing here means extraction lost the demand;
+/// fail fast instead of letting the consumer read a NULL column.
+std::string validateEndpointRefPlans(const PlanContext& ctx) {
+    for (const auto& [consumer, plan] : ctx.endpoint_ref_plans) {
+        (void)consumer;
+        for (const auto& property : plan.properties) {
+            const binder::SlotId ref_slot = property.start ? plan.start_ref_slot : plan.end_ref_slot;
+            if (ref_slot == binder::INVALID_SLOT_ID || property.prop_slot == binder::INVALID_SLOT_ID)
+                return "internal error: endpoint ref column missing for " + property.property_name +
+                       " (ref_slot=" + std::to_string(ref_slot) + ", prop_slot=" + std::to_string(property.prop_slot) +
+                       ")";
+        }
+    }
+    return {};
+}
+
 void setupTopNBoundaries(const binder::BoundLogicalOperator& root, PlanContext& ctx) {
     if (!ctx.read_only)
         return;
@@ -181,6 +227,19 @@ PhysicalPlanner::planBound(binder::BoundLogicalPlan& bound_plan, IAsyncGraphData
         lowering::lowerEndpointHoists(bound_plan.root, std::move(plans), ctx.var_slots);
     }
 
+    // Endpoint references: `startNode(r).p` / `endNode(r).p`.
+    // analysis finds the facts; extraction allocates internal columns; lowering
+    // inserts Project(EndpointRef) + ProjectionExtract and rewrites the
+    // original property access. Runs before requirement collection so the
+    // endpoint property becomes a normal PE demand.
+    if (endpointRefEnabled()) {
+        if (auto facts = optimizer::collectEndpointRefFacts(bound_plan.root, ctx.eval_ctx.catalog); !facts.empty()) {
+            auto plans = optimizer::buildEndpointRefPlans(std::move(facts), ctx.slot_allocator);
+            optimizer::rewriteEndpointRefs(bound_plan.root, plans);
+            ctx.endpoint_ref_plans = std::move(plans);
+        }
+    }
+
     // Phase 1: Scan the bound plan once to collect per-slot requirements
     // from every downstream consumer (Project / Filter / Sort / Aggregate /
     // Set / Remove / Delete / Merge). Variable references are canonicalized
@@ -199,6 +258,9 @@ PhysicalPlanner::planBound(binder::BoundLogicalPlan& bound_plan, IAsyncGraphData
     ctx.split_pe_plans = optimizer::buildExtractionPlans(
         ctx.requirements, source_types, optimizer::analyzePlan(bound_plan.root).property, ctx.slot_allocator);
     ctx.extraction_info = ctx.split_pe_plans.all;
+    dumpPEPlans(ctx);
+    if (auto error = validateEndpointRefPlans(ctx); !error.empty())
+        return error;
 
     // Phase 3 (Alias passthrough): For each Project item of the form
     // `BoundVariableRef(X) AS Y`, propagate X's derived PE columns through Y
@@ -267,6 +329,13 @@ PhysicalPlanner::planChosen(const optimizer::ChosenPlan& chosen, IAsyncGraphData
         auto plans = optimizer::buildEndpointHoistPlans(std::move(facts), ctx.slot_allocator);
         lowering::lowerEndpointHoists(materialized, std::move(plans), ctx.var_slots);
     }
+    if (endpointRefEnabled()) {
+        if (auto facts = optimizer::collectEndpointRefFacts(materialized, ctx.eval_ctx.catalog); !facts.empty()) {
+            auto plans = optimizer::buildEndpointRefPlans(std::move(facts), ctx.slot_allocator);
+            optimizer::rewriteEndpointRefs(materialized, plans);
+            ctx.endpoint_ref_plans = std::move(plans);
+        }
+    }
     ctx.requirements = optimizer::collectPlanRequirements(materialized, ctx.resolver(), &ctx.label_defs);
     // Same representation demand as the RBO path: the collected-list element
     // guard must not depend on which extraction path produced the plan.
@@ -275,6 +344,9 @@ PhysicalPlanner::planChosen(const optimizer::ChosenPlan& chosen, IAsyncGraphData
     ctx.split_pe_plans = optimizer::buildExtractionPlans(
         ctx.requirements, source_types, optimizer::analyzePlan(materialized).property, ctx.slot_allocator);
     ctx.extraction_info = ctx.split_pe_plans.all;
+    dumpPEPlans(ctx);
+    if (auto error = validateEndpointRefPlans(ctx); !error.empty())
+        return error;
     lowering::lowerAliasPassthrough(materialized, ctx.extraction_info, ctx.var_slots, ctx.alias_map,
                                     ctx.projection_carriers);
     ctx.slot_representations = optimizer::analyzeSlotRepresentations(materialized, ctx.split_pe_plans.all, source_types,
