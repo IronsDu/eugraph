@@ -2,11 +2,13 @@
 
 #include "query/catalog/catalog.hpp"
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
+#include "query/optimizer/framework/memo.hpp"
 #include "query/planner/bound_expression/bound_column_ref.hpp"
 #include "query/planner/bound_expression/bound_dynamic_property_ref.hpp"
 #include "query/planner/bound_expression/bound_expression_walk.hpp"
 #include "query/planner/bound_expression/bound_function_call.hpp"
 #include "query/planner/bound_expression/bound_property_ref.hpp"
+#include "query/planner/bound_expression/bound_subscript.hpp"
 #include "query/planner/bound_expression/bound_variable_ref.hpp"
 #include "query/planner/logical_plan/operator/bound_aggregate_op.hpp"
 #include "query/planner/logical_plan/operator/bound_filter_op.hpp"
@@ -26,19 +28,38 @@ namespace optimizer {
 
 namespace {
 
+std::string edgeArgName(const binder::BoundExpression& expr) {
+    if (const auto* cref = std::get_if<binder::BoundColumnRef>(&expr))
+        return cref->name;
+    if (const auto* vref = std::get_if<binder::BoundVariableRef>(&expr))
+        return vref->name;
+    if (const auto* sub = std::get_if<std::unique_ptr<binder::BoundSubscript>>(&expr); sub && *sub)
+        return edgeArgName((*sub)->list);
+    return {};
+}
+
 void noteEndpoint(EndpointRefFact& fact, const EndpointCallInfo& call) {
     if (fact.edge_variable.empty()) {
         fact.edge_variable = call.edge_variable;
         fact.edge_slot = call.edge_slot;
         fact.edge_type = binder::BoundType::clone(call.edge_type);
-        return;
-    }
-    if (fact.edge_variable != call.edge_variable) {
+    } else if (fact.edge_variable != call.edge_variable) {
         fact.valid = false;
         return;
     }
     if (fact.edge_slot == binder::INVALID_SLOT_ID)
         fact.edge_slot = call.edge_slot;
+    // Start and end may index the same list at different positions; store the
+    // expressions per endpoint, not just for the first call.
+    if (call.list_expr) {
+        if (call.start) {
+            fact.start_list_expr = call.list_expr;
+            fact.start_index_expr = call.index_expr;
+        } else {
+            fact.end_list_expr = call.list_expr;
+            fact.end_index_expr = call.index_expr;
+        }
+    }
 }
 
 void addProperty(EndpointRefFact& fact, const EndpointCallInfo& call, const binder::BoundPropertyRef& ref) {
@@ -201,6 +222,13 @@ bool endpointCallInfo(const binder::BoundExpression& expr, EndpointCallInfo& out
     if (const auto* vref = std::get_if<binder::BoundVariableRef>(&arg)) {
         out.edge_variable = vref->name;
         out.edge_type = binder::BoundType::clone(vref->type);
+        return true;
+    }
+    if (const auto* sub = std::get_if<std::unique_ptr<binder::BoundSubscript>>(&arg); sub && *sub) {
+        out.edge_variable = edgeArgName((*sub)->list);
+        out.edge_type = binder::BoundType::Edge();
+        out.list_expr = std::make_shared<binder::BoundExpression>(optimizer::cloneBoundExpression((*sub)->list));
+        out.index_expr = std::make_shared<binder::BoundExpression>(optimizer::cloneBoundExpression((*sub)->index));
         return true;
     }
     return false;

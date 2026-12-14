@@ -88,6 +88,9 @@ binder::SlotId directRefSlot(const binder::BoundExpression& expr, const PlanCont
 PlanOperatorResult planProjectOperator(binder::BoundProjectOp& v, PlanOperatorResult&& child_result, PlanContext& ctx);
 PlanOperatorResult wrapEndpointRefPlan(PlanOperatorResult&& child_result, const optimizer::EndpointRefPlan& plan,
                                        IAsyncGraphDataStore& store, PlanContext& ctx);
+PlanOperatorResult wrapSynthesizedEndpointPlan(PlanOperatorResult&& child_result,
+                                               const optimizer::EndpointRefPlan& plan, IAsyncGraphDataStore& store,
+                                               PlanContext& ctx);
 PlanOperatorResult maybeWrapEndpointRef(PlanOperatorResult&& child_result, const binder::BoundLogicalOperator& op,
                                         IAsyncGraphDataStore& store, PlanContext& ctx);
 PlanOperatorResult wrapPathElementPropertyRead(PlanOperatorResult&& child_result, const std::string& path_variable,

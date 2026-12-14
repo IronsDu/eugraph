@@ -7,6 +7,7 @@
 #include "query/planner/slot_id.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -19,6 +20,8 @@ struct EndpointCallInfo {
     std::string edge_variable;
     binder::SlotId edge_slot = binder::INVALID_SLOT_ID;
     binder::BoundType edge_type;
+    std::shared_ptr<binder::BoundExpression> list_expr;
+    std::shared_ptr<binder::BoundExpression> index_expr;
 };
 
 /// Match `startNode(r)` / `endNode(r)` and extract the edge argument.
@@ -49,6 +52,10 @@ struct EndpointRefFact {
     std::string edge_variable;
     binder::SlotId edge_slot = binder::INVALID_SLOT_ID;
     binder::BoundType edge_type;
+    std::shared_ptr<binder::BoundExpression> start_list_expr;
+    std::shared_ptr<binder::BoundExpression> start_index_expr;
+    std::shared_ptr<binder::BoundExpression> end_list_expr;
+    std::shared_ptr<binder::BoundExpression> end_index_expr;
     std::vector<EndpointRefPropertyFact> properties;
     bool valid = true;
 };

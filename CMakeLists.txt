@@ -351,6 +351,7 @@ add_library(eugraph_query_engine STATIC
     src/query/physical_plan/operator/unwind_physical_op.cpp
     src/query/physical_plan/operator/merge_physical_op.cpp
     src/query/physical_plan/operator/path_element_property_read_physical_op.cpp
+    src/query/physical_plan/operator/synthesized_endpoint_read_physical_op.cpp
     src/query/physical_plan/physical_operator_base.cpp
     src/query/physical_plan/planner/physical_planner.cpp
     src/query/physical_plan/planner/plan_helpers.cpp

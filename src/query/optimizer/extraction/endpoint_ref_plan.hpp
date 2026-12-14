@@ -4,6 +4,7 @@
 #include "query/planner/bound_logical_plan_fwd.hpp"
 #include "query/planner/slot_id.hpp"
 
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -16,6 +17,10 @@ struct EndpointRefPlan {
     std::string edge_variable;
     binder::SlotId edge_slot = binder::INVALID_SLOT_ID;
     binder::BoundType edge_type;
+    std::shared_ptr<binder::BoundExpression> start_list_expr;
+    std::shared_ptr<binder::BoundExpression> start_index_expr;
+    std::shared_ptr<binder::BoundExpression> end_list_expr;
+    std::shared_ptr<binder::BoundExpression> end_index_expr;
     std::vector<EndpointRefPropertyFact> properties;
 
     binder::SlotId start_ref_slot = binder::INVALID_SLOT_ID;
