@@ -34,7 +34,7 @@ EuGraph 是一个单机图数据库：C++20 + WiredTiger，支持 openCypher、B
 | ORDER BY + LIMIT / TopN / 排序 | [query/engine/operators/order-topn.md](query/engine/operators/order-topn.md)、[physical-properties.md](query/engine/optimizer/physical-properties.md) | `src/query/physical_plan/operator/topn_*` |
 | Expand 预算/谓词/标签过滤 | [query/engine/operators/expand.md](query/engine/operators/expand.md) | `src/query/physical_plan/operator/expand_*` |
 | VLE / IndexProbe / IndexJoin | [query/engine/operators/vle.md](query/engine/operators/vle.md)、[index-access.md](query/engine/operators/index-access.md)、[operators/README.md](query/engine/operators/README.md) | `src/query/optimizer/rules/`、`src/query/physical_plan/operator/` |
-| PE / 延迟物化 / TopN 边界 | [query/engine/operators/projection.md](query/engine/operators/projection.md) | `src/query/physical_plan/planner/` |
+| PE / 延迟物化 / TopN 边界 | [query/engine/operators/projection.md](query/engine/operators/projection.md)、[query/engine/execution/explicit-property-load.md](query/engine/execution/explicit-property-load.md) | `src/query/physical_plan/planner/` |
 | 执行模型/协程/PROFILE/事务/错误 | [query/engine/execution/README.md](query/engine/execution/README.md) | `src/query/executor/`、`src/query/physical_plan/` |
 | EXPLAIN 计划树 | [query/engine/explain/explain.md](query/engine/explain/explain.md) | `src/query/physical_plan/explain/` |
 | KV 编码/存储接口/索引 | [storage/README.md](storage/README.md) | `src/storage/` |

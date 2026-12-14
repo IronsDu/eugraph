@@ -28,6 +28,7 @@
 | [query/engine/execution/error-model.md](query/engine/execution/error-model.md) | 查询错误模型（错误分类 → Neo4j 状态码） | # 查询错误模型（错误分类 → Neo4j 状态码） |
 | [query/engine/execution/evaluator.md](query/engine/execution/evaluator.md) | 表达式求值 / Evaluator | 状态：当前设计。 |
 | [query/engine/execution/execution-model.md](query/engine/execution/execution-model.md) | 运行时执行模型 | 状态：当前设计。 |
+| [query/engine/execution/explicit-property-load.md](query/engine/execution/explicit-property-load.md) | 表达式求值零 IO：显式属性加载设计（Issue #275） | 状态：设计（未实现）。 |
 | [query/engine/execution/profile.md](query/engine/execution/profile.md) | PROFILE 设计 | 状态：当前设计。 |
 | [query/engine/execution/temporal.md](query/engine/execution/temporal.md) | 时间语义 | 状态：当前设计。 |
 | [query/engine/execution/transactions.md](query/engine/execution/transactions.md) | 事务模型 | 状态：当前设计。 |
