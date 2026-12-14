@@ -723,11 +723,13 @@ Phase 1 的第一个可运行切片已在本地实现（`feature/endpoint-ref-pr
 - 路径元素 `rels[i]`/`nodes(p)[i]` 仍走 `PathElementPropertyRead`，不混入 endpoint
   投影；
 - 动态 `n[$key]` 仍走旧 prefetch，Phase 2b 处理；
-- **本次交付不删除读路径 prefetch**：TCK bisect 证明此前删除 Aggregate/Sort/TopN/
-  Unwind/VLE/Foreach 的 `prefetch()` 会留下未覆盖形状；这些删除已从本次交付撤回，
-  prefetch fallback 保留。删除工作转入后续独立 PR。
-- `EUGRAPH_PREFETCH_ENFORCE` 保持 **opt-in**；测试二进制不再默认 enforce。
-  weak-only / LabelCast 的 coverage 实验已撤回，静态缺口仍在，不能宣称全绿。
+- **第一批读路径 prefetch 已删除**：Aggregate / Sort / TopN / Unwind / Foreach / VLE
+  的 `prefetch()` 调用已移除，表达式读取显式 PE 列；Filter / Project 保留 fallback。
+- 新增 `prefetchIoDispatches` / `prefetchVertexLoads` 计数，并用
+  `CoveredSortAndEndpointDoNotPrefetchIo` 断言 covered Sort / endpoint / Aggregate
+  查询的 prefetch IO 为 0。
+- `EUGRAPH_PREFETCH_ENFORCE` 保持 **opt-in**；weak-only / LabelCast 的 coverage
+  实验已撤回，静态缺口仍在，不能宣称全绿。
 - 本次保留：endpoint 显式加载及消费接入、endpoint 列共享、SET rollback、
   `EUGRAPH_ENDPOINT_REF_OFF` kill switch，以及 list comprehension 内的 endpoint
   rewrite skip（TCK path-element 形状回退到 prefetch）。
