@@ -436,6 +436,13 @@ Set(items=[n.count = n.count + 1])
 输出 ANY 列；覆盖路径元素动态属性。测试：NULL key、属性歧义、批量去重；
 开关 `EUGRAPH_DYNAMIC_PROPERTY_LOAD_OFF=1`。
 
+### pattern comprehension 的 Apply 边界
+
+尝试把 synthesized operator 扩展到 Apply 子计划：reduce 两个用例通过，但
+`PatternComprehensionSharedPrefixRejectsOtherDiffs` 得到 weight 0。Apply 的
+right 输出布局与 correlation/list 列位置有固定契约，追加 endpoint 列会改变
+branch/list 归属。Apply/Fork 仍保留 skip；不能直接复用 shortestPath 的算子。
+
 ### synthesized endpoint 专用算子
 
 `SynthesizedEndpointReadPhysicalOp` 直接对 list 列 + index 表达式求值，索引出
