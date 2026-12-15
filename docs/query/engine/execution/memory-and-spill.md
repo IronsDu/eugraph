@@ -414,6 +414,13 @@ Spill 不是 OS 换页/swap，也不是把整条查询 dump 到磁盘：算子�
   `query/physical_plan/spill/spill_records.*`）使用
   `[u32 payload_len][payload]`，长度不含前缀自身；读写按 64 KiB 缓冲；单记录上限
   1 GiB；截断、超长或尾部不完整报 `SpillIoError`。
+- **写入与删除语义**：文件在语句生命周期内是 append-only：文件头只写一次，之后
+  只在当前文件尾追加完整记录；写入端不 `lseek` 回写、不 `ftruncate`、不覆盖已有
+  记录，`readAt` 使用 `pread` 也不改变写入偏移。删除只发生在整文件/整分区粒度
+  （`SpillFile` 析构 unlink、`SpillableRowStore::release(partition)` 删除该分区
+  文件、`SpillContext` 析构删除语句目录、启动清理删除遗留 `q-*` 目录）。HashJoin
+  重分区时父分区文件整体删除、子分区使用新文件；不会删除文件中的某些记录。
+  写入中途失败时查询失败并走清理，不做文件内修补或部分截断。
 - **Sort run 文件**（`ExternalSorter`）：16 字节固定头
   `magic="EGSR"(4B) + version=u32(1) + num_cols=u32 + num_keys=u32`；后接按
   comparator 排好序的记录。每条 payload 是 `num_cols + num_keys` 个
