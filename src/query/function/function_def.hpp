@@ -101,6 +101,17 @@ using AggFinalizeFn = Value (*)(const AggStateBase&);
 /// states that do not grow dynamically may leave this callback null.
 using AggStateMemoryFn = uint64_t (*)(const AggStateBase&);
 
+/// Optional spill support for aggregate states.
+///
+/// Export converts a state into a Value that the spill layer encodes with
+/// RuntimeValueCodec. Import rebuilds a state and may take ownership of the
+/// Value's heavy payloads. Combine merges `src` into `dst`; the caller may
+/// discard `src` afterwards, so the callback is allowed to move payloads out
+/// of it. Aggregates without these callbacks cannot have their state spilled.
+using AggExportStateFn = Value (*)(const AggStateBase&);
+using AggImportStateFn = std::unique_ptr<AggStateBase> (*)(Value&&);
+using AggCombineStateFn = void (*)(AggStateBase&, AggStateBase&);
+
 /// Describes a registered function (scalar or aggregate).
 struct FunctionDef {
     std::string name;
@@ -135,6 +146,11 @@ struct FunctionDef {
 
     /// Optional dynamic aggregate-state memory callback (see AggStateMemoryFn).
     AggStateMemoryFn agg_state_memory = nullptr;
+
+    /// Optional aggregate-state spill callbacks (see AggExportStateFn).
+    AggExportStateFn agg_export_state = nullptr;
+    AggImportStateFn agg_import_state = nullptr;
+    AggCombineStateFn agg_combine_state = nullptr;
 
     /// Unique key for overload resolution: name + arg_types
     std::string signatureKey() const {

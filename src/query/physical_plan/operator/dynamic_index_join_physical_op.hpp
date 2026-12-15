@@ -22,9 +22,10 @@ namespace compute {
 /// ReexecuteSource + Apply + HashJoin composition, which called the source a
 /// second time and had no explicit re-executability contract.
 ///
-/// Current implementation is in-memory bounded by max_build_rows; the
-/// SpillableRowStore follow-up will replace the payload store without changing
-/// this operator's external contract.
+/// The in-memory path consumes the source once and keeps source payload and
+/// dynamic keys in memory. Under budget pressure both states are partitioned
+/// into SpillableRowStore files; the index chain may be re-entered per key
+/// partition, but the source is never executed a second time.
 class DynamicIndexJoinPhysicalOp final : public PhysicalOperator {
 public:
     DynamicIndexJoinPhysicalOp(std::unique_ptr<PhysicalOperator> source, std::unique_ptr<PhysicalOperator> index_chain,
@@ -37,6 +38,7 @@ public:
     std::string toString() const override {
         return "DynamicIndexJoin";
     }
+    std::string profileDetails() const override;
     std::vector<const PhysicalOperator*> children() const override {
         return {source_.get(), index_chain_.get()};
     }
@@ -54,6 +56,9 @@ private:
     std::vector<binder::BoundType> output_types_;
     Schema output_schema_;
     size_t max_build_rows_ = 0;
+    uint64_t source_passes_ = 0;
+    uint64_t key_scan_batches_ = 0;
+    uint64_t null_key_rows_ = 0;
 };
 
 } // namespace compute

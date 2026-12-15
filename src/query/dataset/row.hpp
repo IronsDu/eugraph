@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <variant>
 #include <vector>
@@ -494,7 +495,10 @@ struct ValueHash {
                 } else if constexpr (std::is_same_v<T, double>) {
                     return std::hash<double>{}(val);
                 } else if constexpr (std::is_same_v<T, std::string>) {
-                    return std::hash<std::string>{}(val);
+                    // Must stay aligned with cellDigestColumn/cellDigest so the
+                    // typed digest fast path and the spilled Value digest path
+                    // agree for string columns.
+                    return std::hash<std::string_view>{}(val);
                 } else if constexpr (std::is_same_v<T, VertexRef>) {
                     return std::hash<uint64_t>{}(val.id);
                 } else if constexpr (std::is_same_v<T, EdgeKey>) {

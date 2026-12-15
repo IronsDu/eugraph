@@ -1,7 +1,7 @@
 # Aggregate Typed Execution
 
 > 状态：当前设计。
-> 本文内容：Aggregate typed 执行。
+> 本文内容：Aggregate typed 执行与聚合状态 spill 接口。
 
 ## Aggregate typed 执行
 
@@ -257,3 +257,31 @@ collect 的元素 vector 仍按几何增长（没有可靠基数 hint）；`WITH
 - `AggregateInput` 是 view；任何聚合状态不得保存 `args` 指针或 `span`。
 - 函数指针不能捕获；注册处的 lambda 必须保持 captureless；否则编译期报错。
 - 复杂聚合与空输入路径最容易漏，测试必须覆盖 `size(collect(...))` 和空表。
+
+---
+
+### 11. 聚合状态 spill 接口（阶段 3）
+
+预算驱动的 spill 由 [memory-and-spill.md](../execution/memory-and-spill.md) §6.4
+定义；本节记录与 typed 执行直接相关的接口变化：
+
+- `FunctionDef` 增加可选的 `agg_export_state`、`agg_import_state`（接收
+  `Value&&` 以 move 大对象）和 `agg_combine_state`。内置 `count/sum/avg/min/max/
+  collect/percentileDisc/percentileCont` 都已实现；缺失回调的聚合在需要 spill 时
+  报明确错误。
+- 默认无 spill 路径继续使用 `AggregateDistinctSet` 的 typed 去重和即时更新；首次
+  真正需要 spill 时才把内联 DISTINCT 集合转换成独立 DISTINCT 去重表，之后由表的
+  唯一 entry 重建 DISTINCT 聚合状态。`AggregateDistinctSet` 因此增加批量取 key
+  与清空的内部方法。
+- 多参数 DISTINCT 聚合（目前是 percentile 类）在首次出现时额外保存其余参数，
+  当前 fast path 只在 multi-arg DISTINCT 上多保存这一份参数。常量/参数 `p`
+  可以连同 DISTINCT 表 spill；无法在计划期判定为常量/参数的 `p`（例如列引用、
+  行依赖表达式或 volatile 函数）因为重建时无法保持首次出现顺序，在需要 spill 时
+  明确报 `MemoryLimitExceeded`。
+- group 状态 spill 只导出非 DISTINCT 聚合状态；DISTINCT 状态从独立表重建，不做
+  partial-state merge。多 group leaf 的 DISTINCT 重建合计超预算时会按 group key
+  回退再分区；只有单 group 最终状态过大才明确报错。非 DISTINCT percentile 的
+  partial combine 保持 `p` 的 spill 顺序和 sticky null `p`。无 `ORDER BY` 时
+  `collect` 元素顺序/浮点结合顺序不保证。
+- 无 `GROUP BY` 的全局单 group 在 EOF 直接复用内存中的非 DISTINCT 状态，只对
+  DISTINCT 表做分区消费，不再让非 DISTINCT 状态经过 group state 导出/导入。

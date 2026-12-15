@@ -516,8 +516,8 @@ PE ~1225 ms self_cpu；probe 形态把该段换成日期窗口 46,680 条索引�
 
 ## Dynamic IndexJoin：单次 Source 消费
 
-> `ReexecuteSource + Apply + HashJoin` 改成单个 `DynamicIndexJoinPhysicalOp`。
-> 磁盘 spill 是后续阶段，接口按可替换 row store 设计。
+> `ReexecuteSource + Apply + HashJoin` 改成单个 `DynamicIndexJoinPhysicalOp`；
+> 磁盘 spill 已接入（见 §3），接口按可替换 row store 设计。
 
 ### 1. 问题
 
@@ -584,76 +584,42 @@ for chunk in index_chain.executeChunk():  // index probe + reverse expand
 - `children()` 同时暴露 source 和 index chain；
 - source 行在 `max_build_rows` 内；超限明确报错，不静默重执行。
 
-### 3. 内存与后续 spill 路线
+### 3. 内存与 spill 实现
 
-当前 `max_build_rows` 是按行数的硬预算，超限抛错。下一阶段按以下路线替换为可 spill
-存储，不改变算子外部语义。
+预算内保持 source map + distinct key map 的内存快路径；预算/grant 不足时复用
+`SpillableRowStore` 分区溢写，外部语义和计划形状不变。
 
 统一的 MemoryTracker/Spill 基础设施、文件格式、预算与观测设计见
-[memory-and-spill.md](../execution/memory-and-spill.md)；本节保留 DynamicIndexJoin
-专属的 row store 路线。
+[memory-and-spill.md](../execution/memory-and-spill.md)。
 
-#### SpillableRowStore 抽象
+- source 行和 distinct dynamic key 任意一方超预算时进入分区模式：source 行按 join
+  key digest 写入 16 个行分区，dynamic key 按 key digest 写入 16 个行分区。
+- EOF 后逐 key 分区去重、设置 `IndexScanValues`、执行只读 index chain；match 行再按
+  join key digest 写入 match 分区，与 source 分区按 join key 做逐分区连接。
+- 单分区仍超预算时按下一级 hash 递归拆分，最多 4 层；超过限制（单 key 倾斜或预算
+  过小）报 `MemoryLimitExceeded`。
+- source 只执行一次；index chain 可按 key 批次重复执行，不引入 `ReexecuteSource`。
+  规划不因 spill 改变，仍由现有 descriptor 决定 source/index chain。
+- `max_build_rows` 行数护栏继续保留；null key 过滤与 source 单次消费契约不变。
+- PROFILE 的 `DynamicIndexJoin` 节点输出 `source_passes`、`key_scan_batches` 和
+  `null_key_rows`，算子级 spill 字段汇总 source/key/match 分区文件。
 
-```cpp
-class SpillableRowStore {
-public:
-    void append(size_t partition, DataChunk chunk);
-    void finalize();
-    RowIterator scan(size_t partition);
-    void spill(size_t partition);
-    bool spilled(size_t partition) const;
-};
-```
-
-先提供纯内存实现，替换当前 `unordered_map<RowDigest, vector<vector<Value>>>`。
-
-> 当前状态：通用 `SpillableRowStore` 已在
-> `src/query/physical_plan/spill/spillable_row_store.*` 落地（内存/磁盘分区接口），
-> 但 DynamicIndexJoin 尚未接入；接入属于后续阶段，不改变该算子的计划形状。
-
-#### 阶段 3：按 join key 分区
-
-```text
-source row → hash(join_key) % N
-match row  → hash(join_key) % N
-```
-
-逐 partition：
-
-```text
-load source partition
-probe match partition
-```
-
-上限从“整个 source”降为“最大单 partition”。
-
-#### 阶段 4：磁盘 spill
-
-- partition 超过内存预算时写临时文件；
-- 格式：schema + 行数 + column chunks + terminator；
-- 临时目录/配额/清理由 store 管理；
-- spill 失败回退为明确错误，不重执行 source；
-- CBO 成本加入 spill 成本。
-
-#### 验收
-
-- 小预算强制 spill 后结果与内存版逐行一致；
-- source 执行计数器 == 1；
-- EXPLAIN 显示 `mode=dynamic-index-key`；
-- 不出现 `ReexecuteSource`。
+验收：小预算强制 spill 结果与内存版按多重集一致；source 执行计数为 1；EXPLAIN 仍
+显示 `DynamicIndexJoin`、无 `ReexecuteSource`；失败/提前结束清理临时文件。回归测试
+见 `DynamicIndexJoinSpill*`。
 
 ### 4. 当前限制
 
-- source payload 全部在内存；
-- dynamic key 去重集合在内存；
-- `max_build_rows` 只按行数，不按字节；
-- 还没有分区和临时文件；
-- CBO 仍使用过渡常数，未计 spill。
+- `max_build_rows` 仍是行数护栏，尚未迁移为纯字节预算；
+- CBO 仍使用过渡常数，未计 spill 成本；
+- 无 `ORDER BY` 时 match 输出只保证多重集一致；
+- 单 key 倾斜或预算过小时明确报 `MemoryLimitExceeded`，不制造可重入/倾斜执行路径。
 
-这些限制由后续 统计信息/成本和 spill 阶段处理，不在当前正确性修复中混入。
+这些限制由后续统计信息/成本和阶段 4 收口处理。
 
 ### 5. 验证
+
+以下为原始 DynamicIndexJoin 单次 source 消费修复的历史验证：
 
 ```text
 query_executor_tests  687/687 passed
@@ -661,3 +627,13 @@ c2/c6/c9 行数      20/10/20
 c6 warm            ~13.7 ms
 c6 EXPLAIN         DynamicIndexJoin(...), 无 ReexecuteSource
 ```
+
+本轮 spill 验证（`tests/test_query_executor.cpp`）：
+
+- `DynamicIndexJoinSpillMatchesInMemoryResult`：强制 spill 结果与内存版多重集一致，
+  PROFILE `source_passes=1`、`key_scan_batches>1`、`null_key_rows>0`；测试数据包含
+  null-name 顶点/边；
+- `DynamicIndexJoinSpillTinyBudgetFailsAndCleansFiles`：预算过小时报带
+  `DynamicIndexJoin` 上下文的 `MemoryLimitExceeded` 并清理文件；
+- `DynamicIndexJoinSpillDisabledStillRejectsOverBudget`：spill 关闭时仍明确报预算错误。
+- `DynamicIndexJoinSpillEarlyLimitCleansFiles`：early LIMIT 停止消费后临时文件仍清空。

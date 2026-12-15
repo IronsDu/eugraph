@@ -152,6 +152,7 @@ protected:
     void recreateExecutorWithQueryMemory(uint64_t query_limit_bytes) {
         QueryMemoryConfig memory;
         memory.query_limit_bytes = query_limit_bytes;
+        memory.spill_enabled = false;
         recreateExecutorWithMemoryConfig(memory);
     }
 
@@ -184,6 +185,26 @@ protected:
             Properties props{PropertyValue(std::move(name))};
             std::vector<std::pair<LabelId, Properties>> label_props = {{CITY_LABEL, std::move(props)}};
             ASSERT_TRUE(sync_data_->insertVertex(txn, first_id + static_cast<VertexId>(i - 1), label_props));
+        }
+        ASSERT_TRUE(sync_data_->commitTransaction(txn));
+    }
+
+    /// Pairs of Person vertices sharing a name, with a KNOWS edge from the
+    /// first to the second. Used by the DynamicIndexJoin spill tests.
+    void insertDynamicIndexJoinPeople(size_t pairs) {
+        auto txn = sync_data_->beginTransaction();
+        for (size_t i = 0; i < pairs; ++i) {
+            const std::string name = "n" + std::to_string(i);
+            const VertexId src = static_cast<VertexId>(2 * i + 1);
+            const VertexId dst = static_cast<VertexId>(2 * i + 2);
+            std::vector<std::pair<LabelId, Properties>> src_labels = {{PERSON_LABEL, Properties{PropertyValue(name)}}};
+            std::vector<std::pair<LabelId, Properties>> dst_labels = {{PERSON_LABEL, Properties{PropertyValue(name)}}};
+            ASSERT_TRUE(sync_data_->insertVertex(txn, src, src_labels));
+            ASSERT_TRUE(sync_data_->insertVertex(txn, dst, dst_labels));
+        }
+        for (size_t i = 0; i < pairs; ++i) {
+            ASSERT_TRUE(sync_data_->insertEdge(txn, static_cast<EdgeId>(i + 1), static_cast<VertexId>(2 * i + 1),
+                                               static_cast<VertexId>(2 * i + 2), KNOWS_LABEL, {}));
         }
         ASSERT_TRUE(sync_data_->commitTransaction(txn));
     }
@@ -3448,6 +3469,7 @@ protected:
     void recreateExecutorWithQueryMemory(uint64_t query_limit_bytes) {
         QueryExecutor::Config config;
         config.memory.query_limit_bytes = query_limit_bytes;
+        config.memory.spill_enabled = false;
         executor_ = std::make_unique<QueryExecutor>(*async_data_, *async_meta_, *session_pool_, config);
         executor_->setSchemaGenerationTracker(std::make_shared<SchemaGenerationTracker>());
     }
@@ -15092,4 +15114,1069 @@ TEST_F(QueryExecutorTest, HashJoinSpillTinyBudgetFailsAndCleansFiles) {
     const std::filesystem::path spill_root(memory.spill_dir);
     if (std::filesystem::exists(spill_root))
         EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "failed HashJoin spill left files behind";
+}
+
+TEST_F(QueryExecutorTest, DynamicIndexJoinSpillMatchesInMemoryResult) {
+    constexpr size_t kPairs = 120;
+    insertDynamicIndexJoinPeople(kPairs);
+    {
+        auto txn = sync_data_->beginTransaction();
+        const VertexId null_src = static_cast<VertexId>(2 * kPairs + 1);
+        const VertexId null_dst = static_cast<VertexId>(2 * kPairs + 2);
+        std::vector<std::pair<LabelId, Properties>> no_props = {{PERSON_LABEL, Properties{}}};
+        ASSERT_TRUE(sync_data_->insertVertex(txn, null_src, no_props));
+        ASSERT_TRUE(sync_data_->insertVertex(txn, null_dst, no_props));
+        ASSERT_TRUE(sync_data_->insertEdge(txn, static_cast<EdgeId>(kPairs + 1), null_src, null_dst, KNOWS_LABEL, {}));
+        ASSERT_TRUE(sync_data_->commitTransaction(txn));
+    }
+    ASSERT_TRUE(execSync(*executor_, "CREATE INDEX idx_person_name_dij FOR (n:Person) ON (n.name)").error.empty());
+    const std::string query = "MATCH (src:Person) WITH src, src.name AS key MATCH (src)-[:KNOWS]->(dst:Person) "
+                              "WHERE dst.name = key RETURN src.name AS srcName, dst.name AS dstName";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("DynamicIndexJoin"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("ReexecuteSource"), std::string::npos) << plan;
+
+    auto baseline = execSync(*executor_, query);
+    ASSERT_TRUE(baseline.error.empty()) << baseline.error;
+    ASSERT_EQ(baseline.rows.size(), kPairs);
+    std::vector<std::pair<std::string, std::string>> expected;
+    expected.reserve(baseline.rows.size());
+    for (const auto& row : baseline.rows) {
+        ASSERT_EQ(row.size(), 2u);
+        ASSERT_TRUE(std::holds_alternative<std::string>(row[0]));
+        ASSERT_TRUE(std::holds_alternative<std::string>(row[1]));
+        expected.emplace_back(std::get<std::string>(row[0]), std::get<std::string>(row[1]));
+    }
+    std::sort(expected.begin(), expected.end());
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 2048;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-dij";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+    std::vector<std::pair<std::string, std::string>> actual;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto chunk = co_await ctx->gen.next()) {
+            for (auto& row : eugraph::test::chunkToRows(*chunk)) {
+                if (row.size() == 2 && std::holds_alternative<std::string>(row[0]) &&
+                    std::holds_alternative<std::string>(row[1])) {
+                    actual.emplace_back(std::get<std::string>(row[0]), std::get<std::string>(row[1]));
+                }
+            }
+        }
+    }));
+    std::sort(actual.begin(), actual.end());
+    EXPECT_EQ(actual, expected);
+
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    EXPECT_GT(profile.spill_files, 0u);
+    bool saw_dij_spill = false;
+    std::function<void(const ProfileNode&)> walk = [&](const ProfileNode& node) {
+        if (node.operator_type == "DynamicIndexJoin" && node.spill_files > 0 && node.spill_write_bytes > 0 &&
+            node.spill_read_bytes > 0) {
+            saw_dij_spill = true;
+            const auto source_marker = node.details.find("source_passes=");
+            ASSERT_NE(source_marker, std::string::npos) << node.details;
+            EXPECT_EQ(std::stoull(node.details.substr(source_marker + std::string("source_passes=").size())), 1u)
+                << node.details;
+            const auto marker = node.details.find("key_scan_batches=");
+            ASSERT_NE(marker, std::string::npos) << node.details;
+            EXPECT_GT(std::stoull(node.details.substr(marker + std::string("key_scan_batches=").size())), 1u)
+                << node.details;
+            const auto null_marker = node.details.find("null_key_rows=");
+            ASSERT_NE(null_marker, std::string::npos) << node.details;
+            EXPECT_GT(std::stoull(node.details.substr(null_marker + std::string("null_key_rows=").size())), 0u)
+                << node.details;
+        }
+        for (const auto& child : node.children)
+            walk(*child);
+    };
+    for (const auto& root : profile.roots)
+        walk(*root);
+    EXPECT_TRUE(saw_dij_spill);
+    ctx.reset();
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "DynamicIndexJoin spill files were not cleaned";
+}
+
+TEST_F(QueryExecutorTest, DistinctSpillMatchesInMemoryResult) {
+    constexpr size_t kPairs = 120;
+    insertDynamicIndexJoinPeople(kPairs);
+    const std::string query = "MATCH (n:Person) RETURN DISTINCT n.name AS name";
+
+    auto baseline = execSync(*executor_, query);
+    ASSERT_TRUE(baseline.error.empty()) << baseline.error;
+    ASSERT_EQ(baseline.rows.size(), kPairs);
+    std::vector<std::string> expected;
+    expected.reserve(baseline.rows.size());
+    for (const auto& row : baseline.rows) {
+        ASSERT_EQ(row.size(), 1u);
+        ASSERT_TRUE(std::holds_alternative<std::string>(row[0]));
+        expected.push_back(std::get<std::string>(row[0]));
+    }
+    std::sort(expected.begin(), expected.end());
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 2048;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-distinct";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+    std::vector<std::string> actual;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto chunk = co_await ctx->gen.next()) {
+            for (auto& row : eugraph::test::chunkToRows(*chunk)) {
+                if (row.size() == 1 && std::holds_alternative<std::string>(row[0]))
+                    actual.push_back(std::get<std::string>(row[0]));
+            }
+        }
+    }));
+    std::sort(actual.begin(), actual.end());
+    EXPECT_EQ(actual, expected);
+
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    EXPECT_GT(profile.spill_files, 0u);
+    bool saw_distinct_spill = false;
+    std::function<void(const ProfileNode&)> walk = [&](const ProfileNode& node) {
+        if (node.operator_type == "Distinct" && node.spill_files > 0 && node.spill_write_bytes > 0 &&
+            node.spill_read_bytes > 0)
+            saw_distinct_spill = true;
+        for (const auto& child : node.children)
+            walk(*child);
+    };
+    for (const auto& root : profile.roots)
+        walk(*root);
+    EXPECT_TRUE(saw_distinct_spill);
+    ctx.reset();
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "Distinct spill files were not cleaned";
+}
+
+TEST_F(QueryExecutorTest, AggregateSpillGroupedStateMatchesInMemoryResult) {
+    const std::string query = "UNWIND range(1, 3000) AS x RETURN x % 40 AS g, count(*) AS c, sum(x) AS s ORDER BY g";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("Aggregate"), std::string::npos) << plan;
+
+    auto baseline = execSync(*executor_, query);
+    ASSERT_TRUE(baseline.error.empty()) << baseline.error;
+    ASSERT_EQ(baseline.rows.size(), 40u);
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 4096;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-agg-grouped";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+    std::vector<Row> actual;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto chunk = co_await ctx->gen.next()) {
+            auto rows = eugraph::test::chunkToRows(*chunk);
+            actual.insert(actual.end(), rows.begin(), rows.end());
+        }
+    }));
+    ASSERT_EQ(actual.size(), baseline.rows.size());
+    for (size_t i = 0; i < actual.size(); ++i) {
+        ASSERT_EQ(actual[i].size(), baseline.rows[i].size());
+        for (size_t c = 0; c < actual[i].size(); ++c)
+            EXPECT_EQ(actual[i][c], baseline.rows[i][c]) << "row " << i << " col " << c;
+    }
+
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    EXPECT_GT(profile.spill_files, 0u);
+    bool saw_aggregate_spill = false;
+    std::function<void(const ProfileNode&)> walk = [&](const ProfileNode& node) {
+        if (node.operator_type == "Aggregate" && node.spill_files > 0 && node.spill_write_bytes > 0 &&
+            node.spill_read_bytes > 0)
+            saw_aggregate_spill = true;
+        for (const auto& child : node.children)
+            walk(*child);
+    };
+    for (const auto& root : profile.roots)
+        walk(*root);
+    EXPECT_TRUE(saw_aggregate_spill);
+    ctx.reset();
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "Aggregate spill files were not cleaned";
+}
+
+TEST_F(QueryExecutorTest, AggregateSpillGlobalCountDistinctMatchesInMemoryResult) {
+    const std::string query = "UNWIND range(1, 3000) AS x RETURN count(DISTINCT x % 700) AS c";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("Aggregate"), std::string::npos) << plan;
+
+    auto baseline = execSync(*executor_, query);
+    ASSERT_TRUE(baseline.error.empty()) << baseline.error;
+    ASSERT_EQ(baseline.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(baseline.rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(baseline.rows[0][0]), 700);
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 2048;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-agg-global-distinct";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+    std::vector<Row> actual_rows;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto chunk = co_await ctx->gen.next()) {
+            for (auto& row : eugraph::test::chunkToRows(*chunk))
+                actual_rows.push_back(std::move(row));
+        }
+    }));
+    ASSERT_EQ(actual_rows.size(), 1u);
+    ASSERT_TRUE(!actual_rows[0].empty() && std::holds_alternative<int64_t>(actual_rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(actual_rows[0][0]), 700);
+
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    EXPECT_GT(profile.spill_files, 0u);
+    bool saw_aggregate_spill = false;
+    std::function<void(const ProfileNode&)> walk = [&](const ProfileNode& node) {
+        if (node.operator_type == "Aggregate" && node.spill_files > 0 && node.spill_write_bytes > 0 &&
+            node.spill_read_bytes > 0)
+            saw_aggregate_spill = true;
+        for (const auto& child : node.children)
+            walk(*child);
+    };
+    for (const auto& root : profile.roots)
+        walk(*root);
+    EXPECT_TRUE(saw_aggregate_spill);
+    ctx.reset();
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "Aggregate DISTINCT spill files were not cleaned";
+}
+
+TEST_F(QueryExecutorTest, AggregateSpillGroupedFunctionsMatchesInMemoryResult) {
+    const std::string query = "UNWIND range(1, 2000) AS x RETURN x % 40 AS g, count(*) AS c, sum(x) AS s, avg(x) AS a, "
+                              "min(x) AS mn, max(x) AS mx, collect(x) AS xs, percentileDisc(x, 0.5) AS p, "
+                              "percentileCont(x, 0.5) AS pc, sum(x * 1.0) AS sd ORDER BY g";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("Aggregate"), std::string::npos) << plan;
+
+    auto baseline = execSync(*executor_, query);
+    ASSERT_TRUE(baseline.error.empty()) << baseline.error;
+    ASSERT_EQ(baseline.rows.size(), 40u);
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 32768;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-agg-functions";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+    std::vector<Row> actual;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto chunk = co_await ctx->gen.next()) {
+            auto rows = eugraph::test::chunkToRows(*chunk);
+            actual.insert(actual.end(), rows.begin(), rows.end());
+        }
+    }));
+    ASSERT_EQ(actual.size(), baseline.rows.size());
+    for (size_t i = 0; i < actual.size(); ++i) {
+        ASSERT_EQ(actual[i].size(), baseline.rows[i].size());
+        EXPECT_EQ(actual[i][0], baseline.rows[i][0]);
+        EXPECT_EQ(actual[i][1], baseline.rows[i][1]);
+        EXPECT_EQ(actual[i][2], baseline.rows[i][2]);
+        EXPECT_NEAR(std::get<double>(actual[i][3]), std::get<double>(baseline.rows[i][3]), 1e-6);
+        EXPECT_EQ(actual[i][4], baseline.rows[i][4]);
+        EXPECT_EQ(actual[i][5], baseline.rows[i][5]);
+        EXPECT_EQ(actual[i][7], baseline.rows[i][7]);
+        EXPECT_NEAR(std::get<double>(actual[i][8]), std::get<double>(baseline.rows[i][8]), 1e-6);
+        EXPECT_NEAR(std::get<double>(actual[i][9]), std::get<double>(baseline.rows[i][9]), 1e-6);
+        auto actual_list = std::get<ListValuePtr>(actual[i][6]);
+        auto baseline_list = std::get<ListValuePtr>(baseline.rows[i][6]);
+        ASSERT_EQ(actual_list->elements.size(), baseline_list->elements.size());
+        std::vector<int64_t> actual_values;
+        std::vector<int64_t> baseline_values;
+        for (const auto& element : actual_list->elements)
+            actual_values.push_back(std::get<int64_t>(element.value));
+        for (const auto& element : baseline_list->elements)
+            baseline_values.push_back(std::get<int64_t>(element.value));
+        std::sort(actual_values.begin(), actual_values.end());
+        std::sort(baseline_values.begin(), baseline_values.end());
+        EXPECT_EQ(actual_values, baseline_values);
+    }
+
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    EXPECT_GT(profile.spill_files, 0u);
+    bool saw_aggregate_spill = false;
+    std::function<void(const ProfileNode&)> walk = [&](const ProfileNode& node) {
+        if (node.operator_type == "Aggregate" && node.spill_files > 0 && node.spill_write_bytes > 0 &&
+            node.spill_read_bytes > 0)
+            saw_aggregate_spill = true;
+        for (const auto& child : node.children)
+            walk(*child);
+    };
+    for (const auto& root : profile.roots)
+        walk(*root);
+    EXPECT_TRUE(saw_aggregate_spill);
+    ctx.reset();
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "Aggregate function spill files were not cleaned";
+}
+
+TEST_F(QueryExecutorTest, AggregateSpillGroupedCountDistinctMatchesInMemoryResult) {
+    const std::string query =
+        "UNWIND range(1, 3000) AS x RETURN x % 40 AS g, count(DISTINCT x % 100) AS c, count(*) AS n ORDER BY g";
+    auto baseline = execSync(*executor_, query);
+    ASSERT_TRUE(baseline.error.empty()) << baseline.error;
+    ASSERT_EQ(baseline.rows.size(), 40u);
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 16384;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-agg-grouped-distinct";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+    std::vector<Row> actual;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto chunk = co_await ctx->gen.next()) {
+            auto rows = eugraph::test::chunkToRows(*chunk);
+            actual.insert(actual.end(), rows.begin(), rows.end());
+        }
+    }));
+    ASSERT_EQ(actual.size(), baseline.rows.size());
+    for (size_t i = 0; i < actual.size(); ++i)
+        EXPECT_EQ(actual[i], baseline.rows[i]) << "row " << i;
+
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    EXPECT_GT(profile.spill_files, 0u);
+    bool saw_aggregate_spill = false;
+    std::function<void(const ProfileNode&)> walk = [&](const ProfileNode& node) {
+        if (node.operator_type == "Aggregate" && node.spill_files > 0 && node.spill_write_bytes > 0 &&
+            node.spill_read_bytes > 0)
+            saw_aggregate_spill = true;
+        for (const auto& child : node.children)
+            walk(*child);
+    };
+    for (const auto& root : profile.roots)
+        walk(*root);
+    EXPECT_TRUE(saw_aggregate_spill);
+    ctx.reset();
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "Aggregate grouped DISTINCT spill files were not cleaned";
+}
+
+TEST_F(QueryExecutorTest, AggregateSpillGlobalMixedAggregatesMatchesInMemoryResult) {
+    const std::string query =
+        "UNWIND range(1, 3000) AS x RETURN sum(x) AS s, count(*) AS n, count(DISTINCT x % 700) AS d";
+    auto baseline = execSync(*executor_, query);
+    ASSERT_TRUE(baseline.error.empty()) << baseline.error;
+    ASSERT_EQ(baseline.rows.size(), 1u);
+    ASSERT_EQ(baseline.rows[0].size(), 3u);
+    EXPECT_EQ(std::get<int64_t>(baseline.rows[0][0]), 4501500);
+    EXPECT_EQ(std::get<int64_t>(baseline.rows[0][1]), 3000);
+    EXPECT_EQ(std::get<int64_t>(baseline.rows[0][2]), 700);
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 2048;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-agg-global-mixed";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+    std::vector<Row> actual_rows;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto chunk = co_await ctx->gen.next()) {
+            for (auto& row : eugraph::test::chunkToRows(*chunk))
+                actual_rows.push_back(std::move(row));
+        }
+    }));
+    ASSERT_EQ(actual_rows.size(), 1u);
+    Row actual = std::move(actual_rows[0]);
+    ASSERT_EQ(actual.size(), 3u);
+    EXPECT_EQ(std::get<int64_t>(actual[0]), 4501500);
+    EXPECT_EQ(std::get<int64_t>(actual[1]), 3000);
+    EXPECT_EQ(std::get<int64_t>(actual[2]), 700);
+
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    EXPECT_GT(profile.spill_files, 0u);
+    bool saw_aggregate_spill = false;
+    std::function<void(const ProfileNode&)> walk = [&](const ProfileNode& node) {
+        if (node.operator_type == "Aggregate" && node.spill_files > 0 && node.spill_write_bytes > 0 &&
+            node.spill_read_bytes > 0)
+            saw_aggregate_spill = true;
+        for (const auto& child : node.children)
+            walk(*child);
+    };
+    for (const auto& root : profile.roots)
+        walk(*root);
+    EXPECT_TRUE(saw_aggregate_spill);
+    ctx.reset();
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "Aggregate global mixed spill files were not cleaned";
+}
+
+TEST_F(QueryExecutorTest, AggregateSpillCountDistinctVertexMatchesInMemoryResult) {
+    constexpr size_t kPeople = 200;
+    insertManyPeople(kPeople);
+    async_meta_->setLabelVertexCount(PERSON_LABEL, kPeople);
+    const std::string query = "MATCH (n:Person) RETURN count(DISTINCT n) AS c";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("Aggregate"), std::string::npos) << plan;
+
+    auto baseline = execSync(*executor_, query);
+    ASSERT_TRUE(baseline.error.empty()) << baseline.error;
+    ASSERT_EQ(baseline.rows.size(), 1u);
+    ASSERT_EQ(std::get<int64_t>(baseline.rows[0][0]), static_cast<int64_t>(kPeople));
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 2048;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-agg-vertex-distinct";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+    std::vector<Row> actual_rows;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto chunk = co_await ctx->gen.next()) {
+            for (auto& row : eugraph::test::chunkToRows(*chunk))
+                actual_rows.push_back(std::move(row));
+        }
+    }));
+    ASSERT_EQ(actual_rows.size(), 1u);
+    ASSERT_TRUE(!actual_rows[0].empty() && std::holds_alternative<int64_t>(actual_rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(actual_rows[0][0]), static_cast<int64_t>(kPeople));
+
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    EXPECT_GT(profile.spill_files, 0u);
+    ctx.reset();
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "Aggregate vertex DISTINCT spill files were not cleaned";
+}
+
+TEST_F(QueryExecutorTest, AggregateSpillMultiArgumentDistinctMatchesInMemoryResult) {
+    const std::string query =
+        "UNWIND range(1, 2000) AS x RETURN x % 40 AS g, percentileDisc(DISTINCT x, 0.5) AS p ORDER BY g";
+    auto baseline = execSync(*executor_, query);
+    ASSERT_TRUE(baseline.error.empty()) << baseline.error;
+    ASSERT_EQ(baseline.rows.size(), 40u);
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 65536;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-agg-multi-distinct";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+    std::vector<Row> actual;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto chunk = co_await ctx->gen.next()) {
+            auto rows = eugraph::test::chunkToRows(*chunk);
+            actual.insert(actual.end(), rows.begin(), rows.end());
+        }
+    }));
+    ASSERT_EQ(actual.size(), baseline.rows.size());
+    for (size_t i = 0; i < actual.size(); ++i)
+        EXPECT_EQ(actual[i], baseline.rows[i]) << "row " << i;
+
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    EXPECT_GT(profile.spill_files, 0u);
+    ctx.reset();
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "multi-argument DISTINCT spill files were not cleaned";
+}
+
+TEST_F(QueryExecutorTest, AggregateSpillComplexExpressionMatchesInMemoryResult) {
+    const std::string query = "UNWIND range(1, 2000) AS x RETURN x % 40 AS g, size(collect(x)) AS n ORDER BY g";
+    auto baseline = execSync(*executor_, query);
+    ASSERT_TRUE(baseline.error.empty()) << baseline.error;
+    ASSERT_EQ(baseline.rows.size(), 40u);
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 16384;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-agg-complex";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+    std::vector<Row> actual;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto chunk = co_await ctx->gen.next()) {
+            auto rows = eugraph::test::chunkToRows(*chunk);
+            actual.insert(actual.end(), rows.begin(), rows.end());
+        }
+    }));
+    ASSERT_EQ(actual.size(), baseline.rows.size());
+    for (size_t i = 0; i < actual.size(); ++i)
+        EXPECT_EQ(actual[i], baseline.rows[i]) << "row " << i;
+
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    EXPECT_GT(profile.spill_files, 0u);
+    ctx.reset();
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root))
+            << "Aggregate complex-expression spill files were not cleaned";
+}
+
+TEST_F(QueryExecutorTest, AggregateSpillFailureCleansFiles) {
+    const std::string query = "UNWIND range(1, 5000) AS x RETURN x % 2 AS g, collect(x) AS xs";
+    auto baseline = execSync(*executor_, query);
+    ASSERT_TRUE(baseline.error.empty()) << baseline.error;
+    ASSERT_EQ(baseline.rows.size(), 2u);
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 4096;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-agg-failure";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+    auto result = execSync(*executor_, query);
+    ASSERT_FALSE(result.error.empty());
+    EXPECT_NE(result.error.find("MemoryLimitExceeded"), std::string::npos) << result.error;
+    EXPECT_NE(result.error.find("Aggregate"), std::string::npos) << result.error;
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "failed Aggregate spill left files behind";
+}
+
+TEST_F(QueryExecutorTest, DynamicIndexJoinSpillTinyBudgetFailsAndCleansFiles) {
+    insertDynamicIndexJoinPeople(2);
+    ASSERT_TRUE(execSync(*executor_, "CREATE INDEX idx_person_name_dij_fail FOR (n:Person) ON (n.name)").error.empty());
+    const std::string query = "MATCH (src:Person) WITH src, src.name AS key MATCH (src)-[:KNOWS]->(dst:Person) "
+                              "WHERE dst.name = key RETURN src.name AS srcName, dst.name AS dstName";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("DynamicIndexJoin"), std::string::npos) << plan;
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 8;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-dij-fail";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+    auto result = execSync(*executor_, query);
+    ASSERT_FALSE(result.error.empty());
+    EXPECT_NE(result.error.find("MemoryLimitExceeded"), std::string::npos) << result.error;
+    EXPECT_NE(result.error.find("DynamicIndexJoin"), std::string::npos) << result.error;
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "failed DynamicIndexJoin spill left files behind";
+}
+
+TEST_F(QueryExecutorTest, DistinctSpillTinyBudgetFailsAndCleansFiles) {
+    const std::string query = "UNWIND range(1, 1000) AS x RETURN DISTINCT x";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("Distinct"), std::string::npos) << plan;
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 8;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-distinct-fail";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+    auto result = execSync(*executor_, query);
+    ASSERT_FALSE(result.error.empty());
+    EXPECT_NE(result.error.find("MemoryLimitExceeded"), std::string::npos) << result.error;
+    EXPECT_NE(result.error.find("Distinct"), std::string::npos) << result.error;
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "failed Distinct spill left files behind";
+}
+
+TEST_F(QueryExecutorTest, AggregateSpillGroupedCollectDistinctGroupSplit) {
+    const std::string query = "UNWIND range(1, 1000) AS x RETURN x % 100 AS g, collect(DISTINCT x % 1000) AS xs";
+    auto baseline = execSync(*executor_, query);
+    ASSERT_TRUE(baseline.error.empty()) << baseline.error;
+    ASSERT_EQ(baseline.rows.size(), 100u);
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 4096;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-agg-grouped-collect-distinct";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+    std::vector<Row> actual;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto chunk = co_await ctx->gen.next()) {
+            auto rows = eugraph::test::chunkToRows(*chunk);
+            actual.insert(actual.end(), rows.begin(), rows.end());
+        }
+    }));
+    ASSERT_EQ(actual.size(), baseline.rows.size());
+
+    auto to_groups = [](const std::vector<Row>& rows) {
+        std::map<int64_t, std::vector<int64_t>> groups;
+        for (const auto& row : rows) {
+            EXPECT_EQ(row.size(), 2u);
+            int64_t g = std::get<int64_t>(row[0]);
+            std::vector<int64_t> values;
+            auto list = std::get<ListValuePtr>(row[1]);
+            for (const auto& element : list->elements)
+                values.push_back(std::get<int64_t>(element.value));
+            std::sort(values.begin(), values.end());
+            groups.emplace(g, std::move(values));
+        }
+        return groups;
+    };
+    EXPECT_EQ(to_groups(actual), to_groups(baseline.rows));
+
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    EXPECT_GT(profile.spill_files, 0u);
+    bool saw_aggregate_spill = false;
+    std::function<void(const ProfileNode&)> walk = [&](const ProfileNode& node) {
+        if (node.operator_type == "Aggregate" && node.spill_files > 0 && node.spill_write_bytes > 0 &&
+            node.spill_read_bytes > 0)
+            saw_aggregate_spill = true;
+        for (const auto& child : node.children)
+            walk(*child);
+    };
+    for (const auto& root : profile.roots)
+        walk(*root);
+    EXPECT_TRUE(saw_aggregate_spill);
+    ctx.reset();
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "grouped collect(DISTINCT) spill files were not cleaned";
+}
+
+TEST_F(QueryExecutorTest, AggregateSpillGlobalBatchCollectWithDistinctSkipsBatch) {
+    const std::string query = "UNWIND range(1, 2000) AS x RETURN collect(x) AS xs, count(DISTINCT x % 1000) AS d";
+    auto baseline = execSync(*executor_, query);
+    ASSERT_TRUE(baseline.error.empty()) << baseline.error;
+    ASSERT_EQ(baseline.rows.size(), 1u);
+    ASSERT_EQ(baseline.rows[0].size(), 2u);
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 120000;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-agg-batch-shared";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+    std::vector<Row> actual_rows;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto chunk = co_await ctx->gen.next()) {
+            for (auto& row : eugraph::test::chunkToRows(*chunk))
+                actual_rows.push_back(std::move(row));
+        }
+    }));
+    ASSERT_EQ(actual_rows.size(), 1u);
+    ASSERT_EQ(actual_rows[0].size(), 2u);
+    auto baseline_list = std::get<ListValuePtr>(baseline.rows[0][0]);
+    auto actual_list = std::get<ListValuePtr>(actual_rows[0][0]);
+    ASSERT_EQ(actual_list->elements.size(), baseline_list->elements.size());
+    std::vector<int64_t> baseline_values;
+    std::vector<int64_t> actual_values;
+    for (const auto& element : baseline_list->elements)
+        baseline_values.push_back(std::get<int64_t>(element.value));
+    for (const auto& element : actual_list->elements)
+        actual_values.push_back(std::get<int64_t>(element.value));
+    std::sort(baseline_values.begin(), baseline_values.end());
+    std::sort(actual_values.begin(), actual_values.end());
+    EXPECT_EQ(actual_values, baseline_values);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(actual_rows[0][1]));
+    EXPECT_EQ(std::get<int64_t>(actual_rows[0][1]), 1000);
+
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    EXPECT_GT(profile.spill_files, 0u);
+    bool saw_aggregate_spill = false;
+    std::function<void(const ProfileNode&)> walk = [&](const ProfileNode& node) {
+        if (node.operator_type == "Aggregate" && node.spill_files > 0 && node.spill_write_bytes > 0 &&
+            node.spill_read_bytes > 0)
+            saw_aggregate_spill = true;
+        for (const auto& child : node.children)
+            walk(*child);
+    };
+    for (const auto& root : profile.roots)
+        walk(*root);
+    EXPECT_TRUE(saw_aggregate_spill);
+    ctx.reset();
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "global batch/DISTINCT spill files were not cleaned";
+}
+
+TEST_F(QueryExecutorTest, AggregateSpillVariablePercentileCombineStickyNull) {
+    const std::string query = "UNWIND range(1, 2000) AS x RETURN x % 41 AS g, "
+                              "percentileDisc(x, CASE WHEN x <= 41 THEN NULL ELSE 0.5 END) AS p";
+    auto baseline = execSync(*executor_, query);
+    ASSERT_TRUE(baseline.error.empty()) << baseline.error;
+    ASSERT_EQ(baseline.rows.size(), 41u);
+    for (const auto& row : baseline.rows) {
+        ASSERT_EQ(row.size(), 2u);
+        ASSERT_TRUE(std::holds_alternative<std::monostate>(row[1]));
+    }
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 8192;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-agg-variable-percentile";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+    std::vector<Row> actual;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto chunk = co_await ctx->gen.next()) {
+            auto rows = eugraph::test::chunkToRows(*chunk);
+            actual.insert(actual.end(), rows.begin(), rows.end());
+        }
+    }));
+    ASSERT_EQ(actual.size(), baseline.rows.size());
+    std::vector<int64_t> baseline_keys;
+    std::vector<int64_t> actual_keys;
+    for (const auto& row : baseline.rows)
+        baseline_keys.push_back(std::get<int64_t>(row[0]));
+    for (const auto& row : actual) {
+        ASSERT_EQ(row.size(), 2u);
+        EXPECT_TRUE(std::holds_alternative<std::monostate>(row[1])) << "row percentile must stay null";
+        actual_keys.push_back(std::get<int64_t>(row[0]));
+    }
+    std::sort(baseline_keys.begin(), baseline_keys.end());
+    std::sort(actual_keys.begin(), actual_keys.end());
+    EXPECT_EQ(actual_keys, baseline_keys);
+
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    EXPECT_GT(profile.spill_files, 0u);
+    ctx.reset();
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "variable percentile spill files were not cleaned";
+}
+
+TEST_F(QueryExecutorTest, AggregateSpillRejectsRowDependentDistinctPercentile) {
+    const std::string query = "UNWIND range(1, 1000) AS x RETURN x % 100 AS g, "
+                              "percentileDisc(DISTINCT x, 0.5 + (x % 2) * 0.1) AS p";
+    auto baseline = execSync(*executor_, query);
+    ASSERT_TRUE(baseline.error.empty()) << baseline.error;
+    ASSERT_EQ(baseline.rows.size(), 100u);
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 8192;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-agg-row-dependent-percentile";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+    auto result = execSync(*executor_, query);
+    ASSERT_FALSE(result.error.empty());
+    EXPECT_NE(result.error.find("DISTINCT percentile"), std::string::npos) << result.error;
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root))
+            << "row-dependent DISTINCT percentile rejection left files behind";
+}
+
+TEST_F(QueryExecutorTest, DistinctSpillNullRowsMatchesInMemoryResult) {
+    const std::string query = "UNWIND range(1, 3000) AS x RETURN DISTINCT "
+                              "CASE WHEN x % 1000 = 0 THEN NULL ELSE x % 1000 END AS v";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("Distinct"), std::string::npos) << plan;
+
+    auto baseline = execSync(*executor_, query);
+    ASSERT_TRUE(baseline.error.empty()) << baseline.error;
+    ASSERT_EQ(baseline.rows.size(), 1000u);
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 2048;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-distinct-null";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+    std::vector<Row> actual;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto chunk = co_await ctx->gen.next()) {
+            auto rows = eugraph::test::chunkToRows(*chunk);
+            actual.insert(actual.end(), rows.begin(), rows.end());
+        }
+    }));
+    ASSERT_EQ(actual.size(), baseline.rows.size());
+    size_t baseline_nulls = 0;
+    size_t actual_nulls = 0;
+    std::vector<int64_t> baseline_values;
+    std::vector<int64_t> actual_values;
+    for (const auto& row : baseline.rows) {
+        ASSERT_EQ(row.size(), 1u);
+        if (std::holds_alternative<std::monostate>(row[0]))
+            ++baseline_nulls;
+        else
+            baseline_values.push_back(std::get<int64_t>(row[0]));
+    }
+    for (const auto& row : actual) {
+        ASSERT_EQ(row.size(), 1u);
+        if (std::holds_alternative<std::monostate>(row[0]))
+            ++actual_nulls;
+        else
+            actual_values.push_back(std::get<int64_t>(row[0]));
+    }
+    EXPECT_EQ(baseline_nulls, 1u);
+    EXPECT_EQ(actual_nulls, 1u);
+    std::sort(baseline_values.begin(), baseline_values.end());
+    std::sort(actual_values.begin(), actual_values.end());
+    EXPECT_EQ(actual_values, baseline_values);
+
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    EXPECT_GT(profile.spill_files, 0u);
+    bool saw_distinct_spill = false;
+    std::function<void(const ProfileNode&)> walk = [&](const ProfileNode& node) {
+        if (node.operator_type == "Distinct" && node.spill_files > 0 && node.spill_write_bytes > 0 &&
+            node.spill_read_bytes > 0)
+            saw_distinct_spill = true;
+        for (const auto& child : node.children)
+            walk(*child);
+    };
+    for (const auto& root : profile.roots)
+        walk(*root);
+    EXPECT_TRUE(saw_distinct_spill);
+    ctx.reset();
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "Distinct null-row spill files were not cleaned";
+}
+
+TEST_F(QueryExecutorTest, AggregateSpillGlobalNonDistinctOverBudgetFailsExplicitly) {
+    const std::string query = "UNWIND range(1, 5000) AS x RETURN collect(x) AS xs";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("Aggregate"), std::string::npos) << plan;
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 4096;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-agg-global-over-budget";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+    auto result = execSync(*executor_, query);
+    ASSERT_FALSE(result.error.empty());
+    EXPECT_NE(result.error.find("Aggregate global state exceeds memory budget"), std::string::npos) << result.error;
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root))
+            << "global non-distinct over-budget failure left files behind";
+}
+
+TEST_F(QueryExecutorTest, AggregateSpillEarlyLimitCleansFiles) {
+    const std::string query =
+        "UNWIND range(1, 1000) AS x RETURN x % 100 AS g, collect(DISTINCT x % 1000) AS xs LIMIT 1";
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 4096;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-agg-early-limit";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+    auto first = blockingWait(ctx->gen.next());
+    ASSERT_TRUE(first.has_value());
+    const std::filesystem::path spill_root(memory.spill_dir);
+    ASSERT_TRUE(std::filesystem::exists(spill_root));
+    EXPECT_FALSE(std::filesystem::is_empty(spill_root)) << "expected spill files before the early LIMIT stop";
+    ctx.reset();
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "early LIMIT left Aggregate spill files behind";
+}
+
+TEST_F(QueryExecutorTest, DynamicIndexJoinSpillDisabledStillRejectsOverBudget) {
+    insertDynamicIndexJoinPeople(2);
+    ASSERT_TRUE(
+        execSync(*executor_, "CREATE INDEX idx_person_name_dij_disabled FOR (n:Person) ON (n.name)").error.empty());
+    const std::string query = "MATCH (src:Person) WITH src, src.name AS key MATCH (src)-[:KNOWS]->(dst:Person) "
+                              "WHERE dst.name = key RETURN src.name AS srcName, dst.name AS dstName";
+    recreateExecutorWithQueryMemory(8);
+    auto result = execSync(*executor_, query);
+    ASSERT_FALSE(result.error.empty());
+    EXPECT_NE(result.error.find("MemoryLimitExceeded"), std::string::npos) << result.error;
+}
+
+TEST_F(QueryExecutorTest, AggregateSpillGroupedSharedDistinctKeysSplitGroups) {
+    const std::string query = "UNWIND range(1, 2000) AS x RETURN x % 101 AS g, count(DISTINCT x % 2) AS c, "
+                              "collect(DISTINCT x % 2) AS xs";
+    auto baseline = execSync(*executor_, query);
+    ASSERT_TRUE(baseline.error.empty()) << baseline.error;
+    ASSERT_EQ(baseline.rows.size(), 101u);
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 4096;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-agg-shared-distinct-keys";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+    std::vector<Row> actual;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto chunk = co_await ctx->gen.next()) {
+            auto rows = eugraph::test::chunkToRows(*chunk);
+            actual.insert(actual.end(), rows.begin(), rows.end());
+        }
+    }));
+    ASSERT_EQ(actual.size(), baseline.rows.size());
+
+    using GroupResult = std::pair<int64_t, std::vector<int64_t>>;
+    auto to_map = [](const std::vector<Row>& rows) {
+        std::map<int64_t, GroupResult> groups;
+        for (const auto& row : rows) {
+            EXPECT_EQ(row.size(), 3u);
+            int64_t g = std::get<int64_t>(row[0]);
+            int64_t c = std::get<int64_t>(row[1]);
+            auto list = std::get<ListValuePtr>(row[2]);
+            std::vector<int64_t> values;
+            for (const auto& element : list->elements)
+                values.push_back(std::get<int64_t>(element.value));
+            std::sort(values.begin(), values.end());
+            groups.emplace(g, GroupResult{c, std::move(values)});
+        }
+        return groups;
+    };
+    auto baseline_groups = to_map(baseline.rows);
+    auto actual_groups = to_map(actual);
+    ASSERT_EQ(actual_groups.size(), 101u);
+    for (const auto& [g, result] : actual_groups) {
+        ASSERT_TRUE(baseline_groups.count(g) == 1);
+        EXPECT_EQ(result.first, 2);
+        EXPECT_EQ(result.second, (std::vector<int64_t>{0, 1}));
+        EXPECT_EQ(result, baseline_groups[g]);
+    }
+
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    EXPECT_GT(profile.spill_files, 0u);
+    bool saw_aggregate_spill = false;
+    std::function<void(const ProfileNode&)> walk = [&](const ProfileNode& node) {
+        if (node.operator_type == "Aggregate" && node.spill_files > 0 && node.spill_write_bytes > 0 &&
+            node.spill_read_bytes > 0)
+            saw_aggregate_spill = true;
+        for (const auto& child : node.children)
+            walk(*child);
+    };
+    for (const auto& root : profile.roots)
+        walk(*root);
+    EXPECT_TRUE(saw_aggregate_spill);
+    ctx.reset();
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "shared-key multi-DISTINCT spill files were not cleaned";
+}
+
+TEST_F(QueryExecutorTest, DynamicIndexJoinSpillEarlyLimitCleansFiles) {
+    constexpr size_t kPairs = 120;
+    insertDynamicIndexJoinPeople(kPairs);
+    ASSERT_TRUE(
+        execSync(*executor_, "CREATE INDEX idx_person_name_dij_early FOR (n:Person) ON (n.name)").error.empty());
+    const std::string query = "MATCH (src:Person) WITH src, src.name AS key MATCH (src)-[:KNOWS]->(dst:Person) "
+                              "WHERE dst.name = key RETURN src.name AS srcName, dst.name AS dstName LIMIT 1";
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 2048;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-dij-early-limit";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+    auto first = blockingWait(ctx->gen.next());
+    ASSERT_TRUE(first.has_value());
+    const std::filesystem::path spill_root(memory.spill_dir);
+    ASSERT_TRUE(std::filesystem::exists(spill_root));
+    EXPECT_FALSE(std::filesystem::is_empty(spill_root)) << "expected DIA spill files before the early LIMIT stop";
+    ctx.reset();
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "early LIMIT left DynamicIndexJoin spill files behind";
+}
+
+TEST_F(QueryExecutorTest, DistinctSpillEarlyLimitCleansFiles) {
+    const std::string query = "UNWIND range(1, 5000) AS x RETURN DISTINCT x LIMIT 3000";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("Distinct"), std::string::npos) << plan;
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 2048;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-distinct-early-limit";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+    size_t rows = 0;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto chunk = co_await ctx->gen.next())
+            rows += chunk->numRows();
+    }));
+    ASSERT_EQ(rows, 3000u);
+    const std::filesystem::path spill_root(memory.spill_dir);
+    ASSERT_TRUE(std::filesystem::exists(spill_root));
+    EXPECT_FALSE(std::filesystem::is_empty(spill_root)) << "expected Distinct spill files while LIMIT stopped early";
+    ctx.reset();
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "early LIMIT left Distinct spill files behind";
 }
