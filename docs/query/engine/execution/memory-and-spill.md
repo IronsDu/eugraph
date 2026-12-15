@@ -1,9 +1,10 @@
 # 内存预算与磁盘溢写（MemoryTracker + Spill）
 
-> 状态：部分实现（阶段 0 + 阶段 1 Sort）。JSON 配置、MemoryTracker 层级/预算、默认预算与
-> 目标算子记账、PROFILE 内存字段、Sort 全量排序的外部归并与运行期 LIMIT 有界堆、
-> requested/granted spill 预算管理、通用 ExternalSorter/SpillableRowStore、启动时遗留
-> spill 目录清理已实现；HashJoin / Aggregate / Distinct / DynamicIndexJoin 的 spill 仍待办。
+> 状态：部分实现（阶段 0 + 阶段 1 Sort + 阶段 2 HashJoin）。JSON 配置、MemoryTracker
+> 层级/预算、默认预算与目标算子记账、PROFILE 内存字段、Sort 全量排序的外部归并与运行期
+> LIMIT 有界堆、requested/granted spill 预算管理、通用 ExternalSorter/SpillableRowStore、
+> 启动时遗留 spill 目录清理、HashJoin 的 Grace Hash Join 分区溢写已实现；
+> Aggregate / Distinct / DynamicIndexJoin 的 spill 仍待办。
 > 本文内容：统一内存记账/预算、磁盘溢写基础设施、Sort / HashJoin / HashAggregate /
 > Distinct / DynamicIndexJoin 的溢写路线、观测和验收。
 > 关联：[optimizer-roadmap.md](../../../development/optimizer-roadmap.md) P10、
@@ -23,7 +24,12 @@
 > requested/granted 的 `SpillMemoryManager`（`SpillMemoryState`）、`ExternalSorter` /
 > `SpillableRowStore`、Sort 全量排序的 run 写出与 k 路归并、运行期 LIMIT 的窗口有界堆，
 > 以及 `GraphManager` 启动时的遗留 spill 目录清理；`QueryProfile` / Bolt 增加语句级与
-> 算子级 spill 汇总字段。其余算子的 spill 尚未实现。
+> 算子级 spill 汇总字段。
+>
+> 阶段 2 已实现 HashJoin：build 侧超出预算时切换 Grace Hash Join，build/probe 按 join
+> key 分区写入 `SpillableRowStore`（输入各消费一次、null key 过滤），逐分区构建 hash
+> table；单分区仍超预算时按下一级 hash 递归再分区，超过递归深度报明确
+> `MemoryLimitExceeded`。DynamicIndexJoin / Aggregate / Distinct 的 spill 尚未实现。
 
 ## 0. 决策摘要
 
@@ -410,7 +416,8 @@ Spill 不是 OS 换页/swap，也不是把整条查询 dump 到磁盘：算子�
 - `ExternalSorter` 负责内存 run → 排序 run 文件 → k 路归并，Sort 已使用；
   `SpillableRowStore` 提供 append(partition, chunk)、finalize、scan(partition)、
   spill(partition)、spilled(partition) 的通用分区行存储（内存/磁盘可替换），
-  HashJoin / Distinct / DynamicIndexJoin 在后续阶段接入，不在本阶段改算子计划。
+  HashJoin 已接入（流式 `appendRow` 直接写分区文件）；Distinct / DynamicIndexJoin
+  尚未接入，不在本阶段改算子计划。
 - `SpillMemoryManager` / `SpillMemoryState` 提供 requested/granted fair-share
   预留。所有构建块只做执行期临时数据，不创建 WT 表、不参与事务提交；语句结束后
   文件删除，不影响数据库快照/回滚语义。
@@ -442,6 +449,13 @@ Spill 不是 OS 换页/swap，也不是把整条查询 dump 到磁盘：算子�
 
 ### 6.2 HashJoin
 
+- **当前实现**：build 在预算内保持内存 hash table 快路径；预算/grant 不足时切换到
+  Grace Hash Join：build/probe 按 join key hash 写入 16 个 `SpillableRowStore` 分区
+  （null key 在分区前过滤，两侧输入各消费一次），逐分区加载 build hash table 并探测
+  probe 分区。单分区仍放不下时使用下一级 hash 递归拆成 16 个子分区，最多 4 层；
+  仍超预算（单 key 倾斜或预算过小）报 `MemoryLimitExceeded`。`build_left` 的
+  left/right 输出列序保持不变。运行期 `max_build_rows` 行数检查仍暂时保留，
+  尚未完全迁移到纯字节预算。
 - build 侧能放进预算时保持当前内存 hash table 快路径。
 - **超出预算后使用 Grace Hash Join**：
   1. 以 join key hash 为分区键，把 build 行写入 build-partition 文件；
@@ -539,7 +553,8 @@ O(input) 临时字节，破坏当前流式聚合的核心优势。仅在没有�
 `spillFiles` / `spillWriteBytes` / `spillReadBytes` / `spillPeakBytes`），
 并在算子级 `ProfileNode` 输出 `spill_files` / `spill_write_bytes` /
 `spill_read_bytes`（Bolt 节点 `eugraph` map：`spillFiles` / `spillWriteBytes` /
-`spillReadBytes`）。Sort 已填充算子级数据；requested/granted 状态与分区数尚未输出。
+`spillReadBytes`）。Sort 与 HashJoin 已填充算子级数据；requested/granted 状态与
+分区数尚未输出。
 Thrift/shell 的 `ProfileNode`/`QueryProfile` IDL optional 字段尚未新增，需单独修改
 `proto/eugraph.thrift` 并重新生成后再覆盖。
 
@@ -577,8 +592,10 @@ spill 是否已开启、临时目录路径（不记录数据内容）。`EXPLAIN
 `SpillRecordWriter` / `SpillRecordReader`、requested/granted 的 `SpillMemoryManager`、
 `SpillableRowStore` / `ExternalSorter`、Sort 全量外部归并、运行期 LIMIT 有界堆、
 启动时遗留目录清理、Sort 的配置触发 spill 正确性/清理测试，以及 PROFILE 的语句级
-和算子级 spill 汇总。阶段 1 尚未覆盖：Thrift/shell 字段、其余算子的 spill 接入、
-取消路径的专门测试、无 spill 性能 A/B、磁盘满/IO 注入测试。
+和算子级 spill 汇总。阶段 2 已完成 HashJoin 的 Grace Hash Join 分区溢写及
+build-left 测试。尚未覆盖：DynamicIndexJoin / Aggregate / Distinct 的 spill、
+HashJoin 的 `max_build_rows` 迁移、Thrift/shell 字段、取消路径的专门测试、
+无 spill 性能 A/B、磁盘满/IO 注入测试。
 
 每一阶段独立提交/评审和回退；默认预算（1 GiB / 4 GiB / 8 GiB）已在阶段 0 固化，
 后续不再有“把默认值从 0 切到有限值”的独立阶段。阶段 0 在未接 spill 前，超预算会

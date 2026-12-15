@@ -165,6 +165,29 @@ protected:
         ASSERT_TRUE(sync_data_->commitTransaction(txn));
     }
 
+    void insertWidePeople(size_t count, size_t suffix_width) {
+        auto txn = sync_data_->beginTransaction();
+        const std::string suffix(suffix_width, 'x');
+        for (size_t i = count; i > 0; --i) {
+            Properties props{PropertyValue("person" + std::to_string(i) + suffix)};
+            std::vector<std::pair<LabelId, Properties>> label_props = {{PERSON_LABEL, std::move(props)}};
+            ASSERT_TRUE(sync_data_->insertVertex(txn, static_cast<VertexId>(i), label_props));
+        }
+        ASSERT_TRUE(sync_data_->commitTransaction(txn));
+    }
+
+    void insertWideCities(size_t count, size_t matching_people, size_t suffix_width, VertexId first_id) {
+        auto txn = sync_data_->beginTransaction();
+        const std::string suffix(suffix_width, 'x');
+        for (size_t i = 1; i <= count; ++i) {
+            std::string name = (i <= matching_people ? "person" : "city") + std::to_string(i) + suffix;
+            Properties props{PropertyValue(std::move(name))};
+            std::vector<std::pair<LabelId, Properties>> label_props = {{CITY_LABEL, std::move(props)}};
+            ASSERT_TRUE(sync_data_->insertVertex(txn, first_id + static_cast<VertexId>(i - 1), label_props));
+        }
+        ASSERT_TRUE(sync_data_->commitTransaction(txn));
+    }
+
     // Helper: insert test vertices
     void insertTestVertices() {
         auto txn = sync_data_->beginTransaction();
@@ -14933,4 +14956,140 @@ TEST_F(QueryExecutorTest, EarlyTerminationCleansSortSpillFiles) {
     ctx.reset();
     if (std::filesystem::exists(spill_root))
         EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "early termination left spill files behind";
+}
+
+TEST_F(QueryExecutorTest, HashJoinSpillMatchesInMemoryResult) {
+    constexpr size_t kPeople = 200;
+    insertWidePeople(kPeople, 64);
+    async_meta_->setLabelVertexCount(PERSON_LABEL, kPeople);
+    const std::string query = "MATCH (a:Person), (b:Person) WHERE a.name = b.name RETURN a.name AS an, b.name AS bn";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+
+    auto baseline = execSync(*executor_, query);
+    ASSERT_TRUE(baseline.error.empty()) << baseline.error;
+    std::vector<std::pair<std::string, std::string>> expected;
+    for (const auto& row : baseline.rows) {
+        ASSERT_EQ(row.size(), 2u);
+        ASSERT_TRUE(std::holds_alternative<std::string>(row[0]));
+        ASSERT_TRUE(std::holds_alternative<std::string>(row[1]));
+        expected.emplace_back(std::get<std::string>(row[0]), std::get<std::string>(row[1]));
+    }
+    std::sort(expected.begin(), expected.end());
+    ASSERT_EQ(expected.size(), kPeople);
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 1024u;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-hashjoin";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+    std::vector<std::pair<std::string, std::string>> actual;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto chunk = co_await ctx->gen.next()) {
+            for (auto& row : eugraph::test::chunkToRows(*chunk)) {
+                if (row.size() == 2 && std::holds_alternative<std::string>(row[0]) &&
+                    std::holds_alternative<std::string>(row[1])) {
+                    actual.emplace_back(std::get<std::string>(row[0]), std::get<std::string>(row[1]));
+                }
+            }
+        }
+    }));
+    std::sort(actual.begin(), actual.end());
+    EXPECT_EQ(actual, expected);
+
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    EXPECT_GT(profile.spill_files, 0u);
+    EXPECT_GT(profile.spill_write_bytes, 0u);
+    EXPECT_GT(profile.spill_read_bytes, 0u);
+    bool saw_hashjoin_spill = false;
+    std::function<void(const ProfileNode&)> walk = [&](const ProfileNode& node) {
+        if (node.operator_type == "HashJoin" && node.spill_files > 0 && node.spill_write_bytes > 0 &&
+            node.spill_read_bytes > 0)
+            saw_hashjoin_spill = true;
+        for (const auto& child : node.children)
+            walk(*child);
+    };
+    for (const auto& root : profile.roots)
+        walk(*root);
+    EXPECT_TRUE(saw_hashjoin_spill);
+    ctx.reset();
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "HashJoin spill files were not cleaned";
+}
+
+TEST_F(QueryExecutorTest, HashJoinSpillWorksWhenBuildSideIsLeft) {
+    constexpr size_t kPeople = 120;
+    constexpr size_t kCities = 200;
+    insertWidePeople(kPeople, 64);
+    insertWideCities(kCities, kPeople, 64, /*first_id=*/1000);
+    async_meta_->setLabelVertexCount(PERSON_LABEL, kPeople);
+    async_meta_->setLabelVertexCount(CITY_LABEL, kCities);
+
+    const std::string query = "MATCH (a:Person), (b:City) WHERE a.name = b.name RETURN count(*) AS c";
+    auto baseline = execSync(*executor_, query);
+    ASSERT_TRUE(baseline.error.empty()) << baseline.error;
+    ASSERT_EQ(baseline.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(baseline.rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(baseline.rows[0][0]), static_cast<int64_t>(kPeople));
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+    ASSERT_NE(plan.find("build=left"), std::string::npos) << plan;
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 1024u;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-hashjoin-left";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ctx->startProfileExecution();
+    int64_t count = -1;
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto chunk = co_await ctx->gen.next()) {
+            for (auto& row : eugraph::test::chunkToRows(*chunk)) {
+                if (!row.empty() && std::holds_alternative<int64_t>(row[0]))
+                    count = std::get<int64_t>(row[0]);
+            }
+        }
+    }));
+    EXPECT_EQ(count, static_cast<int64_t>(kPeople));
+
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    EXPECT_GT(profile.spill_files, 0u);
+    ctx.reset();
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "HashJoin left-build spill files were not cleaned";
+}
+
+TEST_F(QueryExecutorTest, HashJoinSpillTinyBudgetFailsAndCleansFiles) {
+    ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name:'same'}), (b:Person {name:'same'}), "
+                                     "(c:Person {name:'other'})")
+                    .error.empty());
+    async_meta_->setLabelVertexCount(PERSON_LABEL, 3);
+    const std::string query = "MATCH (a:Person), (b:Person) WHERE a.name = b.name RETURN a.name AS name";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = 8;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-hashjoin-tiny";
+    recreateExecutorWithMemoryConfig(memory);
+    auto result = execSync(*executor_, query);
+    ASSERT_FALSE(result.error.empty());
+    EXPECT_NE(result.error.find("MemoryLimitExceeded"), std::string::npos) << result.error;
+    EXPECT_NE(result.error.find("HashJoin"), std::string::npos) << result.error;
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "failed HashJoin spill left files behind";
 }

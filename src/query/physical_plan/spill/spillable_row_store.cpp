@@ -60,6 +60,15 @@ SpillableRowStore::SpillableRowStore(std::shared_ptr<SpillContext> spill) : spil
 
 SpillableRowStore::~SpillableRowStore() = default;
 
+SpillableRowStore::Partition& SpillableRowStore::getOrCreate(size_t partition) {
+    auto it = partitions_.find(partition);
+    if (it == partitions_.end()) {
+        auto created = std::make_unique<Partition>();
+        it = partitions_.emplace(partition, std::move(created)).first;
+    }
+    return *it->second;
+}
+
 SpillableRowStore::Partition* SpillableRowStore::find(size_t partition) noexcept {
     auto it = partitions_.find(partition);
     return it == partitions_.end() ? nullptr : it->second.get();
@@ -73,14 +82,9 @@ const SpillableRowStore::Partition* SpillableRowStore::find(size_t partition) co
 void SpillableRowStore::append(size_t partition, const DataChunk& chunk) {
     if (finalized_)
         throw QueryException(QueryErrorKind::ExecutionFailed, "SpillIoError: append to a finalized row store");
-    auto it = partitions_.find(partition);
-    if (it == partitions_.end()) {
-        auto created = std::make_unique<Partition>();
-        it = partitions_.emplace(partition, std::move(created)).first;
-    }
-    Partition& target = *it->second;
+    Partition& target = getOrCreate(partition);
     if (target.spilled)
-        throw QueryException(QueryErrorKind::ExecutionFailed, "SpillIoError: append to a spilled partition");
+        throw QueryException(QueryErrorKind::ExecutionFailed, "SpillIoError: use appendRow for a spilled partition");
     target.rows.reserve(target.rows.size() + chunk.numRows());
     for (size_t r = 0; r < chunk.numRows(); ++r) {
         Row row;
@@ -91,7 +95,41 @@ void SpillableRowStore::append(size_t partition, const DataChunk& chunk) {
     }
 }
 
+folly::coro::Task<void> SpillableRowStore::appendRow(size_t partition, Row row) {
+    if (finalized_)
+        throw QueryException(QueryErrorKind::ExecutionFailed, "SpillIoError: append to a finalized row store");
+    Partition& target = getOrCreate(partition);
+    if (!target.spilled) {
+        target.rows.push_back(std::move(row));
+        co_return;
+    }
+    if (!spill_)
+        throw QueryException(QueryErrorKind::ExecutionFailed, "SpillIoError: row store has no spill context");
+    if (!target.file) {
+        target.file = spill_->createFile("row-store");
+        ++files_created_;
+        write_bytes_ += kRowStoreHeaderSize;
+        co_await spill_->append(*target.file, makeRowStoreHeader());
+    }
+    if (!target.writer)
+        target.writer = std::make_unique<SpillRecordWriter>(spill_, target.file);
+    std::string record = encodeRowRecord(row);
+    write_bytes_ += sizeof(uint32_t) + record.size();
+    co_await target.writer->append(record);
+}
+
 void SpillableRowStore::finalize() {
+    finalized_ = true;
+}
+
+folly::coro::Task<void> SpillableRowStore::finalizeAsync() {
+    for (auto& [partition, target] : partitions_) {
+        (void)partition;
+        if (target->writer) {
+            co_await target->writer->flush();
+            target->writer.reset();
+        }
+    }
     finalized_ = true;
 }
 
@@ -106,33 +144,49 @@ folly::coro::AsyncGenerator<Row> SpillableRowStore::scan(size_t partition) {
     }
     if (!target->file)
         co_return;
+    if (target->writer)
+        co_await target->writer->flush();
     auto file = target->file;
     const std::string header = co_await spill_->readAt(*file, 0, kRowStoreHeaderSize);
     verifyRowStoreHeader(header);
+    read_bytes_ += header.size();
     SpillRecordReader reader(spill_, file, kRowStoreHeaderSize);
     std::string record;
-    while (co_await reader.next(record))
+    uint64_t counted_read = 0;
+    while (co_await reader.next(record)) {
+        const uint64_t now = reader.bytesRead();
+        read_bytes_ += now - counted_read;
+        counted_read = now;
         co_yield decodeRowRecord(record);
+    }
+    read_bytes_ += reader.bytesRead() - counted_read;
 }
 
 folly::coro::Task<void> SpillableRowStore::spill(size_t partition) {
-    Partition* target = find(partition);
-    if (!target || target->spilled)
+    Partition& target = getOrCreate(partition);
+    if (target.spilled)
         co_return;
     if (!spill_)
         throw QueryException(QueryErrorKind::ExecutionFailed, "SpillIoError: row store has no spill context");
-    target->spilled = true;
-    if (target->rows.empty())
+    target.spilled = true;
+    if (target.rows.empty())
         co_return;
 
-    auto file = spill_->createFile("row-store");
-    co_await spill_->append(*file, makeRowStoreHeader());
-    SpillRecordWriter writer(spill_, file);
-    for (const auto& row : target->rows)
-        co_await writer.append(encodeRowRecord(row));
-    co_await writer.flush();
-    target->file = std::move(file);
-    std::vector<Row>().swap(target->rows);
+    target.file = spill_->createFile("row-store");
+    ++files_created_;
+    write_bytes_ += kRowStoreHeaderSize;
+    co_await spill_->append(*target.file, makeRowStoreHeader());
+    target.writer = std::make_unique<SpillRecordWriter>(spill_, target.file);
+    for (const auto& row : target.rows) {
+        std::string record = encodeRowRecord(row);
+        write_bytes_ += sizeof(uint32_t) + record.size();
+        co_await target.writer->append(record);
+    }
+    std::vector<Row>().swap(target.rows);
+}
+
+void SpillableRowStore::release(size_t partition) {
+    partitions_.erase(partition);
 }
 
 bool SpillableRowStore::spilled(size_t partition) const {

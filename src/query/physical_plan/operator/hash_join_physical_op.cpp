@@ -1,14 +1,23 @@
 #include "query/physical_plan/operator/hash_join_physical_op.hpp"
 
+#include "common/types/query_error.hpp"
 #include "query/dataset/memory_size.hpp"
+#include "query/physical_plan/spill/spill_memory_manager.hpp"
+#include "query/physical_plan/spill/spillable_row_store.hpp"
 
+#include <optional>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 namespace eugraph {
 namespace compute {
 
 namespace {
 using Key = std::vector<Value>;
+
+constexpr size_t kGracePartitions = 16;
+constexpr int kMaxGraceDepth = 4;
 
 bool hasNullKey(const Key& key) {
     for (const auto& value : key) {
@@ -56,6 +65,7 @@ struct KeyHash {
         return h;
     }
 };
+
 struct KeyEq {
     bool operator()(const Key& a, const Key& b) const noexcept {
         if (a.size() != b.size())
@@ -67,6 +77,45 @@ struct KeyEq {
         return true;
     }
 };
+
+uint64_t mix64(uint64_t value) {
+    value ^= value >> 30;
+    value *= 0xbf58476d1ce4e5b9ULL;
+    value ^= value >> 27;
+    value *= 0x94d049bb133111ebULL;
+    value ^= value >> 31;
+    return value;
+}
+
+size_t partitionFor(const Key& key, int level) {
+    const uint64_t seed = 0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(level + 1);
+    return static_cast<size_t>(mix64(static_cast<uint64_t>(KeyHash{}(key)) ^ seed) % kGracePartitions);
+}
+
+Key keyFromChunk(const DataChunk& chunk, size_t row, const std::vector<uint32_t>& key_cols) {
+    Key key;
+    key.reserve(key_cols.size());
+    for (uint32_t col : key_cols)
+        key.push_back(chunk.getValue(col, row));
+    return key;
+}
+
+Key keyFromRow(const Row& row, const std::vector<uint32_t>& key_cols) {
+    Key key;
+    key.reserve(key_cols.size());
+    for (uint32_t col : key_cols)
+        key.push_back(row[col]);
+    return key;
+}
+
+std::vector<Value> rowFromChunk(const DataChunk& chunk, size_t row) {
+    std::vector<Value> values;
+    values.reserve(chunk.numColumns());
+    for (size_t c = 0; c < chunk.numColumns(); ++c)
+        values.push_back(chunk.getValue(c, row));
+    return values;
+}
+
 } // namespace
 
 folly::coro::AsyncGenerator<DataChunk> HashJoinPhysicalOp::executeChunk() {
@@ -78,51 +127,27 @@ folly::coro::AsyncGenerator<DataChunk> HashJoinPhysicalOp::executeChunk() {
     const auto& build_key_cols = build_left_ ? left_key_cols_ : right_key_cols_;
     const auto& probe_key_cols = build_left_ ? right_key_cols_ : left_key_cols_;
 
-    std::unordered_map<Key, std::vector<std::vector<Value>>, KeyHash, KeyEq> hash_table;
+    using HashTable = std::unordered_map<Key, std::vector<std::vector<Value>>, KeyHash, KeyEq>;
+    HashTable hash_table;
     MemoryReservation memory(memoryTracker(), 0, MemoryClass::OperatorState);
     constexpr uint64_t kHashMapKeyOverhead = 64;
     constexpr uint64_t kHashMapRowOverhead = 32;
     size_t build_rows = 0;
-    {
-        auto build_gen = cancellable(build.executeChunkTraced());
-        while (auto chunk = co_await build_gen.next()) {
-            if (!chunk || chunk->count == 0)
-                continue;
-            const size_t build_cols = chunk->numColumns();
-            for (size_t row = 0; row < chunk->count; ++row) {
-                if (max_build_rows_ > 0 && build_rows >= max_build_rows_) {
-                    throw std::runtime_error("HashJoin build side exceeded memory row budget (" +
-                                             std::to_string(max_build_rows_) + "); planner estimate was too small");
-                }
-                Key key;
-                key.reserve(build_key_cols.size());
-                for (uint32_t col : build_key_cols)
-                    key.push_back(chunk->getValue(col, row));
-                // Cypher: null = null is null, not true; null keys never join.
-                if (hasNullKey(key))
-                    continue;
-                const uint64_t key_bytes = estimateRowBytes(key);
-                std::vector<Value> vals;
-                vals.reserve(build_cols);
-                for (size_t c = 0; c < build_cols; ++c)
-                    vals.push_back(chunk->getValue(c, row));
-                const uint64_t row_bytes = estimateRowBytes(vals);
-                auto [it, inserted] = hash_table.try_emplace(std::move(key));
-                if (inserted)
-                    memory.grow(key_bytes + kHashMapKeyOverhead);
-                memory.grow(row_bytes + kHashMapRowOverhead);
-                it->second.push_back(std::move(vals));
-                ++build_rows;
-            }
-        }
-    }
 
+    const auto query_ctx = queryContext();
+    const std::shared_ptr<SpillContext> spill = query_ctx ? query_ctx->spillContext() : nullptr;
+    const std::shared_ptr<SpillMemoryManager> spill_manager = query_ctx ? query_ctx->spillMemoryManager() : nullptr;
+    std::unique_ptr<SpillMemoryState> spill_state;
+    if (spill && spill_manager)
+        spill_state = spill_manager->createState();
+
+    const size_t build_cols = build.outputSchema().size();
+    const size_t probe_cols = probe.outputSchema().size();
     const size_t left_cols = left_->outputSchema().size();
     const size_t right_cols = right_->outputSchema().size();
     const size_t total_cols = left_cols + right_cols;
-    if (output_types_.size() != total_cols) {
+    if (output_types_.size() != total_cols)
         throw std::runtime_error("HashJoin output type count does not match child schemas");
-    }
 
     auto make_output = [&] {
         DataChunk output;
@@ -133,18 +158,303 @@ folly::coro::AsyncGenerator<DataChunk> HashJoinPhysicalOp::executeChunk() {
         return output;
     };
 
+    auto build_gen = cancellable(build.executeChunkTraced());
+    std::optional<DataChunk> unfinished_build_chunk;
+    size_t unfinished_row = 0;
+    Key unfinished_key;
+    std::vector<Value> unfinished_vals;
+    bool recover_to_partitions = false;
+
+    while (!recover_to_partitions) {
+        auto chunk_opt = co_await build_gen.next();
+        if (!chunk_opt)
+            break;
+        DataChunk& chunk = *chunk_opt;
+        if (chunk.count == 0)
+            continue;
+        for (size_t row = 0; row < chunk.count; ++row) {
+            if (max_build_rows_ > 0 && build_rows >= max_build_rows_) {
+                throw std::runtime_error("HashJoin build side exceeded memory row budget (" +
+                                         std::to_string(max_build_rows_) + "); planner estimate was too small");
+            }
+            Key key = keyFromChunk(chunk, row, build_key_cols);
+            // Cypher: null = null is null, not true; null keys never join.
+            if (hasNullKey(key))
+                continue;
+            const uint64_t key_bytes = estimateRowBytes(key);
+            std::vector<Value> vals;
+            vals.reserve(build_cols);
+            for (size_t c = 0; c < build_cols; ++c)
+                vals.push_back(chunk.getValue(c, row));
+            const uint64_t row_bytes = estimateRowBytes(vals);
+            const auto existing = hash_table.find(key);
+            const bool new_key = existing == hash_table.end();
+            const uint64_t needed = row_bytes + kHashMapRowOverhead + (new_key ? key_bytes + kHashMapKeyOverhead : 0);
+
+            bool reserved = false;
+            if (spill_state) {
+                spill_state->setRequested(memory.bytes() + needed);
+                if (spill_state->actual() + needed <= spill_state->granted())
+                    reserved = memory.tryGrow(needed);
+            } else {
+                memory.grow(needed);
+                reserved = true;
+            }
+            if (!reserved) {
+                recover_to_partitions = true;
+                unfinished_build_chunk = std::move(*chunk_opt);
+                unfinished_row = row;
+                unfinished_key = std::move(key);
+                unfinished_vals = std::move(vals);
+                break;
+            }
+            if (new_key) {
+                auto [it, inserted] = hash_table.try_emplace(std::move(key));
+                it->second.push_back(std::move(vals));
+            } else {
+                existing->second.push_back(std::move(vals));
+            }
+            if (spill_state)
+                spill_state->setActual(memory.bytes());
+            ++build_rows;
+        }
+    }
+    if (recover_to_partitions) {
+        if (!spill || !spill_state)
+            throw QueryException(QueryErrorKind::ExecutionFailed, "HashJoin spill requested without a spill context");
+
+        auto build_store = std::make_shared<SpillableRowStore>(spill);
+        auto probe_store = std::make_shared<SpillableRowStore>(spill);
+        std::vector<std::shared_ptr<SpillableRowStore>> spill_stores;
+        spill_stores.push_back(build_store);
+        spill_stores.push_back(probe_store);
+        for (size_t partition = 0; partition < kGracePartitions; ++partition) {
+            co_await build_store->spill(partition);
+            co_await probe_store->spill(partition);
+        }
+
+        // Move the already-materialized hash table into build partitions.
+        for (auto& [key, rows] : hash_table) {
+            const size_t partition = partitionFor(key, 0);
+            for (auto& values : rows)
+                co_await build_store->appendRow(partition, std::move(values));
+        }
+        hash_table.clear();
+        memory.reset();
+        if (spill_state) {
+            spill_state->setActual(0);
+            spill_state->setRequested(0);
+        }
+
+        // The row that hit the budget and the rest of its chunk.
+        ++build_rows;
+        co_await build_store->appendRow(partitionFor(unfinished_key, 0), std::move(unfinished_vals));
+        auto routeBuildChunkRow = [&](const DataChunk& chunk, size_t row) -> folly::coro::Task<void> {
+            if (max_build_rows_ > 0 && build_rows >= max_build_rows_) {
+                throw std::runtime_error("HashJoin build side exceeded memory row budget (" +
+                                         std::to_string(max_build_rows_) + "); planner estimate was too small");
+            }
+            Key key = keyFromChunk(chunk, row, build_key_cols);
+            if (hasNullKey(key))
+                co_return;
+            std::vector<Value> values = rowFromChunk(chunk, row);
+            ++build_rows;
+            co_await build_store->appendRow(partitionFor(key, 0), std::move(values));
+        };
+        if (unfinished_build_chunk) {
+            DataChunk& chunk = *unfinished_build_chunk;
+            for (size_t row = unfinished_row + 1; row < chunk.count; ++row)
+                co_await routeBuildChunkRow(chunk, row);
+            unfinished_build_chunk.reset();
+        }
+        while (auto next = co_await build_gen.next()) {
+            for (size_t row = 0; row < next->count; ++row)
+                co_await routeBuildChunkRow(*next, row);
+        }
+        co_await build_store->finalizeAsync();
+
+        auto probe_gen_partitioned = cancellable(probe.executeChunkTraced());
+        while (auto chunk = co_await probe_gen_partitioned.next()) {
+            for (size_t row = 0; row < chunk->count; ++row) {
+                Key key = keyFromChunk(*chunk, row, probe_key_cols);
+                if (hasNullKey(key))
+                    continue;
+                co_await probe_store->appendRow(partitionFor(key, 0), rowFromChunk(*chunk, row));
+            }
+        }
+        co_await probe_store->finalizeAsync();
+
+        struct PartitionJob {
+            std::shared_ptr<SpillableRowStore> build_store;
+            std::shared_ptr<SpillableRowStore> probe_store;
+            size_t partition = 0;
+            int level = 0;
+        };
+        std::vector<PartitionJob> jobs;
+        jobs.reserve(kGracePartitions);
+        for (size_t partition = 0; partition < kGracePartitions; ++partition)
+            jobs.push_back(PartitionJob{build_store, probe_store, partition, 0});
+
+        while (!jobs.empty()) {
+            PartitionJob job = std::move(jobs.back());
+            jobs.pop_back();
+            hash_table.clear();
+            memory.reset();
+            if (spill_state) {
+                spill_state->setActual(0);
+                spill_state->setRequested(0);
+            }
+
+            bool fits = true;
+            {
+                auto partition_rows = job.build_store->scan(job.partition);
+                while (auto row = co_await partition_rows.next()) {
+                    Key key = keyFromRow(*row, build_key_cols);
+                    if (hasNullKey(key))
+                        continue;
+                    const uint64_t key_bytes = estimateRowBytes(key);
+                    const uint64_t row_bytes = estimateRowBytes(*row);
+                    const auto existing = hash_table.find(key);
+                    const bool new_key = existing == hash_table.end();
+                    const uint64_t needed =
+                        row_bytes + kHashMapRowOverhead + (new_key ? key_bytes + kHashMapKeyOverhead : 0);
+
+                    bool reserved = false;
+                    if (spill_state) {
+                        spill_state->setRequested(memory.bytes() + needed);
+                        if (spill_state->actual() + needed <= spill_state->granted())
+                            reserved = memory.tryGrow(needed);
+                    } else {
+                        memory.grow(needed);
+                        reserved = true;
+                    }
+                    if (!reserved) {
+                        fits = false;
+                        break;
+                    }
+                    if (new_key) {
+                        auto [it, inserted] = hash_table.try_emplace(std::move(key));
+                        it->second.push_back(std::move(*row));
+                    } else {
+                        existing->second.push_back(std::move(*row));
+                    }
+                    if (spill_state)
+                        spill_state->setActual(memory.bytes());
+                }
+            }
+
+            if (!fits) {
+                hash_table.clear();
+                memory.reset();
+                if (spill_state) {
+                    spill_state->setActual(0);
+                    spill_state->setRequested(0);
+                }
+                if (job.level >= kMaxGraceDepth) {
+                    throw QueryException(QueryErrorKind::ExecutionFailed,
+                                         "MemoryLimitExceeded: HashJoin spill partition still exceeds memory budget "
+                                         "(skewed key or tiny budget)");
+                }
+
+                auto child_build = std::make_shared<SpillableRowStore>(spill);
+                auto child_probe = std::make_shared<SpillableRowStore>(spill);
+                spill_stores.push_back(child_build);
+                spill_stores.push_back(child_probe);
+                for (size_t partition = 0; partition < kGracePartitions; ++partition) {
+                    co_await child_build->spill(partition);
+                    co_await child_probe->spill(partition);
+                }
+                {
+                    auto parent_rows = job.build_store->scan(job.partition);
+                    while (auto row = co_await parent_rows.next()) {
+                        Key key = keyFromRow(*row, build_key_cols);
+                        if (hasNullKey(key))
+                            continue;
+                        co_await child_build->appendRow(partitionFor(key, job.level + 1), std::move(*row));
+                    }
+                }
+                {
+                    auto parent_rows = job.probe_store->scan(job.partition);
+                    while (auto row = co_await parent_rows.next()) {
+                        Key key = keyFromRow(*row, probe_key_cols);
+                        if (hasNullKey(key))
+                            continue;
+                        co_await child_probe->appendRow(partitionFor(key, job.level + 1), std::move(*row));
+                    }
+                }
+                co_await child_build->finalizeAsync();
+                co_await child_probe->finalizeAsync();
+                job.build_store->release(job.partition);
+                job.probe_store->release(job.partition);
+                for (size_t partition = 0; partition < kGracePartitions; ++partition)
+                    jobs.push_back(PartitionJob{child_build, child_probe, partition, job.level + 1});
+                continue;
+            }
+
+            DataChunk output = make_output();
+            if (!hash_table.empty()) {
+                auto probe_rows = job.probe_store->scan(job.partition);
+                while (auto probe_row = co_await probe_rows.next()) {
+                    Key key = keyFromRow(*probe_row, probe_key_cols);
+                    if (hasNullKey(key))
+                        continue;
+                    auto it = hash_table.find(key);
+                    if (it == hash_table.end())
+                        continue;
+                    for (const auto& build_vals : it->second) {
+                        const size_t left_count = build_left_ ? build_vals.size() : probe_row->size();
+                        const size_t right_count = build_left_ ? probe_row->size() : build_vals.size();
+                        if (left_count != left_cols || right_count != right_cols)
+                            throw std::runtime_error("HashJoin child schema mismatch");
+                        for (size_t c = 0; c < left_cols; ++c) {
+                            output.columns[c].setValue(output.count, build_left_ ? build_vals[c] : (*probe_row)[c]);
+                        }
+                        for (size_t c = 0; c < right_cols; ++c) {
+                            output.columns[left_cols + c].setValue(output.count,
+                                                                   build_left_ ? (*probe_row)[c] : build_vals[c]);
+                        }
+                        output.count++;
+                        if (output.count >= DataChunk::DEFAULT_CAPACITY) {
+                            output.sel = SelectionVector::identity(output.count);
+                            co_yield std::move(output);
+                            output = make_output();
+                        }
+                    }
+                }
+            }
+            if (output.count > 0) {
+                output.sel = SelectionVector::identity(output.count);
+                co_yield std::move(output);
+            }
+            job.build_store->release(job.partition);
+            job.probe_store->release(job.partition);
+            hash_table.clear();
+            memory.reset();
+            if (spill_state) {
+                spill_state->setActual(0);
+                spill_state->setRequested(0);
+            }
+        }
+        uint64_t spill_files = 0;
+        uint64_t spill_write_bytes = 0;
+        uint64_t spill_read_bytes = 0;
+        for (const auto& store : spill_stores) {
+            spill_files += store->filesCreated();
+            spill_write_bytes += store->writeBytes();
+            spill_read_bytes += store->readBytes();
+        }
+        recordSpillStats(spill_files, spill_write_bytes, spill_read_bytes);
+        co_return;
+    }
+
     auto probe_gen = cancellable(probe.executeChunkTraced());
     while (auto probe_chunk = co_await probe_gen.next()) {
         if (!probe_chunk || probe_chunk->count == 0)
             continue;
-        const size_t probe_cols = probe_chunk->numColumns();
         DataChunk output = make_output();
 
         for (size_t row = 0; row < probe_chunk->count; ++row) {
-            Key key;
-            key.reserve(probe_key_cols.size());
-            for (uint32_t col : probe_key_cols)
-                key.push_back(probe_chunk->getValue(col, row));
+            Key key = keyFromChunk(*probe_chunk, row, probe_key_cols);
             if (hasNullKey(key))
                 continue;
             auto it = hash_table.find(key);
