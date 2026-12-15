@@ -158,7 +158,31 @@ protected:
         }
     }
 
+    /// Per-operator memory tracker (child of the statement tracker). Null for
+    /// operators built outside a statement (most focused unit tests).
+    MemoryTracker* memoryTracker() const noexcept {
+        return memory_tracker_.get();
+    }
+
+    /// Add this operator's spill deltas to its PROFILE record (no-op without
+    /// PROFILE/op-trace, so hot loops pay one null check at report points).
+    void recordSpillStats(uint64_t files, uint64_t write_bytes, uint64_t read_bytes) noexcept {
+        if (!trace_record_)
+            return;
+        trace_record_->spill_files += files;
+        trace_record_->spill_write_bytes += write_bytes;
+        trace_record_->spill_read_bytes += read_bytes;
+    }
+
 private:
+    void ensureMemoryTracker() {
+        if (memory_tracker_ || !query_ctx_ || !query_ctx_->memory())
+            return;
+        memory_tracker_ = query_ctx_->createOperatorMemoryTracker(toString());
+        if (trace_record_)
+            trace_record_->memory_tracker = memory_tracker_;
+    }
+
     void attachQueryContext(std::shared_ptr<QueryContext> ctx, OpTraceRecord* parent) {
         query_ctx_ = std::move(ctx);
         if (query_ctx_ && query_ctx_->opTraceEnabled() && !trace_record_) {
@@ -168,6 +192,7 @@ private:
                 identifiers.push_back(column);
             trace_record_ = query_ctx_->addOpTrace(toString(), parent, std::move(identifiers));
         }
+        ensureMemoryTracker();
         for (const auto* child : children()) {
             if (child)
                 const_cast<PhysicalOperator*>(child)->attachQueryContext(query_ctx_, trace_record_.get());
@@ -182,6 +207,7 @@ private:
     /// Lazily created on the first traced execution; shared with QueryContext so
     /// the record survives until statement teardown.
     std::shared_ptr<OpTraceRecord> trace_record_;
+    std::shared_ptr<MemoryTracker> memory_tracker_;
 };
 
 // ── Conversion utilities ──

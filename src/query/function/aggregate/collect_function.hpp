@@ -1,6 +1,7 @@
 #pragma once
 
 #include "query/dataset/data_chunk.hpp"
+#include "query/dataset/memory_size.hpp"
 #include "query/dataset/row.hpp"
 #include "query/function/function_def.hpp"
 
@@ -16,6 +17,7 @@ namespace aggregate {
 /// ListValuePtr); the aggregate operator never updates the state afterwards.
 struct CollectState : AggStateBase {
     ListValuePtr list = mk<ListValue>();
+    uint64_t payload_bytes_ = 0;
 
     /// Per openCypher TCK (Pattern2 [4], Aggregation8), collect() includes
     /// null values in the resulting list. The aggregate physical operator
@@ -44,9 +46,12 @@ struct CollectState : AggStateBase {
             elements.emplace_back();
             elements.back().value = col.getBool(row);
             return;
-        default:
-            elements.push_back(ValueStorage{col.getValue(row)});
+        default: {
+            Value value = col.getValue(row);
+            payload_bytes_ += compute::estimateValuePayloadBytes(value, 4);
+            elements.push_back(ValueStorage{std::move(value)});
             return;
+        }
         }
     }
 
@@ -74,8 +79,13 @@ struct CollectState : AggStateBase {
         return Value(list);
     }
 
+    uint64_t memoryBytes() const {
+        return sizeof(ListValue) + list->elements.capacity() * sizeof(ValueStorage) + payload_bytes_;
+    }
+
     void reset() {
         list = mk<ListValue>();
+        payload_bytes_ = 0;
     }
 
 private:

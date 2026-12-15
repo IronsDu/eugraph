@@ -47,7 +47,8 @@ public:
     }
     void setLimitHint(size_t limit) override {
         limit_hint_ = limit_hint_.has_value() ? std::min(*limit_hint_, limit) : limit;
-        PhysicalOperator::setLimitHint(limit);
+        // A sort must consume its entire input to know the first N rows; the
+        // hint is a bound on retained/emitted rows, never on child input.
     }
 
     void explain(ExplainNode& node, const ExplainContext& ctx) const override {

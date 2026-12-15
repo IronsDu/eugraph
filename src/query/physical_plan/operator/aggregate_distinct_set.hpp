@@ -2,6 +2,7 @@
 
 #include "query/dataset/cell_access.hpp"
 #include "query/dataset/data_chunk.hpp"
+#include "query/dataset/memory_size.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -76,29 +77,55 @@ public:
     bool insert(const Column& col, size_t row) {
         if (col.isNull(row))
             return false;
-        if (auto* set = std::get_if<IntSet>(&set_))
-            return set->insert(col.getInt64(row)).second;
-        if (auto* set = std::get_if<DoubleSet>(&set_))
-            return set->insert(col.getDouble(row)).second;
-        if (auto* set = std::get_if<BoolSet>(&set_))
-            return set->insert(col.getBool(row) ? uint8_t{1} : uint8_t{0}).second;
+        if (auto* set = std::get_if<IntSet>(&set_)) {
+            if (!set->insert(col.getInt64(row)).second)
+                return false;
+            bytes_ += sizeof(int64_t) + kEntryOverhead;
+            return true;
+        }
+        if (auto* set = std::get_if<DoubleSet>(&set_)) {
+            if (!set->insert(col.getDouble(row)).second)
+                return false;
+            bytes_ += sizeof(double) + kEntryOverhead;
+            return true;
+        }
+        if (auto* set = std::get_if<BoolSet>(&set_)) {
+            if (!set->insert(col.getBool(row) ? uint8_t{1} : uint8_t{0}).second)
+                return false;
+            bytes_ += sizeof(uint8_t) + kEntryOverhead;
+            return true;
+        }
         if (auto* set = std::get_if<StringSet>(&set_)) {
             const std::string_view value = columnStringView(col, row);
             if (set->find(value) != set->end())
                 return false;
             set->emplace(std::string(value));
+            bytes_ += sizeof(std::string) + value.size() + kEntryOverhead;
             return true;
         }
-        return std::get<GenericSet>(set_).insert(col.getValue(row)).second;
+        Value value = col.getValue(row);
+        const uint64_t entry_bytes = sizeof(Value) + compute::estimateValuePayloadBytes(value, 4) + kEntryOverhead;
+        if (!std::get<GenericSet>(set_).insert(std::move(value)).second)
+            return false;
+        bytes_ += entry_bytes;
+        return true;
     }
 
     /// Insert the degenerate empty key. Only reachable for an aggregate with no
     /// arguments; keeps the previous "one empty key" behaviour.
     bool insertEmpty() {
-        return std::get<GenericSet>(set_).insert(Value{}).second;
+        if (!std::get<GenericSet>(set_).insert(Value{}).second)
+            return false;
+        bytes_ += sizeof(Value) + kEntryOverhead;
+        return true;
+    }
+
+    uint64_t memoryBytes() const noexcept {
+        return bytes_;
     }
 
 private:
+    static constexpr uint64_t kEntryOverhead = 48;
     struct StringHash {
         using is_transparent = void;
         size_t operator()(std::string_view value) const noexcept {
@@ -128,6 +155,7 @@ private:
     using StringSet = std::unordered_set<std::string, StringHash, std::equal_to<>>;
     using GenericSet = std::unordered_set<Value, NumericAwareValueHash, ValueContentEqual>;
 
+    uint64_t bytes_ = 0;
     std::variant<IntSet, DoubleSet, BoolSet, StringSet, GenericSet> set_;
 };
 

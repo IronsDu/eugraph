@@ -1,6 +1,7 @@
 #include "graph/graph_manager.hpp"
 
 #include "common/thread/numa_thread_factory.hpp"
+#include "query/physical_plan/spill/spill_context.hpp"
 #include "storage/index/index_runtime_factory.hpp"
 
 #include <folly/coro/BlockingWait.h>
@@ -21,12 +22,14 @@ GraphManager::~GraphManager() {
 }
 
 bool GraphManager::init(const std::string& data_dir, int io_threads, int compute_threads, int checkpoint_interval_sec,
-                        const std::string& data_wt_config) {
+                        const std::string& data_wt_config, const QueryMemoryConfig& memory) {
     data_dir_ = data_dir;
     io_threads_ = io_threads;
     compute_threads_ = compute_threads;
     checkpoint_interval_sec_ = checkpoint_interval_sec;
     data_wt_config_ = data_wt_config;
+    query_memory_ = memory;
+    global_memory_tracker_ = std::make_shared<compute::MemoryTracker>("process", memory.global_limit_bytes);
 
     auto t0 = std::chrono::steady_clock::now();
 
@@ -35,6 +38,15 @@ bool GraphManager::init(const std::string& data_dir, int io_threads, int compute
     if (ec) {
         spdlog::error("Failed to create data directory: {}", ec.message());
         return false;
+    }
+    if (!memory.spill_dir.empty()) {
+        const auto cleanup = compute::cleanupStaleSpillDirectories(memory.spill_dir);
+        if (cleanup.removed_directories > 0)
+            spdlog::info("Removed {} stale spill director{} from {}", cleanup.removed_directories,
+                         cleanup.removed_directories == 1 ? "y" : "ies", memory.spill_dir);
+        if (cleanup.failed_entries > 0)
+            spdlog::warn("Failed to clean {} spill director{} in {}", cleanup.failed_entries,
+                         cleanup.failed_entries == 1 ? "y" : "ies", memory.spill_dir);
     }
 
     spdlog::info("Opening catalog...");
@@ -467,6 +479,8 @@ std::unique_ptr<GraphInstance> GraphManager::openGraphInstanceUnchecked(uint32_t
     compute::QueryExecutor::Config executor_config;
     executor_config.compute_threads = compute_threads_;
     executor_config.compute_pool = compute_pool_;
+    executor_config.memory = query_memory_;
+    executor_config.global_memory_tracker = global_memory_tracker_;
     instance->executor = std::make_unique<compute::QueryExecutor>(*instance->async_data, *instance->async_meta,
                                                                   *instance->session_pool, executor_config);
     instance->executor->setIndexRegistry(instance->index_registry.get());

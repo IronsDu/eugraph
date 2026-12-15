@@ -96,6 +96,11 @@ using AggUpdateBatchFn = void (*)(AggStateBase&, std::span<const Column* const>,
 /// Produce final aggregate result from state.
 using AggFinalizeFn = Value (*)(const AggStateBase&);
 
+/// Optional dynamic heap bytes owned by an aggregate state, excluding the fixed
+/// state object itself. Used by the physical operator for memory accounting;
+/// states that do not grow dynamically may leave this callback null.
+using AggStateMemoryFn = uint64_t (*)(const AggStateBase&);
+
 /// Describes a registered function (scalar or aggregate).
 struct FunctionDef {
     std::string name;
@@ -127,6 +132,9 @@ struct FunctionDef {
 
     /// Optional whole-chunk aggregate update (see AggUpdateBatchFn).
     AggUpdateBatchFn agg_update_batch = nullptr;
+
+    /// Optional dynamic aggregate-state memory callback (see AggStateMemoryFn).
+    AggStateMemoryFn agg_state_memory = nullptr;
 
     /// Unique key for overload resolution: name + arg_types
     std::string signatureKey() const {

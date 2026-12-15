@@ -1,6 +1,9 @@
 #pragma once
 
 #include "common/config/env_vars.hpp"
+#include "query/physical_plan/memory/memory_tracker.hpp"
+#include "query/physical_plan/spill/spill_context.hpp"
+#include "query/physical_plan/spill/spill_memory_manager.hpp"
 #include "query/profile/query_profile.hpp"
 #include "storage/storage_op_metrics.hpp"
 
@@ -53,9 +56,15 @@ struct OpTraceRecord {
     uint64_t cpu_ns = 0;
     OpTraceRecord* parent = nullptr;
     uint32_t depth = 0;
+    uint64_t spill_files = 0;
+    uint64_t spill_write_bytes = 0;
+    uint64_t spill_read_bytes = 0;
     /// Per-operator storage counters. Only allocated when PROFILE is enabled;
     /// aggregate points at the statement-level counters.
     std::shared_ptr<StorageOpCounters> counters;
+    /// Per-operator memory tracker (child of the statement tracker). Present for
+    /// operators attached to a statement that has a MemoryTracker.
+    std::shared_ptr<MemoryTracker> memory_tracker;
 };
 
 // Trace/counter context is statement-scoped and lives inside QueryContext (no
@@ -65,15 +74,19 @@ struct OpTraceRecord {
 
 class QueryContext {
 public:
-    explicit QueryContext(QueryCancel cancel = nullptr, bool profile = false)
+    explicit QueryContext(QueryCancel cancel = nullptr, bool profile = false,
+                          std::shared_ptr<MemoryTracker> memory = nullptr,
+                          std::shared_ptr<SpillContext> spill = nullptr)
         : cancel_(std::move(cancel)), op_trace_(enabledFromEnv(config::kEnvOpTrace)), profile_(profile),
-          op_trace_log_(op_trace_) {
+          op_trace_log_(op_trace_), memory_(std::move(memory)), spill_(std::move(spill)) {
         if (profile_)
             statement_counters_ = std::make_shared<StorageOpCounters>();
         // Storage calls issued between a traced operator's resume and suspend
         // are charged here; the statement's AsyncGraphDataStore reads it per
         // dispatch (#310).
         profile_state_ = std::make_shared<StorageProfileState>();
+        if (memory_ && spill_)
+            spill_memory_manager_ = SpillMemoryManager::create(memory_.get());
     }
 
     /// Operator-level trace is opt-in: disabled means executeChunkTraced() returns
@@ -94,6 +107,26 @@ public:
 
     const std::shared_ptr<StorageOpCounters>& statementCounters() const noexcept {
         return statement_counters_;
+    }
+
+    const std::shared_ptr<MemoryTracker>& memory() const noexcept {
+        return memory_;
+    }
+
+    /// Create a child tracker owned by an operator. Returns null when this
+    /// statement has no memory tracker (unit tests / minimal construction).
+    std::shared_ptr<MemoryTracker> createOperatorMemoryTracker(const std::string& label) const {
+        if (!memory_)
+            return nullptr;
+        return std::make_shared<MemoryTracker>(label, 0, memory_);
+    }
+
+    const std::shared_ptr<SpillContext>& spillContext() const noexcept {
+        return spill_;
+    }
+
+    const std::shared_ptr<SpillMemoryManager>& spillMemoryManager() const noexcept {
+        return spill_memory_manager_;
     }
 
     /// Per-statement "current operator counters" slot (see StorageProfileState).
@@ -156,6 +189,9 @@ private:
     std::shared_ptr<StorageProfileState> profile_state_;
     OpTraceRecord* current_op_trace_ = nullptr;
     std::vector<std::shared_ptr<OpTraceRecord>> op_trace_records_;
+    std::shared_ptr<MemoryTracker> memory_;
+    std::shared_ptr<SpillContext> spill_;
+    std::shared_ptr<SpillMemoryManager> spill_memory_manager_;
 };
 
 inline QueryProfile QueryContext::buildProfile(uint64_t planning_ns, uint64_t execution_ns, uint64_t commit_ns) const {
@@ -185,6 +221,13 @@ inline QueryProfile QueryContext::buildProfile(uint64_t planning_ns, uint64_t ex
             node->prefetch_misses = record->counters->prefetch_misses.load(std::memory_order_relaxed);
             node->db_hits = node->wt_search + node->wt_search_near + node->scan_rows;
         }
+        if (record->memory_tracker) {
+            node->memory_peak_bytes = record->memory_tracker->peak();
+            node->memory_limit_hits = record->memory_tracker->limitHits();
+        }
+        node->spill_files = record->spill_files;
+        node->spill_write_bytes = record->spill_write_bytes;
+        node->spill_read_bytes = record->spill_read_bytes;
         nodes.emplace(record.get(), node);
         if (record->parent) {
             auto parent_it = nodes.find(record->parent);
@@ -237,6 +280,20 @@ inline QueryProfile QueryContext::buildProfile(uint64_t planning_ns, uint64_t ex
             }
         }
         profile.db_hits = profile.wt_search + profile.wt_search_near + profile.scan_rows;
+    }
+    if (memory_) {
+        profile.query_memory_peak_bytes = memory_->peak();
+        profile.query_memory_limit_bytes = memory_->limit();
+        if (const auto& parent = memory_->parent()) {
+            profile.global_memory_peak_bytes = parent->peak();
+            profile.global_memory_limit_bytes = parent->limit();
+        }
+    }
+    if (spill_) {
+        profile.spill_files = spill_->filesCreated();
+        profile.spill_write_bytes = spill_->totalWrittenBytes();
+        profile.spill_read_bytes = spill_->totalReadBytes();
+        profile.spill_peak_bytes = spill_->peakBytes();
     }
     return profile;
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "query/dataset/memory_size.hpp"
 #include "query/dataset/row.hpp"
 #include "query/function/function_def.hpp"
 
@@ -23,6 +24,7 @@ namespace aggregate {
 ///   - empty input → result is null.
 struct PercentileStateBase : AggStateBase {
     std::vector<Value> values;
+    uint64_t payload_bytes_ = 0;
     double p = -1.0; // sentinel: not yet set
     bool p_is_null = false;
 
@@ -50,12 +52,19 @@ struct PercentileStateBase : AggStateBase {
     }
 
     void addValue(const Value& v) {
-        if (!isNull(v))
+        if (!isNull(v)) {
+            payload_bytes_ += compute::estimateValuePayloadBytes(v, 4);
             values.push_back(v);
+        }
+    }
+
+    uint64_t memoryBytes() const {
+        return values.capacity() * sizeof(Value) + payload_bytes_;
     }
 
     void reset() {
         values.clear();
+        payload_bytes_ = 0;
         p = -1.0;
         p_is_null = false;
     }

@@ -589,6 +589,10 @@ for chunk in index_chain.executeChunk():  // index probe + reverse expand
 当前 `max_build_rows` 是按行数的硬预算，超限抛错。下一阶段按以下路线替换为可 spill
 存储，不改变算子外部语义。
 
+统一的 MemoryTracker/Spill 基础设施、文件格式、预算与观测设计见
+[memory-and-spill.md](../execution/memory-and-spill.md)；本节保留 DynamicIndexJoin
+专属的 row store 路线。
+
 #### SpillableRowStore 抽象
 
 ```cpp
@@ -603,6 +607,10 @@ public:
 ```
 
 先提供纯内存实现，替换当前 `unordered_map<RowDigest, vector<vector<Value>>>`。
+
+> 当前状态：通用 `SpillableRowStore` 已在
+> `src/query/physical_plan/spill/spillable_row_store.*` 落地（内存/磁盘分区接口），
+> 但 DynamicIndexJoin 尚未接入；接入属于后续阶段，不改变该算子的计划形状。
 
 #### 阶段 3：按 join key 分区
 

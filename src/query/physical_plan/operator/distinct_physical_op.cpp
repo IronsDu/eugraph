@@ -1,4 +1,5 @@
 #include "query/physical_plan/operator/distinct_physical_op.hpp"
+#include "query/dataset/memory_size.hpp"
 #include "query/dataset/row_identity.hpp"
 
 #include <functional>
@@ -9,6 +10,8 @@ namespace compute {
 
 folly::coro::AsyncGenerator<DataChunk> DistinctPhysicalOp::executeChunk() {
     std::unordered_set<RowDigest, RowDigestHash> seen;
+    MemoryReservation memory(memoryTracker(), 0, MemoryClass::OperatorState);
+    constexpr uint64_t kHashSetEntryOverhead = 48;
 
     auto child_gen = cancellable(child_->executeChunkTraced());
     while (auto chunk = co_await child_gen.next()) {
@@ -22,6 +25,7 @@ folly::coro::AsyncGenerator<DataChunk> DistinctPhysicalOp::executeChunk() {
         for (size_t i = 0; i < n; ++i) {
             digestChunkRow(*chunk, i, key);
             if (seen.insert(key).second) {
+                memory.grow(estimateDigestBytes(key) + kHashSetEntryOverhead);
                 new_sel.indices.push_back(static_cast<uint32_t>(i));
             }
         }

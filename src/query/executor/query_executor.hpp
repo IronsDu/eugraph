@@ -2,6 +2,7 @@
 
 #include "common/concurrency/graph_usage_gate.hpp"
 #include "common/config/env_vars.hpp"
+#include "common/config/query_memory_config.hpp"
 #include "common/schema/graph_schema.hpp"
 #include "query/catalog/catalog.hpp"
 #include "query/dataset/data_chunk.hpp"
@@ -11,6 +12,7 @@
 #include "query/parser/cypher_parser.hpp"
 #include "query/parser/index_ddl_parser.hpp"
 #include "query/physical_plan/explain/label_order.hpp"
+#include "query/physical_plan/memory/memory_tracker.hpp"
 #include "query/physical_plan/planner/physical_planner.hpp"
 #include "query/physical_plan/query_context.hpp"
 #include "query/planner/binder.hpp"
@@ -191,6 +193,11 @@ public:
         /// planning/operator execution also runs on it. Null keeps the legacy
         /// per-executor pool for tests that construct a QueryExecutor directly.
         std::shared_ptr<folly::CPUThreadPoolExecutor> compute_pool;
+        /// Query memory/spill settings (JSON/env-resolved in the server).
+        QueryMemoryConfig memory;
+        /// Process-wide memory tracker shared by all QueryExecutors of a
+        /// GraphManager. Null keeps an independent tracker for direct tests.
+        std::shared_ptr<MemoryTracker> global_memory_tracker;
         Config() = default;
     };
 
@@ -255,6 +262,7 @@ private:
     AsyncGraphDataStore& async_data_;
     IAsyncGraphMetaStore& async_meta_;
     Config config_;
+    std::shared_ptr<MemoryTracker> global_memory_tracker_;
     std::shared_ptr<folly::CPUThreadPoolExecutor> compute_pool_;
     SessionPool& session_pool_;
     IndexRuntimeRegistry* index_registry_ = nullptr;
