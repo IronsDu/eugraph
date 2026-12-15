@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -39,7 +40,7 @@ struct CsvFile {
     std::vector<CsvRow> rows;
 };
 
-/// 读取整个 CSV 文件。解析规则（RFC 4180 子集 + 实用扩展）：
+/// 读取整个 CSV 文件（用于小文件/测试；loader 装载走 streamCsvFile）。解析规则（RFC 4180 子集 + 实用扩展）：
 ///   - 引号只在该字段的第一个字符处生效（`"a,b"` 是一个字段；`a"b` 是字面量）；
 ///   - 引号内的分隔符与换行不切分字段；
 ///   - 引号内的 `""` 解转义为一个 `"`；
@@ -47,6 +48,18 @@ struct CsvFile {
 ///
 /// 失败即抛 std::runtime_error，消息含文件:行号（畸形引号、行字段数与表头不符）。
 CsvFile readCsvFile(const std::filesystem::path& path, const CsvDialect& dialect);
+
+/// 流式读取：先回调表头，再逐条回调数据行；内存只保留当前记录/字段。
+///
+/// 语义与 readCsvFile 完全相同。用于大文件装载：调用方不应把 rows 累积到容器里。
+using CsvHeaderCallback = std::function<void(std::vector<std::string>&&)>;
+using CsvRowCallback = std::function<void(std::vector<std::string>&&, int)>;
+void streamCsvFile(const std::filesystem::path& path, const CsvDialect& dialect, const CsvHeaderCallback& on_header,
+                   const CsvRowCallback& on_row);
+
+/// 只读表头（BOM 已剥离，字段未做 trim），不读取整份数据。
+/// 用于 schema/列名校验；数据行仍由调用方在装载前通过流式路径处理。
+std::vector<std::string> readCsvHeader(const std::filesystem::path& path, const CsvDialect& dialect);
 
 /// 预扫描：按**与 readCsvFile 完全相同的记录切分规则**统计数据记录数（不含表头）。
 ///

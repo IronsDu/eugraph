@@ -458,6 +458,32 @@ TEST_F(LoaderE2ETest, NonStrictInfersUndeclaredColumns) {
     EXPECT_EQ(*type_of("score"), loader::CsvColumnType::INT64);
 }
 
+TEST_F(LoaderE2ETest, MalformedCsvRowIsRejectedByPrescanBeforeGraphCreation) {
+    writeFile("p.csv", "id|name\n1|alice\n2|bob|extra\n");
+    writeSchema(R"({
+      "nodes": { "person": [ { "file": "p.csv", "pk": "id",
+                                "columns": { "id": "INT64", "name": "STRING" } } ] },
+      "relationships": {}
+    })");
+    // schema 校验只读表头：表头合法时不应在解析阶段扫完数据行。
+    auto config = loadConfig();
+    ASSERT_FALSE(config.vertex_files.empty());
+    config.graph = "malformed_csv_graph";
+
+    loader::LoadOptions options;
+    options.batch_size = 100;
+    options.parallel_files = 1;
+    std::vector<shell::EuGraphRpcClient*> clients{client_.get()};
+    EXPECT_THROW(loader::loadAll(clients, config, options), std::runtime_error);
+
+    bool graph_exists = false;
+    for (const auto& info : client_->listGraphs())
+        if (*info.name() == "malformed_csv_graph")
+            graph_exists = true;
+    // 预扫描必须在 ensureGraph / DDL / 写数据之前暴露畸形 CSV。
+    EXPECT_FALSE(graph_exists);
+}
+
 // ==================== 文件级 delimiter 覆盖 ====================
 
 // 判据：同一批文件用**不同分隔符**，全局默认只对其中一个成立。
