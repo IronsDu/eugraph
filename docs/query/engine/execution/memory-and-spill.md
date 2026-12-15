@@ -396,17 +396,80 @@ Spill 不是 OS 换页/swap，也不是把整条查询 dump 到磁盘：算子�
 - **保留表示形式**：`VertexRef` 不能还原成完整 `VertexValue`，反之亦然；
   `ANY` 列里的 int/double 不能因编码而统一成 double。否则下游的标签、属性访问、
   re-render 或比较语义会发生变化。
-- v1 按行记录编码（record = 定长头 + 各 Value 的 tag/payload）；顺序记录自然支持
-  Sort 的 run、HashJoin 分区和 RowStore。列式编码、字典压缩、排序 key 的二进制
-  编码留作性能优化，不改变本轮语义。
-- 文件头包含 magic、格式版本、记录区域类型；记录有长度上限/终止标记，短读、
-  越界长度、版本不匹配必须报错。v1 不做跨机器格式兼容承诺；临时文件只在本进程
-  读回。若后续加 checksum，属于内部格式版本演进。
+- v1 按行记录编码（record = 各 Value 的 tag/payload）；顺序记录自然支持 Sort 的
+  run、HashJoin 分区和 RowStore。列式编码、字典压缩、排序 key 的二进制编码留作
+  性能优化，不改变本轮语义。
+- 文件头包含 magic 和格式版本；短读、越界长度、版本不匹配必须报错。v1 不做跨
+  机器/跨版本兼容承诺，临时文件只在本进程读回；当前未写 endianness 字段，
+  整数/浮点按本机字节序，若后续加 checksum/跨机器支持，属于内部格式版本演进。
 - 编解码 round-trip 测试必须覆盖所有 Value alternative、嵌套容器、null 和表示
   差异；这是 spill 正确性的第一道门。
-- 当前实现：run 文件有固定头（magic/version/num_cols/num_keys），记录为 u32 长度前缀 +
-  Value tag/payload；`RuntimeValueCodec`、`SpillRecordWriter` / `SpillRecordReader`
-  已完成，暂未加 checksum。
+
+#### 5.2.1 当前实现（v1 内部临时格式）
+
+- **临时文件与命名**：`q-<pid>-<sequence>/<prefix>-<file-id>.bin`，位于
+  `query.spill.dir` 下；`prefix` 当前为 `sort-run`（Sort）或 `row-store`
+  （`SpillableRowStore`/HashJoin 分区）。
+- **公共记录帧**：`SpillRecordWriter` / `SpillRecordReader`（
+  `query/physical_plan/spill/spill_records.*`）使用
+  `[u32 payload_len][payload]`，长度不含前缀自身；读写按 64 KiB 缓冲；单记录上限
+  1 GiB；截断、超长或尾部不完整报 `SpillIoError`。
+- **Sort run 文件**（`ExternalSorter`）：16 字节固定头
+  `magic="EGSR"(4B) + version=u32(1) + num_cols=u32 + num_keys=u32`；后接按
+  comparator 排好序的记录。每条 payload 是 `num_cols + num_keys` 个
+  `RuntimeValueCodec` Value，无逐行 schema/列数头（由 run 头决定）；EOF 表示
+  run 结束。归并按 `num_cols + num_keys` 解码并用同一 comparator 做 k 路归并。
+- **`SpillableRowStore` / HashJoin 分区文件**：8 字节固定头
+  `magic="EGRW"(4B) + version=u32(1)`；每条记录 payload 为
+  `u32 cell_count` + 连续 `cell_count` 个 Value，因而不同分区/行可有不同列数
+  （HashJoin 的 build/probe 分区都使用此格式）。分区在首次写入时才创建文件；
+  空分区可以没有文件。`scan` 读端头记录，`release` 删除分区文件，`finalizeAsync`
+  刷出全部写缓冲。
+- **Value 编码**（`RuntimeValueCodec`）：每个值 1 字节 tag，数值为
+  `Value` variant 的 index：
+
+  | tag | 类型 | payload |
+  |---:|---|---|
+  | 0 | null (`monostate`) | 无 |
+  | 1 | bool | `u8` |
+  | 2 | int64 | 本机字节序 `i64` |
+  | 3 | double | 本机字节序 `f64` |
+  | 4 | string | `u32 len + bytes` |
+  | 5 | `VertexRef` | `u64 id` |
+  | 6 | `EdgeKey` | `u64 id/src_id/dst_id/label_id` |
+  | 7 | `PathTopologyPtr` | `u8 presence` + PathTopology（若存在） |
+  | 8 | `VertexValuePtr` | `u8 presence` + VertexValue |
+  | 9 | `EdgeValuePtr` | `u8 presence` + EdgeValue |
+  | 10 | `PathValuePtr` | `u8 presence` + `u32 count` + Value 序列 |
+  | 11 | `DateTimeValue` | 结构字段（见下） |
+  | 12 | `TimeValue` | 结构字段（见下） |
+  | 13 | `DurationValue` | `i64 months/days/seconds/nanos` |
+  | 14 | `ListValuePtr` | `u8 presence` + `u32 count` + Value 序列 |
+  | 15 | `MapValuePtr` | `u8 presence` + `u32 count` + (string key + Value) 序列 |
+  | 16 | `BytesValuePtr` | `u8 presence` + `u32 count` + bytes |
+
+  复合载荷：`VertexValue` 为 `u64 id`、可选 labels（presence + `u32 count` +
+  `u64` label ids）、properties（`u32 count` + `u64 label id` + Properties）、
+  `u8 deleted`；`EdgeValue` 为四个 `u64`（id/src/dst/label）、可选 Properties
+  （presence 标志 + Properties）、`u8 deleted`；`PathTopology` 为五组
+  `u32 count + u64[]`（vertex_ids / edge_ids / edge_label_ids / edge_src_ids /
+  edge_dst_ids）；`DateTimeValue` 按结构字段顺序写
+  `i32 year/nanos/tz_offset_sec`、`u8 month/day/hour/minute/second`、`u8 kind`
+  和可选时区名字符串；`TimeValue` 为 `i32 nanos/tz_offset_sec`、四个 `u8`
+  字段（hour/minute/second/kind）和可选时区名。Properties 本身是 `u32 count`，每项为 `u8 optional` +
+  `PropertyValue` tag/payload。
+- **嵌套 `PropertyValue`**：使用自己的 variant index tag 0–14，依次覆盖
+  monostate、bool、int64、double、string、`vector<int64>`、`vector<double>`、
+  `vector<string>`、DateTime、Time、Duration、`vector<DateTime>`、
+  `vector<Time>`、`vector<Duration>`、`vector<uint8_t>`；容器前写 `u32 count`，
+  字符串/时区名沿用 `u32 len + bytes`。实现和 round-trip 测试以
+  [runtime_value_codec.cpp](../../../../src/query/physical_plan/spill/runtime_value_codec.cpp)
+  为准。
+- **不变量**：Value 的表示形式必须保持（`VertexRef` 不会还原成
+  `VertexValue`，反之亦然；int 不因编码变成 double）；文件是语句内临时数据，
+  不创建 WT 表、不参与事务提交；`SpillFile` 析构关闭并 unlink，`SpillContext`
+  析构删除语句目录，启动时再清理遗留 `q-*` 目录（§5.1）。磁盘配额按当前
+  文件总字节（含文件头）峰值计算，累计读/写字节仅用于 PROFILE。
 
 ### 5.3 公共构建块
 
