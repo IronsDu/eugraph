@@ -23,11 +23,12 @@ PROBE="$(dirname "$(readlink -f "$0")")/bolt_ready_probe.py"
 
 # util-linux 的 setsid 在 macOS 上不存在：没有它时直接后台启动，
 # 清理阶段对进程组的 kill 会失败并回退到普通 kill（见 cleanup）。
+# 必须 exec：这样 `$!` 才是实际的 server PID，而不是后台函数子 shell。
 start_detached() {
     if command -v setsid >/dev/null 2>&1; then
-        setsid "$@"
+        exec setsid "$@"
     else
-        "$@"
+        exec "$@"
     fi
 }
 
@@ -47,10 +48,20 @@ run_with_timeout() {
 
 cleanup() {
     local rc=$?
-    if [[ -n "${SERVER_PID:-}" ]] && kill -0 "$SERVER_PID" 2>/dev/null; then
-        kill -TERM -- "-$SERVER_PID" 2>/dev/null || kill "$SERVER_PID" 2>/dev/null || true
-        sleep 1
-        kill -KILL -- "-$SERVER_PID" 2>/dev/null || kill -KILL "$SERVER_PID" 2>/dev/null || true
+    if [[ -n "${SERVER_PID:-}" ]]; then
+        # Signal the whole process group even if the leader has already exited;
+        # a lingering child could still hold or recreate files in the data dir.
+        kill -TERM -- "-$SERVER_PID" 2>/dev/null || kill -TERM "$SERVER_PID" 2>/dev/null || true
+        for _ in $(seq 1 10); do
+            kill -0 "$SERVER_PID" 2>/dev/null || break
+            sleep 1
+        done
+        if kill -0 "$SERVER_PID" 2>/dev/null; then
+            kill -KILL -- "-$SERVER_PID" 2>/dev/null || kill -KILL "$SERVER_PID" 2>/dev/null || true
+        fi
+        # Reap the server before removing its WiredTiger data directory so a
+        # just-killed process can't race with rm -rf.
+        wait "$SERVER_PID" 2>/dev/null || true
     fi
     # **失败时保留 WORK_DIR**（内含 bolt-server.log）便于诊断；成功才清理。
     # 并且**必须 `exit $rc`**：否则 trap 里最后一条成功命令会把脚本退出码覆盖成 0 ⇒ 包装脚本谎报成功。
