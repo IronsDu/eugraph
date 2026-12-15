@@ -5,6 +5,7 @@
 #include "storage/session/graph_session.hpp"
 #include "storage/stats/stats_journal.hpp"
 #include "storage/stats/stats_snapshot.hpp"
+#include "storage/stats/stats_test_hooks.hpp"
 #include "storage/wt_table_ops.hpp"
 
 #include <algorithm>
@@ -447,63 +448,84 @@ bool SyncGraphDataStore::loadStatsSnapshot(GraphStatsSnapshot& out) {
 }
 
 bool SyncGraphDataStore::checkpointStats() {
-    // Commit 路径持 shared lock 到 journal write + data commit + apply 结束；
-    // 这里持 unique lock，保证 scan 期间没有“已分配 seq 但尚未提交”的 journal.
-    std::unique_lock<std::shared_mutex> checkpoint_lock(stats_checkpoint_mu_);
+    // checkpoint 调用之间串行；与写入事务的互斥只在 scan 阶段通过
+    // stats_checkpoint_mu_（commit 路径持 shared lock 到 apply 结束）。
+    std::lock_guard<std::mutex> run_lock(stats_checkpoint_run_mu_);
     WtSession session = conn().make_session();
     WT_SESSION* wt_session = session.get();
     if (wt_session == nullptr)
         return false;
 
-    if (wt_session->begin_transaction(wt_session, "isolation=snapshot") != 0) {
-        spdlog::error("[stats] checkpoint: begin_transaction failed");
-        return false;
-    }
-
     bool ok = true;
     bool had_snapshot = false;
     GraphStatsSnapshot snapshot;
-    if (auto value = wt::table_get(wt_session, TABLE_STATS_SNAPSHOT, "snapshot"); value.has_value()) {
-        had_snapshot = true;
-        if (!decodeStatsSnapshot(*value, snapshot)) {
-            spdlog::error("[stats] checkpoint: corrupt snapshot");
-            ok = false;
-        }
-    }
-    if (!ok) {
-        wt_session->rollback_transaction(wt_session, nullptr);
-        return false;
-    }
-
     uint64_t max_seq = snapshot.applied_journal_seq;
     std::vector<std::string> covered_keys;
-    wt::table_scan(wt_session, TABLE_STATS_JOURNAL, {}, [&](std::string_view key, std::string_view value) {
-        if (!ok)
-            return true;
-        uint64_t seq = 0;
-        if (!decodeJournalSeq(key, seq)) {
-            spdlog::error("[stats] checkpoint: malformed journal key");
-            ok = false;
-            return true;
+
+    {
+        // 只有 snapshot/journal 扫描需要保证没有“已分配 seq 但尚未提交”的行；
+        // 扫描结果固定后即可释放 unique lock，避免它在 WT commit/eviction
+        // assist 期间阻塞写事务的提交（写事务需要同一把锁的 shared 模式）。
+        std::unique_lock<std::shared_mutex> checkpoint_lock(stats_checkpoint_mu_);
+        if (wt_session->begin_transaction(wt_session, "isolation=snapshot") != 0) {
+            spdlog::error("[stats] checkpoint: begin_transaction failed");
+            return false;
         }
-        covered_keys.emplace_back(key);
-        if (seq <= snapshot.applied_journal_seq)
-            return true;
-        StatsDelta delta;
-        if (!decodeStatsDelta(value, delta)) {
-            spdlog::error("[stats] checkpoint: corrupt journal row seq={}", seq);
-            ok = false;
-            return true;
+        if (auto value = wt::table_get(wt_session, TABLE_STATS_SNAPSHOT, "snapshot"); value.has_value()) {
+            had_snapshot = true;
+            if (!decodeStatsSnapshot(*value, snapshot)) {
+                spdlog::error("[stats] checkpoint: corrupt snapshot");
+                ok = false;
+            }
         }
-        applyDeltaToSnapshot(snapshot, delta);
-        max_seq = std::max(max_seq, seq);
-        return true;
-    });
-    if (!ok) {
-        wt_session->rollback_transaction(wt_session, nullptr);
-        return false;
+        if (!ok) {
+            wt_session->rollback_transaction(wt_session, nullptr);
+            return false;
+        }
+
+        max_seq = snapshot.applied_journal_seq;
+        wt::table_scan(wt_session, TABLE_STATS_JOURNAL, {}, [&](std::string_view key, std::string_view value) {
+            if (!ok)
+                return true;
+            uint64_t seq = 0;
+            if (!decodeJournalSeq(key, seq)) {
+                spdlog::error("[stats] checkpoint: malformed journal key");
+                ok = false;
+                return true;
+            }
+            covered_keys.emplace_back(key);
+            if (seq <= snapshot.applied_journal_seq)
+                return true;
+            StatsDelta delta;
+            if (!decodeStatsDelta(value, delta)) {
+                spdlog::error("[stats] checkpoint: corrupt journal row seq={}", seq);
+                ok = false;
+                return true;
+            }
+            applyDeltaToSnapshot(snapshot, delta);
+            max_seq = std::max(max_seq, seq);
+            return true;
+        });
+        if (!ok) {
+            wt_session->rollback_transaction(wt_session, nullptr);
+            return false;
+        }
+        if (wt_session->rollback_transaction(wt_session, nullptr) != 0) {
+            spdlog::error("[stats] checkpoint: read transaction rollback failed");
+            return false;
+        }
     }
 
+    if (!had_snapshot && covered_keys.empty())
+        return true;
+
+    // 扫描结果已固定：之后新提交的 journal seq 必然大于 max_seq，不会被
+    // 本次 journal 删除误伤。写 snapshot/删除 journal 在独立事务里提交。
+    stats_hooks::point("checkpoint.after_scan");
+    if (wt_session->begin_transaction(wt_session, "isolation=snapshot") != 0) {
+        spdlog::error("[stats] checkpoint: begin write transaction failed");
+        return false;
+    }
     if (had_snapshot || !covered_keys.empty()) {
         snapshot.applied_journal_seq = max_seq;
         snapshot.epoch += 1;

@@ -109,17 +109,25 @@ value = {version, StatsDelta, txn_id?}
 每个图默认每 60s 执行一次 stats checkpoint：
 
 ```text
-1. 读旧 snapshot（绝对基线）
-2. 扫描 journal 中 seq > snapshot.applied_seq 的行，重放到基线
-3. 在同一 WT transaction 中：
+1. 读旧 snapshot（绝对基线），扫描 journal 中 seq > snapshot.applied_seq 的行
+   （此阶段持 stats checkpoint 的 unique lock）
+2. 扫描结果固定后释放 unique lock
+3. 在独立 WT transaction 中：
    - 写新 snapshot（绝对 counts + applied_seq）
    - 删除 seq <= applied_seq 的 journal 行
-4. commit；失败则回滚，journal 不删除
+4. commit；失败则回滚，journal 不删除；下一次 checkpoint 重试
 ```
 
 提交路径（journal write + data commit + stats apply）持有 stats checkpoint
-的 shared lock；checkpoint 持 unique lock，因此 scan 期间不会出现“已分配
-seq、尚未提交”的 journal 行。基线不依赖内存 atomic snapshot。
+的 shared lock（到 apply 结束）；checkpoint 只在 scan 期间持 unique lock，
+因此 scan 期间不会出现“已分配 seq、尚未提交”的 journal 行。扫描结果固定后
+就释放 unique lock；之后新提交的 journal seq 必然大于本次 `applied_seq`，
+不会被本次删除误伤。checkpoint 调用之间另由互斥量串行化。
+
+> 这是为了修复 SF30 导入时暴露的死锁：WT commit 的 eviction assist 可能等待
+> 未提交的写入事务，而写入事务在 commit 处等待同一条 checkpoint shared lock。
+> 若 unique lock 覆盖整个 snapshot 写 + commit，checkpoint 会持锁等待写入，
+> 写入又等锁，形成循环；现在 unique lock 只覆盖 scan。
 
 #### 3.4 崩溃恢复
 

@@ -8,6 +8,7 @@
 #include "query/physical_plan/operator/index_scan_values_physical_op.hpp"
 #include "storage/stats/stats_journal.hpp"
 #include "storage/stats/stats_snapshot.hpp"
+#include "storage/stats/stats_test_hooks.hpp"
 
 #include "query/parser/index_ddl_parser.hpp"
 #include "storage/data/async_graph_data_store.hpp"
@@ -28,11 +29,13 @@
 #include "test_sync_store.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <folly/coro/BlockingWait.h>
 #include <future>
 #include <set>
+#include <span>
 #include <spdlog/spdlog.h>
 #include <string>
 #include <thread>
@@ -3262,6 +3265,123 @@ TEST(StatsCheckpointRestartTest, RestartReplaysCompactedBaseline) {
             });
         }
         EXPECT_EQ(journal_rows, 0u);
+        store.close();
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST(StatsCheckpointRestartTest, CheckpointReleasesScanLockBeforeSnapshotWrite) {
+    stats_hooks::clear();
+    const std::string dir = eugraph::test::makeTempDir("StatsCheckpointScanLock");
+    {
+        eugraph::test::TestSyncGraphDataStore store;
+        ASSERT_TRUE(store.open(dir + "/data"));
+        GraphStatsStore stats;
+        store.setStatsStore(&stats);
+        ASSERT_TRUE(store.createLabel(LabelId{1}));
+
+        {
+            auto wt_session = store.conn().make_session();
+            GraphSession session(std::move(wt_session));
+            store.attachStatsSink(session);
+            ASSERT_TRUE(session.begin_write());
+            const std::vector<std::pair<LabelId, Properties>> labels{{LabelId{1}, Properties{}}};
+            ASSERT_TRUE(store.insertVertex(session, 1, std::span<const std::pair<LabelId, Properties>>{labels}));
+            ASSERT_EQ(session.commit().state, TxnState::Committed);
+        }
+
+        std::promise<void> checkpoint_paused;
+        auto checkpoint_paused_future = checkpoint_paused.get_future();
+        std::promise<void> release_checkpoint;
+        auto release_checkpoint_future = release_checkpoint.get_future();
+        stats_hooks::install([&](std::string_view point) {
+            if (point == "checkpoint.after_scan") {
+                checkpoint_paused.set_value();
+                release_checkpoint_future.wait();
+            }
+        });
+
+        std::promise<bool> checkpoint_result;
+        auto checkpoint_future = checkpoint_result.get_future();
+        std::thread checkpoint_thread([&] {
+            try {
+                checkpoint_result.set_value(store.checkpointStats());
+            } catch (...) {
+                checkpoint_result.set_exception(std::current_exception());
+            }
+        });
+
+        const auto paused = checkpoint_paused_future.wait_for(std::chrono::seconds(5));
+        EXPECT_EQ(paused, std::future_status::ready) << "checkpoint did not reach after_scan hook";
+
+        std::promise<bool> writer_result;
+        auto writer_future = writer_result.get_future();
+        std::thread writer_thread([&] {
+            try {
+                auto wt_session = store.conn().make_session();
+                GraphSession session(std::move(wt_session));
+                store.attachStatsSink(session);
+                if (!session.begin_write()) {
+                    writer_result.set_value(false);
+                    return;
+                }
+                const std::vector<std::pair<LabelId, Properties>> labels{{LabelId{1}, Properties{}}};
+                if (!store.insertVertex(session, 2, std::span<const std::pair<LabelId, Properties>>{labels})) {
+                    session.rollback();
+                    writer_result.set_value(false);
+                    return;
+                }
+                writer_result.set_value(session.commit().committed());
+            } catch (...) {
+                writer_result.set_exception(std::current_exception());
+            }
+        });
+
+        // With the scan lock released before the snapshot write, this commit
+        // must not wait for the checkpoint thread to finish.
+        const auto writer_status = writer_future.wait_for(std::chrono::seconds(2));
+        release_checkpoint.set_value();
+        checkpoint_thread.join();
+        writer_thread.join();
+        stats_hooks::clear();
+
+        EXPECT_EQ(writer_status, std::future_status::ready)
+            << "writer commit blocked while checkpoint held the scan lock";
+        bool writer_ok = false;
+        try {
+            writer_ok = writer_future.get();
+        } catch (const std::exception& e) {
+            ADD_FAILURE() << "writer commit failed: " << e.what();
+        }
+        EXPECT_TRUE(writer_ok);
+
+        bool checkpoint_ok = false;
+        try {
+            checkpoint_ok = checkpoint_future.get();
+        } catch (const std::exception& e) {
+            ADD_FAILURE() << "checkpoint failed: " << e.what();
+        }
+        EXPECT_TRUE(checkpoint_ok);
+
+        // The writer's journal row was allocated after the scan, so the first
+        // checkpoint must not include or delete it.
+        GraphStatsSnapshot snapshot;
+        ASSERT_TRUE(store.loadStatsSnapshot(snapshot));
+        EXPECT_EQ(snapshot.labels.at(1).vertices, 1);
+        size_t journal_rows = 0;
+        {
+            auto session = store.conn().make_session();
+            wt::table_scan(session.get(), TABLE_STATS_JOURNAL, {}, [&](std::string_view, std::string_view) {
+                ++journal_rows;
+                return true;
+            });
+        }
+        EXPECT_EQ(journal_rows, 1u);
+        ASSERT_TRUE(store.checkpointStats());
+        ASSERT_TRUE(store.loadStatsSnapshot(snapshot));
+        EXPECT_EQ(snapshot.labels.at(1).vertices, 2);
+
         store.close();
     }
     std::error_code ec;

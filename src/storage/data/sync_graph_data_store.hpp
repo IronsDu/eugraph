@@ -300,8 +300,11 @@ private:
     std::atomic<uint64_t> stats_seq_{0};
     std::once_flag stats_seq_once_;
     // 统计写入事务持有 shared lock 到 commit/apply 结束；checkpointStats()
-    // 持 unique lock 做 journal scan + snapshot/delete 原子提交。
+    // 只在 snapshot/journal 扫描期间持 unique lock，扫描结果固定后即释放，
+    // 再写 snapshot/删除 journal 并提交。checkpoint 调用之间由
+    // stats_checkpoint_run_mu_ 串行化。
     std::shared_mutex stats_checkpoint_mu_;
+    std::mutex stats_checkpoint_run_mu_;
     uint32_t adjacency_cache_capacity_ = 0;
     /// Serialize cache invalidation probes/removes; each call uses a short
     /// lived autocommit session, never the user's GraphSession.
