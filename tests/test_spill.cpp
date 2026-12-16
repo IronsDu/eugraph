@@ -3,6 +3,7 @@
 #include "common/types/query_error.hpp"
 #include "common/types/temporal_value.hpp"
 #include "query/dataset/row.hpp"
+#include "query/dataset/row_identity.hpp"
 #include "query/physical_plan/memory/memory_tracker.hpp"
 #include "query/physical_plan/spill/external_sorter.hpp"
 #include "query/physical_plan/spill/runtime_value_codec.hpp"
@@ -16,6 +17,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <unistd.h>
@@ -361,4 +363,17 @@ TEST(SpillCleanupTest, RemovesOnlyStaleQueryDirectories) {
     EXPECT_TRUE(std::filesystem::exists(dir / "keep"));
     EXPECT_EQ(cleanupStaleSpillDirectories((dir / "missing").string()).removed_directories, 0u);
     std::filesystem::remove_all(dir);
+}
+
+TEST(SpillDigestTest, StringDigestMatchesTypedColumnDigest) {
+    eugraph::Column col = eugraph::Column::flat(eugraph::binder::BoundTypeKind::STRING, 1);
+    col.setValue(0, eugraph::Value(std::string("abc")));
+    uint8_t typed_is_entity = 0;
+    uint8_t value_is_entity = 0;
+    const uint64_t typed = eugraph::cellDigestColumn(col, 0, typed_is_entity);
+    const uint64_t value = eugraph::cellDigest(eugraph::Value(std::string("abc")), value_is_entity);
+    EXPECT_EQ(typed, value);
+    EXPECT_EQ(typed, std::hash<std::string_view>{}("abc"));
+    EXPECT_EQ(typed_is_entity, 0);
+    EXPECT_EQ(value_is_entity, 0);
 }

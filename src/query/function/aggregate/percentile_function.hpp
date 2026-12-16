@@ -18,9 +18,10 @@ namespace aggregate {
 /// Accumulates (value, percentile) pairs and computes the percentile at finalize.
 ///
 /// Cypher semantics (Neo4j / openCypher):
-///   - p must be a constant in [0, 1]; otherwise NumberOutOfRange.
+///   - p is evaluated per row; a non-null p outside [0, 1] raises
+///     NumberOutOfRange.
 ///   - null values are skipped (handled by the operator before calling add).
-///   - null p → result is null.
+///   - null p → result is null (sticky; the memory path never clears it).
 ///   - empty input → result is null.
 struct PercentileStateBase : AggStateBase {
     std::vector<Value> values;
@@ -45,8 +46,10 @@ struct PercentileStateBase : AggStateBase {
         if (p < 0.0) {
             p = candidate;
         } else if (p != candidate) {
-            // Cypher allows variable percentiles, but tests use constants.
-            // Keep last value to keep semantics well-defined.
+            // A row-dependent percentile is evaluated in input order. The
+            // aggregate operator refuses to spill a DISTINCT percentile in
+            // this case because the spill table cannot preserve first-seen
+            // order while rebuilding the final state.
             p = candidate;
         }
     }

@@ -1,10 +1,11 @@
 # 内存预算与磁盘溢写（MemoryTracker + Spill）
 
-> 状态：部分实现（阶段 0 + 阶段 1 Sort + 阶段 2 HashJoin）。JSON 配置、MemoryTracker
+> 状态：阶段 0–3 已实现，阶段 4 收口待办。JSON 配置、MemoryTracker
 > 层级/预算、默认预算与目标算子记账、PROFILE 内存字段、Sort 全量排序的外部归并与运行期
 > LIMIT 有界堆、requested/granted spill 预算管理、通用 ExternalSorter/SpillableRowStore、
-> 启动时遗留 spill 目录清理、HashJoin 的 Grace Hash Join 分区溢写已实现；
-> Aggregate / Distinct / DynamicIndexJoin 的 spill 仍待办。
+> 启动时遗留 spill 目录清理、HashJoin 的 Grace Hash Join 分区溢写、
+> DynamicIndexJoin 的 source/key 分区与 index chain 重入、Distinct 的分区去重、
+> Aggregate 的状态导出/合并与独立 DISTINCT 去重表均已实现。
 > 本文内容：统一内存记账/预算、磁盘溢写基础设施、Sort / HashJoin / HashAggregate /
 > Distinct / DynamicIndexJoin 的溢写路线、观测和验收。
 > 关联：[optimizer-roadmap.md](../../../development/optimizer-roadmap.md) P10、
@@ -26,10 +27,14 @@
 > 以及 `GraphManager` 启动时的遗留 spill 目录清理；`QueryProfile` / Bolt 增加语句级与
 > 算子级 spill 汇总字段。
 >
-> 阶段 2 已实现 HashJoin：build 侧超出预算时切换 Grace Hash Join，build/probe 按 join
-> key 分区写入 `SpillableRowStore`（输入各消费一次、null key 过滤），逐分区构建 hash
-> table；单分区仍超预算时按下一级 hash 递归再分区，超过递归深度报明确
-> `MemoryLimitExceeded`。DynamicIndexJoin / Aggregate / Distinct 的 spill 尚未实现。
+> 阶段 2 已实现 HashJoin 与 DynamicIndexJoin：HashJoin 在 build 侧超出预算时切换 Grace
+> Hash Join；DynamicIndexJoin 的 source 行、distinct dynamic key 和 match 行按 join/key
+> hash 分区，distinct key 叶子重新执行只读 index chain（source 仍只执行一次），并按
+> 字节预算递归拆分倾斜分区（原有 `max_build_rows` 护栏保留）。阶段 3 已实现 Distinct 与 Aggregate：
+> Distinct 把已见 digest 和后续输入行按 digest 分区、EOF 后逐分区去重；Aggregate 增加
+> aggregate 状态 export/import/combine 回调，首次 spill 时把 DISTINCT 聚合转换为独立
+> 去重表，group 状态按 group key 分区落盘并在 EOF 合并；最终单行/单组状态本身超预算
+> 仍明确报错。
 
 ## 0. 决策摘要
 
@@ -58,6 +63,9 @@
 
 ## 1. 问题与证据
 
+> 说明：本节保留实现前的审计快照，代码行号与“待办”表述以当时为准；当前实现状态
+> 以文首和 §5–§6 为准。
+
 本次只做了只读代码审计；没有做运行时 OOM 复现或压测量化。下面是源码层面的确定事实。
 
 ### 1.1 当前的无界状态
@@ -75,8 +83,8 @@
 | VLE 邻接缓存 | [varlen_expand_physical_op.cpp:182](../../../../src/query/physical_plan/operator/varlen_expand_physical_op.cpp#L182) 的 `adjacency_cache` / `dst_label_cache` 没有上限 | 密集图或大源集合会持有访问过的顶点邻接 |
 | Bolt PULL 响应 | [bolt_session.cpp:708](../../../../src/service/bolt/bolt_session.cpp#L708) 把本次 PULL 的所有记录追加进 `response`；`PULL {n:-1}` 表示无上限（[bolt_session.cpp:710](../../../../src/service/bolt/bolt_session.cpp#L710)） | 协议层结果缓冲独立于算子；结果越大风险越高 |
 
-[execution-model.md:274](execution-model.md#L274) 已经记录“Sort/Aggregate 是阻断算子……
-当前无溢写磁盘机制”；[optimizer-roadmap.md:109](../../../development/optimizer-roadmap.md#L109) 的 P10 是待办。
+[execution-model.md:274](execution-model.md#L274) 当时记录了“Sort/Aggregate 是阻断算子……
+当前无溢写磁盘机制”；[optimizer-roadmap.md:109](../../../development/optimizer-roadmap.md#L109) 的 P10 当时是待办。
 源码中没有统一的 MemoryTracker；只有零散的 row/entry 上限：
 `HashJoin` / `DynamicIndexJoin` 的 `max_build_rows`、`EUGRAPH_FORK_SPOOL_MAX_ROWS`
 （默认 8,000,000 行，见 [pattern_comprehension_fork_physical_op.hpp:79](../../../../src/query/physical_plan/operator/pattern_comprehension_fork_physical_op.hpp#L79)）、
@@ -188,16 +196,18 @@ PathCount 的 1M entry 缓存（[path_count_physical_op.cpp:21](../../../../src/
 
 ### 3.4 “结果逐行一致”的口径
 
-这是兼容性决策，需要开发者确认：
+已确认的兼容性口径：
 
 - `Sort`：`ORDER BY` 的比较器结果必须一致；当前全量排序本身不保证相等 key 的
   输入相对顺序，spill 的外部归并也不承诺稳定 tie 顺序，除非输入/输出契约另有规定。
 - 没有顺序保证的 `Aggregate` / `Distinct` / `HashJoin` / `DynamicIndexJoin`：
-  建议按**多重集**验收；spill 路径可能改变自然输出顺序。需要顺序的断言和查询
+  按**多重集**验收；spill 路径可能改变自然输出顺序。需要顺序的断言和查询
   应显式带 `ORDER BY`。
-- 若要求 spill 前后保持现有自然顺序（例如 Aggregate 当前的首次出现 group 顺序），
-  就必须额外保存序号并做外部合并/排序，会显著增加 v1 成本和复杂度。本文建议
-  不承诺，只保证行集合一致。
+- Aggregate 的 `collect` 元素顺序、DISTINCT 集合遍历顺序和 `sum/avg(double)`
+  的 partial-state 合并结合顺序也不作额外保证；需要确定性顺序/数值口径的查询
+  必须使用显式排序或接受这一取舍。
+- 因此 spill 不承诺保留现有的首次出现 group 顺序；若未来必须保留，需额外保存
+  序号并做外部合并/排序，成本和复杂度显著增加。
 
 ## 4. MemoryTracker 与预算
 
@@ -409,7 +419,7 @@ Spill 不是 OS 换页/swap，也不是把整条查询 dump 到磁盘：算子�
 
 - **临时文件与命名**：`q-<pid>-<sequence>/<prefix>-<file-id>.bin`，位于
   `query.spill.dir` 下；`prefix` 当前为 `sort-run`（Sort）或 `row-store`
-  （`SpillableRowStore`/HashJoin 分区）。
+  （HashJoin、DynamicIndexJoin、Distinct、Aggregate 的分区行）。
 - **公共记录帧**：`SpillRecordWriter` / `SpillRecordReader`（
   `query/physical_plan/spill/spill_records.*`）使用
   `[u32 payload_len][payload]`，长度不含前缀自身；读写按 64 KiB 缓冲；单记录上限
@@ -418,20 +428,33 @@ Spill 不是 OS 换页/swap，也不是把整条查询 dump 到磁盘：算子�
   只在当前文件尾追加完整记录；写入端不 `lseek` 回写、不 `ftruncate`、不覆盖已有
   记录，`readAt` 使用 `pread` 也不改变写入偏移。删除只发生在整文件/整分区粒度
   （`SpillFile` 析构 unlink、`SpillableRowStore::release(partition)` 删除该分区
-  文件、`SpillContext` 析构删除语句目录、启动清理删除遗留 `q-*` 目录）。HashJoin
-  重分区时父分区文件整体删除、子分区使用新文件；不会删除文件中的某些记录。
+  文件、`SpillContext` 析构删除语句目录、启动清理删除遗留 `q-*` 目录）。各算子
+  递归分区时父分区文件整体删除、子分区使用新文件；不会删除文件中的某些记录。
   写入中途失败时查询失败并走清理，不做文件内修补或部分截断。
 - **Sort run 文件**（`ExternalSorter`）：16 字节固定头
   `magic="EGSR"(4B) + version=u32(1) + num_cols=u32 + num_keys=u32`；后接按
   comparator 排好序的记录。每条 payload 是 `num_cols + num_keys` 个
   `RuntimeValueCodec` Value，无逐行 schema/列数头（由 run 头决定）；EOF 表示
   run 结束。归并按 `num_cols + num_keys` 解码并用同一 comparator 做 k 路归并。
-- **`SpillableRowStore` / HashJoin 分区文件**：8 字节固定头
+- **`SpillableRowStore` 分区文件**：8 字节固定头
   `magic="EGRW"(4B) + version=u32(1)`；每条记录 payload 为
   `u32 cell_count` + 连续 `cell_count` 个 Value，因而不同分区/行可有不同列数
-  （HashJoin 的 build/probe 分区都使用此格式）。分区在首次写入时才创建文件；
+  （HashJoin、DynamicIndexJoin、Distinct、Aggregate 都使用此格式）。分区在首次写入时才创建文件；
   空分区可以没有文件。`scan` 读端头记录，`release` 删除分区文件，`finalizeAsync`
   刷出全部写缓冲。
+- **DynamicIndexJoin 分区行**（EGRW）：source 分区存完整 source 行（按 join key
+  digest 分区）；match 分区存完整 index-chain 输出行（按 join key digest 分区）；
+  dynamic key 分区存单 cell 的原始 key Value（按 key digest 分区）。source 只消费
+  一次；key 分区在叶子去重后分批执行只读 index chain，重复 key 不会重复扫描。
+- **Distinct**（EGRW）：已见 digest 分区行只有一个 `BytesValue` cell，内容为
+  `u32 cell_count + cell_count×u64 cells + cell_count×u8 is_entity`（本机字节序）；
+  切换后的输入行按原输入列 Value 存入行分区。EOF 后逐分区加载 digest 集合、扫描
+  行分区去重。
+- **Aggregate**（EGRW）：group state 行是 group key cells 加每个非 DISTINCT 真实
+  聚合的状态导出 Value；独立 DISTINCT 去重表行是 group key cells 加该聚合首次出现
+  的完整参数 Value（多参数聚合包括其余参数）。group 状态和 DISTINCT 表都先按
+  group key 分区；DISTINCT 表在最终阶段可继续按 distinct key 分区。
+- 以上算子均复用现有 EGRW 头、记录帧和 Value 编码，没有新增 magic 或格式版本。
 - **Value 编码**（`RuntimeValueCodec`）：每个值 1 字节 tag，数值为
   `Value` variant 的 index：
 
@@ -486,8 +509,8 @@ Spill 不是 OS 换页/swap，也不是把整条查询 dump 到磁盘：算子�
 - `ExternalSorter` 负责内存 run → 排序 run 文件 → k 路归并，Sort 已使用；
   `SpillableRowStore` 提供 append(partition, chunk)、finalize、scan(partition)、
   spill(partition)、spilled(partition) 的通用分区行存储（内存/磁盘可替换），
-  HashJoin 已接入（流式 `appendRow` 直接写分区文件）；Distinct / DynamicIndexJoin
-  尚未接入，不在本阶段改算子计划。
+  HashJoin、DynamicIndexJoin、Distinct 与 Aggregate 都已接入；新算子在切换后使用
+  `appendRow` 直接写预 spill 的分区文件，不改变计划形状。
 - `SpillMemoryManager` / `SpillMemoryState` 提供 requested/granted fair-share
   预留。所有构建块只做执行期临时数据，不创建 WT 表、不参与事务提交；语句结束后
   文件删除，不影响数据库快照/回滚语义。
@@ -544,49 +567,92 @@ Spill 不是 OS 换页/swap，也不是把整条查询 dump 到磁盘：算子�
 
 ### 6.3 DynamicIndexJoin
 
-- 先复用 `SpillableRowStore` 处理 **source 行**：source 只执行一次，按其 join key
-  分区落盘；逐分区加载 source hash table，与 index chain 产出的 match 行连接。
-  这一步与 [index-access.md:587](../operators/index-access.md#L587) 的路线一致。
-- **distinct dynamic key 集合**是第二个无界状态，不能留在“v1 记忆”里静默增长：
-  它必须进入预算；超预算时按 key 分区写盘，并按 key 批次执行只读的 index chain，
-  match 行再按 join key 路由到分区，与 source 分区汇合。该做法会重复执行 index
-  chain（不是 source），实现前必须验证 index chain 是纯读、可重入且每次执行
-  不影响结果；若合约不成立，v1 只能对 key 集合报明确预算错误，不能伪造可重入。
-- 验收必须断言 source 执行次数为 1、EXPLAIN 仍显示 `DynamicIndexJoin`（无
-  `ReexecuteSource`），强制小预算下结果与内存版一致；spill 失败不重执行 source。
+已实现（阶段 2）：
+
+- 预算内保持 source map + distinct key map 的内存快路径。
+- source 行或 distinct dynamic key 任一触发预算/grant 压力时进入分区模式：
+  1. source 行按 join key digest 分成 16 个 `SpillableRowStore` 分区；
+  2. 可索引的 dynamic key 按 key digest 写入另一个 16 分区行存储；
+  3. EOF 后逐 key 分区去重、设置 `IndexScanValues` 并执行只读 index chain，match 行
+     再按 join key digest 路由到 match 行存储；
+  4. source 分区与 match 分区按 join key 做 Grace 式逐分区连接，单分区仍超预算时按
+     下一级 hash 递归拆分（最多 4 层），超过限制报 `MemoryLimitExceeded`；
+  5. null key 过滤、`max_build_rows` 行数护栏和 `build` 侧契约保持不变。
+- `index_chain` 是 `IndexScanValues + 反向 Expand` 的只读链，可以按 key 叶子重复执行；
+  **source 仍只执行一次**，不会引入 `ReexecuteSource`。算子的 `profileDetails()`
+  暴露 `source_passes`、`key_scan_batches` 与 `null_key_rows`（跳过的 null
+  dynamic key 行数），供 PROFILE 断言 source 单次消费、key 分区重入和 null
+  dynamic key 跳过。
+- 切换到分区模式并写出 source/key 后，释放 source map、key set、index-values
+  vector 的容器容量，避免账本已归零但 bucket/capacity 仍占 RSS。
+- 验收：小预算强制 spill 与内存版按多重集一致；source 执行计数为 1；EXPLAIN 仍显示
+  `DynamicIndexJoin` 且无 `ReexecuteSource`；spill 失败不重执行 source，临时文件清理。
+- 当前限制：`max_build_rows` 仍是行数护栏；CBO 成本尚未计 spill；无 `ORDER BY` 的
+  match 顺序不保证（§3.4）。
 
 ### 6.4 HashAggregate
 
-HashAggregate 比 HashJoin 难：聚合状态是算子外部无法解释的 `AggStateBase`，
-当前 `FunctionDef` 只有 init/update/finalize（[function_def.hpp:29](../../../../src/query/function/function_def.hpp#L29)），
-没有序列化/合并回调。不能像 HashJoin 一样把 hash table 直接写到磁盘再读回。
+已实现（阶段 3，采用 DuckDB 风格的 B 方向）：
 
-建议方案（推荐，阶段 3 实施前再确认接口细节）：
-
-1. 给 `FunctionDef` 增加**可选**的 aggregate 状态回调：序列化到 spill record、
-   从 record 反序列化、合并两个 partial state。只有实现这些回调的 aggregate
-   才允许进入分组状态 spill；未实现的函数超预算时报明确错误，不静默退化。
-2. 按 group key 的 hash 分区保存 `GroupState`。预算不足时把若干分区的
-   `GroupState`（group key + 各 `AggStateBase` + 各 DISTINCT 集合）序列化落盘、
-   释放内存；后续输入按分区继续增量处理，EOF 时按分区读回/合并并 finalize。
-   DISTINCT 集合需要同样的序列化/合并能力，不能只覆盖 `AggStateBase`。
-3. `collect` / `percentile` 的组内列表/状态可能巨大；它们的状态可以 spill，
-   但**最终输出单行**仍可能超过预算，必须单独限制并明确报错。
-
-备选方案（不推荐作为默认）：把求值后的输入行按 group key 分区落盘，EOF 后逐分区
-聚合，完全复用 Sort/RowStore。它不改聚合函数接口，但把所有分组查询都变成
-输入行落盘；低基数分组（`count(*)`、小 `GROUP BY`）会从 O(groups) 状态退化成
-O(input) 临时字节，破坏当前流式聚合的核心优势。仅在没有可行状态接口时才考虑。
+- **状态回调**：`FunctionDef` 增加可选的 `agg_export_state`、`agg_import_state`
+  （接收可 move 的 `Value`）和 `agg_combine_state`。内置 `count/sum/avg/min/max/
+  collect/percentileDisc/percentileCont` 全部实现；缺失回调的聚合在需要 spill 时
+  报带聚合名的 `MemoryLimitExceeded`，不静默降级。状态外壳是 `Value`，落盘仍由
+  `RuntimeValueCodec` 完成；复杂聚合表达式由内部聚合状态承担。
+- **惰性切换，保留无 spill 快路径**：首次真正需要溢写前，DISTINCT 聚合仍使用当前
+  typed `AggregateDistinctSet` 和即时状态更新；首次触发时把各 group 的 DISTINCT
+  集合转换为独立 DISTINCT 表，清除内联 DISTINCT 状态，然后才进入分区模式。因此
+  默认预算、低基数查询的路径和性能不变。
+- **group 状态溢写**：分组查询把 group state（group key + 各非 DISTINCT 聚合的
+  导出状态）按 group key hash 分区写入 RowStore；后续输入产生新的 partial state，
+  EOF 时按 group key 导入并用 `agg_combine_state` 合并。单分区仍放不下时递归
+  拆分（最多 4 层）。不再为分组聚合重放输入行。最终化时若同一 group leaf 内多个
+  group 的 DISTINCT 重建状态合计超预算，会放弃当前 leaf 的部分状态、保留 distinct
+  表分区，再按 group key 拆分并重新处理；不会因为多 group 合计而直接误报。
+- **独立 DISTINCT 表**：每个 DISTINCT 聚合一张表，key 是 group key + 第一个参数，
+  记录保存首次出现的完整参数（多参数聚合还保存其余参数）。这张表自身按 group
+  key 分区，最终阶段可继续按 distinct key 分区；同一个 DISTINCT key 只在最终
+  去重后喂给聚合状态一次，避免 `count(DISTINCT)` 等重复计数。全局
+  `count(DISTINCT ...)` 在最终状态很小时可以完成。
+- **全局单 group finalize**：无 `GROUP BY` 时，single group 的非 DISTINCT 状态
+  始终留在内存；EOF 只在该内存状态上初始化 DISTINCT 状态、逐表消费 distinct
+  entries 并直接输出，不再把非 DISTINCT 状态经由 group state store 导出/导入。
+  DISTINCT 表仍按需分区。
+- **边界与语义**：
+  - 无 `GROUP BY` 的全局非 DISTINCT 状态仍在内存中累积并在 EOF 直接 finalize；
+    若它自身超过预算，报明确 `MemoryLimitExceeded`，不会伪装成可溢写。
+  - 多个 group 的 DISTINCT 最终状态合计超预算时走上述 group-key 回退；只有单个
+    group 的最终状态或最终输出行本身超过预算（例如该 group 的 `collect` 或
+    `percentile` 列表/状态）才明确报错，不能用分区降低最终一行的大小。
+  - 合并 partial state 后，`collect` 元素顺序和浮点求和结合顺序不保证与单线程逐行
+    结果完全相同（§3.4 的多重集口径）；`collect(DISTINCT)` 还可能经受 DISTINCT
+    表遍历顺序影响。
+  - 非 DISTINCT percentile 的 `p` 在 partial combine 中按 spill 顺序更新，null p
+    保持 sticky；DISTINCT percentile 的 `p` 若无法在计划期判定为常量/参数（例如
+    列引用、行依赖表达式或 volatile 函数），DISTINCT 表重建无法保持首次出现顺序，
+    当前明确拒绝 spill（`MemoryLimitExceeded`）；常量或参数 p 可 spill。
+- **内存账本收尾**：spill 转换、递归 split 和清空后释放 map/set/vector 的 bucket
+  与 capacity；释放/收缩以及预留失败路径同步/回滚 `SpillMemoryState` 的
+  actual/requested，避免 `clear()` 后容量仍占 RSS 或 requested 保留过多 grant。
+  多参数 DISTINCT 的 extra args 使用增量字节计数，避免每行扫描整张 map。
+- **与旧建议的差异**：不把 DISTINCT 集合当作普通聚合状态做串行化/合并（那会在
+  partial merge 中重复计数），而是拆成独立去重表；因此只需要状态 export/import/
+  combine，不需要 DISTINCT 集合的 merge 回调。
 
 ### 6.5 Distinct
 
-- 预算内保持现有流式快速路径（输入顺序输出首次出现的行）。
-- 超过预算时把已见 digest 集合按 digest 分区写入 spill，并把**切换之后**的输入行
-  （含 payload）按相同分区写入 RowStore；EOF 后逐分区加载 digest 集合、扫描该
-  分区输入、去重并输出未见过的行。切换前已经输出的行不能重放；同一行必须落到
-  同一分区，保证跨分区不会漏判重复。
-- 单个分区的 digest 集合仍超预算时递归分区或明确报错；不能把“分区”当作逃避
-  预算。输出顺序按 §3.4 的约定验收。
+已实现（阶段 3）：
+
+- 预算内保持现有流式快速路径（输入顺序、首次出现输出）。
+- 超过预算时把当前已见 digest 集合按 digest 分区写入 digest 行存储，并把切换后的
+  输入行（完整输入列）按同一 digest 分区写入 RowStore；切换前已输出的行不重放。
+- EOF 后逐分区加载 digest 集合、扫描行分区、跳过已见行并输出新行。若处理过程中
+  digest 集合继续增长并超过预算，把当前已见集合和尚未处理的行按下一级 hash
+  重新分区；同一行始终落在同一分区。单分区仍无法拆分（极度倾斜或预算过小）时
+  报明确错误，不无限递归。
+- digest 行使用 §5.2.1 的单 `BytesValue` 编码；行分区使用原输入 schema/value。
+- 验收按 §3.4 的多重集口径比较（自然输出顺序可变化）；临时文件在成功、失败和
+  提前结束路径都必须清理（`DistinctSpillEarlyLimitCleansFiles` 覆盖提前 LIMIT）。
 
 ## 7. 不在本轮范围的内存面
 
@@ -623,8 +689,8 @@ O(input) 临时字节，破坏当前流式聚合的核心优势。仅在没有�
 `spillFiles` / `spillWriteBytes` / `spillReadBytes` / `spillPeakBytes`），
 并在算子级 `ProfileNode` 输出 `spill_files` / `spill_write_bytes` /
 `spill_read_bytes`（Bolt 节点 `eugraph` map：`spillFiles` / `spillWriteBytes` /
-`spillReadBytes`）。Sort 与 HashJoin 已填充算子级数据；requested/granted 状态与
-分区数尚未输出。
+`spillReadBytes`）。Sort、HashJoin、DynamicIndexJoin、Distinct 与 Aggregate 都已
+填充算子级数据；requested/granted 状态与分区数尚未输出。
 Thrift/shell 的 `ProfileNode`/`QueryProfile` IDL optional 字段尚未新增，需单独修改
 `proto/eugraph.thrift` 并重新生成后再覆盖。
 
@@ -654,8 +720,8 @@ spill 是否已开启、临时目录路径（不记录数据内容）。`EXPLAIN
 |---|---|---|
 | 0 配置与记账 | JSON 配置文件（`--config`、校验、优先级）、`MemoryTracker` / `MemoryReservation` 层次、GraphManager/QueryContext 接线、PROFILE 观测；只接账本/预算检查，不接 spill；默认 1 GiB / 4 GiB / 8 GiB 生效 | 配置解析/优先级/非法输入单测；输入未超预算时行为/性能不变；超预算返回明确 `MemoryLimitExceeded`（不再 OOM）；计费/观测单测、仓库全量构建、`query_executor_tests` 相关用例通过；文档同步 |
 | 1 Spill 基础设施 + Sort | 文件生命周期、Value 编解码、SpillableRowStore/ExternalSorter、requested/granted spill 预算管理；Sort 外部归并；修 Sort runtime-LIMIT 路径的有界性 | 强制小预算 Sort 与内存路径结果一致；运行期 LIMIT 不再保留全部 chunk；取消/失败清理/磁盘上限测试通过；无 spill 时无性能回归；PROFILE 能证明 spill 路径生效 |
-| 2 HashJoin + DynamicIndexJoin | Grace Hash Join + 分区/倾斜边界；DynamicIndexJoin 的 source 行 store；按评审确认 dynamic key 集合的 spill 范围 | 分区与强制 spill 结果一致；source 执行一次；`build_left` 等策略仍由 descriptor 透传；旧 `max_build_rows` 语义有迁移文档和测试 |
-| 3 HashAggregate + Distinct | Aggregate 状态序列化/合并接口、group 分区 spill；Distinct 分区去重；组内 collect/DISTINCT 输出边界 | 高 group 基数强制 spill 结果一致；低基数查询不因 spill 退化；collect/单行无界时明确错误或按上限策略；测试覆盖状态 encode/decode/merge |
+| 2 HashJoin + DynamicIndexJoin | Grace Hash Join + 分区/倾斜边界；DynamicIndexJoin 的 source 行、distinct dynamic key 和 match 行分区，key 叶子重入只读 index chain | 分区与强制 spill 结果一致；source 执行一次；`build_left` 等策略仍由 descriptor 透传；DIA 的 `max_build_rows` 仍作为行数护栏保留 |
+| 3 HashAggregate + Distinct | 已实现：Aggregate state export/import/combine、group 状态分区合并、首次 spill 时切换独立 DISTINCT 去重表；Distinct 分区去重和运行期增长再分区 | 高 group 基数强制 spill 结果一致；全局 `count(DISTINCT)` 小输出可 spill；单 group 最终状态/输出过大明确报错；测试覆盖状态 import/combine 及 DISTINCT 去重 |
 | 4 收口与兼容 | 旧 row 预算的交接与迁移收口、全局 spill 监控（如需）、LDBC 21 条语义对照、受影响 TCK 子集、性能 A/B、配置与使用文档定稿 | 旧预算迁移有文档和测试；默认配置受保护；`EUGRAPH_SPILL_OFF` / 显式 0 回退可执行；所有未执行项如实记录 |
 
 阶段 1 已落地的范围：`SpillContext` / `SpillFile`、`RuntimeValueCodec`、
@@ -663,8 +729,10 @@ spill 是否已开启、临时目录路径（不记录数据内容）。`EXPLAIN
 `SpillableRowStore` / `ExternalSorter`、Sort 全量外部归并、运行期 LIMIT 有界堆、
 启动时遗留目录清理、Sort 的配置触发 spill 正确性/清理测试，以及 PROFILE 的语句级
 和算子级 spill 汇总。阶段 2 已完成 HashJoin 的 Grace Hash Join 分区溢写及
-build-left 测试。尚未覆盖：DynamicIndexJoin / Aggregate / Distinct 的 spill、
-HashJoin 的 `max_build_rows` 迁移、Thrift/shell 字段、取消路径的专门测试、
+build-left 测试，以及 DynamicIndexJoin 的 source/key 分区与 index chain 重入。
+阶段 3 已完成 Distinct 分区去重，以及 Aggregate 的状态 export/import/combine、
+group 状态分区和独立 DISTINCT 去重表。尚未覆盖：阶段 4 的收口、HashJoin 与
+DynamicIndexJoin 的 `max_build_rows` 迁移、Thrift/shell 字段、取消路径的专门测试、
 无 spill 性能 A/B、磁盘满/IO 注入测试。
 
 每一阶段独立提交/评审和回退；默认预算（1 GiB / 4 GiB / 8 GiB）已在阶段 0 固化，
@@ -672,18 +740,17 @@ HashJoin 的 `max_build_rows` 迁移、Thrift/shell 字段、取消路径的专�
 报 `MemoryLimitExceeded` 而不是 OOM，这是本轮确认的预期行为；可用配置/环境变量
 调高或设为 0 作为回退。
 
-## 10. 兼容性、回滚与待确认
+## 10. 兼容性、回滚与开放问题
 
 ### 10.1 兼容性
 
 - 默认预算 1 GiB / 4 GiB / 8 GiB、spill 默认开启，自阶段 0 起生效；显式设为 0 可
   关闭对应上限，`EUGRAPH_SPILL_OFF=1` 只关闭落盘。未达预算的查询保持原路径与性能；
   这是本轮确认的用户可见行为变化（原先可能 OOM 的大查询现在得到明确错误或走 spill）。
-- `EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS`：阶段 0–1 保持现状；阶段 2 之后它是 CBO 的
-  HashJoin 可行性阈值，运行期行数硬错误仅在显式把内存预算设为 0 时保留。**在有限默认
-  预算和 HashJoin spill 都可用之前，不得删除运行时 row guard。**
+- `EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS`：仍是 CBO 的 HashJoin 可行性阈值；运行期
+  `max_build_rows` 行数护栏继续保留，尚未迁移为纯字节账本。
 - `DynamicIndexJoin` 的 `max_build_rows` 同理；`EUGRAPH_FORK_SPOOL_MAX_ROWS` 等
-  现有参数不删除，迁移到统一字节账本属于后续工作。
+  现有参数也不删除，迁移到统一字节账本属于后续工作。
 - JSON/环境变量的默认值和字段以
   [configuration.md](../../../program/design/configuration.md) 为准；默认值或字段
   改动同样需要评审与文档更新。
@@ -696,21 +763,20 @@ HashJoin 的 `max_build_rows` 迁移、Thrift/shell 字段、取消路径的专�
 - 阶段 0/1/2/3 各自使用独立开关和测试数据；回滚某个阶段的实现不依赖数据迁移。
 - 临时目录不受回滚影响；启动清理是幂等的。
 
-### 10.3 待开发者确认的问题（建议方案已写在正文）
+### 10.3 已确认决策与剩余问题
 
-默认预算、JSON 配置文件方向和 spill 目录/配额已按本轮确认；以下仍是实现前需要
-确认的问题：
+默认预算、JSON 配置文件方向和 spill 目录/配额已按本轮确认；以下决策也已确认：
 
-1. **输出顺序契约**：建议无 `ORDER BY` 的 Aggregate/Distinct/HashJoin/
-   DynamicIndexJoin 只承诺多重集一致，spill 可改变自然顺序；若要保留现有 first-seen
-   顺序，需额外外部排序/序号，成本更高。
-2. **HashAggregate 接口**：是否接受扩展 `FunctionDef` 的可选 aggregate
-   encode/decode/merge 回调（推荐），还是接受输入行分区落盘的降级方案。
-3. **DynamicIndexJoin 的 distinct key 集合**：是否在阶段 2 一并实现 key 分区 +
-   index chain 重入（推荐，需先验证可重入契约），还是先只做 source 行 spill、key
-   集合超预算报错。
-4. **进程级 spill 总配额**：当前只有单语句 8 GiB 峰值上限；多个并发查询会叠加，
-   且默认 `<data_dir>/spill` 与数据共享文件系统。是否增加
+1. **输出顺序契约**：无 `ORDER BY` 的 Aggregate/Distinct/HashJoin/
+   DynamicIndexJoin 只承诺多重集一致，spill 可改变自然顺序；`collect` 元素顺序
+   和浮点求和结合顺序也不作额外保证。
+2. **HashAggregate 接口**：采用阶段 3 的 B 方向：可选的 aggregate
+   export/import/combine 回调，首次 spill 时转换为独立 DISTINCT 去重表；不采用
+   输入行分区落盘作为默认方案，也不对 DISTINCT 集合做 partial merge。
+3. **DynamicIndexJoin 的 distinct key 集合**：阶段 2 一并实现 key 分区 +
+   index chain 重入，source 保持单次消费。
+4. **未决：进程级 spill 总配额**：当前只有单语句 8 GiB 峰值上限；多个并发查询会
+   叠加，且默认 `<data_dir>/spill` 与数据共享文件系统。是否增加
    `query.spill.global_max_bytes`（以及默认值 / 预留磁盘空间策略），需要在阶段 4
    前确认。
 

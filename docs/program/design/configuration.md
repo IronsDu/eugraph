@@ -1,7 +1,7 @@
 # 服务配置与 JSON 配置文件设计
 
-> 状态：部分实现（阶段 0 + 阶段 1 Sort + 阶段 2 HashJoin：JSON 配置、优先级、校验、
-> 内存预算、Sort spill 与 HashJoin spill 已实现）。
+> 状态：阶段 0–3 已实现（JSON 配置、优先级、校验、内存预算、Sort/HashJoin/
+> DynamicIndexJoin/Distinct/Aggregate spill 已实现；阶段 4 收口待办）。
 > 本文内容：`eugraph-server` 的 JSON 配置文件、CLI/环境变量优先级、严格校验，以及
 > P10 内存/溢写配置的映射。
 > 关联：[server.md](../usage/server.md)、
@@ -10,8 +10,9 @@
 > [loader-design.md](loader-design.md)。
 
 > 阶段 0 已落地 `ServerConfig`、`--config`、JSON 校验、CLI/env/JSON 优先级，以及
-> `query.memory` / `query.spill` 字段解析；阶段 1/2 已把 `query.spill.*` 接到
-> Sort 全量排序与 HashJoin 的临时文件落盘与归并，其他算子的 spill 仍待后续阶段。
+> `query.memory` / `query.spill` 字段解析；阶段 1–3 已把 `query.spill.*` 接到
+> Sort、HashJoin、DynamicIndexJoin、Distinct 与 Aggregate 的临时文件落盘、状态合并
+> 与去重；阶段 4 收口待办。
 
 ## 0. 决策摘要
 
@@ -262,5 +263,6 @@ eugraph-server: invalid config '/etc/eugraph/server.json': server.comput_threads
 4. JSON 中的相对路径相对配置文件目录解析，CLI/env 路径相对进程当前目录；
 5. P10 预算项 v1 只通过 JSON/env 配置，不新增 CLI flags（现有 server flag 仍可覆盖
    JSON 中对应字段）；
-6. 阶段 1/2 已实现 Sort 全量排序与 HashJoin 的 spill 落盘与归并；`query.spill.*`
-   对 Sort/HashJoin 已生效。Aggregate/Distinct/DynamicIndexJoin 等其他算子尚未接入 spill。
+6. 阶段 1–3 已实现 Sort、HashJoin、DynamicIndexJoin、Distinct 与 Aggregate 的
+   spill；`query.spill.*` 对这些算子均已生效。阶段 4 的收口项（包括是否增加进程级
+   spill 总配额）仍待确认。

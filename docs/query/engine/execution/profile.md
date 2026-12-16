@@ -113,11 +113,11 @@ ProfileNode
 | `self_cpu_ms` / `inclusive_cpu_ms` | `CLOCK_THREAD_CPUTIME_ID` | 线程 CPU 时间；跨线程恢复时只统计同线程区间（沿用现有逻辑） |
 | `memory_peak_bytes` | 算子级 `MemoryTracker` | 该算子显式计费状态的字节峰值；未接入算子的节点为 0 |
 | `memory_limit_hits` | 算子级 `MemoryTracker` | 该算子的预算预留失败次数 |
-| `spill_files` | 算子级 spill 统计 | 该算子产生的 spill 临时文件/分区数（当前 Sort、HashJoin） |
+| `spill_files` | 算子级 spill 统计 | 该算子产生的 spill 临时文件/分区数（当前 Sort、HashJoin、DynamicIndexJoin、Distinct、Aggregate） |
 | `spill_write_bytes` / `spill_read_bytes` | 算子级 spill 统计 | 该算子累计写入/读回的 spill 字节数；未 spill 的算子为 0 |
 | `query_memory_peak_bytes` / `query_memory_limit_bytes` | 语句级 `MemoryTracker` | 语句工作集峰值与硬上限（0 表示无限） |
 | `global_memory_peak_bytes` / `global_memory_limit_bytes` | 进程级 `MemoryTracker` | 进程工作集峰值与硬上限；同一进程多图共享 |
-| `spill_files` | 语句 `SpillContext` | 本语句创建的 spill 临时文件数（当前为 Sort run 数） |
+| `spill_files` | 语句 `SpillContext` | 本语句创建的 spill 临时文件数（当前包括 Sort run 与各算子的 row-store 分区文件） |
 | `spill_write_bytes` / `spill_read_bytes` | 语句 `SpillContext` | 本语句累计写入/读回的 spill 字节数，含文件头与记录 |
 | `spill_peak_bytes` | 语句 `SpillContext` | 本语句同时存在的 spill 临时文件字节峰值 |
 

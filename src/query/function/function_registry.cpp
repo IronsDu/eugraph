@@ -1,6 +1,8 @@
 #include "query/function/function_registry.hpp"
 
+#include "common/types/query_error.hpp"
 #include "query/dataset/data_chunk.hpp"
+#include "query/dataset/memory_size.hpp"
 
 #include "query/function/aggregate/avg_function.hpp"
 #include "query/function/aggregate/collect_function.hpp"
@@ -1050,6 +1052,201 @@ uint64_t memoryPercentileState(const AggStateBase& s) {
     return static_cast<const aggregate::PercentileStateBase&>(s).memoryBytes();
 }
 
+[[noreturn]] void invalidAggregateState(const char* name) {
+    throw QueryException(QueryErrorKind::ExecutionFailed,
+                         std::string("SpillIoError: invalid serialized state for aggregate '") + name + "'");
+}
+
+ListValuePtr takeStateList(Value&& value, const char* name) {
+    auto* list = std::get_if<ListValuePtr>(&value);
+    if (list == nullptr || !*list)
+        invalidAggregateState(name);
+    return std::move(*list);
+}
+
+Value exportCountState(const AggStateBase& s) {
+    return Value(static_cast<const aggregate::CountState&>(s).value);
+}
+std::unique_ptr<AggStateBase> importCountState(Value&& value) {
+    auto* count = std::get_if<int64_t>(&value);
+    if (count == nullptr)
+        invalidAggregateState("count");
+    auto state = std::make_unique<aggregate::CountState>();
+    state->value = *count;
+    return state;
+}
+void combineCountState(AggStateBase& dst, AggStateBase& src) {
+    static_cast<aggregate::CountState&>(dst).value += static_cast<aggregate::CountState&>(src).value;
+}
+
+Value exportInt64SumState(const AggStateBase& s) {
+    return Value(static_cast<const aggregate::Int64SumState&>(s).value);
+}
+std::unique_ptr<AggStateBase> importInt64SumState(Value&& value) {
+    auto* sum = std::get_if<int64_t>(&value);
+    if (sum == nullptr)
+        invalidAggregateState("sum(int64)");
+    auto state = std::make_unique<aggregate::Int64SumState>();
+    state->value = *sum;
+    return state;
+}
+void combineInt64SumState(AggStateBase& dst, AggStateBase& src) {
+    static_cast<aggregate::Int64SumState&>(dst).value += static_cast<aggregate::Int64SumState&>(src).value;
+}
+
+Value exportDoubleSumState(const AggStateBase& s) {
+    return Value(static_cast<const aggregate::DoubleSumState&>(s).value);
+}
+std::unique_ptr<AggStateBase> importDoubleSumState(Value&& value) {
+    auto* sum = std::get_if<double>(&value);
+    if (sum == nullptr)
+        invalidAggregateState("sum(double)");
+    auto state = std::make_unique<aggregate::DoubleSumState>();
+    state->value = *sum;
+    return state;
+}
+void combineDoubleSumState(AggStateBase& dst, AggStateBase& src) {
+    static_cast<aggregate::DoubleSumState&>(dst).value += static_cast<aggregate::DoubleSumState&>(src).value;
+}
+
+Value exportAvgState(const AggStateBase& s) {
+    const auto& state = static_cast<const aggregate::AvgState&>(s);
+    auto list = mk<ListValue>();
+    list->elements.push_back(ValueStorage{Value(state.sum)});
+    list->elements.push_back(ValueStorage{Value(state.count)});
+    return Value(list);
+}
+std::unique_ptr<AggStateBase> importAvgState(Value&& value) {
+    auto list = takeStateList(std::move(value), "avg");
+    if (list->elements.size() != 2)
+        invalidAggregateState("avg");
+    auto* sum = std::get_if<double>(&list->elements[0].value);
+    auto* count = std::get_if<int64_t>(&list->elements[1].value);
+    if (sum == nullptr || count == nullptr)
+        invalidAggregateState("avg");
+    auto state = std::make_unique<aggregate::AvgState>();
+    state->sum = *sum;
+    state->count = *count;
+    return state;
+}
+void combineAvgState(AggStateBase& dst, AggStateBase& src) {
+    auto& target = static_cast<aggregate::AvgState&>(dst);
+    auto& source = static_cast<aggregate::AvgState&>(src);
+    target.sum += source.sum;
+    target.count += source.count;
+    source.sum = 0.0;
+    source.count = 0;
+}
+
+Value exportMinState(const AggStateBase& s) {
+    return static_cast<const aggregate::MinState&>(s).best;
+}
+std::unique_ptr<AggStateBase> importMinState(Value&& value) {
+    auto state = std::make_unique<aggregate::MinState>();
+    state->best = std::move(value);
+    return state;
+}
+void combineMinState(AggStateBase& dst, AggStateBase& src) {
+    auto& target = static_cast<aggregate::MinState&>(dst);
+    auto& source = static_cast<aggregate::MinState&>(src);
+    target.add(source.best);
+    source.best = Value{};
+}
+
+Value exportMaxState(const AggStateBase& s) {
+    return static_cast<const aggregate::MaxState&>(s).best;
+}
+std::unique_ptr<AggStateBase> importMaxState(Value&& value) {
+    auto state = std::make_unique<aggregate::MaxState>();
+    state->best = std::move(value);
+    return state;
+}
+void combineMaxState(AggStateBase& dst, AggStateBase& src) {
+    auto& target = static_cast<aggregate::MaxState&>(dst);
+    auto& source = static_cast<aggregate::MaxState&>(src);
+    target.add(source.best);
+    source.best = Value{};
+}
+
+Value exportCollectState(const AggStateBase& s) {
+    return Value(static_cast<const aggregate::CollectState&>(s).list);
+}
+std::unique_ptr<AggStateBase> importCollectState(Value&& value) {
+    auto state = std::make_unique<aggregate::CollectState>();
+    state->list = takeStateList(std::move(value), "collect");
+    for (const auto& element : state->list->elements)
+        state->payload_bytes_ += compute::estimateValuePayloadBytes(element.value, 4);
+    return state;
+}
+void combineCollectState(AggStateBase& dst, AggStateBase& src) {
+    auto& target = static_cast<aggregate::CollectState&>(dst);
+    auto& source = static_cast<aggregate::CollectState&>(src);
+    if (source.list && source.list != target.list) {
+        target.list->elements.reserve(target.list->elements.size() + source.list->elements.size());
+        for (auto& element : source.list->elements)
+            target.list->elements.push_back(std::move(element));
+    }
+    target.payload_bytes_ += source.payload_bytes_;
+    source.list = mk<ListValue>();
+    source.payload_bytes_ = 0;
+}
+
+Value exportPercentileState(const AggStateBase& s) {
+    const auto& state = static_cast<const aggregate::PercentileStateBase&>(s);
+    auto values = mk<ListValue>();
+    values->elements.reserve(state.values.size());
+    for (const auto& value : state.values)
+        values->elements.push_back(ValueStorage{value});
+
+    auto wrapper = mk<ListValue>();
+    wrapper->elements.push_back(ValueStorage{Value(state.p)});
+    wrapper->elements.push_back(ValueStorage{Value(state.p_is_null)});
+    wrapper->elements.push_back(ValueStorage{Value(values)});
+    return Value(wrapper);
+}
+template <typename State> std::unique_ptr<AggStateBase> importPercentileStateAs(Value&& value) {
+    auto wrapper = takeStateList(std::move(value), "percentile");
+    if (wrapper->elements.size() != 3)
+        invalidAggregateState("percentile");
+    auto* p = std::get_if<double>(&wrapper->elements[0].value);
+    auto* p_is_null = std::get_if<bool>(&wrapper->elements[1].value);
+    if (p == nullptr || p_is_null == nullptr)
+        invalidAggregateState("percentile");
+    auto values = takeStateList(std::move(wrapper->elements[2].value), "percentile");
+    auto state = std::make_unique<State>();
+    state->p = *p;
+    state->p_is_null = *p_is_null;
+    state->values.reserve(values->elements.size());
+    for (auto& element : values->elements) {
+        state->payload_bytes_ += compute::estimateValuePayloadBytes(element.value, 4);
+        state->values.push_back(std::move(element.value));
+    }
+    return state;
+}
+std::unique_ptr<AggStateBase> importPercentileDiscState(Value&& value) {
+    return importPercentileStateAs<aggregate::PercentileDiscState>(std::move(value));
+}
+std::unique_ptr<AggStateBase> importPercentileContState(Value&& value) {
+    return importPercentileStateAs<aggregate::PercentileContState>(std::move(value));
+}
+void combinePercentileState(AggStateBase& dst, AggStateBase& src) {
+    auto& target = static_cast<aggregate::PercentileStateBase&>(dst);
+    auto& source = static_cast<aggregate::PercentileStateBase&>(src);
+    if (source.p >= 0.0)
+        target.p = source.p;
+    target.p_is_null = target.p_is_null || source.p_is_null;
+    if (!source.values.empty()) {
+        target.values.reserve(target.values.size() + source.values.size());
+        for (auto& value : source.values)
+            target.values.push_back(std::move(value));
+    }
+    target.payload_bytes_ += source.payload_bytes_;
+    source.values.clear();
+    source.payload_bytes_ = 0;
+    source.p = -1.0;
+    source.p_is_null = false;
+}
+
 } // namespace
 
 void FunctionRegistry::registerAggregateBuiltins() {
@@ -1057,7 +1254,9 @@ void FunctionRegistry::registerAggregateBuiltins() {
 
     auto add = [this](std::string name, std::vector<binder::BoundType> args, BoundType ret, bool variadic,
                       bool keeps_nulls, AggInitFn init, AggUpdateFn update, AggFinalizeFn finalize,
-                      AggStateMemoryFn state_memory = nullptr, AggUpdateBatchFn update_batch = nullptr) {
+                      AggStateMemoryFn state_memory = nullptr, AggUpdateBatchFn update_batch = nullptr,
+                      AggExportStateFn export_state = nullptr, AggImportStateFn import_state = nullptr,
+                      AggCombineStateFn combine_state = nullptr) {
         FunctionDef def;
         def.name = std::move(name);
         def.arg_types = std::move(args);
@@ -1070,36 +1269,48 @@ void FunctionRegistry::registerAggregateBuiltins() {
         def.agg_finalize = finalize;
         def.agg_state_memory = state_memory;
         def.agg_update_batch = update_batch;
+        def.agg_export_state = export_state;
+        def.agg_import_state = import_state;
+        def.agg_combine_state = combine_state;
         functions_[def.name].push_back(std::move(def));
     };
 
     // count(*) is represented as count with no typed args.
-    add("count", {}, BoundType::Int64(), true, false, &initCountState, &updateCountState, &finalizeCountState);
+    add("count", {}, BoundType::Int64(), true, false, &initCountState, &updateCountState, &finalizeCountState, nullptr,
+        nullptr, &exportCountState, &importCountState, &combineCountState);
 
     add("sum", {BoundType::Int64()}, BoundType::Int64(), false, false, &initInt64SumState, &updateInt64SumState,
-        &finalizeInt64SumState);
+        &finalizeInt64SumState, nullptr, nullptr, &exportInt64SumState, &importInt64SumState, &combineInt64SumState);
     add("sum", {BoundType::Double()}, BoundType::Double(), false, false, &initDoubleSumState, &updateDoubleSumState,
-        &finalizeDoubleSumState);
+        &finalizeDoubleSumState, nullptr, nullptr, &exportDoubleSumState, &importDoubleSumState,
+        &combineDoubleSumState);
 
     add("avg", {BoundType::Int64()}, BoundType::Double(), false, false, &initAvgState, &updateAvgState,
-        &finalizeAvgState);
+        &finalizeAvgState, nullptr, nullptr, &exportAvgState, &importAvgState, &combineAvgState);
     add("avg", {BoundType::Double()}, BoundType::Double(), false, false, &initAvgState, &updateAvgState,
-        &finalizeAvgState);
+        &finalizeAvgState, nullptr, nullptr, &exportAvgState, &importAvgState, &combineAvgState);
 
-    add("min", {}, BoundType::Any(), true, false, &initMinState, &updateMinState, &finalizeMinState, &memoryMinState);
-    add("max", {}, BoundType::Any(), true, false, &initMaxState, &updateMaxState, &finalizeMaxState, &memoryMaxState);
+    add("min", {}, BoundType::Any(), true, false, &initMinState, &updateMinState, &finalizeMinState, &memoryMinState,
+        nullptr, &exportMinState, &importMinState, &combineMinState);
+    add("max", {}, BoundType::Any(), true, false, &initMaxState, &updateMaxState, &finalizeMaxState, &memoryMaxState,
+        nullptr, &exportMaxState, &importMaxState, &combineMaxState);
     add("collect", {}, BoundType::List(BoundType::Any()), true, false, &initCollectState, &updateCollectState,
-        &finalizeCollectState, &memoryCollectState, &updateCollectBatchState);
+        &finalizeCollectState, &memoryCollectState, &updateCollectBatchState, &exportCollectState, &importCollectState,
+        &combineCollectState);
 
     add("percentileDisc", {BoundType::Double(), BoundType::Double()}, BoundType::Double(), false, false,
-        &initPercentileDiscState, &updatePercentileDiscState, &finalizePercentileDiscState, &memoryPercentileState);
+        &initPercentileDiscState, &updatePercentileDiscState, &finalizePercentileDiscState, &memoryPercentileState,
+        nullptr, &exportPercentileState, &importPercentileDiscState, &combinePercentileState);
     add("percentileDisc", {BoundType::Int64(), BoundType::Double()}, BoundType::Int64(), false, false,
-        &initPercentileDiscState, &updatePercentileDiscState, &finalizePercentileDiscState, &memoryPercentileState);
+        &initPercentileDiscState, &updatePercentileDiscState, &finalizePercentileDiscState, &memoryPercentileState,
+        nullptr, &exportPercentileState, &importPercentileDiscState, &combinePercentileState);
 
     add("percentileCont", {BoundType::Double(), BoundType::Double()}, BoundType::Double(), false, false,
-        &initPercentileContState, &updatePercentileContState, &finalizePercentileContState, &memoryPercentileState);
+        &initPercentileContState, &updatePercentileContState, &finalizePercentileContState, &memoryPercentileState,
+        nullptr, &exportPercentileState, &importPercentileContState, &combinePercentileState);
     add("percentileCont", {BoundType::Int64(), BoundType::Double()}, BoundType::Double(), false, false,
-        &initPercentileContState, &updatePercentileContState, &finalizePercentileContState, &memoryPercentileState);
+        &initPercentileContState, &updatePercentileContState, &finalizePercentileContState, &memoryPercentileState,
+        nullptr, &exportPercentileState, &importPercentileContState, &combinePercentileState);
 }
 
 void FunctionRegistry::registerFunction(FunctionDef def) {

@@ -124,6 +124,45 @@ public:
         return bytes_;
     }
 
+    /// Remove and return up to `limit` keys. Used when converting the inline
+    /// set into a spillable distinct table in bounded batches.
+    std::vector<Value> takeKeys(size_t limit) {
+        std::vector<Value> values;
+        values.reserve(limit);
+        std::visit(
+            [&](auto& set) {
+                using Set = std::decay_t<decltype(set)>;
+                auto it = set.begin();
+                while (it != set.end() && values.size() < limit) {
+                    if constexpr (std::is_same_v<Set, IntSet>) {
+                        values.emplace_back(*it);
+                    } else if constexpr (std::is_same_v<Set, DoubleSet>) {
+                        values.emplace_back(*it);
+                    } else if constexpr (std::is_same_v<Set, BoolSet>) {
+                        values.emplace_back(*it != 0);
+                    } else if constexpr (std::is_same_v<Set, StringSet>) {
+                        values.emplace_back(*it);
+                    } else {
+                        values.push_back(std::move(*it));
+                    }
+                    it = set.erase(it);
+                }
+            },
+            set_);
+        return values;
+    }
+
+    /// Release all inline keys and the container's bucket storage.
+    void clear() {
+        std::visit(
+            [](auto& set) {
+                using Set = std::decay_t<decltype(set)>;
+                set = Set{};
+            },
+            set_);
+        bytes_ = 0;
+    }
+
 private:
     static constexpr uint64_t kEntryOverhead = 48;
     struct StringHash {
