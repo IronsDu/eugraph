@@ -879,69 +879,84 @@ SchemaConfig loadSchemaConfig(const std::filesystem::path& schema_path, const st
         }
     }
 
-    // ---- 非 strict：对未在 columns 声明的列按采样推断补上类型 ----
+    // ---- 非 strict：对未在 columns 声明的列按流式列值推断补上类型 ----
     if (!strict_types) {
         auto infer_missing = [&](std::vector<FileSpec>& files, bool is_edge) {
             for (auto& fs : files) {
-                CsvFile csv = readCsvFile(fs.path, resolveDialect(cfg, fs));
-                std::set<std::string> declared;
-                for (const auto& c : fs.columns)
-                    declared.insert(c.header.empty() ? c.name : c.header);
-                for (const auto& rl : fs.row_labels) {
-                    if (!rl.header.empty())
-                        declared.insert(rl.header);
-                }
-                bool has_dup_header = false;
-                {
-                    std::set<std::string> seen;
-                    for (const auto& h : csv.header)
-                        if (!seen.insert(h).second)
-                            has_dup_header = true;
-                }
-                for (size_t i = 0; i < csv.header.size(); ++i) {
-                    const std::string& h = csv.header[i];
-                    if (declared.count(h))
-                        continue;
-                    if (is_edge) {
-                        bool is_endpoint = false;
-                        for (const auto& c : fs.src)
-                            if ((c.header.empty() ? c.name : c.header) == h)
-                                is_endpoint = true;
-                        for (const auto& c : fs.dst)
-                            if ((c.header.empty() ? c.name : c.header) == h)
-                                is_endpoint = true;
-                        if (is_endpoint)
-                            continue;
-                    }
-                    if (has_dup_header) {
-                        spdlog::warn("[loader] {}: duplicate header '{}' left undeclared; skipped in non-strict "
-                                     "inference (declare it with header/index)",
-                                     fs.declared_file, h);
-                        continue;
-                    }
-                    bool all_int = true;
-                    for (const auto& row : csv.rows) {
-                        if (i >= row.fields.size() || row.fields[i].empty())
-                            continue;
-                        size_t pos = 0;
-                        try {
-                            std::stoll(row.fields[i], &pos);
-                        } catch (...) {
-                            all_int = false;
-                            break;
+                // 只看表头与逐行类型状态，不在内存中保留 rows。
+                struct MissingColumn {
+                    std::string name;
+                    size_t index;
+                    bool all_int;
+                };
+                std::vector<MissingColumn> missing;
+                streamCsvFile(
+                    fs.path, resolveDialect(cfg, fs),
+                    [&](std::vector<std::string>&& header) {
+                        std::set<std::string> declared;
+                        for (const auto& c : fs.columns)
+                            declared.insert(c.header.empty() ? c.name : c.header);
+                        for (const auto& rl : fs.row_labels) {
+                            if (!rl.header.empty())
+                                declared.insert(rl.header);
                         }
-                        if (pos != row.fields[i].size()) {
-                            all_int = false;
-                            break;
+                        bool has_dup_header = false;
+                        {
+                            std::set<std::string> seen;
+                            for (const auto& h : header)
+                                if (!seen.insert(h).second)
+                                    has_dup_header = true;
                         }
-                    }
+                        for (size_t i = 0; i < header.size(); ++i) {
+                            const std::string& h = header[i];
+                            if (declared.count(h))
+                                continue;
+                            if (is_edge) {
+                                bool is_endpoint = false;
+                                for (const auto& c : fs.src)
+                                    if ((c.header.empty() ? c.name : c.header) == h)
+                                        is_endpoint = true;
+                                for (const auto& c : fs.dst)
+                                    if ((c.header.empty() ? c.name : c.header) == h)
+                                        is_endpoint = true;
+                                if (is_endpoint)
+                                    continue;
+                            }
+                            if (has_dup_header) {
+                                spdlog::warn(
+                                    "[loader] {}: duplicate header '{}' left undeclared; skipped in non-strict "
+                                    "inference (declare it with header/index)",
+                                    fs.declared_file, h);
+                                continue;
+                            }
+                            missing.push_back(MissingColumn{h, i, true});
+                        }
+                    },
+                    [&](std::vector<std::string>&& row, int) {
+                        for (auto& col : missing) {
+                            if (!col.all_int)
+                                continue;
+                            if (col.index >= row.size() || row[col.index].empty())
+                                continue;
+                            size_t pos = 0;
+                            try {
+                                std::stoll(row[col.index], &pos);
+                            } catch (...) {
+                                col.all_int = false;
+                                continue;
+                            }
+                            if (pos != row[col.index].size())
+                                col.all_int = false;
+                        }
+                    });
+                for (const auto& col : missing) {
                     PropertySpec spec;
-                    spec.name = h;
-                    spec.header = h;
-                    spec.type = all_int ? CsvColumnType::INT64 : CsvColumnType::STRING;
+                    spec.name = col.name;
+                    spec.header = col.name;
+                    spec.type = col.all_int ? CsvColumnType::INT64 : CsvColumnType::STRING;
                     spec.type_declared = false;
-                    spdlog::info("[loader] {}: column '{}' not declared; inferred {}", fs.declared_file, h,
-                                 all_int ? "INT64" : "STRING");
+                    spdlog::info("[loader] {}: column '{}' not declared; inferred {}", fs.declared_file, col.name,
+                                 col.all_int ? "INT64" : "STRING");
                     fs.columns.push_back(std::move(spec));
                 }
             }
@@ -978,8 +993,8 @@ SchemaConfig loadSchemaConfig(const std::filesystem::path& schema_path, const st
     for (const auto& fs : cfg.vertex_files) {
         if (fs.row_labels.empty())
             continue;
-        CsvFile csv = readCsvFile(fs.path, resolveDialect(cfg, fs));
-        (void)resolveLabelColumns(fs.row_labels, csv.header, fs.declared_file + " (label)");
+        const auto header = readCsvHeader(fs.path, resolveDialect(cfg, fs));
+        (void)resolveLabelColumns(fs.row_labels, header, fs.declared_file + " (label)");
     }
 
     // ---- strict：未声明的列必须报错（指出文件与列名），而不是静默丢弃 ----
@@ -988,14 +1003,14 @@ SchemaConfig loadSchemaConfig(const std::filesystem::path& schema_path, const st
         // 后者无法表达同名表头出现两次（neo4j 惯例的 `:LABEL|:LABEL`），会把两列
         // 当成一列从而误报"未声明"。
         auto check_declared = [&](const FileSpec& fs, bool is_edge) {
-            CsvFile csv = readCsvFile(fs.path, resolveDialect(cfg, fs));
-            const size_t ncols = csv.header.size();
+            const auto header = readCsvHeader(fs.path, resolveDialect(cfg, fs));
+            const size_t ncols = header.size();
             std::vector<bool> claimed(ncols, false);
 
             // 按名字认领（返回是否认领成功）
             auto claim_by_name = [&](const std::string& name) {
                 for (size_t i = 0; i < ncols; ++i) {
-                    if (!claimed[i] && csv.header[i] == name) {
+                    if (!claimed[i] && header[i] == name) {
                         claimed[i] = true;
                         return true;
                     }
@@ -1032,7 +1047,7 @@ SchemaConfig loadSchemaConfig(const std::filesystem::path& schema_path, const st
                     // 也可以是独立的一列；两种都算已声明。
                     bool already = false;
                     for (size_t i = 0; i < ncols; ++i) {
-                        if (csv.header[i] == rl.header && claimed[i]) {
+                        if (header[i] == rl.header && claimed[i]) {
                             already = true;
                             break;
                         }
@@ -1053,7 +1068,7 @@ SchemaConfig loadSchemaConfig(const std::filesystem::path& schema_path, const st
             std::vector<std::string> missing;
             for (size_t i = 0; i < ncols; ++i) {
                 if (!claimed[i])
-                    missing.push_back(csv.header[i]);
+                    missing.push_back(header[i]);
             }
             if (!missing.empty()) {
                 std::string list;
@@ -1426,28 +1441,50 @@ void createRowLabels(shell::EuGraphRpcClient& client, const FileSpec& fs, const 
     // 按来源逐个取样：derived 直接建，列来源扫一遍取值（并集去重）
     std::vector<std::string> names;
     std::set<std::string> seen;
-    CsvFile csv;
-    bool csv_loaded = false;
-    for (const auto& src : fs.row_labels) {
+    const size_t source_count = fs.row_labels.size();
+    std::vector<std::vector<std::string>> source_values(source_count);
+    std::vector<std::set<std::string>> source_seen(source_count);
+    std::vector<int> columns(source_count, -1);
+    std::vector<bool> is_derived(source_count, false);
+    bool has_column_source = false;
+    for (size_t i = 0; i < source_count; ++i) {
+        const auto& src = fs.row_labels[i];
         if (!src.derived.empty()) {
+            is_derived[i] = true;
             for (const auto& d : src.derived) {
-                if (d != fs.element && seen.insert(d).second)
-                    names.push_back(d);
+                if (d != fs.element && source_seen[i].insert(d).second)
+                    source_values[i].push_back(d);
             }
-            continue;
+        } else {
+            has_column_source = true;
         }
-        if (!csv_loaded) {
-            csv = readCsvFile(fs.path, resolveDialect(config, fs));
-            csv_loaded = true;
-        }
-        const int col = resolveLabelColumn(src, csv.header, fs.declared_file + " (label)");
-        for (const auto& row : csv.rows) {
-            if (col >= static_cast<int>(row.fields.size()))
-                continue;
-            std::string v = applyCase(trim(row.fields[static_cast<size_t>(col)]), src.case_mode);
-            if (v.empty() || v == fs.element)
-                continue;
-            if (seen.insert(v).second)
+    }
+    if (has_column_source) {
+        streamCsvFile(
+            fs.path, resolveDialect(config, fs),
+            [&](std::vector<std::string>&& header) {
+                for (size_t i = 0; i < source_count; ++i) {
+                    if (!is_derived[i])
+                        columns[i] = resolveLabelColumn(fs.row_labels[i], header, fs.declared_file + " (label)");
+                }
+            },
+            [&](std::vector<std::string>&& row, int) {
+                for (size_t i = 0; i < source_count; ++i) {
+                    const int col = columns[i];
+                    if (col < 0 || col >= static_cast<int>(row.size()))
+                        continue;
+                    std::string v = applyCase(trim(row[static_cast<size_t>(col)]), fs.row_labels[i].case_mode);
+                    if (v.empty() || v == fs.element)
+                        continue;
+                    if (source_seen[i].insert(v).second)
+                        source_values[i].push_back(std::move(v));
+                }
+            });
+    }
+    // 按 source 顺序合并，保持原有的标签创建顺序。
+    for (size_t i = 0; i < source_count; ++i) {
+        for (const auto& v : source_values[i]) {
+            if (v != fs.element && seen.insert(v).second)
                 names.push_back(v);
         }
     }
@@ -1468,108 +1505,113 @@ void createRowLabels(shell::EuGraphRpcClient& client, const FileSpec& fs, const 
 void loadOneVertexFile(shell::EuGraphRpcClient& client, const FileSpec& fs, const SchemaConfig& config, int batch_size,
                        int64_t& written, int64_t& duplicates, ProgressReporter* progress) {
     const CsvDialect dialect = resolveDialect(config, fs);
-    CsvFile csv = readCsvFile(fs.path, dialect);
-    // 进度分母优先用预扫描值（记录数，与 readCsvFile 同规则）；未预扫描时退回本文件实际行数。
-    const int64_t file_rows = fs.expected_rows >= 0 ? fs.expected_rows : static_cast<int64_t>(csv.rows.size());
+    // 进度分母优先用预扫描值（记录数）；未预扫描时流式补算。
+    const int64_t file_rows =
+        fs.expected_rows >= 0 ? fs.expected_rows : static_cast<int64_t>(countCsvRecords(fs.path, dialect));
     if (progress != nullptr)
         progress->beginFile(fs.element, fs.declared_file, file_rows);
 
-    // 解析列号（属性 / 主键 / 行级标签）
-    auto props = fs.columns;
     const std::string where = fs.declared_file;
-    for (auto& p : props)
-        p.column = resolveColumn(p, csv.header, where + " (properties)", /*required=*/true);
-
-    std::vector<PropertySpec> pk = fs.pk;
-    for (auto& p : pk) {
-        // 主键元素的键是列名：属性名缺省 = 列名，类型必须是 columns 里声明的类型
-        const PropertySpec* declared = nullptr;
-        for (const auto& c : fs.columns) {
-            if (c.name == p.name) {
-                declared = &c;
-                break;
-            }
-        }
-        if (declared == nullptr)
-            throw std::runtime_error("schema: " + where + ": primary key property '" + p.name +
-                                     "' is not declared in columns");
-        if (!declared->type_declared)
-            throw std::runtime_error("schema: " + where + ": primary key property '" + p.name +
-                                     "' must declare a type in columns (primary key types are never inferred)");
-        PropertySpec resolved = *declared;
-        resolved.column = resolveColumn(resolved, csv.header, where + " (primary key)", /*required=*/true);
-        p = resolved;
-    }
-
-    // 行级标签：把所有来源解析成列号（derived 来源为 -1），逐行求并集去重
-    const std::vector<int> label_cols =
-        fs.row_labels.empty() ? std::vector<int>{} : resolveLabelColumns(fs.row_labels, csv.header, where + " (label)");
-
-    // 属性按该标签合并后的顺序排列，保证不同文件的列顺序不影响结果
     const auto& merged = config.merged_properties.at(fs.element);
     std::vector<int> prop_col_for_merged(merged.size(), -1);
-    for (size_t mi = 0; mi < merged.size(); ++mi) {
-        for (const auto& c : props) {
-            if (c.name == merged[mi].name) {
-                prop_col_for_merged[mi] = c.column;
-                break;
-            }
-        }
-    }
+    std::vector<int> label_cols;
+    std::vector<PropertySpec> pk;
 
     std::vector<thrift_service::VertexRecord> batch;
     batch.reserve(static_cast<size_t>(batch_size));
     int64_t file_written = 0, file_dup = 0;
-    for (const auto& row : csv.rows) {
-        thrift_service::VertexRecord rec;
-
-        auto& labels = *rec.labels();
-        labels.push_back(fs.element);
-        for (const auto& l : labelsForRow(fs, label_cols, row.fields)) {
-            if (std::find(labels.begin(), labels.end(), l) == labels.end())
-                labels.push_back(l);
-        }
-
-        auto& out_props = *rec.properties();
-        out_props.resize(merged.size());
-        for (size_t mi = 0; mi < merged.size(); ++mi) {
-            int col = prop_col_for_merged[mi];
-            if (col < 0 || col >= static_cast<int>(row.fields.size()))
-                continue;
-            PropertySpec spec = merged[mi];
-            spec.column = col;
-            out_props[mi] = toThriftValue(fs.declared_file, row.line_number, spec, row.fields[static_cast<size_t>(col)],
-                                          resolveDateFormat(config, fs));
-        }
-
-        for (const auto& p : pk) {
-            thrift_service::PkKey key;
-            key.name() = p.name;
-            key.value() = toThriftValue(fs.declared_file, row.line_number, p, row.fields[static_cast<size_t>(p.column)],
-                                        config.date_format);
-            rec.pk()->push_back(std::move(key));
-        }
-
-        batch.push_back(std::move(rec));
-        if (static_cast<int>(batch.size()) >= batch_size) {
-            const auto rows_in_batch = static_cast<int64_t>(batch.size());
-            auto resp = client.batchInsertVertices(fs.element, std::move(batch), config.graph);
-            file_written += *resp.inserted();
-            file_dup += *resp.duplicate_pk();
-            if (progress != nullptr)
-                progress->addRows(fs.element, fs.declared_file, rows_in_batch);
-            batch.clear();
-            batch.reserve(static_cast<size_t>(batch_size));
-        }
-    }
-    if (!batch.empty()) {
+    auto flush_batch = [&]() {
+        if (batch.empty())
+            return;
         const auto rows_in_batch = static_cast<int64_t>(batch.size());
         auto resp = client.batchInsertVertices(fs.element, std::move(batch), config.graph);
         file_written += *resp.inserted();
         file_dup += *resp.duplicate_pk();
         if (progress != nullptr)
             progress->addRows(fs.element, fs.declared_file, rows_in_batch);
-    }
+        batch.clear();
+        batch.reserve(static_cast<size_t>(batch_size));
+    };
+
+    streamCsvFile(
+        fs.path, dialect,
+        [&](std::vector<std::string>&& header) {
+            // 解析列号（属性 / 主键 / 行级标签）
+            auto props = fs.columns;
+            for (auto& p : props)
+                p.column = resolveColumn(p, header, where + " (properties)", /*required=*/true);
+
+            pk = fs.pk;
+            for (auto& p : pk) {
+                // 主键元素的键是列名：属性名缺省 = 列名，类型必须是 columns 里声明的类型
+                const PropertySpec* declared = nullptr;
+                for (const auto& c : fs.columns) {
+                    if (c.name == p.name) {
+                        declared = &c;
+                        break;
+                    }
+                }
+                if (declared == nullptr)
+                    throw std::runtime_error("schema: " + where + ": primary key property '" + p.name +
+                                             "' is not declared in columns");
+                if (!declared->type_declared)
+                    throw std::runtime_error("schema: " + where + ": primary key property '" + p.name +
+                                             "' must declare a type in columns (primary key types are never inferred)");
+                PropertySpec resolved = *declared;
+                resolved.column = resolveColumn(resolved, header, where + " (primary key)", /*required=*/true);
+                p = resolved;
+            }
+
+            // 行级标签：把所有来源解析成列号（derived 来源为 -1），逐行求并集去重
+            label_cols = fs.row_labels.empty() ? std::vector<int>{}
+                                               : resolveLabelColumns(fs.row_labels, header, where + " (label)");
+
+            // 属性按该标签合并后的顺序排列，保证不同文件的列顺序不影响结果
+            prop_col_for_merged.assign(merged.size(), -1);
+            for (size_t mi = 0; mi < merged.size(); ++mi) {
+                for (const auto& c : props) {
+                    if (c.name == merged[mi].name) {
+                        prop_col_for_merged[mi] = c.column;
+                        break;
+                    }
+                }
+            }
+        },
+        [&](std::vector<std::string>&& fields, int line_number) {
+            thrift_service::VertexRecord rec;
+
+            auto& labels = *rec.labels();
+            labels.push_back(fs.element);
+            for (const auto& l : labelsForRow(fs, label_cols, fields)) {
+                if (std::find(labels.begin(), labels.end(), l) == labels.end())
+                    labels.push_back(l);
+            }
+
+            auto& out_props = *rec.properties();
+            out_props.resize(merged.size());
+            for (size_t mi = 0; mi < merged.size(); ++mi) {
+                int col = prop_col_for_merged[mi];
+                if (col < 0 || col >= static_cast<int>(fields.size()))
+                    continue;
+                PropertySpec spec = merged[mi];
+                spec.column = col;
+                out_props[mi] = toThriftValue(fs.declared_file, line_number, spec, fields[static_cast<size_t>(col)],
+                                              resolveDateFormat(config, fs));
+            }
+
+            for (const auto& p : pk) {
+                thrift_service::PkKey key;
+                key.name() = p.name;
+                key.value() = toThriftValue(fs.declared_file, line_number, p, fields[static_cast<size_t>(p.column)],
+                                            config.date_format);
+                rec.pk()->push_back(std::move(key));
+            }
+
+            batch.push_back(std::move(rec));
+            if (static_cast<int>(batch.size()) >= batch_size)
+                flush_batch();
+        });
+    flush_batch();
 
     if (progress != nullptr)
         progress->endFile(fs.element, fs.declared_file, file_written, file_dup);
@@ -1582,56 +1624,16 @@ void loadOneVertexFile(shell::EuGraphRpcClient& client, const FileSpec& fs, cons
 void loadOneEdgeFile(shell::EuGraphRpcClient& client, const FileSpec& fs, const SchemaConfig& config, int batch_size,
                      int64_t& written, int64_t& skipped, ProgressReporter* progress) {
     const CsvDialect dialect = resolveDialect(config, fs);
-    CsvFile csv = readCsvFile(fs.path, dialect);
     const std::string where = fs.declared_file;
-    const int64_t file_rows = fs.expected_rows >= 0 ? fs.expected_rows : static_cast<int64_t>(csv.rows.size());
+    const int64_t file_rows =
+        fs.expected_rows >= 0 ? fs.expected_rows : static_cast<int64_t>(countCsvRecords(fs.path, dialect));
     if (progress != nullptr)
         progress->beginFile(fs.element, fs.declared_file, file_rows);
 
-    std::vector<PropertySpec> src_cols = fs.src;
-    std::vector<PropertySpec> dst_cols = fs.dst;
-    for (auto& c : src_cols)
-        c.column = resolveColumn(c, csv.header, where + " (src)", /*required=*/true);
-    for (auto& c : dst_cols)
-        c.column = resolveColumn(c, csv.header, where + " (dst)", /*required=*/true);
-
-    // 校验：schema 写错不得让两端点落在同一列——自环只能来自数据里真实的 src==dst 行。
-    // （历史缺陷：KNOWS / REPLY_OF / IS_PART_OF / IS_SUBCLASS_OF 的两端列同名，按列名解析时都取到
-    //   第一列，166,640 条边被静默写成自环，计数类核对完全看不出来。）
-    if (src_cols.size() == 1 && dst_cols.size() == 1 && src_cols[0].column == dst_cols[0].column) {
-        const auto col = static_cast<size_t>(src_cols[0].column);
-        throw std::runtime_error(where + ": src and dst both resolve to column #" + std::to_string(col) + " ('" +
-                                 (col < csv.header.size() ? csv.header[col] : std::string("?")) +
-                                 "') -- the two endpoints must be different columns; duplicated column names "
-                                 "need an explicit {\"index\": N}");
-    }
-    // 复合端点同样不得共用列：任一列同时出现在 src 与 dst 中只可能来自 schema 写错。
-    for (const auto& a : src_cols) {
-        for (const auto& b : dst_cols) {
-            if (a.column != b.column)
-                continue;
-            const auto col = static_cast<size_t>(a.column);
-            throw std::runtime_error(where + ": column #" + std::to_string(col) + " ('" +
-                                     (col < csv.header.size() ? csv.header[col] : std::string("?")) +
-                                     "') is shared by both endpoints (src and dst) -- they must not share a column");
-        }
-    }
-    // 端点解析结果打一行 INFO：用 {"index": N} 时若指错列，装载开始就能看见。
-    auto describe_endpoint = [&](const std::vector<PropertySpec>& cols) {
-        std::string text;
-        for (const auto& c : cols) {
-            const auto col = static_cast<size_t>(c.column);
-            text += (text.empty() ? "" : "+") + ("#" + std::to_string(c.column) + " '" +
-                                                 (col < csv.header.size() ? csv.header[col] : std::string("?")) + "'");
-        }
-        return text;
-    };
-    const std::string endpoints_line = "[loader] " + fs.declared_file + ": src = " + describe_endpoint(src_cols) +
-                                       ", dst = " + describe_endpoint(dst_cols);
-    if (progress != nullptr)
-        progress->info(endpoints_line);
-    else
-        spdlog::info("{}", endpoints_line);
+    std::vector<PropertySpec> src_cols;
+    std::vector<PropertySpec> dst_cols;
+    std::vector<PropertySpec> src_pk_specs;
+    std::vector<PropertySpec> dst_pk_specs;
 
     // 端点主键值来自本文件的列，但发给服务端时要带上**目标标签**的主键属性名与类型
     // （类型必须取目标标签的声明，否则 INT64 主键会被当成 STRING 编码，索引查不到）。
@@ -1659,8 +1661,8 @@ void loadOneEdgeFile(shell::EuGraphRpcClient& client, const FileSpec& fs, const 
         }
         return std::vector<PropertySpec>{};
     };
-    auto src_pk_specs = pk_specs_for(fs.src_label);
-    auto dst_pk_specs = pk_specs_for(fs.dst_label);
+    src_pk_specs = pk_specs_for(fs.src_label);
+    dst_pk_specs = pk_specs_for(fs.dst_label);
 
     // 边属性：按该类型的合并顺序（同类型的多个文件属性按名合并）
     std::vector<PropertySpec> merged;
@@ -1674,67 +1676,116 @@ void loadOneEdgeFile(shell::EuGraphRpcClient& client, const FileSpec& fs, const 
         }
     }
     std::unordered_map<std::string, int> file_prop_col;
-    for (const auto& c : fs.columns) {
-        PropertySpec tmp = c;
-        file_prop_col[c.name] = resolveColumn(tmp, csv.header, where + " (properties)", /*required=*/true);
-    }
 
     std::vector<thrift_service::EdgeRecord> batch;
     batch.reserve(static_cast<size_t>(batch_size));
-    for (const auto& row : csv.rows) {
-        thrift_service::EdgeRecord rec;
-
-        auto fill_endpoint = [&](thrift_service::PkRef& ref, const std::string& label,
-                                 const std::vector<PropertySpec>& pk_specs,
-                                 const std::vector<PropertySpec>& col_specs) {
-            ref.primary_label() = label;
-            // 端点的每列对应目标标签的一个主键属性（单列主键即 1:1；复合主键必须逐列列出）
-            for (size_t k = 0; k < pk_specs.size(); ++k) {
-                const PropertySpec& col_spec = col_specs[std::min(k, col_specs.size() - 1)];
-                thrift_service::PkKey key;
-                key.name() = pk_specs[k].name;
-                PropertySpec value_spec = pk_specs[k];
-                value_spec.column = col_spec.column;
-                key.value() = toThriftValue(where, row.line_number, value_spec,
-                                            row.fields[static_cast<size_t>(col_spec.column)], config.date_format);
-                ref.keys()->push_back(std::move(key));
-            }
-        };
-        fill_endpoint(*rec.src(), fs.src_label, src_pk_specs, src_cols);
-        fill_endpoint(*rec.dst(), fs.dst_label, dst_pk_specs, dst_cols);
-
-        auto& out_props = *rec.properties();
-        out_props.resize(merged.size());
-        for (size_t mi = 0; mi < merged.size(); ++mi) {
-            auto it = file_prop_col.find(merged[mi].name);
-            if (it == file_prop_col.end())
-                continue;
-            PropertySpec spec = merged[mi];
-            spec.column = it->second;
-            out_props[mi] = toThriftValue(where, row.line_number, spec, row.fields[static_cast<size_t>(it->second)],
-                                          config.date_format);
-        }
-
-        batch.push_back(std::move(rec));
-        if (static_cast<int>(batch.size()) >= batch_size) {
-            const auto rows_in_batch = static_cast<int64_t>(batch.size());
-            auto resp = client.batchInsertEdges(fs.element, std::move(batch), config.graph);
-            written += *resp.inserted();
-            skipped += *resp.skipped_unresolved();
-            if (progress != nullptr)
-                progress->addRows(fs.element, fs.declared_file, rows_in_batch);
-            batch.clear();
-            batch.reserve(static_cast<size_t>(batch_size));
-        }
-    }
-    if (!batch.empty()) {
+    auto flush_batch = [&]() {
+        if (batch.empty())
+            return;
         const auto rows_in_batch = static_cast<int64_t>(batch.size());
         auto resp = client.batchInsertEdges(fs.element, std::move(batch), config.graph);
         written += *resp.inserted();
         skipped += *resp.skipped_unresolved();
         if (progress != nullptr)
             progress->addRows(fs.element, fs.declared_file, rows_in_batch);
-    }
+        batch.clear();
+        batch.reserve(static_cast<size_t>(batch_size));
+    };
+
+    streamCsvFile(
+        fs.path, dialect,
+        [&](std::vector<std::string>&& header) {
+            src_cols = fs.src;
+            dst_cols = fs.dst;
+            for (auto& c : src_cols)
+                c.column = resolveColumn(c, header, where + " (src)", /*required=*/true);
+            for (auto& c : dst_cols)
+                c.column = resolveColumn(c, header, where + " (dst)", /*required=*/true);
+
+            // 校验：schema 写错不得让两端点落在同一列——自环只能来自数据里真实的 src==dst 行。
+            // （历史缺陷：KNOWS / REPLY_OF / IS_PART_OF / IS_SUBCLASS_OF 的两端列同名，按列名解析时都取到
+            //   第一列，166,640 条边被静默写成自环，计数类核对完全看不出来。）
+            if (src_cols.size() == 1 && dst_cols.size() == 1 && src_cols[0].column == dst_cols[0].column) {
+                const auto col = static_cast<size_t>(src_cols[0].column);
+                throw std::runtime_error(where + ": src and dst both resolve to column #" + std::to_string(col) +
+                                         " ('" + (col < header.size() ? header[col] : std::string("?")) +
+                                         "') -- the two endpoints must be different columns; duplicated column names "
+                                         "need an explicit {\"index\": N}");
+            }
+            // 复合端点同样不得共用列：任一列同时出现在 src 与 dst 中只可能来自 schema 写错。
+            for (const auto& a : src_cols) {
+                for (const auto& b : dst_cols) {
+                    if (a.column != b.column)
+                        continue;
+                    const auto col = static_cast<size_t>(a.column);
+                    throw std::runtime_error(where + ": column #" + std::to_string(col) + " ('" +
+                                             (col < header.size() ? header[col] : std::string("?")) +
+                                             "') is shared by both endpoints (src and dst) -- they must not share a "
+                                             "column");
+                }
+            }
+            // 端点解析结果打一行 INFO：用 {"index": N} 时若指错列，装载开始就能看见。
+            auto describe_endpoint = [&](const std::vector<PropertySpec>& cols) {
+                std::string text;
+                for (const auto& c : cols) {
+                    const auto col = static_cast<size_t>(c.column);
+                    text += (text.empty() ? "" : "+") + ("#" + std::to_string(c.column) + " '" +
+                                                         (col < header.size() ? header[col] : std::string("?")) + "'");
+                }
+                return text;
+            };
+            const std::string endpoints_line = "[loader] " + fs.declared_file +
+                                               ": src = " + describe_endpoint(src_cols) +
+                                               ", dst = " + describe_endpoint(dst_cols);
+            if (progress != nullptr)
+                progress->info(endpoints_line);
+            else
+                spdlog::info("{}", endpoints_line);
+
+            for (const auto& c : fs.columns) {
+                PropertySpec tmp = c;
+                file_prop_col[c.name] = resolveColumn(tmp, header, where + " (properties)", /*required=*/true);
+            }
+        },
+        [&](std::vector<std::string>&& fields, int line_number) {
+            thrift_service::EdgeRecord rec;
+
+            auto fill_endpoint = [&](thrift_service::PkRef& ref, const std::string& label,
+                                     const std::vector<PropertySpec>& pk_specs,
+                                     const std::vector<PropertySpec>& col_specs) {
+                ref.primary_label() = label;
+                // 端点的每列对应目标标签的一个主键属性（单列主键即 1:1；复合主键必须逐列列出）
+                for (size_t k = 0; k < pk_specs.size(); ++k) {
+                    const PropertySpec& col_spec = col_specs[std::min(k, col_specs.size() - 1)];
+                    thrift_service::PkKey key;
+                    key.name() = pk_specs[k].name;
+                    PropertySpec value_spec = pk_specs[k];
+                    value_spec.column = col_spec.column;
+                    key.value() = toThriftValue(where, line_number, value_spec,
+                                                fields[static_cast<size_t>(col_spec.column)], config.date_format);
+                    ref.keys()->push_back(std::move(key));
+                }
+            };
+            fill_endpoint(*rec.src(), fs.src_label, src_pk_specs, src_cols);
+            fill_endpoint(*rec.dst(), fs.dst_label, dst_pk_specs, dst_cols);
+
+            auto& out_props = *rec.properties();
+            out_props.resize(merged.size());
+            for (size_t mi = 0; mi < merged.size(); ++mi) {
+                auto it = file_prop_col.find(merged[mi].name);
+                if (it == file_prop_col.end())
+                    continue;
+                PropertySpec spec = merged[mi];
+                spec.column = it->second;
+                out_props[mi] = toThriftValue(where, line_number, spec, fields[static_cast<size_t>(it->second)],
+                                              config.date_format);
+            }
+
+            batch.push_back(std::move(rec));
+            if (static_cast<int>(batch.size()) >= batch_size)
+                flush_batch();
+        });
+    flush_batch();
     if (progress != nullptr)
         progress->endFile(fs.element, fs.declared_file, written, skipped);
     else

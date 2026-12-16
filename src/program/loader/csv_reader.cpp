@@ -7,7 +7,6 @@
 
 #include "program/loader/csv_reader.hpp"
 
-#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -21,7 +20,7 @@ namespace loader {
 namespace {
 
 constexpr const char* kUtf8Bom = "\xEF\xBB\xBF";
-constexpr size_t kUtf8BomLen = 3;
+constexpr size_t kReadBufferSize = 1u << 20;
 
 [[noreturn]] void fail(const std::filesystem::path& path, int line, const std::string& what) {
     throw std::runtime_error(path.string() + ":" + std::to_string(line) + ": " + what);
@@ -31,24 +30,75 @@ std::string formatExpectedActual(size_t expected, size_t actual) {
     return "expected " + std::to_string(expected) + " fields (per header), got " + std::to_string(actual);
 }
 
-/// 记录切分内核：readCsvFile 与 countCsvRecords 共用同一份规则。
+/// 记录切分内核：streamCsvFile、readCsvFile 与 countCsvRecords 共用同一份规则。
 /// 两个入口必须永远看到同一组记录，否则「进度分母」与「实际装载行数」会漂移。
 using HeaderSink = std::function<void(std::vector<std::string>&&)>;
 using RowSink = std::function<void(std::vector<std::string>&&, int)>;
 
-void parseCsv(const std::filesystem::path& path, const CsvDialect& dialect, const HeaderSink& on_header,
-              const RowSink& on_row) {
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs)
-        throw std::runtime_error("cannot open CSV file: " + path.string());
-
-    std::string data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    if (dialect.strip_bom && data.size() >= kUtf8BomLen && data.compare(0, kUtf8BomLen, kUtf8Bom) == 0) {
-        data.erase(0, kUtf8BomLen);
+/// 顺序字符源：按块读取文件，避免把整份 CSV 拷进内存。
+/// peek() 支持跨块 lookahead（多字符分隔符、"" 转义、CRLF）。
+class CsvCharSource {
+public:
+    CsvCharSource(const std::filesystem::path& path, bool strip_bom)
+        : path_(path.string()), ifs_(path, std::ios::binary), chunk_(kReadBufferSize) {
+        if (!ifs_)
+            throw std::runtime_error("cannot open CSV file: " + path_);
+        if (strip_bom && peek(0) == static_cast<unsigned char>(kUtf8Bom[0]) &&
+            peek(1) == static_cast<unsigned char>(kUtf8Bom[1]) && peek(2) == static_cast<unsigned char>(kUtf8Bom[2])) {
+            (void)get();
+            (void)get();
+            (void)get();
+        }
     }
+
+    int peek(size_t offset = 0) {
+        if (!ensure(offset + 1))
+            return -1;
+        return static_cast<unsigned char>(buffer_[cursor_ + offset]);
+    }
+
+    int get() {
+        if (!ensure(1))
+            return -1;
+        return static_cast<unsigned char>(buffer_[cursor_++]);
+    }
+
+private:
+    bool ensure(size_t count) {
+        if (buffer_.size() - cursor_ >= count)
+            return true;
+        if (cursor_ > 0) {
+            buffer_.erase(0, cursor_);
+            cursor_ = 0;
+        }
+        while (buffer_.size() < count && !eof_) {
+            ifs_.read(chunk_.data(), static_cast<std::streamsize>(chunk_.size()));
+            const std::streamsize got = ifs_.gcount();
+            if (got > 0)
+                buffer_.append(chunk_.data(), static_cast<size_t>(got));
+            if (ifs_.bad())
+                throw std::runtime_error("I/O error while reading CSV file: " + path_);
+            if (got == 0 || ifs_.eof())
+                eof_ = true;
+        }
+        return buffer_.size() >= count;
+    }
+
+    std::string path_;
+    std::ifstream ifs_;
+    std::vector<char> chunk_;
+    std::string buffer_;
+    size_t cursor_ = 0;
+    bool eof_ = false;
+};
+
+void parseCsvStream(const std::filesystem::path& path, const CsvDialect& dialect, bool header_only,
+                    const HeaderSink& on_header, const RowSink& on_row) {
+    CsvCharSource src(path, dialect.strip_bom);
 
     const std::string delim = dialect.delimiter.empty() ? std::string("|") : dialect.delimiter;
     const char quote = dialect.quote;
+    const int quote_ch = static_cast<unsigned char>(quote);
     const bool quoting = quote != '\0';
 
     std::vector<std::string> fields;
@@ -87,26 +137,25 @@ void parseCsv(const std::filesystem::path& path, const CsvDialect& dialect, cons
         row_started = false;
     };
 
-    for (size_t i = 0; i < data.size(); ++i) {
-        const char c = data[i];
-
+    int c;
+    while ((c = src.get()) != -1) {
         if (in_quotes) {
-            if (c == quote) {
-                if (quoting && i + 1 < data.size() && data[i + 1] == quote) {
+            if (c == quote_ch) {
+                if (quoting && src.peek() == quote_ch) {
+                    (void)src.get();
                     field.push_back(quote); // "" -> "
-                    ++i;
                 } else {
                     in_quotes = false;
                 }
             } else {
                 if (c == '\n')
                     ++line; // 引号内的换行属于字段内容，但仍要推进行号
-                field.push_back(c);
+                field.push_back(static_cast<char>(c));
             }
             continue;
         }
 
-        if (quoting && c == quote && !field_started) {
+        if (quoting && c == quote_ch && !field_started) {
             in_quotes = true;
             field_started = true;
             row_started = true;
@@ -114,16 +163,28 @@ void parseCsv(const std::filesystem::path& path, const CsvDialect& dialect, cons
         }
 
         // 分隔符按**整体**匹配（支持多字符），不能逐字符比较
-        if (c == delim[0] && data.compare(i, delim.size(), delim) == 0) {
-            i += delim.size() - 1;
-            end_field();
-            row_started = true;
-            continue;
+        if (c == static_cast<unsigned char>(delim[0])) {
+            bool match = true;
+            for (size_t k = 1; k < delim.size(); ++k) {
+                if (src.peek(k - 1) != static_cast<unsigned char>(delim[k])) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                for (size_t k = 1; k < delim.size(); ++k)
+                    (void)src.get();
+                end_field();
+                row_started = true;
+                continue;
+            }
         }
 
         if (c == '\n') {
             if (row_started || !field.empty() || !fields.empty()) {
                 end_row();
+                if (header_only && have_header)
+                    return;
             } else {
                 // 空行：跳过（不计入数据行）
             }
@@ -132,18 +193,24 @@ void parseCsv(const std::filesystem::path& path, const CsvDialect& dialect, cons
             continue;
         }
 
-        if (c == '\r' && i + 1 < data.size() && data[i + 1] == '\n')
+        if (c == '\r' && src.peek() == '\n')
             continue; // CRLF：由随后的 '\n' 结束本行
 
-        field.push_back(c);
+        field.push_back(static_cast<char>(c));
         field_started = true;
         row_started = true;
     }
 
     if (in_quotes)
         fail(path, row_line, "unterminated quoted field (reached end of file)");
-    if (row_started || !field.empty() || !fields.empty())
+    if (row_started || !field.empty() || !fields.empty()) {
         end_row();
+    }
+    if (header_only) {
+        if (!have_header)
+            throw std::runtime_error("empty CSV file (no header row): " + path.string());
+        return;
+    }
 
     if (!have_header)
         throw std::runtime_error("empty CSV file (no header row): " + path.string());
@@ -169,10 +236,24 @@ std::optional<std::string> resolveDelimiter(std::string_view raw) {
     return std::string(raw);
 }
 
+void streamCsvFile(const std::filesystem::path& path, const CsvDialect& dialect, const CsvHeaderCallback& on_header,
+                   const CsvRowCallback& on_row) {
+    parseCsvStream(path, dialect, /*header_only=*/false, on_header, on_row);
+}
+
+std::vector<std::string> readCsvHeader(const std::filesystem::path& path, const CsvDialect& dialect) {
+    std::vector<std::string> header;
+    parseCsvStream(
+        path, dialect, /*header_only=*/true,
+        [&header](std::vector<std::string>&& fields) { header = std::move(fields); },
+        [](std::vector<std::string>&&, int) {});
+    return header;
+}
+
 CsvFile readCsvFile(const std::filesystem::path& path, const CsvDialect& dialect) {
     CsvFile out;
     out.path = path;
-    parseCsv(
+    streamCsvFile(
         path, dialect, [&out](std::vector<std::string>&& header) { out.header = std::move(header); },
         [&out](std::vector<std::string>&& fields, int line) { out.rows.push_back(CsvRow{std::move(fields), line}); });
     return out;
@@ -182,13 +263,13 @@ namespace {
 
 /// 快速计数：文件里**没有引号字符**时，记录数 = 非空物理行数 − 1（表头）。
 ///
-/// 与 parseCsv 的语义对齐点：空行不计记录、CRLF 与 LF 都算行结束、BOM 由 LineReader 剥离。
+/// 与流式解析的语义对齐点：空行不计记录、CRLF 与 LF 都算行结束、BOM 由 LineReader 剥离。
 /// 一旦某行出现引号字符（引号字段可能跨行，物理行数 ≠ 记录数）或行超过 LineReader 的
-/// 长度上限，返回 nullopt 交给 parseCsv 精确计数 —— 快速路径只做「确定安全」的那部分。
+/// 长度上限，返回 nullopt 交给流式解析精确计数 —— 快速路径只做「确定安全」的那部分。
 std::optional<std::size_t> tryCountByPhysicalLines(const std::filesystem::path& path, const CsvDialect& dialect) {
     const std::string delim = dialect.delimiter.empty() ? std::string("|") : dialect.delimiter;
     auto field_count = [&delim](std::string_view line) {
-        // 没有引号时：字段数 = 1 + 分隔符出现次数（分隔符按整体匹配，与 parseCsv 一致）
+        // 没有引号时：字段数 = 1 + 分隔符出现次数（分隔符按整体匹配，与流式解析一致）
         std::size_t fields = 1;
         for (std::size_t pos = line.find(delim); pos != std::string_view::npos;
              pos = line.find(delim, pos + delim.size()))
@@ -211,10 +292,10 @@ std::optional<std::size_t> tryCountByPhysicalLines(const std::filesystem::path& 
                 continue; // 表头
             }
             if (*line == '\0')
-                continue; // 空行不计记录（parseCsv 同样跳过、也不校验列数）
+                continue; // 空行不计记录（流式解析同样跳过、也不校验列数）
             const std::size_t fields = field_count(line);
             if (fields != header_fields) {
-                // 与 parseCsv 完全相同的报错：畸形 CSV 在预扫描阶段就暴露
+                // 与流式解析完全相同的报错：畸形 CSV 在预扫描阶段就暴露
                 fail(path, line_number,
                      "field count mismatch: " + formatExpectedActual(header_fields, fields) +
                          " (if a field contains the delimiter '" + delim +
@@ -226,7 +307,7 @@ std::optional<std::size_t> tryCountByPhysicalLines(const std::filesystem::path& 
             throw std::runtime_error("empty CSV file (no header row): " + path.string());
         return records;
     } catch (const io::error::line_length_limit_exceeded&) {
-        return std::nullopt; // 超长行：parseCsv 没有行长限制，用它精确计数
+        return std::nullopt; // 超长行：流式解析没有行长限制，用它精确计数
     } catch (const io::error::can_not_open_file&) {
         throw std::runtime_error("cannot open CSV file: " + path.string());
     }
@@ -238,7 +319,8 @@ std::size_t countCsvRecords(const std::filesystem::path& path, const CsvDialect&
     if (const auto fast = tryCountByPhysicalLines(path, dialect))
         return *fast;
     std::size_t count = 0;
-    parseCsv(path, dialect, [](std::vector<std::string>&&) {}, [&count](std::vector<std::string>&&, int) { ++count; });
+    streamCsvFile(
+        path, dialect, [](std::vector<std::string>&&) {}, [&count](std::vector<std::string>&&, int) { ++count; });
     return count;
 }
 

@@ -324,4 +324,95 @@ TEST_F(CsvReaderTest, CountFastPathRejectsFieldMismatchOnLaterLine) {
     EXPECT_THROW(eugraph::loader::countCsvRecords(path_, dialect), std::runtime_error);
 }
 
+// ==================== 流式读取 ====================
+
+TEST_F(CsvReaderTest, StreamMatchesReadCsvFile) {
+    write("a|b\r\n\"x|y\"|z\r\n\r\n\"line1\nline2\"|q\r\n1|2");
+    eugraph::loader::CsvDialect dialect;
+    eugraph::loader::CsvFile streamed;
+    eugraph::loader::streamCsvFile(
+        path_, dialect, [&streamed](std::vector<std::string>&& header) { streamed.header = std::move(header); },
+        [&streamed](std::vector<std::string>&& fields, int line) {
+            streamed.rows.push_back(eugraph::loader::CsvRow{std::move(fields), line});
+        });
+    const auto whole = eugraph::loader::readCsvFile(path_, dialect);
+    EXPECT_EQ(streamed.header, whole.header);
+    ASSERT_EQ(streamed.rows.size(), whole.rows.size());
+    for (size_t i = 0; i < streamed.rows.size(); ++i) {
+        EXPECT_EQ(streamed.rows[i].fields, whole.rows[i].fields);
+        EXPECT_EQ(streamed.rows[i].line_number, whole.rows[i].line_number);
+    }
+}
+
+TEST_F(CsvReaderTest, StreamsAcrossReadChunkBoundary) {
+    // The reader reads in 1 MiB chunks; this file is larger so delimiters/rows cross chunk boundaries.
+    std::string content = "id|note\n";
+    content.reserve(2u * 1024u * 1024u);
+    for (int i = 0; i < 70000; ++i)
+        content += std::to_string(i) + "|" + std::string(20, 'x') + "\n";
+    write(content);
+
+    eugraph::loader::CsvDialect dialect;
+    std::size_t rows = 0;
+    std::vector<std::string> last;
+    eugraph::loader::streamCsvFile(
+        path_, dialect, [](std::vector<std::string>&&) {},
+        [&](std::vector<std::string>&& fields, int) {
+            ++rows;
+            last = std::move(fields);
+        });
+    EXPECT_EQ(rows, 70000u);
+    ASSERT_EQ(last.size(), 2u);
+    EXPECT_EQ(last[0], "69999");
+    EXPECT_EQ(last[1], std::string(20, 'x'));
+}
+
+TEST_F(CsvReaderTest, StreamsQuotedFieldAcrossReadChunkBoundary) {
+    std::string note(1024u * 1024u + 100u, 'x');
+    note[512u * 1024u] = '\n';
+    write("id|note\n\"a" + note + "\"|z\n1|short\n");
+
+    eugraph::loader::CsvDialect dialect;
+    std::vector<eugraph::loader::CsvRow> rows;
+    eugraph::loader::streamCsvFile(
+        path_, dialect, [](std::vector<std::string>&&) {},
+        [&rows](std::vector<std::string>&& fields, int line) {
+            rows.push_back(eugraph::loader::CsvRow{std::move(fields), line});
+        });
+    ASSERT_EQ(rows.size(), 2u);
+    EXPECT_EQ(rows[0].fields[0], "a" + note);
+    EXPECT_EQ(rows[0].fields[1], "z");
+    EXPECT_EQ(rows[0].line_number, 2);
+    EXPECT_EQ(rows[1].fields, (std::vector<std::string>{"1", "short"}));
+    EXPECT_EQ(rows[1].line_number, 4); // note contains one embedded physical newline
+}
+
+TEST_F(CsvReaderTest, StreamsMultiCharDelimiterAcrossReadChunkBoundary) {
+    // Put the first ':' of a "::" delimiter at the last byte of the reader's 1 MiB chunk,
+    // so matching the delimiter requires lookahead into the next chunk.
+    constexpr size_t kChunk = 1024u * 1024u;
+    const std::string header = "a::b\n";
+    const size_t field_len = kChunk - 1u - header.size();
+    write(header + std::string(field_len, 'x') + "::y\n");
+
+    eugraph::loader::CsvDialect dialect;
+    dialect.delimiter = "::";
+    std::vector<eugraph::loader::CsvRow> rows;
+    eugraph::loader::streamCsvFile(
+        path_, dialect, [](std::vector<std::string>&&) {},
+        [&rows](std::vector<std::string>&& fields, int line) {
+            rows.push_back(eugraph::loader::CsvRow{std::move(fields), line});
+        });
+    ASSERT_EQ(rows.size(), 1u);
+    ASSERT_EQ(rows[0].fields.size(), 2u);
+    EXPECT_EQ(rows[0].fields[0].size(), field_len);
+    EXPECT_EQ(rows[0].fields[1], "y");
+}
+
+TEST_F(CsvReaderTest, ReadHeaderOnlyHandlesQuotedNewlineAndBom) {
+    write("\xEF\xBB\xBFid|\"note\nname\"\n1|ignored\n");
+    eugraph::loader::CsvDialect dialect;
+    EXPECT_EQ(eugraph::loader::readCsvHeader(path_, dialect), (std::vector<std::string>{"id", "note\nname"}));
+}
+
 } // namespace

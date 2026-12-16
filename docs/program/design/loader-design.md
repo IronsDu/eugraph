@@ -813,6 +813,8 @@ struct PkNameMap {
 
 **`LoadedIdMaps` 的替代物是「标签 → 主键名」**（8 个标签 → `"id"`）：内存从 O(顶点数) 降到 O(标签数)。这是 G1 的直接体现。
 
+**CSV 行流式处理**：`csv_reader` 的顺序字符源按 1 MiB 块读取；schema 校验只读表头，类型推断 / 行级标签收集 / 顶点与边装载均通过 `streamCsvFile` 按记录回调，内存只保留当前行、当前 batch 与必要的标签集合，不随 CSV 文件大小或顶点数增长。预扫描仍先用流式计数做进度分母和畸形 CSV 门禁。
+
 ### 7.2 顶点装载
 
 ```text
@@ -985,12 +987,12 @@ for each edge file:
 
 | 项 | 现状 | 本方案 |
 |---|---|---|
-| Loader 内存 | O(顶点数 × ~50B)：sf0.1 约数十 MB，SF1 约 GB 级 | O(标签数)，与顶点数无关 |
+| Loader 内存 | O(顶点数 × ~50B)：sf0.1 约数十 MB，SF1 约 GB 级 | O(标签数 + batch_size × 单行宽度 + 行级标签集合)；schema 校验只读表头、装载按记录流式，与 CSV 文件大小解耦 |
 | 顶点写入 | 1× `insertVertex`，**不写索引** | 1× `insertVertex` + 每条 live 索引 1 次唯一性预检 + 1 次索引条目写入（同事务） |
 | 边写入 | 内存 `unordered_map` 两次查找 | **每批 2×batch_size 次索引点查**（`scanVerticesByIndexId`），按 (label, pk_name) 分组后单次 `io_` dispatch 内完成 |
 | 建索引时机 | 点装载**之后**建，靠回填补条目 | 点装载**之前**建，装载时顺带写条目，回填近乎空操作（§6.3） |
 
-索引点查是前缀扫描、命中即停，属 B-tree 单页访问级别。**验收判据**：SF0.1 全量装载（点 + 边）总耗时相对现状劣化不超过 10%，且 loader RSS 峰值与顶点数解耦（顶点数 ×10 时 RSS 不随之 ×10）。若边装载成为瓶颈，优化手段（按 src/dst 排序提升局部性、批内 PK 缓存）留待实测后决定，不预先引入。
+索引点查是前缀扫描、命中即停，属 B-tree 单页访问级别。**验收判据**：SF0.1 全量装载（点 + 边）总耗时相对现状劣化不超过 10%，且 loader RSS 峰值与顶点数、单个 CSV 文件大小解耦（顶点数 ×10 或文件尺寸 ×10 时 RSS 不随之 ×10）。若边装载成为瓶颈，优化手段（按 src/dst 排序提升局部性、批内 PK 缓存）留待实测后决定，不预先引入。
 
 ---
 
@@ -1033,6 +1035,8 @@ for each edge file:
 | 集成：语句失败 | `after_load: ["THIS IS NOT CYPHER"]` | 装载失败，错误含阶段名、`statement 1` 与语句原文 |
 | 集成：重跑幂等（§7.6 末） | 同一 schema 连跑两次；第三次给该条加 `on_error: "ignore"` | 第二次必须失败（不能静默吞错误）；第三次成功且索引仍在；**主键索引不再导致重跑失败**（旧实现匹配 `already exists` 文案，翻译后匹配不到） |
 | 单元：记录数预扫描 | BOM + CRLF + 引号内换行的文件 | `countCsvRecords` = 2（物理行 3），且等于 `readCsvFile` 的行数；列数不符 / 引号未闭合同样抛错 |
+| 单元：流式 CSV | 文件 > 1 MiB，含跨块引号换行/分隔符；`streamCsvFile` 与 `readCsvFile` 逐行一致 | 不因块边界丢字段/行；schema 校验只读表头，装载不依赖整文件驻留 |
+| 集成：预扫描门禁 | 表头合法、数据行列数不符 | `loadSchemaConfig` 不因读取 body 失败；`loadAll` 在 `ensureGraph` / DDL 前报错，目标图不创建 |
 | 单元：进度与计划表 | 计划表格式、并行分项聚合、非 TTY 无 ANSI、OFF 静默 | 见 [test_loader_progress.cpp](../../../tests/test_loader_progress.cpp)：漏标签/漏总数、丢计数、输出控制符、OFF 仍输出，都会失败 |
 | 回归：neo4j 对照 | 按 [ldbc-snb-sf0.1-comparison.md](../../benchmark/ldbc-snb-sf0.1-comparison.md) 跑 complex-1..14 | 与本方案前逐行一致（装载语义不得改变查询结果）；标签名按配置实际写入的值核对（§6.4） |
 
