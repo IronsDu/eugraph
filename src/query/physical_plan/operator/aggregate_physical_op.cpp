@@ -5,6 +5,7 @@
 #include "query/dataset/row.hpp"
 #include "query/evaluator/expression_evaluator.hpp"
 #include "query/physical_plan/operator/aggregate_distinct_set.hpp"
+#include "query/physical_plan/spill/coroutine_resume_guard.hpp"
 #include "query/physical_plan/spill/spill_context.hpp"
 #include "query/physical_plan/spill/spill_memory_manager.hpp"
 #include "query/physical_plan/spill/spillable_row_store.hpp"
@@ -527,9 +528,12 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
         if (groups.empty())
             co_return;
         co_await prepareGroupStateStore();
+        size_t groups_since_yield = 0;
         for (auto& [key, state] : groups) {
             Row row = exportGroupStateRow(key, state);
             co_await group_state_store->appendRow(groupPartitionFor(key, 0), std::move(row));
+            if (resumeStackYieldDue(groups_since_yield))
+                co_await folly::coro::co_reschedule_on_current_executor;
         }
         GroupMap().swap(groups);
         decltype(group_order)().swap(group_order);
@@ -539,6 +543,7 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
 
     auto convertGroupDistinct = [&](const Row& group_key, GroupState& state) -> folly::coro::Task<void> {
         const size_t partition = groupPartitionFor(group_key, 0);
+        size_t rows_since_yield = 0;
         for (auto& table : distinct_tables) {
             const size_t agg_index = static_cast<size_t>(table.aggregate_index);
             if (table.arg_count == 0) {
@@ -557,6 +562,8 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
                         Row entry = group_key;
                         entry.push_back(std::move(key));
                         co_await table.store->appendRow(partition, std::move(entry));
+                        if (resumeStackYieldDue(rows_since_yield))
+                            co_await folly::coro::co_reschedule_on_current_executor;
                     }
                 }
                 state.distinct_sets[agg_index].clear();
@@ -579,6 +586,8 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
                         for (auto& value : args)
                             entry.push_back(std::move(value));
                         co_await table.store->appendRow(partition, std::move(entry));
+                        if (resumeStackYieldDue(rows_since_yield))
+                            co_await folly::coro::co_reschedule_on_current_executor;
                     }
                 }
                 state.distinct_sets[agg_index].clear();
@@ -619,8 +628,12 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
             co_return;
         }
 
-        for (auto& [key, state] : groups)
+        size_t groups_since_yield = 0;
+        for (auto& [key, state] : groups) {
             co_await convertGroupDistinct(key, state);
+            if (resumeStackYieldDue(groups_since_yield))
+                co_await folly::coro::co_reschedule_on_current_executor;
+        }
         co_await spillAllGroups();
         spill_requested = false;
         converted = true;
@@ -751,6 +764,7 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
             arg_views.push_back(&arg_cols.back());
         }
 
+        size_t rows_since_yield = 0;
         while (!jobs.empty()) {
             Job job = std::move(jobs.back());
             jobs.pop_back();
@@ -766,6 +780,8 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
                 {
                     auto rows = job.store->scan(job.partition);
                     while (auto row = co_await rows.next()) {
+                        if (resumeStackYieldDue(rows_since_yield))
+                            co_await folly::coro::co_reschedule_on_current_executor;
                         if (!row)
                             continue;
                         if (row->size() < group_keys_.size() + arg_count) {
@@ -863,6 +879,8 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
                 {
                     auto rows = job.store->scan(job.partition);
                     while (auto row = co_await rows.next()) {
+                        if (resumeStackYieldDue(rows_since_yield))
+                            co_await folly::coro::co_reschedule_on_current_executor;
                         if (!row)
                             continue;
                         const Value& distinct_value = (*row)[group_keys_.size()];
@@ -982,6 +1000,7 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
         if (group_keys_.empty()) {
             if (!needs_row_updates && !converted)
                 continue;
+            size_t rows_since_yield = 0;
             for (size_t r = 0; r < n; ++r) {
                 if (converted) {
                     update_row_non_distinct(single_group, r, batch_applied_this_chunk);
@@ -991,6 +1010,8 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
                                              "MemoryLimitExceeded: Aggregate global state exceeds memory budget and "
                                              "cannot be partitioned");
                     }
+                    if (resumeStackYieldDue(rows_since_yield))
+                        co_await folly::coro::co_reschedule_on_current_executor;
                     continue;
                 }
                 update_row(single_group, r);
@@ -1008,6 +1029,7 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
             continue;
         }
 
+        size_t rows_since_yield = 0;
         for (size_t r = 0; r < n; ++r) {
             Row key;
             key.reserve(group_keys_.size());
@@ -1016,6 +1038,8 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
 
             if (converted) {
                 co_await processGroupedSpillRow(key, r);
+                if (resumeStackYieldDue(rows_since_yield))
+                    co_await folly::coro::co_reschedule_on_current_executor;
                 continue;
             }
 
@@ -1026,6 +1050,8 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
                     co_await convertToSpillMode();
                     spill_requested = false;
                     co_await processGroupedSpillRow(key, r);
+                    if (resumeStackYieldDue(rows_since_yield))
+                        co_await folly::coro::co_reschedule_on_current_executor;
                     continue;
                 }
                 GroupState gs;
@@ -1159,7 +1185,10 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
                     bool fits = true;
                     {
                         auto state_rows = job.states->scan(job.partition);
+                        size_t state_rows_since_yield = 0;
                         while (auto state_row = co_await state_rows.next()) {
+                            if (resumeStackYieldDue(state_rows_since_yield))
+                                co_await folly::coro::co_reschedule_on_current_executor;
                             if (!state_row)
                                 continue;
                             if (state_row->size() != group_key_columns + state_cells) {
@@ -1256,7 +1285,10 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
                         }
                         {
                             auto state_rows = job.states->scan(job.partition);
+                            size_t state_rows_since_yield = 0;
                             while (auto state_row = co_await state_rows.next()) {
+                                if (resumeStackYieldDue(state_rows_since_yield))
+                                    co_await folly::coro::co_reschedule_on_current_executor;
                                 if (!state_row)
                                     continue;
                                 Row key(state_row->begin(),
@@ -1267,7 +1299,10 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
                         }
                         for (size_t t = 0; t < job.distinct_stores.size(); ++t) {
                             auto rows = job.distinct_stores[t]->scan(job.partition);
+                            size_t rows_since_yield = 0;
                             while (auto row = co_await rows.next()) {
+                                if (resumeStackYieldDue(rows_since_yield))
+                                    co_await folly::coro::co_reschedule_on_current_executor;
                                 if (!row)
                                     continue;
                                 Row key(row->begin(), row->begin() + static_cast<std::ptrdiff_t>(group_key_columns));

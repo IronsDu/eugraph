@@ -4,6 +4,7 @@
 #include "query/dataset/memory_size.hpp"
 #include "query/dataset/row.hpp"
 #include "query/dataset/row_identity.hpp"
+#include "query/physical_plan/spill/coroutine_resume_guard.hpp"
 #include "query/physical_plan/spill/spill_context.hpp"
 #include "query/physical_plan/spill/spill_memory_manager.hpp"
 #include "query/physical_plan/spill/spillable_row_store.hpp"
@@ -162,8 +163,11 @@ folly::coro::AsyncGenerator<DataChunk> DistinctPhysicalOp::executeChunk() {
         spill_stores.push_back(row_store);
         co_await markPartitionsSpilled(digest_store);
         co_await markPartitionsSpilled(row_store);
+        size_t digests_since_yield = 0;
         for (const auto& digest : seen) {
             co_await digest_store->appendRow(partitionForDigest(digest, 0), digestToStorageRow(digest));
+            if (resumeStackYieldDue(digests_since_yield))
+                co_await folly::coro::co_reschedule_on_current_executor;
         }
         seen.clear();
         seen.rehash(0);
@@ -229,10 +233,13 @@ folly::coro::AsyncGenerator<DataChunk> DistinctPhysicalOp::executeChunk() {
         new_sel.indices.reserve(n);
 
         RowDigest key;
+        size_t rows_since_yield = 0;
         for (size_t i = 0; i < n; ++i) {
             digestChunkRow(*chunk, i, key);
             if (spilled) {
                 co_await row_store->appendRow(partitionForDigest(key, 0), materializeRow(*chunk, i));
+                if (resumeStackYieldDue(rows_since_yield))
+                    co_await folly::coro::co_reschedule_on_current_executor;
                 continue;
             }
             if (seen.find(key) != seen.end())
@@ -250,6 +257,8 @@ folly::coro::AsyncGenerator<DataChunk> DistinctPhysicalOp::executeChunk() {
                 new_sel.count = 0;
                 co_await transitionToSpill();
                 co_await row_store->appendRow(partitionForDigest(key, 0), materializeRow(*chunk, i));
+                if (resumeStackYieldDue(rows_since_yield))
+                    co_await folly::coro::co_reschedule_on_current_executor;
                 continue;
             }
             seen.insert(key);
@@ -282,6 +291,7 @@ folly::coro::AsyncGenerator<DataChunk> DistinctPhysicalOp::executeChunk() {
 
     DataChunk output = makeSpillOutput();
 
+    size_t rows_since_yield = 0;
     while (!jobs.empty()) {
         Job job = std::move(jobs.back());
         jobs.pop_back();
@@ -291,6 +301,8 @@ folly::coro::AsyncGenerator<DataChunk> DistinctPhysicalOp::executeChunk() {
         {
             auto digest_rows = job.digest->scan(job.partition);
             while (auto digest_row = co_await digest_rows.next()) {
+                if (resumeStackYieldDue(rows_since_yield))
+                    co_await folly::coro::co_reschedule_on_current_executor;
                 if (!digest_row)
                     continue;
                 RowDigest digest = digestFromStorageRow(*digest_row);
@@ -336,6 +348,8 @@ folly::coro::AsyncGenerator<DataChunk> DistinctPhysicalOp::executeChunk() {
             {
                 auto digest_rows = job.digest->scan(job.partition);
                 while (auto digest_row = co_await digest_rows.next()) {
+                    if (resumeStackYieldDue(rows_since_yield))
+                        co_await folly::coro::co_reschedule_on_current_executor;
                     if (!digest_row)
                         continue;
                     RowDigest digest = digestFromStorageRow(*digest_row);
@@ -346,6 +360,8 @@ folly::coro::AsyncGenerator<DataChunk> DistinctPhysicalOp::executeChunk() {
             {
                 auto rows = job.rows->scan(job.partition);
                 while (auto row = co_await rows.next()) {
+                    if (resumeStackYieldDue(rows_since_yield))
+                        co_await folly::coro::co_reschedule_on_current_executor;
                     if (!row)
                         continue;
                     const RowDigest digest = digestOfRow(*row);
@@ -369,6 +385,8 @@ folly::coro::AsyncGenerator<DataChunk> DistinctPhysicalOp::executeChunk() {
         {
             auto rows = job.rows->scan(job.partition);
             while (auto row = co_await rows.next()) {
+                if (resumeStackYieldDue(rows_since_yield))
+                    co_await folly::coro::co_reschedule_on_current_executor;
                 if (!row)
                     continue;
                 const RowDigest digest = digestOfRow(*row);
@@ -390,9 +408,13 @@ folly::coro::AsyncGenerator<DataChunk> DistinctPhysicalOp::executeChunk() {
                     for (const auto& seen_digest : partition_seen) {
                         co_await child_digest->appendRow(partitionForDigest(seen_digest, job.level + 1),
                                                          digestToStorageRow(seen_digest));
+                        if (resumeStackYieldDue(rows_since_yield))
+                            co_await folly::coro::co_reschedule_on_current_executor;
                     }
                     co_await child_rows->appendRow(partitionForDigest(digest, job.level + 1), std::move(*row));
                     while (auto remaining = co_await rows.next()) {
+                        if (resumeStackYieldDue(rows_since_yield))
+                            co_await folly::coro::co_reschedule_on_current_executor;
                         if (!remaining)
                             continue;
                         const RowDigest remaining_digest = digestOfRow(*remaining);
