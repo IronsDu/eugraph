@@ -1219,30 +1219,41 @@ std::vector<LoaderIndexState> loaderIndexStates(shell::EuGraphRpcClient& client,
 
 /// 创建索引是异步 DDL ⇒ loader 必须自行轮询到终态（设计 §13.2）。
 /// 这里等"没有任何索引处于 BUILDING"；出现 ERROR 视为失败（新建索引不可用）。
-void waitForIndexesSettled(shell::EuGraphRpcClient& client, const std::string& graph) {
-    // 不设配置项：内部安全上限 10 分钟（正常建索引远快于它）。
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(10);
+void waitForIndexesSettled(shell::EuGraphRpcClient& client, const std::string& graph, const char* phase,
+                           std::chrono::milliseconds timeout) {
+    if (timeout.count() <= 0)
+        throw std::runtime_error("index wait timeout must be positive");
+    spdlog::info("[loader] index wait phase={} mode=settled timeout={}ms", phase, timeout.count());
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (true) {
         const auto states = loaderIndexStates(client, graph);
-        bool building = false;
+        std::vector<std::string> building;
         std::vector<std::string> failed;
         for (const auto& entry : states) {
             if (entry.state == "BUILDING" || entry.state == "WRITE_ONLY")
-                building = true;
+                building.push_back(entry.name);
             else if (entry.state == "ERROR" || entry.state == "FAILED")
                 failed.push_back(entry.name);
         }
-        if (!building) {
+        if (building.empty()) {
             if (!failed.empty()) {
                 std::string joined;
                 for (const auto& name : failed)
                     joined += (joined.empty() ? "" : ", ") + name;
-                throw std::runtime_error("index build failed (state=ERROR): " + joined);
+                throw std::runtime_error(std::string("index build failed (phase=") + phase +
+                                         ", mode=settled, state=ERROR): " + joined);
             }
+            spdlog::info("[loader] index wait phase={} mode=settled done: {} index(es) settled", phase, states.size());
             return;
         }
-        if (std::chrono::steady_clock::now() >= deadline)
-            throw std::runtime_error("timed out waiting for index builds to finish (still BUILDING)");
+        if (std::chrono::steady_clock::now() >= deadline) {
+            std::string joined;
+            for (const auto& name : building)
+                joined += (joined.empty() ? "" : ", ") + name;
+            throw std::runtime_error(std::string("timed out waiting for index builds to finish (phase=") + phase +
+                                     ", mode=settled, timeout=" + std::to_string(timeout.count()) +
+                                     "ms, still BUILDING/WRITE_ONLY: " + joined + ")");
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
 }
@@ -1326,7 +1337,8 @@ void createEdgeLabels(shell::EuGraphRpcClient& client, const SchemaConfig& confi
     }
 }
 
-void createPrimaryKeyIndexes(shell::EuGraphRpcClient& client, const SchemaConfig& config) {
+void createPrimaryKeyIndexes(shell::EuGraphRpcClient& client, const SchemaConfig& config,
+                             std::chrono::milliseconds index_wait_timeout) {
     // 先读出已有索引名：重跑时必须跳过已建好的主键索引。
     //
     // 旧实现是「照建，然后捕获错误消息里的 'already exists'」—— 但服务端把错误翻译成
@@ -1357,7 +1369,7 @@ void createPrimaryKeyIndexes(shell::EuGraphRpcClient& client, const SchemaConfig
         runCypherNoResult(client, query, config.graph);
     }
     // CREATE INDEX 是异步 DDL：必须等 PK 索引 PUBLIC 才能开始装载（写边要用它解析端点）。
-    waitForIndexesSettled(client, config.graph);
+    waitForIndexesSettled(client, config.graph, "primary_key", index_wait_timeout);
 }
 
 // ==================== 有效配置解析 ====================
@@ -1965,6 +1977,8 @@ LoadResult loadAll(const std::vector<shell::EuGraphRpcClient*>& clients, SchemaC
                    const LoadOptions& options) {
     if (clients.empty() || clients.front() == nullptr)
         throw std::runtime_error("loadAll: at least one RPC client is required");
+    if (options.index_wait_timeout.count() <= 0)
+        throw std::runtime_error("loadAll: index_wait_timeout must be positive");
 
     // 预扫描：进度分母 + 计划表；畸形 CSV 在动 DDL 之前就暴露
     scanRowCounts(config);
@@ -1980,10 +1994,12 @@ LoadResult loadAll(const std::vector<shell::EuGraphRpcClient*>& clients, SchemaC
     createEdgeLabels(*clients.front(), config);
     // 先建主键唯一索引：批量写入会在同一事务内维护它，装载期即可用于解析边端点
     spdlog::info("[loader] Creating primary key unique indexes...");
-    createPrimaryKeyIndexes(*clients.front(), config);
+    createPrimaryKeyIndexes(*clients.front(), config, options.index_wait_timeout);
 
     runStatements(*clients.front(), config, StatementPhase::BEFORE_LOAD);
-    waitForIndexesSettled(*clients.front(), config.graph);
+    // before_load 可能创建装载期依赖的索引，始终强制等待；after_load-index-wait 只影响
+    // after_load 之后的等待。
+    waitForIndexesSettled(*clients.front(), config.graph, "before_load", options.index_wait_timeout);
 
     BatchRetryGate retry_gate;
     LoadResult result;
@@ -2006,7 +2022,12 @@ LoadResult loadAll(const std::vector<shell::EuGraphRpcClient*>& clients, SchemaC
         options.progress->endPhase();
 
     runStatements(*clients.front(), config, StatementPhase::AFTER_LOAD);
-    waitForIndexesSettled(*clients.front(), config.graph);
+    if (options.after_load_index_wait == IndexWaitMode::Settled) {
+        waitForIndexesSettled(*clients.front(), config.graph, "after_load", options.index_wait_timeout);
+    } else {
+        spdlog::warn("[loader] index wait phase=after_load mode=none: not waiting for index builds; indexes may "
+                     "remain BUILDING/WRITE_ONLY (check SHOW INDEXES before relying on them)");
+    }
     return result;
 }
 

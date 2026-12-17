@@ -62,6 +62,12 @@ int main(int argc, char* argv[]) {
     args::ValueFlag<int> rpc_timeout_flag(parser, "ms",
                                           "RPC timeout in milliseconds (0 = no timeout; index backfill needs more)",
                                           {"rpc-timeout-ms"}, 30000);
+    args::ValueFlag<std::string> after_load_index_wait_flag(
+        parser, "mode", "after_load index wait mode: settled (wait for PUBLIC) | none (do not wait)",
+        {"after-load-index-wait"}, "settled");
+    args::ValueFlag<int> index_wait_timeout_flag(
+        parser, "ms", "Timeout in milliseconds for waiting for index builds to settle (positive)",
+        {"index-wait-timeout-ms"}, 600000);
     args::Flag no_strict_flag(parser, "no-schema-strict",
                               "Infer types for columns not declared in the schema (default: error)",
                               {"no-schema-strict"});
@@ -98,9 +104,24 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     const int rpc_timeout_ms = args::get(rpc_timeout_flag);
-    if (batch_size <= 0 || rpc_connections <= 0 || parallel_files <= 0 || rpc_timeout_ms < 0) {
-        std::cerr << "Error: --batch-size/--rpc-connections/--parallel-files must be positive and "
-                     "--rpc-timeout-ms must be non-negative (0 disables the RPC timeout)\n";
+    const int index_wait_timeout_ms = args::get(index_wait_timeout_flag);
+    if (batch_size <= 0 || rpc_connections <= 0 || parallel_files <= 0 || rpc_timeout_ms < 0 ||
+        index_wait_timeout_ms <= 0) {
+        std::cerr << "Error: --batch-size/--rpc-connections/--parallel-files must be positive; "
+                     "--rpc-timeout-ms must be non-negative (0 disables the RPC timeout); "
+                     "--index-wait-timeout-ms must be positive\n";
+        return 1;
+    }
+
+    eugraph::loader::IndexWaitMode after_load_index_wait;
+    const std::string after_load_index_wait_value = args::get(after_load_index_wait_flag);
+    if (after_load_index_wait_value == "settled") {
+        after_load_index_wait = eugraph::loader::IndexWaitMode::Settled;
+    } else if (after_load_index_wait_value == "none") {
+        after_load_index_wait = eugraph::loader::IndexWaitMode::None;
+    } else {
+        std::cerr << "Error: --after-load-index-wait must be 'settled' or 'none', got '" << after_load_index_wait_value
+                  << "'\n";
         return 1;
     }
 
@@ -182,6 +203,8 @@ int main(int argc, char* argv[]) {
         options.batch_size = batch_size;
         options.parallel_files = parallel_files;
         options.progress = &progress;
+        options.after_load_index_wait = after_load_index_wait;
+        options.index_wait_timeout = std::chrono::milliseconds(index_wait_timeout_ms);
         const auto result = eugraph::loader::loadAll(clients, config, options);
 
         spdlog::info("[loader] Vertices: {} written, {} skipped (duplicate primary key)", result.vertices_written,

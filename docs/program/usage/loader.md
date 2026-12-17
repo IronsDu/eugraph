@@ -41,9 +41,11 @@ eugraph-loader --schema ./loader-schema.json --data-dir ./csv-data \
 | `--batch-size` | 500 | 每 RPC 批次的记录数 |
 | `--rpc-connections` | 1 | 到 server 的并发 RPC 连接数；每个连接对应一个独立 EventBase 线程 |
 | `--parallel-files` | 1 | 最多同时装载多少个 CSV 文件 |
-| `--rpc-timeout-ms` | 30000 | 单次 RPC 的客户端超时；`0` 表示不超时。批量导入的超时/断连结果未知，loader 不会自动重试该批 |
+| `--rpc-timeout-ms` | 30000 | 单次 RPC 的客户端超时；`0` 表示不超时。不控制索引等待轮询时间；批量导入的超时/断连结果未知，loader 不会自动重试该批 |
 | `--graph` | `default` | 装载到哪张图；**不存在则自动创建**。`neo4j` / `system` 是服务端的 default 别名，会被拒绝（否则写入与查询会落到不同的图） |
 | `--progress` | `auto` | 进度显示：`auto`（TTY 上原地刷新进度块，输出被重定向时退化为日志）/ `plain`（只打日志行）/ `off`（完全静默，脚本用） |
+| `--after-load-index-wait` | `settled` | `after_load` 之后的索引等待策略：`settled` 等到索引终态；`none` 不等待，`CREATE INDEX` 返回后继续 |
+| `--index-wait-timeout-ms` | 600000 | `settled` 模式下等待索引到达终态的超时（毫秒，必须为正数）；主键索引与 `before_load` 的等待也使用它 |
 | `--no-schema-strict` | 关 | 打开后：schema 未声明的列回落到采样推断（默认报错并列出列名） |
 
 > **没有** `--nodes` / `--relationships` / `--pk` / `--types` / `--date-format` / `--delimiter` /
@@ -61,6 +63,22 @@ eugraph-loader --schema ./loader-schema.json --data-dir ./csv-data \
 
 - schema 里**不能**写图名（写了会报错并提示改用 `--graph`）：装到哪张图是运行期决定，不是数据声明；
 - `neo4j` / `system` 是服务端对 `default` 的别名，作为 `--graph` 会被拒绝 —— 拿它建图会建出一张同名、但查询永远不会走到的图。
+
+### after_load 索引等待
+
+`before_load` / `after_load` 里的 `CREATE INDEX` 是异步 DDL：RPC 返回不代表索引已经可用。loader 在
+`before_load` 之后、`after_load` 之后都会轮询 `SHOW INDEXES` 直到没有 `BUILDING`/`WRITE_ONLY`；
+索引进入 `ERROR`/`FAILED` 或等待超时都会使装载失败。
+
+- 默认：`--after-load-index-wait=settled`，等待上限 `--index-wait-timeout-ms=600000`（10 分钟）；
+- `--after-load-index-wait=none`：只跳过 **after_load 之后**的等待，`CREATE INDEX` 返回后继续/退出；
+  loader 会打印 WARN，索引可能仍是 `BUILDING`/`WRITE_ONLY`，查询规划暂时不会使用它们，需要自行
+  `SHOW INDEXES` 确认；超时参数仍用于装载前的主键索引和 `before_load` 等待；
+- 主键唯一索引和 `before_load` 的索引等待始终是 `settled`，不受 `none` 影响；
+- 日志会打印 `phase=primary_key|before_load|after_load`、`mode=settled|none`、超时值以及最终的
+  settled/错误状态；超时错误会列出仍在构建的索引名；
+- `--rpc-timeout-ms` 只约束单次 RPC，与这里的索引等待时间无关。若 SF30 等大索引构建超过 10 分钟，
+  可增大 `--index-wait-timeout-ms`，或显式使用 `none` 并在装载后自行确认索引状态。
 
 ## schema 文件
 
