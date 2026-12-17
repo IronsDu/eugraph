@@ -304,11 +304,11 @@ TEST_F(RpcIntegrationTest, UniqueIndexConstraintViaRpc) {
     auto r3 = execCypher("CREATE (n:Person {name: \"bob\"})");
     EXPECT_TRUE(r3.error.empty()) << "Insert different name should succeed: " << r3.error;
 
-    // Insert duplicate name — should be rejected by unique constraint
-    // (currently enforced silently: 0 rows returned, no error string)
+    // Insert duplicate name — the unique conflict must surface as an error,
+    // not a silent first-wins skip.
     auto r4 = execCypher("CREATE (n:Person {name: \"alice\"})");
-    EXPECT_TRUE(r4.error.empty());
-    EXPECT_TRUE(r4.rows.empty()) << "Duplicate insert should return 0 rows (rejected)";
+    EXPECT_FALSE(r4.error.empty()) << "Duplicate insert should report the unique conflict";
+    EXPECT_TRUE(r4.rows.empty()) << "Duplicate insert must not return rows";
 
     // Verify only 1 'alice' vertex
     auto r5 = execCypher("MATCH (n:Person) WHERE n.name = 'alice' RETURN n.name");
