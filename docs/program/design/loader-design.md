@@ -116,7 +116,7 @@
 
 **问题二**：既然主键就是索引，还需要 `LabelDef.pk_prop_ids` 吗？**保留，但只作为「哪个属性是主键」的声明**（不再是存储结构）：
 
-- `batchInsertVertices` 必须**立刻**知道对哪个属性做唯一性预检，`batchInsertEdges` 必须知道解析哪个属性。仅从 `indexes` 反推需要「恰好一个 UNIQUE 索引、且它就是主键」这类约定，而用户完全可能再对别的列建 UNIQUE 索引 —— 届时无法区分（这是必须显式声明的主因）；
+- `batchInsertVertices` 必须立刻知道哪个索引承载主键唯一性约束，`batchInsertEdges` 必须知道解析哪个属性。仅从 `indexes` 反推需要「恰好一个 UNIQUE 索引、且它就是主键」这类约定，而用户完全可能再对别的列建 UNIQUE 索引 —— 届时无法区分（这是必须显式声明的主因）；
 - 代价是每标签 `2 字节 × 主键列数`，而 `LabelDef` 本来就要持久化索引定义；
 - **两者是同一份事实的两面**：`pk_prop_ids` 说「谁是主键」，`indexes` 说「索引长什么样」；`createLabel` 同时收到并校验一致性（§6.1）。
 
@@ -660,7 +660,7 @@ service EuGraphService {
 ```
 
 - `checkUniqueConstraint` 不再作为批量写入的准入钩子；唯一性由唯一索引的 no-overwrite 写入和存储层 `TxnErrorClass::UniqueConflict` 负责；
-- **依赖方向**：索引维护 helper 现在位于 `src/query/physical_plan/operator/`（`compute` 命名空间）。由存储层的 `batchInsertVertices` 去 include query 层头文件是反向依赖，因此必须把「收集条目 / 唯一性检查 / 写条目」的逻辑下沉到 `src/storage/index/`（把 `query/.../vertex_index_maintenance.hpp` 移为存储层组件），query 算子改为调用新位置 —— 行为不变，属 AGENTS.md 要求的依赖方向单一化；
+- **依赖方向**：索引维护 helper 现在位于 `src/query/physical_plan/operator/`（`compute` 命名空间）。由存储层的 `batchInsertVertices` 去 include query 层头文件是反向依赖，因此必须把「收集条目 / 写条目（unique 为 no-overwrite）」的逻辑下沉到 `src/storage/index/`（把 `query/.../vertex_index_maintenance.hpp` 移为存储层组件），query 算子改为调用新位置 —— 属 AGENTS.md 要求的依赖方向单一化；
 - 影响面：`batchInsertVertices` 目前**只有 loader 使用**（已确认，§8）。改造后任何批量导入都会顺带维护索引，"索引变脏"这一类问题一次性消除。
 - **同类问题一并覆盖**：`batchInsertEdges` 同样不维护边索引（同一段代码只调 `insertEdge`）。本次一并把边索引维护下沉并接上，否则「批量导入的边搜不到」会在下一步暴露 —— 属 AGENTS.md「同类失败禁止逐条特判、优先补齐统一机制」。
 
@@ -1046,7 +1046,7 @@ for each edge file:
 | 项 | 现状 | 本方案 |
 |---|---|---|
 | Loader 内存 | O(顶点数 × ~50B)：sf0.1 约数十 MB，SF1 约 GB 级 | O(标签数 + batch_size × 单行宽度 + 行级标签集合)；schema 校验只读表头、装载按记录流式，与 CSV 文件大小解耦 |
-| 顶点写入 | 1× `insertVertex`，**不写索引** | 1× `insertVertex` + 每条 live 索引 1 次唯一性预检 + 1 次索引条目写入（同事务） |
+| 顶点索引写入 | 1× `insertVertex`，**不写索引** | 1× `insertVertex` + 每条 live 索引 1 次索引条目写入（同事务；unique 用 no-overwrite，冲突失败） |
 | 边写入 | 内存 `unordered_map` 两次查找 | **每批 2×batch_size 次索引点查**（`scanVerticesByIndexId`），按 (label, pk_name) 分组后单次 `io_` dispatch 内完成 |
 | 建索引时机 | 点装载**之后**建，靠回填补条目 | 点装载**之前**建，装载时顺带写条目，回填近乎空操作（§6.3） |
 
@@ -1095,7 +1095,7 @@ for each edge file:
 | 单元：记录数预扫描 | BOM + CRLF + 引号内换行的文件 | `countCsvRecords` = 2（物理行 3），且等于 `readCsvFile` 的行数；列数不符 / 引号未闭合同样抛错 |
 | 单元：流式 CSV | 文件 > 1 MiB，含跨块引号换行/分隔符；`streamCsvFile` 与 `readCsvFile` 逐行一致 | 不因块边界丢字段/行；schema 校验只读表头，装载不依赖整文件驻留 |
 | 集成：预扫描门禁 | 表头合法、数据行列数不符 | `loadSchemaConfig` 不因读取 body 失败；`loadAll` 在 `ensureGraph` / DDL 前报错，目标图不创建 |
-| 单元：进度与计划表 | 计划表格式、并行分项聚合、非 TTY 无 ANSI、OFF 静默 | 见 [test_loader_progress.cpp](../../../tests/test_loader_progress.cpp)：漏标签/漏总数、丢计数、输出控制符、OFF 仍输出，都会失败 |
+| 单元：进度与计划表 | 计划表格式、并发分项聚合、非 TTY 无 ANSI、OFF 静默 | 见 [test_loader_progress.cpp](../../../tests/test_loader_progress.cpp)：漏标签/漏总数、丢计数、输出控制符、OFF 仍输出，都会失败 |
 | 回归：neo4j 对照 | 按 [ldbc-snb-sf0.1-comparison.md](../../benchmark/ldbc-snb-sf0.1-comparison.md) 跑 complex-1..14 | 与本方案前逐行一致（装载语义不得改变查询结果）；标签名按配置实际写入的值核对（§6.4） |
 
 ---
@@ -1106,7 +1106,7 @@ for each edge file:
 2. **时序解析器上提**：`common/types/temporal_value` 公开 `parseXxxString`，`temporal_functions.hpp` 改为调用 → TCK 回归（纯搬家，先做以隔离风险）；
 3. **批量写入维护索引（机制改造）**：索引条目收集/校验逻辑从 `query/physical_plan/operator` 下沉到 `storage/index`，`batchInsertVertices` / `batchInsertEdges` 改签名带 `label_defs` 并在同事务写索引条目；query 算子改调新位置 + 全量回归（这一步独立于 loader，可单独验证）；
 4. **元数据**：`LabelDef.pk_prop_ids`（**有序**，复合主键即多元素）、`meta_codec` 编解码（直接改格式，不做兼容分支）、`createLabel` 的主键声明与「配套唯一索引按同序覆盖」校验 + 单元测试；
-5. **Thrift 协议 + 服务端解析**：`PkKey` / `PkRef`（`keys` 列表天然支持复合键）/ 返回类型变更、`GraphService` 两条路径改为走索引（**按元组**预检 + `scanVerticesByIndexId`）+ `test_rpc_integration`；
+5. **Thrift 协议 + 服务端解析**：`PkKey` / `PkRef`（`keys` 列表天然支持复合键）/ 返回类型变更、`GraphService` 两条路径改为走索引（**按元组** lookup + `scanVerticesByIndexId`）+ `test_rpc_integration`；
 6. **Loader 改造（单一入口）**：删除 `--nodes`/`--relationships` 与目录扫描（约 158 行）、`LoadedIdMaps` → `PkNameMap`、顶点/边装载按 `nodes`/`relationships` 分组改写（含**复合主键的元组取值与索引 DDL**、行级标签只追加不抢主标签）、`createUniqueIdIndexes` 改为「按 schema 键 + 声明的 pk 列」并**移到点装载之前**（§6.3）+ 集成测试；
 7. **JSON schema + 类型配置**：schema 解析并并入 `csv_loader.{hpp,cpp}`（未单独拆 `schema_config.*`）、分隔符与时间格式的**全局默认 + 文件级覆盖**、`undeclared_files`、`--no-schema-strict` 与 strict/推断两种语义、时序类型接入；用交付配置 `social_network-sf0.1-CsvComposite-LongDateFormatter/loader-schema.json` 做 sf0.1 全量装载验收；
 8. **文档同步**：本文件的 §6/§7/§8 随实现更新、[loader.md](../usage/loader.md) 补配置说明、[rpc-service.md](../../service/rpc-service.md) 更新批量端点、[data-model.md](../../architecture/data-model.md) 补主键语义；
