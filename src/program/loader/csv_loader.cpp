@@ -1623,11 +1623,15 @@ void loadOneVertexFile(const std::vector<shell::EuGraphRpcClient*>& clients, con
         }
         pipeline.finish();
     } catch (...) {
+        // Capture a worker error that existed *before* this catch; aborting the gate below can
+        // make workers fail with "batch import aborted" and must not mask the original parse/producer error.
+        auto current_error = std::current_exception();
+        auto worker_error = pipeline.error();
         retry_gate.abort();
         pipeline.abort();
-        if (auto error = pipeline.error())
-            std::rethrow_exception(error);
-        throw;
+        if (worker_error)
+            std::rethrow_exception(worker_error);
+        std::rethrow_exception(current_error);
     }
 
     const int64_t file_written_total = file_written.load(std::memory_order_relaxed);
@@ -1834,11 +1838,15 @@ void loadOneEdgeFile(const std::vector<shell::EuGraphRpcClient*>& clients, const
         }
         pipeline.finish();
     } catch (...) {
+        // Capture a worker error that existed *before* this catch; aborting the gate below can
+        // make workers fail with "batch import aborted" and must not mask the original parse/producer error.
+        auto current_error = std::current_exception();
+        auto worker_error = pipeline.error();
         retry_gate.abort();
         pipeline.abort();
-        if (auto error = pipeline.error())
-            std::rethrow_exception(error);
-        throw;
+        if (worker_error)
+            std::rethrow_exception(worker_error);
+        std::rethrow_exception(current_error);
     }
     const int64_t file_written_total = file_written.load(std::memory_order_relaxed);
     const int64_t file_skipped_total = file_skipped.load(std::memory_order_relaxed);
