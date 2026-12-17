@@ -26,6 +26,8 @@ namespace eugraph {
         return TxnErrorClass::Rollback;
     case WT_CACHE_OVERFLOW:
         return TxnErrorClass::CacheOverflow;
+    case WT_DUPLICATE_KEY:
+        return TxnErrorClass::UniqueConflict;
     case WT_PANIC:
         return TxnErrorClass::Panic;
     default:
@@ -44,6 +46,8 @@ namespace eugraph {
         return "WT_ROLLBACK (transaction invalidated)";
     case WT_CACHE_OVERFLOW:
         return "WT_CACHE_OVERFLOW (transaction too large)";
+    case WT_DUPLICATE_KEY:
+        return "WT_DUPLICATE_KEY (unique constraint violated)";
     case WT_PANIC:
         return "WT_PANIC (storage engine is shutting down)";
     case WT_NOTFOUND:

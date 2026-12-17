@@ -30,7 +30,7 @@ std::optional<uint32_t> findPrimaryIndexId(const LabelDef& def) {
     if (def.pk_prop_ids.empty())
         return std::nullopt;
     for (const auto& idx : def.indexes) {
-        if (!idx.unique || idx.index_id == 0)
+        if (!idx.unique || idx.index_id == 0 || !indexEncodingSupported(idx))
             continue;
         if (idx.accessors.size() != def.pk_prop_ids.size())
             continue;

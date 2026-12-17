@@ -31,6 +31,15 @@ public:
     static std::string encodeIndexKey(const std::vector<PropertyValue>& values, uint64_t entity_id,
                                       const IndexAccessorDirections& directions);
     static uint64_t decodeEntityId(std::string_view key);
+    /// 唯一索引的 key 只编码索引值（不含 entity_id），value = entity_id + payload。
+    static std::string encodeUniqueIndexKey(const std::vector<PropertyValue>& values,
+                                            const IndexAccessorDirections& directions = {});
+    static std::string encodeUniqueIndexValue(uint64_t entity_id, std::string_view payload = {});
+    struct UniqueIndexValue {
+        uint64_t entity_id = 0;
+        std::string_view payload;
+    };
+    static std::optional<UniqueIndexValue> decodeUniqueIndexValue(std::string_view value);
     static std::string encodeEqualityPrefix(const PropertyValue& value);
     static std::string encodeEqualityPrefix(const PropertyValue& value, bool ascending);
     static std::string encodeEqualityPrefix(const std::vector<PropertyValue>& values);
@@ -53,6 +62,7 @@ public:
         std::string start;
         bool start_exclusive = false;
         std::string end;
+        bool end_inclusive = false; ///< 仅无 entity_id 后缀的唯一索引使用
     };
 
     /// 把 value-space 的 [lower, upper] 映射为 key-space 边界，inclusive 语义在
@@ -63,7 +73,7 @@ public:
     static KeyRange encodeRangeBounds(const std::vector<PropertyValue>& equality_prefix,
                                       const std::optional<PropertyValue>& lower, bool lower_inclusive,
                                       const std::optional<PropertyValue>& upper, bool upper_inclusive,
-                                      const IndexAccessorDirections& directions);
+                                      const IndexAccessorDirections& directions, bool entity_id_suffix = true);
 
     /// directions 为空或越界 ⇒ ASC（历史定义/唯一索引）。
     static bool isAscending(const IndexAccessorDirections& directions, size_t column);

@@ -10,6 +10,7 @@ class WtCursor {
 public:
     WtCursor() = default;
     WtCursor(WT_SESSION* session, const std::string& table_name);
+    WtCursor(WT_SESSION* session, const std::string& table_name, const char* config);
     ~WtCursor();
 
     WtCursor(WtCursor&&) noexcept;

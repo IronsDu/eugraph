@@ -192,12 +192,22 @@ struct LabelDef {
         std::vector<uint16_t> prop_ids;
         bool unique = false;
         IndexState state = IndexState::WRITE_ONLY;
-        // 2 = self-delimiting string keys (0x00 escape + 0x00 0x00 terminator).
-        // Older keys are not readable and must be rebuilt from data.
+        // 2 = 非唯一索引：self-delimiting values + 8B entity_id 后缀。
+        // 3 = 唯一索引：key 只含 values，value = 8B entity_id + payload。
+        // 不兼容旧格式；旧索引启动时置 ERROR，必须重建。
         uint8_t encoding_version = 2;
     };
     std::vector<IndexDef> indexes;
 };
+
+/// 当前可读的索引编码格式：非唯一索引 = 2（key 带 entity_id），
+/// 唯一索引 = 3（key 只包含索引值，value = entity_id + payload）。
+inline constexpr uint8_t kLegacyIndexEncodingVersion = 2;
+inline constexpr uint8_t kUniqueIndexEncodingVersion = 3;
+
+[[nodiscard]] inline bool indexEncodingSupported(const LabelDef::IndexDef& index) noexcept {
+    return index.encoding_version == (index.unique ? kUniqueIndexEncodingVersion : kLegacyIndexEncodingVersion);
+}
 
 /// 索引键每个分量的方向（空 accessors 的旧定义 = 全部 ASC）。
 inline IndexAccessorDirections indexAccessorDirections(const LabelDef::IndexDef& idx) {

@@ -6,7 +6,7 @@
 /// 这一层只做决策，不碰存储：
 ///   * 查询注册表拿 phase/lifecycle；
 ///   * 需要写变更表时做**两阶段准入**（拿不到就返回 `RetryLater`，绝不直写索引表）；
-///   * PUBLIC 时返回索引表，并告知是否要查唯一约束（只有 PUBLIC 的 unique 索引）。
+///   * PUBLIC 时返回索引表，并告知是否使用唯一索引布局（只有 PUBLIC 的 unique 索引）。
 ///
 /// 调用方（DML 算子 / 批量装载）负责真正的 `putDeltaEntry` / `insertIndexEntry`；
 /// 真正的 store 写入在 P1a 接入，P0 只用单测把这套判定钉死。
@@ -30,7 +30,7 @@ struct IndexRouteDecision {
     std::string table;
     /// 仅 `kDelta` 时持有：准入凭证，必须挂在**用户事务**上（设计 I6）。
     std::optional<IndexWriteGuard> guard;
-    /// 仅 `kIndexTable` 且索引 unique 时为 true（构建期不查唯一）。
+    /// 仅 `kIndexTable` 且索引 unique 时为 true（PUBLIC 用 no-overwrite；构建期写 delta）。
     bool check_unique = false;
 
     /// 是否有实际写入动作（`kRetryLater`/`kSkip` 为 false）。

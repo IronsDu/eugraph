@@ -230,6 +230,7 @@ TEST(WtErrorClassification, MapsWtCodesToTxnErrorClass) {
     EXPECT_EQ(classifyWtError(WT_ROLLBACK), TxnErrorClass::Rollback);
     EXPECT_EQ(classifyWtError(WT_CACHE_OVERFLOW), TxnErrorClass::CacheOverflow);
     EXPECT_EQ(classifyWtError(WT_PANIC), TxnErrorClass::Panic);
+    EXPECT_EQ(classifyWtError(WT_DUPLICATE_KEY), TxnErrorClass::UniqueConflict);
     EXPECT_EQ(classifyWtError(-999999), TxnErrorClass::Unknown);
 
     EXPECT_TRUE(is_retryable(TxnErrorClass::Busy));
@@ -238,11 +239,13 @@ TEST(WtErrorClassification, MapsWtCodesToTxnErrorClass) {
     EXPECT_FALSE(is_retryable_on_new_session(TxnErrorClass::CacheOverflow));
     EXPECT_FALSE(is_retryable_on_new_session(TxnErrorClass::Panic));
     EXPECT_FALSE(is_retryable_on_new_session(TxnErrorClass::Unknown));
+    EXPECT_FALSE(is_retryable_on_new_session(TxnErrorClass::UniqueConflict));
     EXPECT_FALSE(is_retryable_on_new_session(TxnErrorClass::None));
     EXPECT_FALSE(poisons_session(TxnErrorClass::Busy));
     EXPECT_TRUE(poisons_session(TxnErrorClass::Rollback));
     EXPECT_TRUE(poisons_session(TxnErrorClass::CacheOverflow));
     EXPECT_TRUE(poisons_session(TxnErrorClass::Panic));
     EXPECT_TRUE(poisons_session(TxnErrorClass::Unknown));
+    EXPECT_TRUE(poisons_session(TxnErrorClass::UniqueConflict));
     EXPECT_FALSE(poisons_session(TxnErrorClass::None));
 }
