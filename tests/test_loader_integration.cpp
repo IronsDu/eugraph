@@ -474,6 +474,32 @@ TEST_F(LoaderE2ETest, DuplicatePrimaryKeyAcrossConcurrentBatchesFailsLoad) {
     }
 }
 
+TEST_F(LoaderE2ETest, DuplicatePrimaryKeyAcrossFilesFailsAfterEarlierFileCommits) {
+    writeFile("p1.csv", "id|name\n1|first\n");
+    writeFile("p2.csv", "id|name\n1|second\n");
+    writeSchema(R"({
+      "nodes": { "person": [
+        { "file": "p1.csv", "pk": "id", "columns": { "id": "INT64", "name": "STRING" } },
+        { "file": "p2.csv", "pk": "id", "columns": { "id": "INT64", "name": "STRING" } }
+      ] },
+      "relationships": {}
+    })");
+
+    try {
+        auto summary = runLoad();
+        FAIL() << "duplicate primary key across files must fail: " << summary;
+    } catch (const std::exception& e) {
+        const std::string message = e.what();
+        EXPECT_NE(message.find("p2.csv"), std::string::npos) << message;
+        EXPECT_NE(message.find("unique"), std::string::npos) << message;
+    }
+
+    // 文件之间按文件边界提交，第一份文件已提交的数据保留；第二份文件失败。
+    auto count = querySingle("MATCH (p:person) RETURN count(*)");
+    ASSERT_TRUE(count.has_value());
+    EXPECT_EQ(*count, "1");
+}
+
 // ==================== 配置校验：启动即报错 ====================
 
 TEST_F(LoaderE2ETest, RejectsEndpointLabelWithoutPrimaryKey) {
