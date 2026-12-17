@@ -28,8 +28,8 @@ EuGraph 使用 fbthrift 作为 RPC 框架，定义在 `proto/eugraph.thrift`。�
 | `co_createEdgeLabel` | 同上，额外设置 `directed = true` |
 | `co_listLabels` / `co_listEdgeLabels` | `async_meta_.listLabels/EdgeLabels()` → 转换为 Thrift 类型 |
 | `co_executeCypher` | 接收可选 `parameters`（`map<string, string>`，值为 Cypher 字面值表达式如 `"42"`、`"'hello'"`），解析为 `Value` 后传给 `executor_.prepareStream()` → `StreamContext` → `makeStreamGenerator`（逐行 Value→Thrift 转换，流式 `co_yield ResultRowBatch`；流结束时 `StreamContext::commit()`） |
-| `co_batchInsertVertices` | 查 label_id → `async_meta_.nextVertexIdRange(count)` 批量分配 ID → `async_data_.batchInsertVertices()`（独立事务） |
-| `co_batchInsertEdges` | 同上，`nextEdgeIdRange` + `batchInsertEdges` |
+| `co_batchInsertVertices` | 查 label_id → `async_meta_.nextVertexIdRange(count)` 批量分配 ID → `async_data_.batchInsertVertices()`（独立事务；失败按批重试，见下节） |
+| `co_batchInsertEdges` | 同上，`nextEdgeIdRange` + `batchInsertEdges`（独立事务；失败按批重试，见下节） |
 
 ## 流式执行
 
@@ -40,6 +40,30 @@ EuGraph 使用 fbthrift 作为 RPC 框架，定义在 `proto/eugraph.thrift`。�
 3. 流正常结束时销毁算子树后 `StreamContext::commit()`；客户端断连则 `rollback()`（租约归还池）
 
 详细见 [query/engine/execution-model.md](../query/engine/execution/execution-model.md)。
+
+## 批量导入错误分类与 loader 重试
+
+`GraphService::batchInsertVertices` / `batchInsertEdges` 每个 RPC **只尝试一次事务**，
+不在服务端内部重试。事务失败时 service 抛出 `BatchImportException`，Thrift handler
+转换成声明的 `BatchInsertError`：
+
+- `retryable=true`：仅当 WT 已确认事务回滚/未提交（`Busy`/`Rollback`）；
+- `retryable=false`：`WT_PANIC`、`WT_CACHE_OVERFLOW`、`Unknown` 等；
+- 非事务错误（如 schema/配置错误）仍是普通应用异常，不参与重试。
+
+重试由 loader 负责：
+
+- 只对 `BatchInsertError.retryable == true` 重试；固定等待 500ms，不限制次数直到成功；
+- 首次可重试失败后，loader 把所有批量 RPC 降级为单并发；一次成功提交后恢复配置的
+  `--rpc-connections` / `--parallel-files`；连续降级失败 5 分钟输出 ERROR；
+- **不重试** RPC 超时、连接断开、generic 异常：这些情况下服务端可能已经提交或仍在
+  处理，自动重试会产生重复边。若以后要让这类未知结果也能自动重试，需要在协议层增加
+  batch 幂等标识；
+- 服务端不再为批量导入保留请求取消/超时重试循环；`--rpc-timeout-ms` 只约束单次 RPC。
+
+`WT_ROLLBACK` 的一个常见来源是 WiredTiger 在缓存压力下回滚最老写事务
+（eviction 的 oldest-for-eviction 路径）；WT 返回非 0 时事务已经回滚，因此 loader 在
+收到明确 `retryable=true` 后重放整批是安全的。
 
 ## 参数化查询
 

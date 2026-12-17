@@ -73,6 +73,11 @@ template uint32_t BatchInsertEdgesResult::write<>(apache::thrift::BinaryProtocol
 template uint32_t BatchInsertEdgesResult::serializedSize<>(apache::thrift::BinaryProtocolWriter const*) const;
 template uint32_t BatchInsertEdgesResult::serializedSizeZC<>(apache::thrift::BinaryProtocolWriter const*) const;
 
+template void BatchInsertError::readNoXfer<>(apache::thrift::BinaryProtocolReader*);
+template uint32_t BatchInsertError::write<>(apache::thrift::BinaryProtocolWriter*) const;
+template uint32_t BatchInsertError::serializedSize<>(apache::thrift::BinaryProtocolWriter const*) const;
+template uint32_t BatchInsertError::serializedSizeZC<>(apache::thrift::BinaryProtocolWriter const*) const;
+
 template void ResultValue::readNoXfer<>(apache::thrift::BinaryProtocolReader*);
 template uint32_t ResultValue::write<>(apache::thrift::BinaryProtocolWriter*) const;
 template uint32_t ResultValue::serializedSize<>(apache::thrift::BinaryProtocolWriter const*) const;

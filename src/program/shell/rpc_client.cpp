@@ -123,12 +123,12 @@ EuGraphRpcClient::co_executeCypher(const std::string& query, const std::string& 
 // ==================== Batch Import ====================
 
 thrift_service::BatchInsertVerticesResult
-EuGraphRpcClient::batchInsertVertices(const std::string& label_name, std::vector<thrift_service::VertexRecord> records,
+EuGraphRpcClient::batchInsertVertices(const std::string& label_name,
+                                      const std::vector<thrift_service::VertexRecord>& records,
                                       const std::string& graph_name) {
     std::lock_guard<std::mutex> lock(rpc_mutex_);
     auto t0 = nowMs();
-    auto resp =
-        client_->semifuture_batchInsertVertices(label_name, std::move(records), graph_name).via(evb_.get()).get();
+    auto resp = client_->semifuture_batchInsertVertices(label_name, records, graph_name).via(evb_.get()).get();
     // 每个批次一条：loader 装载一个 sf0.1 语料会产生数千行。降到 debug，
     // 否则 INFO 日志会把装载进度块冲散（排障时把 spdlog 级别调到 debug 即可）。
     spdlog::debug("[rpc_client] batchInsertVertices: {} records, {}ms", *resp.count(), nowMs() - t0);
@@ -136,12 +136,12 @@ EuGraphRpcClient::batchInsertVertices(const std::string& label_name, std::vector
 }
 
 thrift_service::BatchInsertEdgesResult
-EuGraphRpcClient::batchInsertEdges(const std::string& edge_label_name, std::vector<thrift_service::EdgeRecord> records,
+EuGraphRpcClient::batchInsertEdges(const std::string& edge_label_name,
+                                   const std::vector<thrift_service::EdgeRecord>& records,
                                    const std::string& graph_name) {
     std::lock_guard<std::mutex> lock(rpc_mutex_);
     auto t0 = nowMs();
-    auto resp =
-        client_->semifuture_batchInsertEdges(edge_label_name, std::move(records), graph_name).via(evb_.get()).get();
+    auto resp = client_->semifuture_batchInsertEdges(edge_label_name, records, graph_name).via(evb_.get()).get();
     spdlog::debug("[rpc_client] batchInsertEdges: inserted={}, skipped_unresolved={}, {}ms", *resp.inserted(),
                   *resp.skipped_unresolved(), nowMs() - t0);
     return resp;

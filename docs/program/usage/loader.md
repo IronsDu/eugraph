@@ -41,12 +41,19 @@ eugraph-loader --schema ./loader-schema.json --data-dir ./csv-data \
 | `--batch-size` | 500 | 每 RPC 批次的记录数 |
 | `--rpc-connections` | 1 | 到 server 的并发 RPC 连接数；每个连接对应一个独立 EventBase 线程 |
 | `--parallel-files` | 1 | 最多同时装载多少个 CSV 文件 |
+| `--rpc-timeout-ms` | 30000 | 单次 RPC 的客户端超时；`0` 表示不超时。批量导入的超时/断连结果未知，loader 不会自动重试该批 |
 | `--graph` | `default` | 装载到哪张图；**不存在则自动创建**。`neo4j` / `system` 是服务端的 default 别名，会被拒绝（否则写入与查询会落到不同的图） |
 | `--progress` | `auto` | 进度显示：`auto`（TTY 上原地刷新进度块，输出被重定向时退化为日志）/ `plain`（只打日志行）/ `off`（完全静默，脚本用） |
 | `--no-schema-strict` | 关 | 打开后：schema 未声明的列回落到采样推断（默认报错并列出列名） |
 
 > **没有** `--nodes` / `--relationships` / `--pk` / `--types` / `--date-format` / `--delimiter` /
 > `--skip-undeclared-check`：这些都是数据声明，已全部收进 schema 文件。传入会直接报未知参数。
+
+批量导入遇到可恢复的服务端错误（`BatchInsertError.retryable == true`）时由 loader 重试：
+固定等待 500ms、不限制次数直到成功；首次失败后降级为单并发，成功提交一次后恢复配置的
+并发。RPC 超时、连接断开或 generic 错误不会自动重试，避免服务端已提交时产生重复边；
+任一 worker 遇到不可恢复错误会中止其他 worker 的批量重试并尽快返回错误；批量错误的
+消息会带文件名、批次行数和结束行号，便于定位已处理到的位置。
 
 ### 目标图
 

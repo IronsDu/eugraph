@@ -10,6 +10,7 @@
 #include <folly/init/Init.h>
 
 #include "graph/graph_manager.hpp"
+#include "program/loader/batch_retry.hpp"
 #include "program/loader/csv_loader.hpp"
 #include "program/shell/rpc_client.hpp"
 #include "query/executor/query_executor.hpp"
@@ -23,15 +24,20 @@
 #include "storage/io_scheduler.hpp"
 #include "storage/meta/async_graph_meta_store.hpp"
 #include "storage/meta/sync_graph_meta_store.hpp"
+#include "storage/session/session_test_hooks.hpp"
 
 #include <unistd.h>
 
+#include <wiredtiger.h>
+
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <folly/SocketAddress.h>
 #include <folly/coro/BlockingWait.h>
 #include <fstream>
+#include <future>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -85,6 +91,7 @@ protected:
 
     void TearDown() override {
         index_hooks::clear();
+        session_hooks::clear();
         client_.reset();
         // 这里刻意用 release() 而非 reset()：本夹具把 ThriftServer 的 thread manager
         // 换成了它自己的 IO 线程池，「析构」与「先 stop() 再析构」两种写法实测都会卡在
@@ -1142,4 +1149,290 @@ TEST_F(LoaderE2ETest, BatchInsertDuringOnlineIndexBuildIsMaintained) {
     auto count = querySingle("MATCH (n:person) WHERE n.name = 'during-build' RETURN count(*)");
     ASSERT_TRUE(count.has_value());
     EXPECT_EQ(*count, "1");
+}
+
+TEST_F(LoaderE2ETest, BatchInsertReturnsRetryableErrorWithoutServerRetry) {
+    writeFile("person.csv", "id|name\n1|alice\n2|bob\n");
+    writeFile("knows.csv", "Person.id|Person.id\n1|2\n");
+    writeSchema(R"({
+      "nodes": { "person": [ { "file": "person.csv", "pk": "id",
+                                "columns": { "id": "INT64", "name": "STRING" } } ] },
+      "relationships": { "knows": [ { "file": "knows.csv",
+                                      "src": { "index": 0 }, "dst": { "index": 1 },
+                                      "src_label": "person", "dst_label": "person" } ] }
+    })");
+    runLoad();
+
+    auto attempts = std::make_shared<int>(0);
+    session_hooks::install([attempts](std::string_view point) {
+        if (point == "commit.before_wt") {
+            ++*attempts;
+            return WT_ROLLBACK;
+        }
+        return 0;
+    });
+    service::GraphService::BatchEdgeEntry edge;
+    edge.src = {"person", {PropertyValue{int64_t(2)}}};
+    edge.dst = {"person", {PropertyValue{int64_t(1)}}};
+    try {
+        blockingWait(graph_service_->batchInsertEdges("knows", {edge}, "default"));
+        FAIL() << "服务端必须返回事务失败";
+    } catch (const service::BatchImportException& e) {
+        EXPECT_TRUE(e.retryable());
+        EXPECT_EQ(e.error_class(), "Rollback");
+        EXPECT_EQ(e.wt_error(), WT_ROLLBACK);
+    }
+    EXPECT_EQ(*attempts, 1) << "服务端只做单次事务尝试，不再内部重试";
+    session_hooks::clear();
+
+    auto edge_count = querySingle("MATCH (:person)-[:knows]->(:person) RETURN count(*)");
+    ASSERT_TRUE(edge_count.has_value());
+    EXPECT_EQ(*edge_count, "1") << "失败批次不得留下部分写入";
+}
+
+TEST_F(LoaderE2ETest, BatchInsertReturnsNonRetryableError) {
+    writeFile("person.csv", "id|name\n1|alice\n2|bob\n");
+    writeFile("knows.csv", "Person.id|Person.id\n1|2\n");
+    writeSchema(R"({
+      "nodes": { "person": [ { "file": "person.csv", "pk": "id",
+                                "columns": { "id": "INT64", "name": "STRING" } } ] },
+      "relationships": { "knows": [ { "file": "knows.csv",
+                                      "src": { "index": 0 }, "dst": { "index": 1 },
+                                      "src_label": "person", "dst_label": "person" } ] }
+    })");
+    runLoad();
+
+    auto attempts = std::make_shared<int>(0);
+    session_hooks::install([attempts](std::string_view point) {
+        if (point == "commit.before_wt") {
+            ++*attempts;
+            return WT_PANIC;
+        }
+        return 0;
+    });
+    service::GraphService::BatchEdgeEntry edge;
+    edge.src = {"person", {PropertyValue{int64_t(2)}}};
+    edge.dst = {"person", {PropertyValue{int64_t(1)}}};
+    try {
+        blockingWait(graph_service_->batchInsertEdges("knows", {edge}, "default"));
+        FAIL() << "不可重试的 WT_PANIC 必须立即失败";
+    } catch (const service::BatchImportException& e) {
+        const std::string message = e.what();
+        EXPECT_FALSE(e.retryable());
+        EXPECT_EQ(e.error_class(), "Panic");
+        EXPECT_EQ(e.wt_error(), WT_PANIC);
+        EXPECT_NE(message.find("WT_PANIC"), std::string::npos) << message;
+    }
+    EXPECT_EQ(*attempts, 1) << "不可重试错误不得重放";
+    session_hooks::clear();
+
+    auto edge_count = querySingle("MATCH (:person)-[:knows]->(:person) RETURN count(*)");
+    ASSERT_TRUE(edge_count.has_value());
+    EXPECT_EQ(*edge_count, "1") << "失败批次不得留下部分写入";
+}
+
+TEST_F(LoaderE2ETest, LoaderRetriesConfirmedRetryableBatchFailures) {
+    writeFile("person.csv", "id|name\n1|alice\n2|bob\n");
+    writeFile("knows.csv", "Person.id|Person.id\n1|2\n");
+    writeSchema(R"({
+      "nodes": { "person": [ { "file": "person.csv", "pk": "id",
+                                "columns": { "id": "INT64", "name": "STRING" } } ] },
+      "relationships": { "knows": [ { "file": "knows.csv",
+                                      "src": { "index": 0 }, "dst": { "index": 1 },
+                                      "src_label": "person", "dst_label": "person" } ] }
+    })");
+    auto config = loadConfig();
+    loader::createLabels(*client_, config);
+    loader::createEdgeLabels(*client_, config);
+    loader::createPrimaryKeyIndexes(*client_, config);
+    loader::BatchRetryGate retry_gate;
+
+    // 顶点批：连续 5 次服务端确认 WT_ROLLBACK；服务端不重试，由 loader 保留批次重试。
+    auto vertex_faults = std::make_shared<int>(5);
+    session_hooks::install([vertex_faults](std::string_view point) {
+        if (point == "commit.before_wt" && (*vertex_faults)-- > 0)
+            return WT_ROLLBACK;
+        return 0;
+    });
+    auto [vertex_written, vertex_duplicate] =
+        loader::loadVertices({client_.get()}, config, /*batch_size=*/100, /*concurrency=*/1, nullptr, &retry_gate);
+    EXPECT_EQ(vertex_written, 2);
+    EXPECT_EQ(vertex_duplicate, 0);
+    session_hooks::clear();
+
+    auto person_count = querySingle("MATCH (p:person) RETURN count(*)");
+    ASSERT_TRUE(person_count.has_value());
+    EXPECT_EQ(*person_count, "2") << "loader 重试不得重复写入";
+
+    // 边批：首次 EBUSY 由 loader 重试成功。
+    auto edge_faults = std::make_shared<int>(1);
+    session_hooks::install([edge_faults](std::string_view point) {
+        if (point == "commit.before_wt" && (*edge_faults)-- > 0)
+            return EBUSY;
+        return 0;
+    });
+    auto [edge_written, edge_skipped] =
+        loader::loadEdges({client_.get()}, config, /*batch_size=*/100, /*concurrency=*/1, nullptr, &retry_gate);
+    EXPECT_EQ(edge_written, 1);
+    EXPECT_EQ(edge_skipped, 0);
+    session_hooks::clear();
+
+    auto edge_count = querySingle("MATCH (:person)-[:knows]->(:person) RETURN count(*)");
+    ASSERT_TRUE(edge_count.has_value());
+    EXPECT_EQ(*edge_count, "1");
+    EXPECT_FALSE(retry_gate.degraded());
+    EXPECT_FALSE(retry_gate.aborted());
+}
+
+TEST_F(LoaderE2ETest, LoaderFailsFastOnNonRetryableBatchFailure) {
+    writeFile("person.csv", "id|name\n1|alice\n2|bob\n");
+    writeSchema(R"({
+      "nodes": { "person": [ { "file": "person.csv", "pk": "id",
+                                "columns": { "id": "INT64", "name": "STRING" } } ] },
+      "relationships": {}
+    })");
+    auto config = loadConfig();
+    loader::createLabels(*client_, config);
+    loader::createPrimaryKeyIndexes(*client_, config);
+    loader::BatchRetryGate retry_gate;
+
+    auto attempts = std::make_shared<int>(0);
+    session_hooks::install([attempts](std::string_view point) {
+        if (point == "commit.before_wt") {
+            ++*attempts;
+            return WT_PANIC;
+        }
+        return 0;
+    });
+    try {
+        loader::loadVertices({client_.get()}, config, /*batch_size=*/100, /*concurrency=*/1, nullptr, &retry_gate);
+        FAIL() << "不可重试错误必须立即失败";
+    } catch (const std::runtime_error& e) {
+        const std::string message = e.what();
+        EXPECT_NE(message.find("error_class=Panic"), std::string::npos) << message;
+        EXPECT_NE(message.find("WT_PANIC"), std::string::npos) << message;
+        EXPECT_NE(message.find("person.csv"), std::string::npos) << message;
+        EXPECT_NE(message.find("line 3"), std::string::npos) << message;
+        EXPECT_NE(message.find("batch of 2 rows"), std::string::npos) << message;
+    }
+    EXPECT_EQ(*attempts, 1) << "loader 不得重试不可重试错误";
+    EXPECT_TRUE(retry_gate.aborted());
+    session_hooks::clear();
+
+    auto person_count = querySingle("MATCH (p:person) RETURN count(*)");
+    ASSERT_TRUE(person_count.has_value());
+    EXPECT_EQ(*person_count, "0");
+}
+
+TEST(BatchRetryGateTest, DegradedModeSerializesAndSuccessRestores) {
+    loader::BatchRetryGate gate;
+    const auto now = std::chrono::steady_clock::now();
+    EXPECT_FALSE(gate.degraded());
+    EXPECT_TRUE(gate.on_failure(now));
+    EXPECT_FALSE(gate.on_failure(now));
+    EXPECT_TRUE(gate.degraded());
+
+    EXPECT_FALSE(gate.shouldLogStuck(now + std::chrono::minutes(1), std::chrono::minutes(5)));
+    EXPECT_TRUE(gate.shouldLogStuck(now + std::chrono::minutes(5), std::chrono::minutes(5)));
+    EXPECT_FALSE(gate.shouldLogStuck(now + std::chrono::minutes(6), std::chrono::minutes(5)));
+    EXPECT_TRUE(gate.shouldLogStuck(now + std::chrono::minutes(10), std::chrono::minutes(5)));
+
+    auto first = gate.acquire();
+    auto second_acquired = std::make_shared<std::promise<void>>();
+    auto second_future = second_acquired->get_future();
+    std::thread second([&] {
+        auto permit = gate.acquire();
+        second_acquired->set_value();
+    });
+    for (int i = 0; i < 1000 && gate.waitingCount() == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_GT(gate.waitingCount(), 0u) << "第二个请求必须在降级闸门上等待";
+    EXPECT_NE(second_future.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
+
+    EXPECT_TRUE(gate.on_success());
+    EXPECT_EQ(second_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    second.join();
+    first.reset();
+    EXPECT_FALSE(gate.degraded());
+    EXPECT_FALSE(gate.shouldLogStuck(now + std::chrono::hours(1), std::chrono::minutes(5)));
+}
+
+TEST(BatchRetryGateTest, AbortWakesWaitersAndRejectsAcquire) {
+    loader::BatchRetryGate gate;
+    gate.on_failure(std::chrono::steady_clock::now());
+    auto first = gate.acquire();
+    auto waiter_result = std::make_shared<std::promise<bool>>();
+    auto waiter_future = waiter_result->get_future();
+    std::thread waiter([&] {
+        try {
+            auto permit = gate.acquire();
+            waiter_result->set_value(false);
+        } catch (const std::runtime_error&) {
+            waiter_result->set_value(true);
+        }
+    });
+    for (int i = 0; i < 1000 && gate.waitingCount() == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_GT(gate.waitingCount(), 0u);
+    gate.abort();
+    EXPECT_TRUE(gate.aborted());
+    EXPECT_EQ(waiter_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_TRUE(waiter_future.get());
+    waiter.join();
+    first.reset();
+    EXPECT_THROW((void)gate.acquire(), std::runtime_error);
+}
+
+namespace {
+
+BatchInsertError makeBatchInsertError(bool retryable, std::string error_class, int wt_error, std::string message) {
+    BatchInsertError e;
+    e.retryable() = retryable;
+    e.error_class() = std::move(error_class);
+    e.wt_error() = wt_error;
+    e.message() = std::move(message);
+    return e;
+}
+
+} // namespace
+
+TEST(BatchRetryHelperTest, NonRetryableBatchErrorIsNotRetried) {
+    loader::BatchRetryGate gate;
+    int attempts = 0;
+    try {
+        loader::runBatchRpcWithRetry(gate, "batch", [&]() -> int {
+            ++attempts;
+            throw makeBatchInsertError(false, "Panic", WT_PANIC, "WT_PANIC");
+        });
+        FAIL() << "不可重试的 BatchInsertError 必须立即失败";
+    } catch (const std::runtime_error& e) {
+        EXPECT_NE(std::string(e.what()).find("error_class=Panic"), std::string::npos) << e.what();
+    }
+    EXPECT_EQ(attempts, 1);
+    EXPECT_FALSE(gate.degraded());
+}
+
+TEST(BatchRetryHelperTest, TransportErrorIsNotRetried) {
+    loader::BatchRetryGate gate;
+    int attempts = 0;
+    EXPECT_THROW(loader::runBatchRpcWithRetry(gate, "batch",
+                                              [&]() -> int {
+                                                  ++attempts;
+                                                  throw std::runtime_error("RPC timeout");
+                                              }),
+                 std::runtime_error);
+    EXPECT_EQ(attempts, 1);
+}
+
+TEST(BatchRetryHelperTest, AbortedGateDoesNotStartRpc) {
+    loader::BatchRetryGate gate;
+    gate.abort();
+    int attempts = 0;
+    EXPECT_THROW(loader::runBatchRpcWithRetry(gate, "batch",
+                                              [&]() -> int {
+                                                  ++attempts;
+                                                  return 1;
+                                              }),
+                 std::runtime_error);
+    EXPECT_EQ(attempts, 0);
 }

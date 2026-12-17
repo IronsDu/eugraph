@@ -386,6 +386,32 @@ THRIFT_DATA_MEMBER const std::array<int, 2> TStructDataStorage<::eugraph::thrift
   1,
 }};
 
+THRIFT_DATA_MEMBER const std::string_view TStructDataStorage<::eugraph::thrift_service::BatchInsertError>::name = "BatchInsertError";
+THRIFT_DATA_MEMBER const std::array<std::string_view, 4> TStructDataStorage<::eugraph::thrift_service::BatchInsertError>::fields_names = { {
+  "retryable"sv,
+  "error_class"sv,
+  "wt_error"sv,
+  "message"sv,
+}};
+THRIFT_DATA_MEMBER const std::array<int16_t, 4> TStructDataStorage<::eugraph::thrift_service::BatchInsertError>::fields_ids = { {
+  1,
+  2,
+  3,
+  4,
+}};
+THRIFT_DATA_MEMBER const std::array<protocol::TType, 4> TStructDataStorage<::eugraph::thrift_service::BatchInsertError>::fields_types = { {
+  TType::T_BOOL,
+  TType::T_STRING,
+  TType::T_I32,
+  TType::T_STRING,
+}};
+THRIFT_DATA_MEMBER const std::array<int, 4> TStructDataStorage<::eugraph::thrift_service::BatchInsertError>::isset_indexes = { {
+  0,
+  1,
+  2,
+  3,
+}};
+
 THRIFT_DATA_MEMBER const std::string_view TStructDataStorage<::eugraph::thrift_service::ResultValue>::name = "ResultValue";
 THRIFT_DATA_MEMBER const std::array<std::string_view, 9> TStructDataStorage<::eugraph::thrift_service::ResultValue>::fields_names = { {
   "bool_val"sv,
@@ -671,6 +697,9 @@ namespace detail {
     nullptr;
 
 ::folly::Range<const ::std::string_view*>(*TSchemaAssociation<::eugraph::thrift_service::BatchInsertEdgesResult, false>::bundle)() =
+    nullptr;
+
+::folly::Range<const ::std::string_view*>(*TSchemaAssociation<::eugraph::thrift_service::BatchInsertError, false>::bundle)() =
     nullptr;
 
 ::folly::Range<const ::std::string_view*>(*TSchemaAssociation<::eugraph::thrift_service::ResultValue, false>::bundle)() =

@@ -22,7 +22,8 @@
 > | 11 | PROFILE + 并发崩溃 | ✅ 已修复（2026-11-12） |
 > | 12 | `DISTINCT`/`LIMIT` 顺序（#335 根因） | ✅ 已修复（2026-11-29） |
 > | 13 | 零或多跳 VLE lowering 丢谓词 | ✅ 已修复（2026-11-29） |
-| 14 | dynamic-key IndexJoin 缺 source key 列导致规划失败（#345） | ⏳ 待办 |
+> | 14 | dynamic-key IndexJoin 缺 source key 列导致规划失败（#345） | ⏳ 待办 |
+> | 15 | 批量导入 RPC 超时/断连后的重复边风险（#392 后续） | ⏳ 待办（需幂等标识） |
 >
 > 新会话的待办入口见 [roadmap.md](optimizer-roadmap.md) §3。
 
@@ -488,3 +489,16 @@ source 子树输出；lowering 找不到该列即失败。
 **影响面**：正确性/可用性（optimizer 规则），不是性能项；与 R8 dynamic-key fallback 收敛相关。
 
 > GitHub issue: https://github.com/IronsDu/eugraph/issues/345
+
+## 15. 批量导入 RPC 超时/断连后的重复边风险 —— 待办（#392 后续）
+
+**现象**：loader 现在只对服务端明确返回的 `BatchInsertError.retryable=true`（WT 已确认
+事务未提交）重试。RPC 超时或连接断开时，该批次的真实结果未知：服务端可能已经提交，
+也可能仍在执行或稍后提交。当前 loader 选择**不自动重试**并直接失败；用户看到失败后
+重跑导入可能重复写入边（顶点有主键 first-wins，边没有唯一约束）。
+
+**当前处理**：不自动重试未知结果，避免 loader 自己制造重复边；该限制记录在此。
+
+**后续方向**：在协议层增加 batch 幂等标识（batch id + 服务端去重状态，最好持久化），
+或让服务端明确返回可安全重试的结果；这属于 T2 协议/存储设计。相关讨论见
+https://github.com/IronsDu/eugraph/issues/392 。

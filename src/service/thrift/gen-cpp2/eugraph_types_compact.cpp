@@ -73,6 +73,11 @@ template uint32_t BatchInsertEdgesResult::write<>(apache::thrift::CompactProtoco
 template uint32_t BatchInsertEdgesResult::serializedSize<>(apache::thrift::CompactProtocolWriter const*) const;
 template uint32_t BatchInsertEdgesResult::serializedSizeZC<>(apache::thrift::CompactProtocolWriter const*) const;
 
+template void BatchInsertError::readNoXfer<>(apache::thrift::CompactProtocolReader*);
+template uint32_t BatchInsertError::write<>(apache::thrift::CompactProtocolWriter*) const;
+template uint32_t BatchInsertError::serializedSize<>(apache::thrift::CompactProtocolWriter const*) const;
+template uint32_t BatchInsertError::serializedSizeZC<>(apache::thrift::CompactProtocolWriter const*) const;
+
 template void ResultValue::readNoXfer<>(apache::thrift::CompactProtocolReader*);
 template uint32_t ResultValue::write<>(apache::thrift::CompactProtocolWriter*) const;
 template uint32_t ResultValue::serializedSize<>(apache::thrift::CompactProtocolWriter const*) const;

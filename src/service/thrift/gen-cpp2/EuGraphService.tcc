@@ -31,9 +31,9 @@ typedef apache::thrift::ThriftPResultStream<
     apache::thrift::ThriftPresult<true, apache::thrift::FieldData<0, ::apache::thrift::type_class::structure, ::eugraph::thrift_service::ResultRowBatch*>>
     > EuGraphService_executeCypher_presult;
 typedef apache::thrift::ThriftPresult<false, apache::thrift::FieldData<1, ::apache::thrift::type_class::string, ::std::string*>, apache::thrift::FieldData<2, ::apache::thrift::type_class::list<::apache::thrift::type_class::structure>, ::std::vector<::eugraph::thrift_service::VertexRecord>*>, apache::thrift::FieldData<3, ::apache::thrift::type_class::string, ::std::string*>> EuGraphService_batchInsertVertices_pargs;
-typedef apache::thrift::ThriftPresult<true, apache::thrift::FieldData<0, ::apache::thrift::type_class::structure, ::eugraph::thrift_service::BatchInsertVerticesResult*>> EuGraphService_batchInsertVertices_presult;
+typedef apache::thrift::ThriftPresult<true, apache::thrift::FieldData<0, ::apache::thrift::type_class::structure, ::eugraph::thrift_service::BatchInsertVerticesResult*>, apache::thrift::FieldData<1, ::apache::thrift::type_class::structure, ::eugraph::thrift_service::BatchInsertError>> EuGraphService_batchInsertVertices_presult;
 typedef apache::thrift::ThriftPresult<false, apache::thrift::FieldData<1, ::apache::thrift::type_class::string, ::std::string*>, apache::thrift::FieldData<2, ::apache::thrift::type_class::list<::apache::thrift::type_class::structure>, ::std::vector<::eugraph::thrift_service::EdgeRecord>*>, apache::thrift::FieldData<3, ::apache::thrift::type_class::string, ::std::string*>> EuGraphService_batchInsertEdges_pargs;
-typedef apache::thrift::ThriftPresult<true, apache::thrift::FieldData<0, ::apache::thrift::type_class::structure, ::eugraph::thrift_service::BatchInsertEdgesResult*>> EuGraphService_batchInsertEdges_presult;
+typedef apache::thrift::ThriftPresult<true, apache::thrift::FieldData<0, ::apache::thrift::type_class::structure, ::eugraph::thrift_service::BatchInsertEdgesResult*>, apache::thrift::FieldData<1, ::apache::thrift::type_class::structure, ::eugraph::thrift_service::BatchInsertError>> EuGraphService_batchInsertEdges_presult;
 template <typename ProtocolIn_, typename ProtocolOut_>
 void EuGraphServiceAsyncProcessor::setUpAndProcess_createGraph(apache::thrift::ResponseChannelRequest::UniquePtr req, apache::thrift::SerializedCompressedRequest&& serializedRequest, apache::thrift::Cpp2RequestContext* ctx, folly::EventBase* eb, [[maybe_unused]] apache::thrift::concurrency::ThreadManager* tm) {
   if (!setUpRequestProcessing(req, ctx, eb, tm, apache::thrift::RpcKind::SINGLE_REQUEST_SINGLE_RESPONSE, iface_)) {
@@ -1067,11 +1067,28 @@ void EuGraphServiceAsyncProcessor::throw_wrapped_batchInsertVertices(apache::thr
   if (!ew) {
     return;
   }
+  ::eugraph::thrift_service::EuGraphService_batchInsertVertices_presult result;
+  if (ew.with_exception([&]( ::eugraph::thrift_service::BatchInsertError& e) {
+    if (ctx) {
+      ctx->userExceptionWrapped(true, ew);
+    }
+    ::apache::thrift::util::appendExceptionToHeader(ew, *reqCtx);
+    ::apache::thrift::util::appendErrorClassificationToHeader< ::eugraph::thrift_service::BatchInsertError>(ew, *reqCtx);
+    result.get<1>().ref() = e;
+    result.setIsSet(1, true);
+  }
+  )) {} else
   {
     apache::thrift::detail::ap::process_throw_wrapped_handler_error<ProtocolOut_>(
         ew, std::move(req), reqCtx, ctx, "batchInsertVertices");
     return;
   }
+  ProtocolOut_ prot;
+  auto response = serializeResponse("batchInsertVertices", &prot, ctx, result);
+  auto payload = std::move(response).extractPayload(
+      req->includeEnvelope(), prot.protocolType(), protoSeqId, apache::thrift::MessageType::T_REPLY, "batchInsertVertices");
+  payload.transform(reqCtx->getHeader()->getWriteTransforms());
+  return req->sendReply(std::move(payload));
 }
 
 template <typename ProtocolIn_, typename ProtocolOut_>
@@ -1185,11 +1202,28 @@ void EuGraphServiceAsyncProcessor::throw_wrapped_batchInsertEdges(apache::thrift
   if (!ew) {
     return;
   }
+  ::eugraph::thrift_service::EuGraphService_batchInsertEdges_presult result;
+  if (ew.with_exception([&]( ::eugraph::thrift_service::BatchInsertError& e) {
+    if (ctx) {
+      ctx->userExceptionWrapped(true, ew);
+    }
+    ::apache::thrift::util::appendExceptionToHeader(ew, *reqCtx);
+    ::apache::thrift::util::appendErrorClassificationToHeader< ::eugraph::thrift_service::BatchInsertError>(ew, *reqCtx);
+    result.get<1>().ref() = e;
+    result.setIsSet(1, true);
+  }
+  )) {} else
   {
     apache::thrift::detail::ap::process_throw_wrapped_handler_error<ProtocolOut_>(
         ew, std::move(req), reqCtx, ctx, "batchInsertEdges");
     return;
   }
+  ProtocolOut_ prot;
+  auto response = serializeResponse("batchInsertEdges", &prot, ctx, result);
+  auto payload = std::move(response).extractPayload(
+      req->includeEnvelope(), prot.protocolType(), protoSeqId, apache::thrift::MessageType::T_REPLY, "batchInsertEdges");
+  payload.transform(reqCtx->getHeader()->getWriteTransforms());
+  return req->sendReply(std::move(payload));
 }
 
 

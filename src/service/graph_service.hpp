@@ -9,12 +9,38 @@
 
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace eugraph {
 namespace service {
+
+/// 批量导入事务失败：RPC 层据此返回可分类的结构化错误；loader 只会重试
+/// `retryable == true`（WT 已确认事务未提交）的失败。
+class BatchImportException : public std::runtime_error {
+public:
+    BatchImportException(bool retryable, std::string error_class, int wt_error, const std::string& message)
+        : std::runtime_error(message), retryable_(retryable), error_class_(std::move(error_class)),
+          wt_error_(wt_error) {}
+
+    [[nodiscard]] bool retryable() const noexcept {
+        return retryable_;
+    }
+    [[nodiscard]] const std::string& error_class() const noexcept {
+        return error_class_;
+    }
+    [[nodiscard]] int wt_error() const noexcept {
+        return wt_error_;
+    }
+
+private:
+    bool retryable_;
+    std::string error_class_;
+    int wt_error_;
+};
 
 /// Protocol-agnostic context for a Cypher query execution.
 /// Protocol handlers wrap the AsyncGenerator<DataChunk> with their own

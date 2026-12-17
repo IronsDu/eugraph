@@ -208,9 +208,10 @@ public:
 |---|---|
 | 正常提交 | `commit_transaction` 返回 0 ⇒ `Committed` ✓ |
 | 数据 op / 表原语失败 | 一律 `session.fail_from_wt()` 粘住 ✓；**即使调用方忽略返回值，commit 也会被拒绝并回滚** ✓ |
-| `WT_ROLLBACK` / `WT_CACHE_OVERFLOW` | **整个事务失效** ✗ ⇒ 会话毒化 ✓；由**语句边界**决定重试 ✓（≤3 次 + 退避 ✓） |
+| `WT_ROLLBACK` | **整个事务失效** ✗ ⇒ 会话毒化 ✓；可用**新会话**重放整个操作（`TxnOutcome::retryable_on_new_session()`）✓。批量导入已在服务层实现有界重放（§5.1） |
+| `WT_CACHE_OVERFLOW` | **整个事务失效** ✗ ⇒ 会话毒化 ✓；不自动重放（同一大批次会持续超出缓存） |
 | `WT_PANIC` | 引擎不可信 ✗ ⇒ 会话**销毁** ✓ + 停止服务 ✓ |
-| `WT_BUSY/EBUSY` | 可重试 ✓（**不毒化** ✓）；本事务仍禁止提交（回滚后会话可复用 ✓） |
+| `WT_BUSY/EBUSY` | 可重试 ✓（**不毒化** ✓）；本事务仍禁止提交（回滚后会话可复用 ✓；批量导入也可换会话重放） |
 | 未知错误码 | 保守毒化 ✓ |
 | 未提交就释放 | 自动回滚 ✓ + 告警 ✓（绝不静默丢数据 ✗） |
 
@@ -218,6 +219,20 @@ public:
 `TxnController` 用 `transaction_open` 区分「逻辑状态」与「后端事务是否仍开着」：
 毒化后仍需 `rollback()` 收尾 ✓（否则泄漏 WT 事务）。`rollback_transaction` 本身失败 ⇒
 会话毒化并粘错，池销毁它（绝不带着未收尾事务回池 ✗）。
+
+### 5.1 批量导入的失败重放
+
+WiredTiger 的 eviction assist 在缓存紧张且当前写事务成为最老事务时，会返回
+`WT_ROLLBACK`（`__wt_txn_is_blocking` 的 oldest-for-eviction 路径）。该错误可能
+发生在数据读写期间，而 `GraphSession` 会把它粘住并在 `commit()` 拒绝提交——调用方
+看到的是一次“提交失败”，底层原因仍是可重试的 `WT_ROLLBACK`。
+
+`GraphService::batchInsertVertices/Edges` 不在服务端重试：每个 RPC 只开启一个会话和一个
+WT 事务，失败时把 `TxnOutcome` 转成 `BatchImportException` / Thrift `BatchInsertError`
+返回（`retryable` 只在 WT 明确未提交时为 true）。重试由 loader 负责：仅对明确
+`retryable=true` 的响应整批重放，固定等待 500ms、不限制次数；首次失败后 loader 全局
+降级为单并发，成功提交后恢复。重放前服务端已经确认事务回滚，因此可能留下未使用的 ID
+空洞，但不会产生重复数据。RPC 超时/断连的结果未知，loader 不会自动重试（避免重复边）。
 
 **读写混合必须同一事务** ✓（MVCC：跨事务写入不可见 ✓ 因为 `commit_ts > read_ts` ✓）。
 

@@ -23,6 +23,7 @@ class VertexRecord;
 class EdgeRecord;
 class BatchInsertVerticesResult;
 class BatchInsertEdgesResult;
+class BatchInsertError;
 class ResultValue;
 class ResultRow;
 class QueryStreamMeta;

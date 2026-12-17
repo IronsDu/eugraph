@@ -3,6 +3,7 @@
 #include "storage/index/index_admission.hpp"
 #include "storage/kv/index_key_codec.hpp"
 #include "storage/session/schema_pin.hpp"
+#include "storage/session/session_types.hpp"
 
 #include <unordered_map>
 #include <unordered_set>
@@ -398,6 +399,15 @@ GraphService::executeCypher(const std::string& query, const std::unordered_map<s
     co_return result;
 }
 
+namespace {
+
+std::string describeTxnFailure(const TxnOutcome& outcome) {
+    return std::string("error_class=") + to_string(outcome.effective_error_class()) +
+           ", wt_error=" + std::to_string(outcome.wt_error) + ", message=" + outcome.message;
+}
+
+} // namespace
+
 folly::coro::Task<GraphService::BatchInsertVerticesOutcome>
 GraphService::batchInsertVertices(const std::string& label_name, std::vector<BatchVertexEntry> entries,
                                   const std::string& graph_name) {
@@ -504,8 +514,18 @@ GraphService::batchInsertVertices(const std::string& label_name, std::vector<Bat
         co_await acquireLabelIndexAdmissions(session, data.indexRegistry(), touched_labels, /*is_edge=*/false);
     }
     co_await data.batchInsertVertices(std::move(batch_entries), label_defs);
-    if (!session.commit().committed())
-        throw std::runtime_error("Batch insert transaction failed to commit (see server log)");
+    const TxnOutcome txn_outcome = session.commit();
+    if (!txn_outcome.committed()) {
+        if (txn_outcome.retryable_on_new_session())
+            spdlog::warn("[graph_service] batchInsertVertices transaction failed (retryable): graph='{}' label='{}' {}",
+                         graph_name, label_name, describeTxnFailure(txn_outcome));
+        else
+            spdlog::error("[graph_service] batchInsertVertices transaction failed: graph='{}' label='{}' {}",
+                          graph_name, label_name, describeTxnFailure(txn_outcome));
+        throw BatchImportException(txn_outcome.retryable_on_new_session(),
+                                   to_string(txn_outcome.effective_error_class()), txn_outcome.wt_error,
+                                   "Batch insert transaction failed: " + txn_outcome.message);
+    }
 
     BatchInsertVerticesOutcome outcome;
     outcome.duplicate_pk = duplicate_pk;
@@ -635,21 +655,31 @@ folly::coro::Task<std::pair<int32_t, int32_t>> GraphService::batchInsertEdges(co
         batch_entries.push_back(std::move(entry));
     }
 
+    int32_t inserted_count = 0;
     if (!batch_entries.empty()) {
         EdgeId start_eid = co_await inst->async_meta->nextEdgeIdRange(batch_entries.size());
         for (size_t i = 0; i < batch_entries.size(); ++i)
             batch_entries[i].eid = start_eid + static_cast<EdgeId>(i);
 
         const auto& edge_label_defs = schema_version.schema->edge_labels;
-        auto inserted_count = static_cast<int32_t>(batch_entries.size());
+        inserted_count = static_cast<int32_t>(batch_entries.size());
         co_await acquireLabelIndexAdmissions(session, data.indexRegistry(), {elabel_id}, /*is_edge=*/true);
         co_await data.batchInsertEdges(elabel_id, std::move(batch_entries), edge_label_defs);
-        if (!session.commit().committed())
-            throw std::runtime_error("Batch edge-insert transaction failed to commit (see server log)");
-        co_return std::make_pair(inserted_count, skipped);
     }
 
-    co_return std::make_pair(0, skipped);
+    const TxnOutcome txn_outcome = session.commit();
+    if (!txn_outcome.committed()) {
+        if (txn_outcome.retryable_on_new_session())
+            spdlog::warn("[graph_service] batchInsertEdges transaction failed (retryable): graph='{}' label='{}' {}",
+                         graph_name, edge_label_name, describeTxnFailure(txn_outcome));
+        else
+            spdlog::error("[graph_service] batchInsertEdges transaction failed: graph='{}' label='{}' {}", graph_name,
+                          edge_label_name, describeTxnFailure(txn_outcome));
+        throw BatchImportException(txn_outcome.retryable_on_new_session(),
+                                   to_string(txn_outcome.effective_error_class()), txn_outcome.wt_error,
+                                   "Batch edge-insert transaction failed: " + txn_outcome.message);
+    }
+    co_return std::make_pair(inserted_count, skipped);
 }
 
 folly::coro::Task<CypherExecutionContext> GraphService::handleDatabaseDdl(const DatabaseDdlStatement& stmt,

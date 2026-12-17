@@ -2131,6 +2131,143 @@ namespace apache {
 namespace thrift {
 namespace detail {
 
+void TccStructTraits<::eugraph::thrift_service::BatchInsertError>::translateFieldName(
+    std::string_view _fname,
+    int16_t& fid,
+    apache::thrift::protocol::TType& _ftype) noexcept {
+  using data = apache::thrift::TStructDataStorage<::eugraph::thrift_service::BatchInsertError>;
+  static const st::translate_field_name_table table{
+      data::fields_size,
+      data::fields_names.data(),
+      data::fields_ids.data(),
+      data::fields_types.data()};
+  st::translate_field_name(_fname, fid, _ftype, table);
+}
+
+} // namespace detail
+} // namespace thrift
+} // namespace apache
+
+namespace eugraph::thrift_service {
+
+std::string_view BatchInsertError::__fbthrift_get_field_name(::apache::thrift::FieldOrdinal ord) {
+  if (ord == ::apache::thrift::FieldOrdinal{0}) { return {}; }
+  return apache::thrift::TStructDataStorage<BatchInsertError>::fields_names[folly::to_underlying(ord) - 1];
+}
+std::string_view BatchInsertError::__fbthrift_get_class_name() {
+  return apache::thrift::TStructDataStorage<BatchInsertError>::name;
+}
+
+BatchInsertError::BatchInsertError(const BatchInsertError&) = default;
+BatchInsertError& BatchInsertError::operator=(const BatchInsertError&) = default;
+BatchInsertError::BatchInsertError() :
+    __fbthrift_field_retryable(),
+    __fbthrift_field_wt_error() {
+}
+
+
+BatchInsertError::~BatchInsertError() {}
+
+BatchInsertError::BatchInsertError([[maybe_unused]] BatchInsertError&& other) noexcept :
+    __fbthrift_field_retryable(std::move(other.__fbthrift_field_retryable)),
+    __fbthrift_field_error_class(std::move(other.__fbthrift_field_error_class)),
+    __fbthrift_field_wt_error(std::move(other.__fbthrift_field_wt_error)),
+    __fbthrift_field_message(std::move(other.__fbthrift_field_message)),
+    __isset(other.__isset) {
+}
+
+BatchInsertError& BatchInsertError::operator=([[maybe_unused]] BatchInsertError&& other) noexcept {
+    this->__fbthrift_field_retryable = std::move(other.__fbthrift_field_retryable);
+    this->__fbthrift_field_error_class = std::move(other.__fbthrift_field_error_class);
+    this->__fbthrift_field_wt_error = std::move(other.__fbthrift_field_wt_error);
+    this->__fbthrift_field_message = std::move(other.__fbthrift_field_message);
+    __isset = other.__isset;
+    return *this;
+}
+
+
+BatchInsertError::BatchInsertError(apache::thrift::FragileConstructor, bool retryable__arg, ::std::string error_class__arg, ::std::int32_t wt_error__arg, ::std::string message__arg) :
+    __fbthrift_field_retryable(std::move(retryable__arg)),
+    __fbthrift_field_error_class(std::move(error_class__arg)),
+    __fbthrift_field_wt_error(std::move(wt_error__arg)),
+    __fbthrift_field_message(std::move(message__arg)) { 
+  __isset.set(folly::index_constant<0>(), true);
+  __isset.set(folly::index_constant<1>(), true);
+  __isset.set(folly::index_constant<2>(), true);
+  __isset.set(folly::index_constant<3>(), true);
+}
+
+
+void BatchInsertError::__fbthrift_clear() {
+  // clear all fields
+  this->__fbthrift_field_retryable = bool();
+  this->__fbthrift_field_error_class = apache::thrift::StringTraits<::std::string>::fromStringLiteral("");
+  this->__fbthrift_field_wt_error = ::std::int32_t();
+  this->__fbthrift_field_message = apache::thrift::StringTraits<::std::string>::fromStringLiteral("");
+  __isset = {};
+}
+
+void BatchInsertError::__fbthrift_clear_terse_fields() {
+}
+
+bool BatchInsertError::__fbthrift_is_empty() const {
+  return false;
+}
+
+bool BatchInsertError::operator==([[maybe_unused]] const BatchInsertError& rhs) const {
+  return ::apache::thrift::op::detail::StructEquality{}(*this, rhs);
+}
+
+bool BatchInsertError::operator<([[maybe_unused]] const BatchInsertError& rhs) const {
+  return ::apache::thrift::op::detail::StructLessThan{}(*this, rhs);
+}
+
+
+bool BatchInsertError::get_retryable() const {
+  return __fbthrift_field_retryable;
+}
+
+bool& BatchInsertError::set_retryable(bool retryable_) {
+  retryable_ref() = retryable_;
+  return __fbthrift_field_retryable;
+}
+
+::std::int32_t BatchInsertError::get_wt_error() const {
+  return __fbthrift_field_wt_error;
+}
+
+::std::int32_t& BatchInsertError::set_wt_error(::std::int32_t wt_error_) {
+  wt_error_ref() = wt_error_;
+  return __fbthrift_field_wt_error;
+}
+
+void swap([[maybe_unused]] BatchInsertError& a, [[maybe_unused]] BatchInsertError& b) {
+  using ::std::swap;
+  swap(a.__fbthrift_field_retryable, b.__fbthrift_field_retryable);
+  swap(a.__fbthrift_field_error_class, b.__fbthrift_field_error_class);
+  swap(a.__fbthrift_field_wt_error, b.__fbthrift_field_wt_error);
+  swap(a.__fbthrift_field_message, b.__fbthrift_field_message);
+  swap(a.__isset, b.__isset);
+}
+
+#ifndef __FBTHRIFT_INSTANTIATE_COMPACT_BINARY_PROTOCOL_IN_SEPARATE_TU
+template void BatchInsertError::readNoXfer<>(apache::thrift::BinaryProtocolReader*);
+template uint32_t BatchInsertError::write<>(apache::thrift::BinaryProtocolWriter*) const;
+template uint32_t BatchInsertError::serializedSize<>(apache::thrift::BinaryProtocolWriter const*) const;
+template uint32_t BatchInsertError::serializedSizeZC<>(apache::thrift::BinaryProtocolWriter const*) const;
+template void BatchInsertError::readNoXfer<>(apache::thrift::CompactProtocolReader*);
+template uint32_t BatchInsertError::write<>(apache::thrift::CompactProtocolWriter*) const;
+template uint32_t BatchInsertError::serializedSize<>(apache::thrift::CompactProtocolWriter const*) const;
+template uint32_t BatchInsertError::serializedSizeZC<>(apache::thrift::CompactProtocolWriter const*) const;
+#endif
+
+
+} // namespace eugraph::thrift_service
+
+namespace apache {
+namespace thrift {
+namespace detail {
+
 void TccStructTraits<::eugraph::thrift_service::ResultValue>::translateFieldName(
     std::string_view _fname,
     int16_t& fid,

@@ -166,6 +166,17 @@ struct ForEachField<::eugraph::thrift_service::BatchInsertEdgesResult> {
 };
 
 template <>
+struct ForEachField<::eugraph::thrift_service::BatchInsertError> {
+  template <typename F, typename... T>
+  void operator()([[maybe_unused]] F&& f, [[maybe_unused]] T&&... t) const {
+    f(0, static_cast<T&&>(t).retryable_ref()...);
+    f(1, static_cast<T&&>(t).error_class_ref()...);
+    f(2, static_cast<T&&>(t).wt_error_ref()...);
+    f(3, static_cast<T&&>(t).message_ref()...);
+  }
+};
+
+template <>
 struct ForEachField<::eugraph::thrift_service::ResultValue> {
   template <typename F, typename... T>
   void operator()([[maybe_unused]] F&& f, [[maybe_unused]] T&&... t) const {

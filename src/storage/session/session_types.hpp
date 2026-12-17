@@ -52,6 +52,10 @@ struct TxnOutcome {
     [[nodiscard]] bool poisons_session() const noexcept {
         return failed() && eugraph::poisons_session(effective_error_class());
     }
+    /// 可以丢弃当前事务、用新的会话重放整个操作（Busy / Rollback）✓
+    [[nodiscard]] bool retryable_on_new_session() const noexcept {
+        return failed() && eugraph::is_retryable_on_new_session(effective_error_class());
+    }
     /// 未显式分类的失败按 Unknown 处理 ✓（保守：不可重试、毒化）
     [[nodiscard]] TxnErrorClass effective_error_class() const noexcept {
         if (failed() && error_class == TxnErrorClass::None)

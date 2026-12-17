@@ -169,7 +169,8 @@ public:
     /// 为一个用户会话绑定：同事务写 stats journal，commit 成功后合并内存统计。
     void attachStatsSink(GraphSession& session);
     uint64_t nextStatsJournalSeq();
-    bool writeStatsJournal(WT_SESSION* session, uint64_t seq, const StatsDelta& delta);
+    /// 返回 WT 返回码（0 = 成功）；由 GraphSession 保留并分类。
+    int writeStatsJournal(WT_SESSION* session, uint64_t seq, const StatsDelta& delta);
     /// 启动时重放 journal；只应用 seq > since_seq。
     void replayStatsJournal(GraphStatsStore& stats, uint64_t since_seq = 0);
     /// 原子 checkpoint：从旧 snapshot + journal 重建绝对基线，在同一个 WT

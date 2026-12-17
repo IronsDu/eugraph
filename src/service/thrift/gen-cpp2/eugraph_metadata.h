@@ -101,6 +101,11 @@ class StructMetadata<::eugraph::thrift_service::BatchInsertEdgesResult> {
   static const ::apache::thrift::metadata::ThriftStruct& gen(ThriftMetadata& metadata);
 };
 template <>
+class StructMetadata<::eugraph::thrift_service::BatchInsertError> {
+ public:
+  static const ::apache::thrift::metadata::ThriftStruct& gen(ThriftMetadata& metadata);
+};
+template <>
 class StructMetadata<::eugraph::thrift_service::ResultValue> {
  public:
   static const ::apache::thrift::metadata::ThriftStruct& gen(ThriftMetadata& metadata);
@@ -134,6 +139,11 @@ template <>
 class StructMetadata<::eugraph::thrift_service::GraphInfo> {
  public:
   static const ::apache::thrift::metadata::ThriftStruct& gen(ThriftMetadata& metadata);
+};
+template <>
+class ExceptionMetadata<::eugraph::thrift_service::BatchInsertError> {
+ public:
+  static void gen(ThriftMetadata& metadata);
 };
 template <>
 class ServiceMetadata<::apache::thrift::ServiceHandler<::eugraph::thrift_service::EuGraphService>> {
