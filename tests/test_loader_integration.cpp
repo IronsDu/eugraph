@@ -168,6 +168,23 @@ protected:
                " dup=" + std::to_string(result.vertices_duplicate) + " edges=" + std::to_string(result.edges_written) +
                " skipped=" + std::to_string(result.edges_skipped);
     }
+
+    std::string indexState(const std::string& index_name) {
+        for (const auto& row : queryAll("default", "SHOW INDEXES")) {
+            if (!row.empty() && row[0].find(index_name) != std::string::npos && row.size() > 4)
+                return row[4];
+        }
+        return {};
+    }
+
+    bool waitForIndexPublic(const std::string& index_name) {
+        for (int i = 0; i < 100; ++i) {
+            if (indexState(index_name).find("PUBLIC") != std::string::npos)
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        return false;
+    }
 };
 
 // ==================== 基础装载 + 主键解析 ====================
@@ -1007,6 +1024,182 @@ TEST_F(LoaderE2ETest, AfterLoadStatementCreatesPublicIndex) {
         EXPECT_NE(row[4].find("PUBLIC"), std::string::npos) << row[4];
     }
     EXPECT_TRUE(found) << "after_load 没有创建索引（语句未执行 / 未 drain 流）\nSHOW INDEXES:\n" << dump;
+}
+
+TEST_F(LoaderE2ETest, AfterLoadIndexWaitNoneReturnsBeforeBuildCompletes) {
+    writeFile("thing.csv", "id|name\n1|a\n2|b\n");
+    writeSchema(R"json({
+      "nodes": { "thing": [ { "file": "thing.csv",
+                              "columns": { "id": "INT64", "name": "STRING" } } ] },
+      "relationships": {},
+      "after_load": [ "CREATE INDEX idx_thing_name FOR (n:thing) ON (n.name)" ]
+    })json");
+
+    std::promise<void> build_paused;
+    auto build_paused_future = build_paused.get_future();
+    std::promise<void> release_build;
+    auto release_future = release_build.get_future().share();
+    std::atomic<bool> paused_once{false};
+    index_hooks::install([&](std::string_view point, uint64_t) {
+        if (point == "finalize.before_public" && !paused_once.exchange(true)) {
+            build_paused.set_value();
+            release_future.wait();
+        }
+    });
+
+    auto config = loadConfig();
+    loader::LoadOptions options;
+    options.batch_size = 100;
+    options.after_load_index_wait = loader::IndexWaitMode::None;
+    auto future = std::async(std::launch::async, [&] {
+        std::vector<shell::EuGraphRpcClient*> clients{client_.get()};
+        return loader::loadAll(clients, config, options);
+    });
+
+    ASSERT_EQ(build_paused_future.wait_for(std::chrono::seconds(10)), std::future_status::ready)
+        << "after_load 索引构建没有进入 finalize 暂停点";
+    const auto status = future.wait_for(std::chrono::seconds(2));
+    EXPECT_EQ(status, std::future_status::ready) << "mode=none 不应等待 after_load 索引构建";
+    if (status != std::future_status::ready) {
+        release_build.set_value();
+        (void)future.get();
+        FAIL() << "mode=none 被阻塞在 after_load 索引等待上";
+    }
+    auto result = future.get();
+    EXPECT_EQ(result.vertices_written, 2);
+    EXPECT_EQ(indexState("idx_thing_name").find("PUBLIC"), std::string::npos)
+        << "索引仍在 finalize 暂停点，不应已 PUBLIC: " << indexState("idx_thing_name");
+
+    release_build.set_value();
+    EXPECT_TRUE(waitForIndexPublic("idx_thing_name"));
+}
+
+TEST_F(LoaderE2ETest, AfterLoadIndexWaitSettledWaitsForBuildCompletion) {
+    writeFile("thing.csv", "id|name\n1|a\n2|b\n");
+    writeSchema(R"json({
+      "nodes": { "thing": [ { "file": "thing.csv",
+                              "columns": { "id": "INT64", "name": "STRING" } } ] },
+      "relationships": {},
+      "after_load": [ "CREATE INDEX idx_thing_name FOR (n:thing) ON (n.name)" ]
+    })json");
+
+    std::promise<void> build_paused;
+    auto build_paused_future = build_paused.get_future();
+    std::promise<void> release_build;
+    auto release_future = release_build.get_future().share();
+    std::atomic<bool> paused_once{false};
+    index_hooks::install([&](std::string_view point, uint64_t) {
+        if (point == "finalize.before_public" && !paused_once.exchange(true)) {
+            build_paused.set_value();
+            release_future.wait();
+        }
+    });
+
+    auto config = loadConfig();
+    loader::LoadOptions options;
+    options.batch_size = 100;
+    options.after_load_index_wait = loader::IndexWaitMode::Settled;
+    auto future = std::async(std::launch::async, [&] {
+        std::vector<shell::EuGraphRpcClient*> clients{client_.get()};
+        return loader::loadAll(clients, config, options);
+    });
+
+    ASSERT_EQ(build_paused_future.wait_for(std::chrono::seconds(10)), std::future_status::ready)
+        << "after_load 索引构建没有进入 finalize 暂停点";
+    EXPECT_EQ(future.wait_for(std::chrono::milliseconds(200)), std::future_status::timeout)
+        << "mode=settled 必须等待 after_load 索引构建完成";
+    release_build.set_value();
+    auto result = future.get();
+    EXPECT_EQ(result.vertices_written, 2);
+    EXPECT_TRUE(waitForIndexPublic("idx_thing_name"));
+}
+
+TEST_F(LoaderE2ETest, AfterLoadIndexWaitTimeoutReportsState) {
+    writeFile("thing.csv", "id|name\n1|a\n2|b\n");
+    writeSchema(R"json({
+      "nodes": { "thing": [ { "file": "thing.csv",
+                              "columns": { "id": "INT64", "name": "STRING" } } ] },
+      "relationships": {},
+      "after_load": [ "CREATE INDEX idx_thing_name FOR (n:thing) ON (n.name)" ]
+    })json");
+
+    std::promise<void> build_paused;
+    auto build_paused_future = build_paused.get_future();
+    std::promise<void> release_build;
+    auto release_future = release_build.get_future().share();
+    std::atomic<bool> paused_once{false};
+    index_hooks::install([&](std::string_view point, uint64_t) {
+        if (point == "finalize.before_public" && !paused_once.exchange(true)) {
+            build_paused.set_value();
+            release_future.wait();
+        }
+    });
+
+    auto config = loadConfig();
+    loader::LoadOptions options;
+    options.batch_size = 100;
+    options.after_load_index_wait = loader::IndexWaitMode::Settled;
+    options.index_wait_timeout = std::chrono::milliseconds(500);
+    auto future = std::async(std::launch::async, [&] {
+        std::vector<shell::EuGraphRpcClient*> clients{client_.get()};
+        return loader::loadAll(clients, config, options);
+    });
+
+    ASSERT_EQ(build_paused_future.wait_for(std::chrono::seconds(10)), std::future_status::ready)
+        << "after_load 索引构建没有进入 finalize 暂停点";
+    ASSERT_EQ(future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    std::string error;
+    try {
+        (void)future.get();
+        FAIL() << "settled 模式等待超时必须报错";
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
+    EXPECT_NE(error.find("phase=after_load"), std::string::npos) << error;
+    EXPECT_NE(error.find("mode=settled"), std::string::npos) << error;
+    EXPECT_NE(error.find("timeout=500ms"), std::string::npos) << error;
+    EXPECT_NE(error.find("idx_thing_name"), std::string::npos) << error;
+    release_build.set_value();
+    EXPECT_TRUE(waitForIndexPublic("idx_thing_name"));
+}
+
+TEST_F(LoaderE2ETest, PrimaryKeyIndexWaitRemainsSettledInNoneMode) {
+    writeFile("person.csv", "id|name\n1|a\n2|b\n");
+    writeSchema(R"({
+      "nodes": { "person": [ { "file": "person.csv", "pk": "id",
+                                "columns": { "id": "INT64", "name": "STRING" } } ] },
+      "relationships": {}
+    })");
+
+    std::promise<void> build_paused;
+    auto build_paused_future = build_paused.get_future();
+    std::promise<void> release_build;
+    auto release_future = release_build.get_future().share();
+    std::atomic<bool> paused_once{false};
+    index_hooks::install([&](std::string_view point, uint64_t) {
+        if (point == "finalize.before_public" && !paused_once.exchange(true)) {
+            build_paused.set_value();
+            release_future.wait();
+        }
+    });
+
+    auto config = loadConfig();
+    loader::LoadOptions options;
+    options.batch_size = 100;
+    options.after_load_index_wait = loader::IndexWaitMode::None;
+    auto future = std::async(std::launch::async, [&] {
+        std::vector<shell::EuGraphRpcClient*> clients{client_.get()};
+        return loader::loadAll(clients, config, options);
+    });
+
+    ASSERT_EQ(build_paused_future.wait_for(std::chrono::seconds(10)), std::future_status::ready)
+        << "主键索引构建没有进入 finalize 暂停点";
+    EXPECT_EQ(future.wait_for(std::chrono::milliseconds(200)), std::future_status::timeout)
+        << "mode=none 只跳过 after_load 等待；主键索引等待仍必须生效";
+    release_build.set_value();
+    auto result = future.get();
+    EXPECT_EQ(result.vertices_written, 2);
+    EXPECT_TRUE(waitForIndexPublic("idx_person_id_unique"));
 }
 
 TEST_F(LoaderE2ETest, StatementFailureAbortsWithStatementContext) {

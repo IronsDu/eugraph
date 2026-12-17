@@ -4,6 +4,7 @@
 #include "program/shell/rpc_client.hpp"
 #include "service/thrift/gen-cpp2/EuGraphService.h"
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -165,7 +166,9 @@ void createLabels(shell::EuGraphRpcClient& client, const SchemaConfig& config);
 void createEdgeLabels(shell::EuGraphRpcClient& client, const SchemaConfig& config);
 
 /// 为每个声明了主键的标签创建覆盖全部主键列的复合唯一索引（幂等）。
-void createPrimaryKeyIndexes(shell::EuGraphRpcClient& client, const SchemaConfig& config);
+/// index_wait_timeout 只控制等待索引 settle 的上限；主键索引始终等待到 settle。
+void createPrimaryKeyIndexes(shell::EuGraphRpcClient& client, const SchemaConfig& config,
+                             std::chrono::milliseconds index_wait_timeout = std::chrono::minutes(10));
 
 /// 装载全部顶点文件。返回 {写入顶点数, 主键重复跳过数}。
 std::pair<int64_t, int64_t> loadVertices(const std::vector<shell::EuGraphRpcClient*>& clients,
@@ -177,11 +180,19 @@ std::pair<int64_t, int64_t> loadEdges(const std::vector<shell::EuGraphRpcClient*
                                       int batch_size, int concurrency, ProgressReporter* progress = nullptr,
                                       BatchRetryGate* retry_gate = nullptr);
 
+/// after_load 之后的索引等待策略。
+enum class IndexWaitMode {
+    Settled, ///< 等待所有索引到达终态（超时报错）
+    None,    ///< CREATE INDEX 返回后不等待；索引可能仍在 BUILDING/WRITE_ONLY
+};
+
 /// 统一装载管线的一次运行参数。
 struct LoadOptions {
     int batch_size = 500;
     int parallel_files = 1;
     ProgressReporter* progress = nullptr; ///< 可空；非空时输出计划表与进度
+    IndexWaitMode after_load_index_wait = IndexWaitMode::Settled;
+    std::chrono::milliseconds index_wait_timeout{std::chrono::minutes(10)};
 };
 
 /// 统一装载管线的一次运行结果。

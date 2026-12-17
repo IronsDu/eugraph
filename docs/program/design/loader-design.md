@@ -976,6 +976,30 @@ for each edge file:
   多连接（`--rpc-connections`）逐条验证，避免装载中途才暴露某条连接不可用。
 - schema 错误仍然在连接成功之后报（顺序变了、能力不变）。
 
+### 7.9 after_load 索引等待策略
+
+**问题**：`waitForIndexesSettled` 原先在代码里写死 10 分钟上限。SF30 的 `after_load` 有 9 个索引，
+并发度为 1 的 index builder 需要约 1 小时；loader 在 10 分钟超时退出，而索引构建仍在服务端继续，
+导致「loader 报失败但索引后来变 PUBLIC」和「超时策略不可配置」。
+
+**口径**：把「等待索引到达终态」和「等待多久」拆开：
+
+- `--after-load-index-wait=settled|none`（默认 `settled`）只决定 **after_load 之后**是否等待；
+- `--index-wait-timeout-ms`（默认 600000）控制所有 `settled` 等待的上限，必须为正数；
+- 装载前的主键唯一索引等待、`before_load` 之后的等待始终保持 `settled`，`none` 不影响它们；
+- `settled` 在索引仍为 `BUILDING`/`WRITE_ONLY` 时按 200ms 轮询；超时错误包含阶段、模式、超时值和
+  仍在构建的索引名；`ERROR`/`FAILED` 仍直接失败；
+- `none` 不等待 after_load 索引，打印 WARN 说明索引可能仍未 PUBLIC，不会伪装成已可用；
+- 每次等待打印开始/完成/失败状态，`after_load` 的 `none` 也打印明确的模式日志。
+
+**代码落点**：`LoadOptions::after_load_index_wait` / `LoadOptions::index_wait_timeout`，
+`waitForIndexesSettled(client, graph, phase, timeout)` 统一负责日志与错误信息；
+`createPrimaryKeyIndexes` 和 `before_load` 调用始终传 `settled`。
+
+**验证**：新增集成测试用 `index_hooks` 的 `finalize.before_public` 暂停索引构建，分别验证
+`none` 在构建暂停时返回、`settled` 等待构建完成、超时错误包含模式/超时/索引名，以及 `none`
+模式下主键索引等待仍生效。
+
 ---
 
 ## 8. 兼容性与影响面
