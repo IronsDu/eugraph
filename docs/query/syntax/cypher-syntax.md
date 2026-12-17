@@ -537,6 +537,7 @@ CREATE UNIQUE INDEX idx_name FOR (n:LabelName) ON (n.propertyName)
 
 -- 创建边索引
 CREATE INDEX idx_name FOR ()-[r:EdgeType]-() ON (r.propertyName)
+CREATE UNIQUE INDEX idx_uniq FOR ()-[r:EdgeType]-() ON (r.propertyName)
 
 -- 删除索引
 DROP INDEX idx_name
@@ -550,6 +551,9 @@ SHOW INDEX idx_name
 `BUILDING`（`SHOW INDEXES.state`），后台完成回填/追平后转 `PUBLIC`；构建失败转 `ERROR`。
 客户端/loader 必须轮询 `SHOW INDEXES` 直到终态（loader 已内置轮询；没有专用等待过程）。
 `DROP INDEX` 同样异步：定义立即删除、表在后台清理（`SHOW INDEXES` 中该行立即消失）。
+
+边唯一索引的语义是“**该关系类型内属性值唯一**”，不表达“端点对之间唯一”；唯一索引只支持
+ASC（DESC accessor 会被拒绝）。
 
 ---
 
@@ -650,3 +654,33 @@ CALL db.schema.visualization()       RETURN nodes, relationships
 也就是说 `DESCRIBE` 反映的是**元数据里登记了什么**，不保证等于数据里实际出现的类型。
 （`mandatory` 列**暂未提供**：`PropertyDef.required` 目前没有任何地方置为 `true`，写入路径也不校验，
 加了会恒为 `false` 而误导。）
+
+---
+
+## 九、Schema DDL（设计，未实现）
+
+> 状态：**设计**。以下语法尚未落地；完整语义、异步任务模型、`prop_id`/类型校验规则见
+> [ddl.md](../../storage/ddl.md)。当前声明 schema 仍通过 loader schema / Thrift
+> `createLabel`（shell 的 `:create-label`）完成。
+
+```cypher
+CREATE LABEL [IF NOT EXISTS] Person
+    (id INTEGER, name STRING, age INTEGER) PRIMARY KEY (id)
+CREATE RELATIONSHIP [IF NOT EXISTS] KNOWS (since INTEGER)
+
+ALTER LABEL Person ADD PROPERTY email STRING
+ALTER LABEL Person DROP PROPERTY email
+ALTER RELATIONSHIP KNOWS ADD PROPERTY weight FLOAT
+ALTER RELATIONSHIP KNOWS DROP PROPERTY weight
+```
+
+要点：
+
+- `CREATE LABEL` / `CREATE RELATIONSHIP` 同步建空 schema；`IF NOT EXISTS` 要求声明一致。
+- `ALTER ... ADD/DROP PROPERTY` 是异步 DDL，返回“已调度”，通过 `SHOW SCHEMA TASKS` 观察。
+- ADD 会在后台校验歧义：目标标签的顶点若已有 `__anon__.p` 值，或还持有另一个声明 p 的标签，
+  任务失败、schema 不变。
+- DROP 在 G2 发布后从 schema 隐藏，后台删除物理属性行；`prop_id` 永不复用。
+- 类型名校验严格；支持 `ANY`（普通列；禁止主键）；写入路径做类型校验。
+- 关系类型没有主键；唯一性沿用 `CREATE UNIQUE INDEX ... FOR ()-[r:T]-() ...`，不提供
+  `CREATE RELATIONSHIP ... UNIQUE` 语法糖。
