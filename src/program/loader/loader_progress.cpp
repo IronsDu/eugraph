@@ -2,6 +2,8 @@
 
 #include <spdlog/spdlog.h>
 
+#include <sys/ioctl.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -19,7 +21,7 @@ namespace {
 
 constexpr std::size_t kOverallBarWidth = 28; ///< 总进度条宽度（字符数）
 constexpr std::size_t kFileBarWidth = 18;    ///< 单文件进度条宽度（字符数）
-constexpr std::size_t kMaxBlockLines = 24;   ///< 进度块上限：超出的完成行挤成普通行，块保持有界
+constexpr std::size_t kMaxBlockLines = 24; ///< 回退/测试模式下的进度块上限（真实终端的行数另算）
 constexpr std::size_t kMaxLineColumns = 118; ///< 单行可见列上限，避免终端自动换行破坏原地重绘
 
 constexpr const char* kReset = "\x1b[0m";
@@ -255,16 +257,20 @@ std::vector<std::string> formatPlanLines(const LoadPlan& plan) {
     return lines;
 }
 
-ProgressReporter::ProgressReporter(ProgressMode mode, std::ostream& out, bool force_interactive) : out_(out) {
+ProgressReporter::ProgressReporter(ProgressMode mode, std::ostream& out, bool force_interactive,
+                                   std::size_t force_columns, std::size_t force_rows)
+    : out_(out), forced_columns_(force_columns), forced_rows_(force_rows) {
     enabled_ = mode != ProgressMode::OFF;
     interactive_ = enabled_ && mode == ProgressMode::AUTO &&
                    (force_interactive || (&out == &std::cerr && ::isatty(::fileno(stderr)) != 0));
+    use_terminal_metrics_ = interactive_ && !force_interactive && &out == &std::cerr;
     // 测试模式（force_interactive）不启动 ticker：渲染只发生在 begin*/flush/endFile/endPhase，
     // 用例因此与线程调度、机器负载无关（生产路径仍然由 ticker 以 ~10fps 原地刷新）。
     animate_ = (interactive_ && !force_interactive) || (enabled_ && mode == ProgressMode::PLAIN);
     const char* no_color = std::getenv("NO_COLOR");
     const char* term = std::getenv("TERM");
     color_ = interactive_ && no_color == nullptr && (term == nullptr || std::strcmp(term, "dumb") != 0);
+    refreshTerminalMetricsLocked();
     last_plain_ = std::chrono::steady_clock::now();
     if (animate_)
         ticker_ = std::thread([this] { tickerLoop(); });
@@ -296,8 +302,9 @@ void ProgressReporter::printPlan(const LoadPlan& plan) {
         return;
     const auto lines = formatPlanLines(plan);
     std::lock_guard<std::mutex> lock(mu_);
+    refreshTerminalMetricsLocked();
     for (const auto& line : lines)
-        out_ << truncateVisible(line, kMaxLineColumns) << '\n';
+        out_ << truncateVisible(line, line_columns_) << '\n';
     out_.flush();
 }
 
@@ -308,8 +315,7 @@ void ProgressReporter::beginPhase(const std::string& phase, const std::string& i
     item_noun_ = item_noun;
     items_.clear();
     item_index_.clear();
-    active_.clear();
-    completed_.clear();
+    files_.clear();
     permanent_.clear();
     phase_done_ = 0;
     phase_total_ = 0;
@@ -333,6 +339,7 @@ void ProgressReporter::beginPhase(const std::string& phase, const std::string& i
         }
     }
 
+    refreshTerminalMetricsLocked();
     if (enabled_) {
         const std::string total_rows = phase_total_ < 0 ? std::string("? rows") : formatCount(phase_total_) + " rows";
         out_ << fg(color_, 200, 100, 255, /*bold=*/true) << "[loader] Loading " << phase_ << ":" << reset(color_) << " "
@@ -351,7 +358,7 @@ void ProgressReporter::beginFile(const std::string& item, const std::string& fil
     state.file = file;
     state.total_rows = rows;
     state.started = now;
-    active_.push_back(std::move(state));
+    files_.push_back(std::move(state));
 
     if (!interactive_) {
         if (!enabled_)
@@ -372,8 +379,8 @@ void ProgressReporter::addRows(const std::string& item, const std::string& file,
         items_[it->second].done_rows += rows;
         phase_done_ += rows;
     }
-    for (auto& active : active_) {
-        if (active.item == item && active.file == file) {
+    for (auto& active : files_) {
+        if (!active.finished && active.item == item && active.file == file) {
             active.done_rows += rows;
             break;
         }
@@ -382,12 +389,11 @@ void ProgressReporter::addRows(const std::string& item, const std::string& file,
 
 void ProgressReporter::endFile(const std::string& item, const std::string& file, int64_t written, int64_t skipped) {
     std::lock_guard<std::mutex> lock(mu_);
-    auto active_it = std::find_if(active_.begin(), active_.end(),
-                                  [&](const FileState& s) { return s.item == item && s.file == file; });
-    if (active_it == active_.end())
+    auto file_it = std::find_if(files_.begin(), files_.end(),
+                                [&](const FileState& s) { return !s.finished && s.item == item && s.file == file; });
+    if (file_it == files_.end())
         return;
-    const FileState finished = *active_it;
-    active_.erase(active_it);
+    const FileState finished = *file_it;
 
     if (auto it = item_index_.find(item); it != item_index_.end()) {
         auto& state = items_[it->second];
@@ -405,15 +411,14 @@ void ProgressReporter::endFile(const std::string& item, const std::string& file,
     if (!interactive_) {
         if (!enabled_)
             return;
-        out_ << truncateVisible(line, kMaxLineColumns) << '\n';
+        out_ << truncateVisible(line, line_columns_) << '\n';
+        files_.erase(file_it);
         out_.flush();
         return;
     }
-    completed_.push_back(truncateVisible(line, kMaxLineColumns));
-    if (completed_.size() > kMaxBlockLines) {
-        permanent_.push_back(completed_.front());
-        completed_.erase(completed_.begin());
-    }
+    refreshTerminalMetricsLocked();
+    file_it->finished = true;
+    file_it->finished_line = truncateVisible(line, line_columns_);
     renderLocked();
 }
 
@@ -440,8 +445,7 @@ void ProgressReporter::endPhase() {
     }
     items_.clear();
     item_index_.clear();
-    active_.clear();
-    completed_.clear();
+    files_.clear();
 }
 
 void ProgressReporter::flush() {
@@ -452,30 +456,39 @@ void ProgressReporter::flush() {
         renderLocked();
         return;
     }
-    out_ << truncateVisible(overallLineLocked(), kMaxLineColumns) << '\n';
+    out_ << truncateVisible(overallLineLocked(), line_columns_) << '\n';
     out_.flush();
 }
 
 void ProgressReporter::info(const std::string& message) {
     std::lock_guard<std::mutex> lock(mu_);
-    infoLocked(message, /*is_warning=*/false);
+    logMessageLocked(message, MessageSeverity::Info);
 }
 
 void ProgressReporter::warn(const std::string& message) {
     std::lock_guard<std::mutex> lock(mu_);
-    infoLocked(message, /*is_warning=*/true);
+    logMessageLocked(message, MessageSeverity::Warn);
 }
 
-void ProgressReporter::infoLocked(const std::string& message, bool is_warning) {
+void ProgressReporter::error(const std::string& message) {
+    std::lock_guard<std::mutex> lock(mu_);
+    logMessageLocked(message, MessageSeverity::Error);
+}
+
+void ProgressReporter::logMessageLocked(const std::string& message, MessageSeverity severity) {
     if (!interactive_) {
-        if (is_warning)
+        if (severity == MessageSeverity::Error)
+            spdlog::error("{}", message);
+        else if (severity == MessageSeverity::Warn)
             spdlog::warn("{}", message);
         else
             spdlog::info("{}", message);
         return;
     }
     eraseBlockLocked();
-    if (is_warning)
+    if (severity == MessageSeverity::Error)
+        spdlog::error("{}", message);
+    else if (severity == MessageSeverity::Warn)
         spdlog::warn("{}", message);
     else
         spdlog::info("{}", message);
@@ -516,7 +529,7 @@ void ProgressReporter::tickerLoop() {
         const auto now = std::chrono::steady_clock::now();
         if (now - last_plain_ >= std::chrono::seconds(5)) {
             last_plain_ = now;
-            out_ << truncateVisible(overallLineLocked(), kMaxLineColumns) << '\n';
+            out_ << truncateVisible(overallLineLocked(), line_columns_) << '\n';
             out_.flush();
         }
     }
@@ -564,10 +577,12 @@ std::string ProgressReporter::overallLineLocked() const {
 std::vector<std::string> ProgressReporter::composeLocked() const {
     const auto now = std::chrono::steady_clock::now();
     std::vector<std::string> lines;
-    lines.push_back(truncateVisible(overallLineLocked(), kMaxLineColumns));
-    for (const auto& line : completed_)
-        lines.push_back(line);
-    for (const auto& active : active_) {
+    lines.push_back(truncateVisible(overallLineLocked(), line_columns_));
+    for (const auto& active : files_) {
+        if (active.finished) {
+            lines.push_back(truncateVisible(active.finished_line, line_columns_));
+            continue;
+        }
         const int percent = percentOf(active.done_rows, active.total_rows);
         const std::string progress = active.total_rows < 0
                                          ? std::string(" ") + fg(color_, 220, 220, 220) +
@@ -583,7 +598,7 @@ std::vector<std::string> ProgressReporter::composeLocked() const {
                            formatRate(static_cast<double>(active.done_rows) /
                                       std::max(1e-9, std::chrono::duration<double>(now - active.started).count())) +
                            reset(color_);
-        lines.push_back(truncateVisible(line, kMaxLineColumns));
+        lines.push_back(truncateVisible(line, line_columns_));
     }
     return lines;
 }
@@ -591,6 +606,8 @@ std::vector<std::string> ProgressReporter::composeLocked() const {
 void ProgressReporter::renderLocked() {
     if (!interactive_ || !phase_active_)
         return;
+    refreshTerminalMetricsLocked();
+    pruneFinishedLocked();
     eraseBlockLocked();
     if (!cursor_hidden_) {
         out_ << kHideCursor;
@@ -604,6 +621,40 @@ void ProgressReporter::renderLocked() {
         out_ << line << '\n';
     out_.flush();
     rendered_lines_ = lines.size();
+}
+
+void ProgressReporter::refreshTerminalMetricsLocked() {
+    line_columns_ = kMaxLineColumns;
+    block_line_limit_ = 0;
+    if (!interactive_)
+        return;
+    block_line_limit_ = kMaxBlockLines;
+    if (forced_columns_ > 1)
+        line_columns_ = std::min<std::size_t>(kMaxLineColumns, forced_columns_ - 1);
+    if (forced_rows_ > 1)
+        block_line_limit_ = std::min<std::size_t>(kMaxBlockLines, forced_rows_ - 1);
+    if (!use_terminal_metrics_)
+        return;
+    struct winsize ws {};
+    if (::ioctl(STDERR_FILENO, TIOCGWINSZ, &ws) != 0)
+        return;
+    if (ws.ws_col > 1)
+        line_columns_ = std::min<std::size_t>(kMaxLineColumns, static_cast<std::size_t>(ws.ws_col - 1));
+    if (ws.ws_row > 1)
+        block_line_limit_ = std::min<std::size_t>(kMaxBlockLines, static_cast<std::size_t>(ws.ws_row - 1));
+}
+
+void ProgressReporter::pruneFinishedLocked() {
+    if (block_line_limit_ == 0)
+        return;
+    while (files_.size() + 1 > block_line_limit_) {
+        auto finished =
+            std::find_if(files_.begin(), files_.end(), [](const FileState& state) { return state.finished; });
+        if (finished == files_.end())
+            break;
+        permanent_.push_back(truncateVisible(finished->finished_line, line_columns_));
+        files_.erase(finished);
+    }
 }
 
 void ProgressReporter::eraseBlockLocked() {

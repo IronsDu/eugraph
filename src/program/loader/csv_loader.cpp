@@ -1548,8 +1548,9 @@ void loadOneVertexFile(shell::EuGraphRpcClient& client, const FileSpec& fs, cons
         const auto rows_in_batch = static_cast<int64_t>(batch.size());
         thrift_service::BatchInsertVerticesResult resp;
         try {
-            resp = runBatchRpcWithRetry(retry_gate, batch_operation,
-                                        [&] { return client.batchInsertVertices(fs.element, batch, config.graph); });
+            resp = runBatchRpcWithRetry(
+                retry_gate, batch_operation,
+                [&] { return client.batchInsertVertices(fs.element, batch, config.graph); }, progress);
         } catch (const std::exception& e) {
             throw std::runtime_error(where + ": batch of " + std::to_string(rows_in_batch) + " rows ending at line " +
                                      std::to_string(current_line) + " failed: " + e.what());
@@ -1722,8 +1723,9 @@ void loadOneEdgeFile(shell::EuGraphRpcClient& client, const FileSpec& fs, const 
         const auto rows_in_batch = static_cast<int64_t>(batch.size());
         thrift_service::BatchInsertEdgesResult resp;
         try {
-            resp = runBatchRpcWithRetry(retry_gate, batch_operation,
-                                        [&] { return client.batchInsertEdges(fs.element, batch, config.graph); });
+            resp = runBatchRpcWithRetry(
+                retry_gate, batch_operation, [&] { return client.batchInsertEdges(fs.element, batch, config.graph); },
+                progress);
         } catch (const std::exception& e) {
             throw std::runtime_error(where + ": batch of " + std::to_string(rows_in_batch) + " rows ending at line " +
                                      std::to_string(current_line) + " failed: " + e.what());

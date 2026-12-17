@@ -44,7 +44,7 @@ eugraph-loader --schema ./loader-schema.json --data-dir ./csv-data \
 | `--rpc-timeout-ms` | 30000 | 单次 RPC 的客户端超时；`0` 表示不超时。不控制索引等待轮询时间；批量导入的超时/断连结果未知，loader 不会自动重试该批 |
 | `--prevalidate-csv` | `on` | 装载前是否完整扫描所有 CSV 做格式校验：`on` 检查行格式并计算行数；`off` 跳过，格式错误会延迟到装载阶段暴露 |
 | `--graph` | `default` | 装载到哪张图；**不存在则自动创建**。`neo4j` / `system` 是服务端的 default 别名，会被拒绝（否则写入与查询会落到不同的图） |
-| `--progress` | `auto` | 进度显示：`auto`（TTY 上原地刷新进度块，输出被重定向时退化为日志）/ `plain`（只打日志行）/ `off`（完全静默，脚本用） |
+| `--progress` | `auto` | 进度显示：`auto`（TTY 上原地刷新进度块，按终端宽高裁剪；输出被重定向时退化为日志）/ `plain`（只打日志行）/ `off`（完全静默，脚本用） |
 | `--after-load-index-wait` | `settled` | `after_load` 之后的索引等待策略：`settled` 等到索引终态；`none` 不等待，`CREATE INDEX` 返回后继续 |
 | `--index-wait-timeout-ms` | 600000 | `settled` 模式下等待索引到达终态的超时（毫秒，必须为正数）；主键索引与 `before_load` 的等待也使用它 |
 | `--no-schema-strict` | 关 | 打开后：schema 未声明的列回落到采样推断（默认报错并列出列名） |

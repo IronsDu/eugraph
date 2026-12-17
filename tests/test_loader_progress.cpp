@@ -264,6 +264,22 @@ TEST(ProgressInteractiveTest, LongFileNamesKeepBarCountsAndWidth) {
     EXPECT_NE(plain.find("50%"), std::string::npos) << plain;
 }
 
+TEST(ProgressInteractiveTest, NarrowTerminalTruncatesEveryLine) {
+    std::ostringstream out;
+    {
+        ProgressReporter progress(ProgressMode::AUTO, out, /*force_interactive=*/true, /*force_columns=*/60,
+                                  /*force_rows=*/24);
+        progress.beginPhase("vertices", "labels", {{"Person", 1, 200, ""}});
+        progress.beginFile("Person", "person.csv", 200);
+        progress.addRows("Person", "person.csv", 50);
+        progress.flush();
+    }
+    const std::string text = out.str();
+    EXPECT_TRUE(ansiWellFormed(text));
+    for (const auto& line : splitLines(text))
+        EXPECT_LE(visibleWidth(line), 59) << "窄终端下仍输出超宽行，会导致自动折行:\n" << line;
+}
+
 TEST(ProgressInteractiveTest, CompletedPhaseShowsFullBarAndHundredPercent) {
     std::ostringstream out;
     {
