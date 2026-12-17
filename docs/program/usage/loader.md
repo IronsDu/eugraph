@@ -42,6 +42,7 @@ eugraph-loader --schema ./loader-schema.json --data-dir ./csv-data \
 | `--rpc-connections` | 1 | 到 server 的并发 RPC 连接数；每个连接对应一个独立 EventBase 线程 |
 | `--parallel-files` | 1 | 最多同时装载多少个 CSV 文件 |
 | `--rpc-timeout-ms` | 30000 | 单次 RPC 的客户端超时；`0` 表示不超时。不控制索引等待轮询时间；批量导入的超时/断连结果未知，loader 不会自动重试该批 |
+| `--prevalidate-csv` | `on` | 装载前是否完整扫描所有 CSV 做格式校验：`on` 检查行格式并计算行数；`off` 跳过，格式错误会延迟到装载阶段暴露 |
 | `--graph` | `default` | 装载到哪张图；**不存在则自动创建**。`neo4j` / `system` 是服务端的 default 别名，会被拒绝（否则写入与查询会落到不同的图） |
 | `--progress` | `auto` | 进度显示：`auto`（TTY 上原地刷新进度块，输出被重定向时退化为日志）/ `plain`（只打日志行）/ `off`（完全静默，脚本用） |
 | `--after-load-index-wait` | `settled` | `after_load` 之后的索引等待策略：`settled` 等到索引终态；`none` 不等待，`CREATE INDEX` 返回后继续 |
@@ -56,6 +57,18 @@ eugraph-loader --schema ./loader-schema.json --data-dir ./csv-data \
 并发。RPC 超时、连接断开或 generic 错误不会自动重试，避免服务端已提交时产生重复边；
 任一 worker 遇到不可恢复错误会中止其他 worker 的批量重试并尽快返回错误；批量错误的
 消息会带文件名、批次行数和结束行号，便于定位已处理到的位置。
+
+### CSV 预校验
+
+默认 `--prevalidate-csv=on`：在创建目标图、执行 schema DDL 和写入任何数据之前，loader 会逐文件完整扫描 CSV，
+校验记录切分/列数并计算行数。该阶段会打印 `Validating CSV files` 阶段日志、逐文件 `[i/N] 文件: rows OK`，
+结束后再打印装载计划；格式错误会在动图之前抛出。
+
+- `--prevalidate-csv=off`：跳过全量 CSV 预扫描。schema 结构、表头列声明等解析仍然执行（否则无法确定列映射），
+  非 strict 模式的列类型推断也仍需读文件；但逐条记录校验被延后到装载阶段，可能已经创建图/标签或写入部分数据。
+- `off` 模式下没有预扫描行数：计划表相关行数显示 `? rows`，装载进度显示 `total unknown`（没有百分比和进度条），
+  文件行仍用逐文件日志提示；`on` 模式则保持原有精确行数进度。
+- 数据可信、只想省掉一次全量预读时可显式关闭；不确定数据质量时请保持默认 `on`。
 
 ### 目标图
 

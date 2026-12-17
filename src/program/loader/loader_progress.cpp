@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <utility>
 
@@ -218,22 +219,31 @@ std::string formatSeconds(std::chrono::steady_clock::duration elapsed) {
 } // namespace
 
 std::vector<std::string> formatPlanLines(const LoadPlan& plan) {
-    int64_t node_rows = 0;
-    int64_t edge_rows = 0;
-    for (const auto& item : plan.nodes)
-        node_rows += item.rows;
-    for (const auto& item : plan.edges)
-        edge_rows += item.rows;
+    auto totalRows = [](const std::vector<PlanItem>& items) -> std::optional<int64_t> {
+        int64_t total = 0;
+        for (const auto& item : items) {
+            if (item.rows < 0)
+                return std::nullopt;
+            total += item.rows;
+        }
+        return total;
+    };
+    const auto node_rows = totalRows(plan.nodes);
+    const auto edge_rows = totalRows(plan.edges);
+    const auto rows_text = [](const std::optional<int64_t>& rows) {
+        return rows.has_value() ? formatCount(*rows) : std::string("?");
+    };
 
     std::vector<std::string> lines;
     lines.push_back("[loader] Load plan: graph '" + plan.graph + "', " + std::to_string(plan.nodes.size()) +
-                    " node label(s) / " + std::to_string(plan.edges.size()) + " edge type(s), " +
-                    formatCount(node_rows) + " / " + formatCount(edge_rows) + " rows");
+                    " node label(s) / " + std::to_string(plan.edges.size()) + " edge type(s), " + rows_text(node_rows) +
+                    " / " + rows_text(edge_rows) + " rows");
 
     auto item_line = [](const char* kind, const PlanItem& item) {
+        const std::string rows = item.rows < 0 ? std::string("? rows") : formatCount(item.rows) + " rows";
         std::string line = std::string("[loader]   ") + kind + "  " + padRight(item.name, 16) + " " +
                            padLeft(std::to_string(item.files) + (item.files == 1 ? " file" : " files"), 8) + " " +
-                           padLeft(formatCount(item.rows) + " rows", 14);
+                           padLeft(rows, 14);
         if (!item.detail.empty())
             line += "  (" + item.detail + ")";
         return line;
@@ -315,12 +325,18 @@ void ProgressReporter::beginPhase(const std::string& phase, const std::string& i
     for (const auto& item : items) {
         item_index_[item.name] = items_.size();
         items_.push_back(ItemState{item.name, item.rows, item.files, 0, 0});
-        phase_total_ += item.rows;
+        if (phase_total_ >= 0) {
+            if (item.rows < 0)
+                phase_total_ = -1;
+            else
+                phase_total_ += item.rows;
+        }
     }
 
     if (enabled_) {
+        const std::string total_rows = phase_total_ < 0 ? std::string("? rows") : formatCount(phase_total_) + " rows";
         out_ << fg(color_, 200, 100, 255, /*bold=*/true) << "[loader] Loading " << phase_ << ":" << reset(color_) << " "
-             << items_.size() << " " << item_noun_ << ", " << formatCount(phase_total_) << " rows\n";
+             << items_.size() << " " << item_noun_ << ", " << total_rows << "\n";
         out_.flush();
     }
     if (interactive_)
@@ -340,7 +356,8 @@ void ProgressReporter::beginFile(const std::string& item, const std::string& fil
     if (!interactive_) {
         if (!enabled_)
             return;
-        out_ << "  -> " << item << "  " << file << "  (" << formatCount(rows) << " rows)\n";
+        const std::string rows_text = rows < 0 ? std::string("rows unknown") : formatCount(rows) + " rows";
+        out_ << "  -> " << item << "  " << file << "  (" << rows_text << ")\n";
         out_.flush();
         return;
     }
@@ -528,10 +545,14 @@ std::string ProgressReporter::overallLineLocked() const {
     std::string line = fg(color_, 200, 100, 255, /*bold=*/true) + "[" + phase_ + "]" + reset(color_);
     line += " " + fg(color_, 150, 150, 150) + std::to_string(items_done_) + "/" + std::to_string(items_.size()) + " " +
             item_noun_ + reset(color_);
-    line += " " + padLeft(std::to_string(percent) + "%", 4) + " ";
-    line += renderBar(percent, anim_, kOverallBarWidth, color_);
-    line += " " + fg(color_, 220, 220, 220) + formatCount(phase_done_) + "/" + formatCount(phase_total_) + " rows" +
-            reset(color_);
+    if (phase_total_ < 0) {
+        line += " " + fg(color_, 220, 220, 220) + formatCount(phase_done_) + " rows (total unknown)" + reset(color_);
+    } else {
+        line += " " + padLeft(std::to_string(percent) + "%", 4) + " ";
+        line += renderBar(percent, anim_, kOverallBarWidth, color_);
+        line += " " + fg(color_, 220, 220, 220) + formatCount(phase_done_) + "/" + formatCount(phase_total_) + " rows" +
+                reset(color_);
+    }
     line += " " + fg(color_, 150, 150, 150) + formatSeconds(elapsed) + "  avg " + formatRate(avg);
     // 实时速度：短于 0.5s 时采样还没有意义，此时只显示均值
     if (seconds >= 0.5 && phase_speed_ > 0)
@@ -548,12 +569,16 @@ std::vector<std::string> ProgressReporter::composeLocked() const {
         lines.push_back(line);
     for (const auto& active : active_) {
         const int percent = percentOf(active.done_rows, active.total_rows);
+        const std::string progress = active.total_rows < 0
+                                         ? std::string(" ") + fg(color_, 220, 220, 220) +
+                                               formatCount(active.done_rows) + " rows (total unknown)" + reset(color_)
+                                         : std::string(" ") + padLeft(std::to_string(percent) + "%", 4) + " " +
+                                               renderBar(percent, anim_, kFileBarWidth, color_) + " " +
+                                               fg(color_, 220, 220, 220) + formatCount(active.done_rows) + "/" +
+                                               formatCount(active.total_rows) + " rows" + reset(color_);
         std::string line = "  " + fg(color_, 200, 100, 255) + "··" + reset(color_) + " " + fg(color_, 200, 200, 200) +
                            padRight(active.item, 8) + reset(color_) + " " + fg(color_, 150, 150, 150) +
-                           truncateUtf8(active.file, 40) + reset(color_) + " " +
-                           padLeft(std::to_string(percent) + "%", 4) + " " +
-                           renderBar(percent, anim_, kFileBarWidth, color_) + " " + fg(color_, 220, 220, 220) +
-                           formatCount(active.done_rows) + "/" + formatCount(active.total_rows) + reset(color_) + " " +
+                           truncateUtf8(active.file, 40) + reset(color_) + " " + progress + " " +
                            fg(color_, 150, 150, 150) + formatSeconds(now - active.started) + "  " +
                            formatRate(static_cast<double>(active.done_rows) /
                                       std::max(1e-9, std::chrono::duration<double>(now - active.started).count())) +

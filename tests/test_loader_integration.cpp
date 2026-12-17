@@ -12,6 +12,7 @@
 #include "graph/graph_manager.hpp"
 #include "program/loader/batch_retry.hpp"
 #include "program/loader/csv_loader.hpp"
+#include "program/loader/loader_progress.hpp"
 #include "program/shell/rpc_client.hpp"
 #include "query/executor/query_executor.hpp"
 #include "service/graph_service.hpp"
@@ -38,6 +39,7 @@
 #include <folly/coro/BlockingWait.h>
 #include <fstream>
 #include <future>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -506,6 +508,59 @@ TEST_F(LoaderE2ETest, MalformedCsvRowIsRejectedByPrescanBeforeGraphCreation) {
             graph_exists = true;
     // 预扫描必须在 ensureGraph / DDL / 写数据之前暴露畸形 CSV。
     EXPECT_FALSE(graph_exists);
+}
+
+TEST_F(LoaderE2ETest, PrevalidateCsvOffSkipsPrescanBeforeGraphCreation) {
+    writeFile("p.csv", "id|name\n1|alice\n2|bob|extra\n");
+    writeSchema(R"({
+      "nodes": { "person": [ { "file": "p.csv", "pk": "id",
+                                "columns": { "id": "INT64", "name": "STRING" } } ] },
+      "relationships": {}
+    })");
+    auto config = loadConfig();
+    ASSERT_FALSE(config.vertex_files.empty());
+    config.graph = "off_prevalidate_graph";
+
+    loader::LoadOptions options;
+    options.batch_size = 100;
+    options.parallel_files = 1;
+    options.prevalidate_csv = false;
+    std::vector<shell::EuGraphRpcClient*> clients{client_.get()};
+    EXPECT_THROW(loader::loadAll(clients, config, options), std::runtime_error);
+    EXPECT_EQ(config.vertex_files.front().expected_rows, loader::kRowsUnknown);
+
+    bool graph_exists = false;
+    for (const auto& info : client_->listGraphs())
+        if (*info.name() == "off_prevalidate_graph")
+            graph_exists = true;
+    // 关闭预校验后，格式错误不再保证发生在 ensureGraph/DDL 之前。
+    EXPECT_TRUE(graph_exists);
+}
+
+TEST_F(LoaderE2ETest, PrevalidateCsvOffLoadsWithUnknownPlanRows) {
+    writeFile("p.csv", "id|name\n1|alice\n2|bob\n");
+    writeSchema(R"({
+      "nodes": { "person": [ { "file": "p.csv", "pk": "id",
+                                "columns": { "id": "INT64", "name": "STRING" } } ] },
+      "relationships": {}
+    })");
+    auto config = loadConfig();
+    config.graph = "off_valid_graph";
+
+    std::ostringstream out;
+    loader::ProgressReporter progress(loader::ProgressMode::PLAIN, out);
+    loader::LoadOptions options;
+    options.batch_size = 100;
+    options.parallel_files = 1;
+    options.prevalidate_csv = false;
+    options.progress = &progress;
+    std::vector<shell::EuGraphRpcClient*> clients{client_.get()};
+    const auto result = loader::loadAll(clients, config, options);
+    EXPECT_EQ(result.vertices_written, 2);
+    EXPECT_EQ(config.vertex_files.front().expected_rows, loader::kRowsUnknown);
+    const std::string text = out.str();
+    EXPECT_NE(text.find("? rows"), std::string::npos) << text;
+    EXPECT_NE(text.find("rows unknown"), std::string::npos) << text;
 }
 
 // ==================== 文件级 delimiter 覆盖 ====================

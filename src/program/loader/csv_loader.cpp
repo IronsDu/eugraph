@@ -1524,7 +1524,9 @@ void loadOneVertexFile(shell::EuGraphRpcClient& client, const FileSpec& fs, cons
     const CsvDialect dialect = resolveDialect(config, fs);
     // 进度分母优先用预扫描值（记录数）；未预扫描时流式补算。
     const int64_t file_rows =
-        fs.expected_rows >= 0 ? fs.expected_rows : static_cast<int64_t>(countCsvRecords(fs.path, dialect));
+        fs.expected_rows >= 0
+            ? fs.expected_rows
+            : (fs.expected_rows == kRowsUnknown ? -1 : static_cast<int64_t>(countCsvRecords(fs.path, dialect)));
     if (progress != nullptr)
         progress->beginFile(fs.element, fs.declared_file, file_rows);
 
@@ -1657,7 +1659,9 @@ void loadOneEdgeFile(shell::EuGraphRpcClient& client, const FileSpec& fs, const 
     const CsvDialect dialect = resolveDialect(config, fs);
     const std::string where = fs.declared_file;
     const int64_t file_rows =
-        fs.expected_rows >= 0 ? fs.expected_rows : static_cast<int64_t>(countCsvRecords(fs.path, dialect));
+        fs.expected_rows >= 0
+            ? fs.expected_rows
+            : (fs.expected_rows == kRowsUnknown ? -1 : static_cast<int64_t>(countCsvRecords(fs.path, dialect)));
     if (progress != nullptr)
         progress->beginFile(fs.element, fs.declared_file, file_rows);
 
@@ -1893,11 +1897,41 @@ std::pair<int64_t, int64_t> loadEdges(const std::vector<shell::EuGraphRpcClient*
 
 // ==================== 目标图 / 语句 / 统一管线 ====================
 
-void scanRowCounts(SchemaConfig& config) {
+void scanRowCounts(SchemaConfig& config, ProgressReporter* progress) {
+    const size_t total_files = config.vertex_files.size() + config.edge_files.size();
+    if (total_files == 0)
+        return;
+    auto log = [&](const std::string& message) {
+        if (progress != nullptr)
+            progress->info(message);
+        else
+            spdlog::info("{}", message);
+    };
+    log("[loader] Validating CSV files (" + std::to_string(total_files) + " file(s))...");
+    const auto started = std::chrono::steady_clock::now();
+    size_t index = 0;
+    int64_t total_rows = 0;
+    auto scan = [&](FileSpec& fs) {
+        ++index;
+        const auto file_started = std::chrono::steady_clock::now();
+        log("[loader]   [" + std::to_string(index) + "/" + std::to_string(total_files) + "] " + fs.declared_file +
+            ": scanning...");
+        fs.expected_rows = static_cast<int64_t>(countCsvRecords(fs.path, resolveDialect(config, fs)));
+        total_rows += fs.expected_rows;
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - file_started)
+                .count();
+        log("[loader]   [" + std::to_string(index) + "/" + std::to_string(total_files) + "] " + fs.declared_file +
+            ": " + std::to_string(fs.expected_rows) + " rows OK (" + std::to_string(elapsed_ms) + "ms)");
+    };
     for (auto& fs : config.vertex_files)
-        fs.expected_rows = static_cast<int64_t>(countCsvRecords(fs.path, resolveDialect(config, fs)));
+        scan(fs);
     for (auto& fs : config.edge_files)
-        fs.expected_rows = static_cast<int64_t>(countCsvRecords(fs.path, resolveDialect(config, fs)));
+        scan(fs);
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+    log("[loader] CSV validation complete: " + std::to_string(total_files) + " file(s), " + std::to_string(total_rows) +
+        " rows in " + std::to_string(elapsed_ms) + "ms");
 }
 
 bool ensureGraph(shell::EuGraphRpcClient& client, const std::string& graph_name) {
@@ -1961,8 +1995,11 @@ LoadPlan buildPlan(const SchemaConfig& config) {
             it = std::prev(items.end());
         }
         it->files += 1;
-        if (fs.expected_rows > 0)
+        if (fs.expected_rows < 0) {
+            it->rows = -1;
+        } else if (it->rows >= 0) {
             it->rows += fs.expected_rows;
+        }
     };
     for (const auto& fs : config.vertex_files)
         add(plan.nodes, fs.element, /*detail=*/"", fs);
@@ -1980,8 +2017,22 @@ LoadResult loadAll(const std::vector<shell::EuGraphRpcClient*>& clients, SchemaC
     if (options.index_wait_timeout.count() <= 0)
         throw std::runtime_error("loadAll: index_wait_timeout must be positive");
 
-    // 预扫描：进度分母 + 计划表；畸形 CSV 在动 DDL 之前就暴露
-    scanRowCounts(config);
+    // 预校验：进度分母 + 计划表；畸形 CSV 在动 DDL 之前就暴露。
+    if (options.prevalidate_csv) {
+        scanRowCounts(config, options.progress);
+    } else {
+        for (auto& fs : config.vertex_files)
+            fs.expected_rows = kRowsUnknown;
+        for (auto& fs : config.edge_files)
+            fs.expected_rows = kRowsUnknown;
+        const std::string message =
+            "[loader] CSV pre-validation disabled (--prevalidate-csv=off): skipping full-file format checks and "
+            "row counts; malformed rows may fail after DDL/partial writes";
+        if (options.progress != nullptr)
+            options.progress->warn(message);
+        else
+            spdlog::warn("{}", message);
+    }
     const LoadPlan plan = buildPlan(config);
     if (options.progress != nullptr)
         options.progress->printPlan(plan);

@@ -131,6 +131,17 @@ TEST(LoadPlanFormatTest, ReportsFileCounts) {
     EXPECT_NE(text.find("2 files"), std::string::npos) << text;
 }
 
+TEST(LoadPlanFormatTest, ReportsUnknownRowsWhenPrevalidationSkipped) {
+    LoadPlan plan;
+    plan.graph = "default";
+    plan.nodes = {{"Person", 2, -1, ""}};
+    plan.edges = {{"KNOWS", 1, 10, "Person -> Person"}};
+    const std::string text = joinLines(formatPlanLines(plan));
+    EXPECT_NE(text.find("? / 10 rows"), std::string::npos) << text;
+    EXPECT_NE(text.find("? rows"), std::string::npos) << text;
+    EXPECT_EQ(text.find("-1"), std::string::npos) << text;
+}
+
 TEST(ProgressAccountingTest, AggregatesParallelFilesPerItem) {
     std::ostringstream out;
     ProgressReporter progress(ProgressMode::OFF, out);
@@ -268,4 +279,20 @@ TEST(ProgressInteractiveTest, CompletedPhaseShowsFullBarAndHundredPercent) {
     const std::string plain = stripAnsi(text);
     EXPECT_NE(plain.find("100%"), std::string::npos) << plain;
     EXPECT_NE(plain.find("======"), std::string::npos) << "完成时进度条应被填满\n" << plain;
+}
+
+TEST(ProgressInteractiveTest, UnknownTotalsDoNotClaimPercentOrFullBar) {
+    std::ostringstream out;
+    {
+        ProgressReporter progress(ProgressMode::AUTO, out, /*force_interactive=*/true);
+        progress.beginPhase("vertices", "labels", {{"Person", 1, -1, ""}});
+        progress.beginFile("Person", "person.csv", -1);
+        progress.addRows("Person", "person.csv", 50);
+        progress.flush();
+    }
+    const std::string text = out.str();
+    EXPECT_TRUE(ansiWellFormed(text));
+    const std::string plain = stripAnsi(text);
+    EXPECT_NE(plain.find("total unknown"), std::string::npos) << plain;
+    EXPECT_EQ(plain.find("100%"), std::string::npos) << "未知总数不得显示 100% 假进度\n" << plain;
 }

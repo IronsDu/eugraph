@@ -68,6 +68,8 @@ int main(int argc, char* argv[]) {
     args::ValueFlag<int> index_wait_timeout_flag(
         parser, "ms", "Timeout in milliseconds for waiting for index builds to settle (positive)",
         {"index-wait-timeout-ms"}, 600000);
+    args::ValueFlag<std::string> prevalidate_csv_flag(
+        parser, "mode", "Pre-validate all CSV files before any DDL/write: on | off", {"prevalidate-csv"}, "on");
     args::Flag no_strict_flag(parser, "no-schema-strict",
                               "Infer types for columns not declared in the schema (default: error)",
                               {"no-schema-strict"});
@@ -122,6 +124,17 @@ int main(int argc, char* argv[]) {
     } else {
         std::cerr << "Error: --after-load-index-wait must be 'settled' or 'none', got '" << after_load_index_wait_value
                   << "'\n";
+        return 1;
+    }
+
+    bool prevalidate_csv = true;
+    const std::string prevalidate_csv_value = args::get(prevalidate_csv_flag);
+    if (prevalidate_csv_value == "on") {
+        prevalidate_csv = true;
+    } else if (prevalidate_csv_value == "off") {
+        prevalidate_csv = false;
+    } else {
+        std::cerr << "Error: --prevalidate-csv must be 'on' or 'off', got '" << prevalidate_csv_value << "'\n";
         return 1;
     }
 
@@ -205,6 +218,7 @@ int main(int argc, char* argv[]) {
         options.progress = &progress;
         options.after_load_index_wait = after_load_index_wait;
         options.index_wait_timeout = std::chrono::milliseconds(index_wait_timeout_ms);
+        options.prevalidate_csv = prevalidate_csv;
         const auto result = eugraph::loader::loadAll(clients, config, options);
 
         spdlog::info("[loader] Vertices: {} written, {} skipped (duplicate primary key)", result.vertices_written,

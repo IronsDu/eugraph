@@ -999,6 +999,27 @@ for each edge file:
 **验证**：新增集成测试用 `index_hooks` 的 `finalize.before_public` 暂停索引构建，分别验证
 `none` 在构建暂停时返回、`settled` 等待构建完成、超时错误包含模式/超时/索引名，以及 `none`
 模式下主键索引等待仍生效。
+### 7.10 CSV 预校验与跳过开关
+
+**问题**：原流程在装载前对全部文件做 `scanRowCounts`（记录切分/列数校验 + 行数统计），但完全不打印阶段或
+文件进度；大文件装载时用户会看到长时间静默，不知道是在校验还是卡住。
+
+**口径**：
+
+- 默认 `--prevalidate-csv=on`：保持原有「畸形 CSV 在 ensureGraph/DDL/写入之前暴露」的安全语义；
+  `scanRowCounts` 增加逐文件进度日志（阶段开始、`i/N`、文件、行数、耗时、汇总），日志走
+  `ProgressReporter::info`；
+- `--prevalidate-csv=off`：只跳过全量 CSV 预扫描/逐行校验；schema 解析、表头/列声明校验以及非 strict 的
+  类型推断不跳过（它们仍是解析列映射所必需）；
+- `off` 时 `FileSpec::expected_rows = kRowsUnknown`，装载阶段不再为了进度补扫；计划表行数显示 `? rows`，
+  `ProgressReporter` 在总行数未知时省略百分比/进度条并显示 `total unknown`；
+- 风险明确：`off` 下格式错误可能发生在创建图/标签之后，甚至留下部分已提交数据。
+
+**代码落点**：`LoadOptions::prevalidate_csv`、`scanRowCounts(config, progress)`、`FileSpec::expected_rows`
+的 `kRowsUnknown` 哨兵、`PlanItem.rows < 0` 的未知行数渲染。
+
+**验证**：新增 progress 单测覆盖未知行数计划/进度；集成测试覆盖 `off` 下畸形 CSV 跳过预校验（图已创建后才失败）
+以及 `off` 下正常装载与未知计划行数渲染。
 
 ---
 

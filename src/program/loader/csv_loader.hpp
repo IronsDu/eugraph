@@ -88,6 +88,10 @@ struct FileSpec {
     int64_t expected_rows = -1;
 };
 
+/// expected_rows 的哨兵：loadAll 显式关闭 CSV 预校验时，表示总行数未知且装载阶段
+/// 不应再为了进度补扫文件。
+inline constexpr int64_t kRowsUnknown = -2;
+
 /// schema 里声明的一条待执行 Cypher 语句（before_load / after_load）。
 struct LoadStatement {
     std::string cypher;
@@ -144,7 +148,7 @@ const std::string& resolveDateFormat(const SchemaConfig& config, const FileSpec&
 /// 预扫描每个声明文件的记录数（复用 CSV 记录切分规则，不物化字段）。
 /// 结果写进 FileSpec::expected_rows，作为进度分母与计划表；畸形 CSV 在此一次性抛错
 /// （发生在任何 DDL / 写入之前，不会留下半张图）。
-void scanRowCounts(SchemaConfig& config);
+void scanRowCounts(SchemaConfig& config, ProgressReporter* progress = nullptr);
 
 /// 确保目标图存在（不存在则创建）。返回是否本次新建。
 /// 拒绝空名与 `neo4j` / `system`：它们是服务端对 default 的别名，建出同名图会让
@@ -193,6 +197,7 @@ struct LoadOptions {
     ProgressReporter* progress = nullptr; ///< 可空；非空时输出计划表与进度
     IndexWaitMode after_load_index_wait = IndexWaitMode::Settled;
     std::chrono::milliseconds index_wait_timeout{std::chrono::minutes(10)};
+    bool prevalidate_csv = true; ///< false 时跳过全量 CSV 预扫描（格式/行数在装载时暴露）
 };
 
 /// 统一装载管线的一次运行结果。
