@@ -104,6 +104,21 @@ TEST(IndexKeyCodec, UniqueRangeBoundsHaveNoEntitySuffix) {
     EXPECT_FALSE(inclusive_lower.end_inclusive);
 }
 
+TEST(IndexKeyCodec, EncodingVersionMatchesLayout) {
+    LabelDef::IndexDef index;
+    index.unique = false;
+    index.encoding_version = 2;
+    EXPECT_TRUE(indexEncodingSupported(index));
+    index.encoding_version = 3;
+    EXPECT_FALSE(indexEncodingSupported(index));
+
+    index.unique = true;
+    index.encoding_version = 2;
+    EXPECT_FALSE(indexEncodingSupported(index)); // 旧 unique 布局不读取
+    index.encoding_version = 3;
+    EXPECT_TRUE(indexEncodingSupported(index));
+}
+
 TEST(IndexKeyCodec, IndexKeyOrdering) {
     auto key1 = IndexKeyCodec::encodeIndexKey(int64_t(10), 1);
     auto key2 = IndexKeyCodec::encodeIndexKey(int64_t(20), 1);
