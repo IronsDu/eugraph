@@ -73,6 +73,24 @@ preset 里 `ports/macos` 排在 `ports` 之前。
 
 端口版本与 baseline 一致，差异只在平台补丁与构建选项，不改变版本解析。
 
+### Windows overlay（ports/windows）
+
+Windows 的端口差异放在 [ports/windows](../../ports/windows)，**只由 `windows-*` preset 引用**；
+Linux 的 `VCPKG_OVERLAY_PORTS` 仍是 `ports/`，macOS 仍是 `ports/macos;ports`，均不受影响。
+preset 使用 `x64-windows-static` triplet（静态库 + 静态 CRT），并把 `ports/windows` 排在 `ports` 之前：
+
+| 端口 | 差异 |
+|------|------|
+| `folly` | `-DCMAKE_CXX_STANDARD=20` 且 `-DMSVC_LANGUAGE_VERSION=c++20`：Folly 的 MSVC 模块会追加 `/std:${MSVC_LANGUAGE_VERSION}`，默认 `c++17` 会覆盖 CMake 的标准选项并编掉协程（`FOLLY_HAS_COROUTINES=0`） |
+| `fbthrift` / `fizz` / `wangle` / `mvfst` | 显式 `-DCMAKE_CXX_STANDARD=20`（同 macOS：默认 C++17 会编掉 folly/fbthrift 协程实现） |
+| `mvfst` | 同时带上根 `ports/mvfst` 的 `<cstdlib>` 修复（`std::abort`） |
+| `trantor` | 通过目标编译定义把 trantor 内嵌 wepoll 的 `epoll_*` 重命名为 `trantor_epoll_*`，使其（带 `EPOLLEVENT`/`epoll_post_signal`）与 Folly 拉入的 libevent wepoll 静态库共存，避免服务器链接时 `epoll_*` 多重定义 |
+
+`x64-windows-static` 由 vcpkg 内置 triplet 提供（`VCPKG_LIBRARY_LINKAGE=static`，`VCPKG_CRT_LINKAGE=static`）；
+folly 的 Windows 端口要求仅静态库，`fbthrift`/`mvfst` 的 manifest 声明 `static` 支持。
+`windows-release` preset 使用仓库 `triplets/x64-windows-static-release.cmake`（同样的静态设置，另加
+`VCPKG_BUILD_TYPE=release`），CI 只编译一套 Release 依赖以缩短冷构建时间。
+
 ## 二、直接依赖版本
 
 以下版本由当前 baseline 解析得到，并与本地 `build/release/vcpkg_installed` 的实际安装一致

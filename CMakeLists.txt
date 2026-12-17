@@ -8,6 +8,18 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE "RelWithDebInfo")
 endif()
 
+# MSVC compatibility: UTF-8 source/execution charset, suppress Windows min/max
+# and CRT deprecation macros, and allow large translation units (generated
+# parser / optimizer tests). Linux builds are unaffected.
+if(MSVC)
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+    add_compile_options(/utf-8 /bigobj)
+    # Windows executables default to a 1 MiB thread stack; deeply recursive
+    # plans (e.g. generated CREATE/MATCH lists) overflow it. Reserve 32 MiB for
+    # every MSVC executable; Linux/macOS are unchanged.
+    add_link_options(/STACK:33554432)
+endif()
+
 # Options
 option(EUGRAPH_BUILD_TESTS "Build unit tests" ON)
 option(EUGRAPH_ENABLE_BENCHMARK "Build benchmark targets" OFF)
@@ -50,7 +62,7 @@ endif()
 # 协程符号 undefined）。
 # macOS 除外：libSystem 已提供需要的原子操作，且不存在 libatomic 这个库
 # （`clang++ -latomic` 会直接 ld: library 'atomic' not found）。
-if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE AND NOT WIN32)
     set(CMAKE_CXX_STANDARD_LIBRARIES "${CMAKE_CXX_STANDARD_LIBRARIES} -latomic")
 endif()
 
@@ -67,6 +79,7 @@ if(EUGRAPH_ENABLE_CCACHE)
 endif()
 
 # Dependencies
+find_package(Threads REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
 find_package(GTest CONFIG REQUIRED)
 find_package(lz4 CONFIG REQUIRED)
@@ -92,7 +105,9 @@ find_package(nlohmann_json CONFIG REQUIRED)
 # Requires gperftools (libtcmalloc_minimal); when it is absent the build warns
 # and continues without it.
 option(EUGRAPH_WITH_TCMALLOC "Link tcmalloc (gperftools) as the process allocator" ON)
-if(EUGRAPH_WITH_TCMALLOC)
+if(EUGRAPH_WITH_TCMALLOC AND WIN32)
+    message(STATUS "tcmalloc: disabled on Windows")
+elseif(EUGRAPH_WITH_TCMALLOC)
     set(EUGRAPH_SANITIZER_BUILD OFF)
     foreach(_eugraph_flags CMAKE_CXX_FLAGS CMAKE_C_FLAGS CMAKE_EXE_LINKER_FLAGS CMAKE_MODULE_LINKER_FLAGS)
         if("${${_eugraph_flags}}" MATCHES "-fsanitize=")
@@ -129,7 +144,27 @@ endif()
 include(ExternalProject)
 include(GNUInstallDirs)
 set(WT_INSTALL_DIR "${CMAKE_BINARY_DIR}/wiredtiger-install")
-set(WT_LIB "${WT_INSTALL_DIR}/${CMAKE_INSTALL_LIBDIR}/libwiredtiger.a")
+if(WIN32)
+    set(WT_LIB "${WT_INSTALL_DIR}/${CMAKE_INSTALL_LIBDIR}/wiredtiger.lib")
+else()
+    set(WT_LIB "${WT_INSTALL_DIR}/${CMAKE_INSTALL_LIBDIR}/libwiredtiger.a")
+endif()
+set(WT_WARNING_FLAGS "")
+if(NOT MSVC)
+    set(WT_WARNING_FLAGS "-Wno-error")
+endif()
+set(WT_CMAKE_EXTRA_ARGS "")
+set(WT_PATCH_EXTRA_ARGS "")
+if(WIN32)
+    list(APPEND WT_CMAKE_EXTRA_ARGS
+        "-G" "${CMAKE_GENERATOR}"
+        "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
+        "-DWT_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
+    )
+    list(APPEND WT_PATCH_EXTRA_ARGS
+        "-DWT_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
+    )
+endif()
 
 ExternalProject_Add(wiredtiger_ext
     SOURCE_DIR "${PROJECT_SOURCE_DIR}/third_party/wiredtiger"
@@ -139,6 +174,7 @@ ExternalProject_Add(wiredtiger_ext
     # syntax, and `;` inside an ExternalProject argument is a CMake list separator.
     PATCH_COMMAND ${CMAKE_COMMAND}
         -DWT_SOURCE_DIR=<SOURCE_DIR>
+        ${WT_PATCH_EXTRA_ARGS}
         -P "${PROJECT_SOURCE_DIR}/scripts/patch-wiredtiger.cmake"
     CMAKE_ARGS
         -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
@@ -148,8 +184,9 @@ ExternalProject_Add(wiredtiger_ext
         -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
         -DCMAKE_C_COMPILER_LAUNCHER=${CMAKE_C_COMPILER_LAUNCHER}
         -DCMAKE_CXX_COMPILER_LAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER}
-        -DCMAKE_C_FLAGS=-Wno-error
-        -DCMAKE_CXX_FLAGS=-Wno-error
+        -DCMAKE_C_FLAGS=${WT_WARNING_FLAGS}
+        -DCMAKE_CXX_FLAGS=${WT_WARNING_FLAGS}
+        ${WT_CMAKE_EXTRA_ARGS}
         # Python bindings need SWIG and are not used here; on hosts where a
         # Python3 development install is detected WiredTiger would otherwise
         # require SWIG during configure (macOS Homebrew Python does).
@@ -476,7 +513,11 @@ target_include_directories(eugraph_thrift PUBLIC
 )
 
 # Disable warnings for thrift-generated code
-target_compile_options(eugraph_thrift PRIVATE -w)
+if(MSVC)
+    target_compile_options(eugraph_thrift PRIVATE /w)
+else()
+    target_compile_options(eugraph_thrift PRIVATE -w)
+endif()
 
 target_link_libraries(eugraph_thrift PUBLIC
     FBThrift::thriftcpp2
@@ -555,6 +596,9 @@ if(EUGRAPH_ENABLE_WEB_CONSOLE)
         Threads::Threads
         spdlog::spdlog
     )
+    if(WIN32)
+        target_link_libraries(eugraph_web PUBLIC ws2_32)
+    endif()
 
     message(STATUS "Web console: embedding ${EUGRAPH_WEB_DIST_FILE_COUNT} assets from ${EUGRAPH_WEB_DIST}")
 endif()
@@ -575,13 +619,19 @@ target_link_libraries(eugraph_thrift_fmt PUBLIC
 
 # ==================== Shell (REPL) ====================
 
+if(WIN32)
+    set(EUGRAPH_LINENOISE_SOURCE third_party/linenoise/linenoise_win32.c)
+else()
+    set(EUGRAPH_LINENOISE_SOURCE third_party/linenoise/linenoise.c)
+endif()
+
 add_library(eugraph_shell_lib STATIC
     src/program/shell/shell_repl.cpp
     src/program/shell/rpc_client.cpp
     src/service/thrift/eugraph_handler.cpp
     src/service/graph_service.cpp
     src/graph/graph_manager.cpp
-    third_party/linenoise/linenoise.c
+    ${EUGRAPH_LINENOISE_SOURCE}
 )
 
 target_include_directories(eugraph_shell_lib PUBLIC
@@ -639,7 +689,7 @@ target_link_libraries(eugraph-server PRIVATE
     Folly::folly
     Folly::folly_deps
     spdlog::spdlog
-    dl
+    ${CMAKE_DL_LIBS}
 )
 
 if(EUGRAPH_ENABLE_WEB_CONSOLE)
@@ -660,7 +710,7 @@ target_include_directories(eugraph-shell PRIVATE
 target_link_libraries(eugraph-shell PRIVATE
     taywee::args
     eugraph_shell_lib
-    dl
+    ${CMAKE_DL_LIBS}
 )
 
 # ==================== CSV Loader ====================
@@ -703,7 +753,7 @@ target_include_directories(eugraph-loader PRIVATE
 target_link_libraries(eugraph-loader PRIVATE
     taywee::args
     eugraph_loader_lib
-    dl
+    ${CMAKE_DL_LIBS}
 )
 
 # Test targets
@@ -727,7 +777,7 @@ if(EUGRAPH_BUILD_TESTS)
         eugraph_lib
         GTest::gtest
         GTest::gtest_main
-        dl
+        ${CMAKE_DL_LIBS}
     )
 
     add_dependencies(eugraph_tests wiredtiger_ext)
@@ -747,13 +797,13 @@ if(EUGRAPH_BUILD_TESTS)
         ${CMAKE_SOURCE_DIR}/src
         "${WT_INSTALL_DIR}/include")
     target_link_libraries(session_pool_tests PRIVATE spdlog::spdlog)
-    target_link_libraries(session_pool_tests PRIVATE eugraph_lib GTest::gtest GTest::gtest_main spdlog::spdlog pthread)
+    target_link_libraries(session_pool_tests PRIVATE eugraph_lib GTest::gtest GTest::gtest_main spdlog::spdlog Threads::Threads)
     gtest_add_tests(TARGET session_pool_tests)
 
     add_executable(graph_session_pool_tests tests/test_graph_session_pool.cpp)
     target_include_directories(graph_session_pool_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
     target_link_libraries(graph_session_pool_tests PRIVATE
-        eugraph_lib GTest::gtest GTest::gtest_main spdlog::spdlog pthread)
+        eugraph_lib GTest::gtest GTest::gtest_main spdlog::spdlog Threads::Threads)
     gtest_add_tests(TARGET graph_session_pool_tests)
 
 
@@ -762,7 +812,7 @@ if(EUGRAPH_BUILD_TESTS)
         ${CMAKE_SOURCE_DIR}/src
         "${WT_INSTALL_DIR}/include")
     target_link_libraries(wt_connection_store_tests PRIVATE
-        eugraph_lib GTest::gtest GTest::gtest_main spdlog::spdlog pthread)
+        eugraph_lib GTest::gtest GTest::gtest_main spdlog::spdlog Threads::Threads)
     gtest_add_tests(TARGET wt_connection_store_tests)
 
     add_executable(numa_topology_tests tests/common/numa_topology_test.cpp)
@@ -775,7 +825,7 @@ if(EUGRAPH_BUILD_TESTS)
     target_include_directories(io_scheduler_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
     target_link_libraries(io_scheduler_tests PRIVATE
         eugraph_lib Folly::folly Folly::folly_deps
-        GTest::gtest GTest::gtest_main pthread)
+        GTest::gtest GTest::gtest_main Threads::Threads)
     gtest_add_tests(TARGET io_scheduler_tests)
 
     # Thrift stream hop: operator generator runs on compute, consumer stays on
@@ -784,7 +834,7 @@ if(EUGRAPH_BUILD_TESTS)
     target_include_directories(query_stream_hop_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
     target_link_libraries(query_stream_hop_tests PRIVATE
         eugraph_query_engine Folly::folly Folly::folly_deps
-        GTest::gtest GTest::gtest_main pthread)
+        GTest::gtest GTest::gtest_main Threads::Threads)
     gtest_add_tests(TARGET query_stream_hop_tests)
 
 
@@ -803,7 +853,7 @@ if(EUGRAPH_BUILD_TESTS)
         GTest::gtest
         GTest::gtest_main
         Threads::Threads
-        dl
+        ${CMAKE_DL_LIBS}
     )
 
     add_dependencies(wt_tests wiredtiger_ext)
@@ -846,7 +896,7 @@ if(EUGRAPH_BUILD_TESTS)
         Folly::folly_deps
         GTest::gtest
         GTest::gtest_main
-        dl
+        ${CMAKE_DL_LIBS}
     )
 
     add_dependencies(query_executor_tests wiredtiger_ext)
@@ -954,7 +1004,7 @@ if(EUGRAPH_BUILD_TESTS)
         Folly::folly_deps
         GTest::gtest
         GTest::gtest_main
-        dl
+        ${CMAKE_DL_LIBS}
     )
 
     add_dependencies(optimizer_tests wiredtiger_ext)
@@ -975,7 +1025,7 @@ if(EUGRAPH_BUILD_TESTS)
         Folly::folly_deps
         GTest::gtest
         GTest::gtest_main
-        dl
+        ${CMAKE_DL_LIBS}
     )
 
     gtest_add_tests(TARGET topology_types_tests)
@@ -995,7 +1045,7 @@ if(EUGRAPH_BUILD_TESTS)
         Folly::folly_deps
         GTest::gtest
         GTest::gtest_main
-        dl
+        ${CMAKE_DL_LIBS}
     )
 
     gtest_add_tests(TARGET data_chunk_tests)
@@ -1016,7 +1066,7 @@ if(EUGRAPH_BUILD_TESTS)
         Folly::folly_deps
         GTest::gtest
         GTest::gtest_main
-        dl
+        ${CMAKE_DL_LIBS}
     )
 
     add_dependencies(metadata_tests wiredtiger_ext)
@@ -1040,7 +1090,7 @@ if(EUGRAPH_BUILD_TESTS)
         Folly::folly
         Folly::folly_deps
         GTest::gtest
-        dl
+        ${CMAKE_DL_LIBS}
     )
 
     add_dependencies(rpc_integration_tests wiredtiger_ext)
@@ -1062,7 +1112,7 @@ if(EUGRAPH_BUILD_TESTS)
         Folly::folly
         Folly::folly_deps
         GTest::gtest
-        dl
+        ${CMAKE_DL_LIBS}
     )
 
     add_dependencies(restart_persistence_tests wiredtiger_ext)
@@ -1082,7 +1132,7 @@ if(EUGRAPH_BUILD_TESTS)
         eugraph_lib
         GTest::gtest
         GTest::gtest_main
-        dl
+        ${CMAKE_DL_LIBS}
     )
 
     add_dependencies(index_codec_tests wiredtiger_ext)
@@ -1106,7 +1156,7 @@ if(EUGRAPH_BUILD_TESTS)
         Folly::folly_deps
         GTest::gtest
         GTest::gtest_main
-        dl
+        ${CMAKE_DL_LIBS}
     )
     add_dependencies(bench_hash_join wiredtiger_ext)
 
@@ -1142,7 +1192,7 @@ if(EUGRAPH_BUILD_TESTS)
         eugraph_index
         GTest::gtest
         GTest::gtest_main
-        dl
+        ${CMAKE_DL_LIBS}
     )
 
     add_dependencies(index_runtime_tests wiredtiger_ext)
@@ -1163,7 +1213,7 @@ if(EUGRAPH_BUILD_TESTS)
         eugraph_index
         GTest::gtest
         GTest::gtest_main
-        dl
+        ${CMAKE_DL_LIBS}
     )
 
     add_dependencies(index_write_router_tests wiredtiger_ext)
@@ -1186,7 +1236,7 @@ if(EUGRAPH_BUILD_TESTS)
         eugraph_query_engine
         GTest::gtest
         GTest::gtest_main
-        dl
+        ${CMAKE_DL_LIBS}
     )
 
     add_dependencies(index_write_applier_tests wiredtiger_ext)
@@ -1206,7 +1256,7 @@ if(EUGRAPH_BUILD_TESTS)
         eugraph_lib
         GTest::gtest
         GTest::gtest_main
-        dl
+        ${CMAKE_DL_LIBS}
     )
 
     add_dependencies(index_build_service_tests wiredtiger_ext)
@@ -1226,7 +1276,7 @@ if(EUGRAPH_BUILD_TESTS)
         eugraph_lib
         GTest::gtest
         GTest::gtest_main
-        dl
+        ${CMAKE_DL_LIBS}
     )
 
     add_dependencies(index_store_tests wiredtiger_ext)
@@ -1249,7 +1299,7 @@ if(EUGRAPH_BUILD_TESTS)
         Folly::folly_deps
         GTest::gtest
         GTest::gtest_main
-        dl
+        ${CMAKE_DL_LIBS}
     )
 
     add_dependencies(index_e2e_tests wiredtiger_ext)
@@ -1267,7 +1317,7 @@ if(EUGRAPH_BUILD_TESTS)
     target_link_libraries(csv_reader_tests PRIVATE
         eugraph_loader_lib
         GTest::gtest_main
-        dl
+        ${CMAKE_DL_LIBS}
     )
 
     gtest_add_tests(TARGET csv_reader_tests)
@@ -1284,7 +1334,7 @@ if(EUGRAPH_BUILD_TESTS)
     target_link_libraries(loader_progress_tests PRIVATE
         eugraph_loader_lib
         GTest::gtest_main
-        dl
+        ${CMAKE_DL_LIBS}
     )
 
     gtest_add_tests(TARGET loader_progress_tests)
@@ -1309,7 +1359,7 @@ if(EUGRAPH_BUILD_TESTS)
         Folly::folly
         Folly::folly_deps
         GTest::gtest
-        dl
+        ${CMAKE_DL_LIBS}
     )
 
     add_dependencies(loader_integration_tests wiredtiger_ext)
@@ -1345,7 +1395,7 @@ if(EUGRAPH_BUILD_TESTS)
         Folly::folly_deps
         GTest::gtest
         GTest::gtest_main
-        dl
+        ${CMAKE_DL_LIBS}
     )
 
     add_dependencies(catalog_tests wiredtiger_ext)
@@ -1370,7 +1420,7 @@ if(EUGRAPH_BUILD_TESTS)
         Folly::folly_deps
         GTest::gtest
         GTest::gtest_main
-        dl
+        ${CMAKE_DL_LIBS}
     )
 
     add_dependencies(database_ddl_tests wiredtiger_ext)
@@ -1395,7 +1445,7 @@ if(EUGRAPH_BUILD_TESTS)
         Folly::folly_deps
         GTest::gtest
         GTest::gtest_main
-        dl
+        ${CMAKE_DL_LIBS}
     )
 
     add_dependencies(vertex_serialization_tests wiredtiger_ext)
@@ -1473,12 +1523,12 @@ if(EUGRAPH_BUILD_TESTS)
     gtest_add_tests(TARGET ws_origin_tests)
 
     # TCK tests (Cucumber BDD for openCypher TCK) — requires eugraph-server built
-    if(NOT DEFINED SKIP_TCK_TESTS)
+    if(NOT DEFINED SKIP_TCK_TESTS AND NOT WIN32)
         add_subdirectory(tests/tck)
     endif()
 
     # Bolt Python driver integration tests — requires eugraph-server, neo4j, pytest
-    if(NOT DEFINED SKIP_BOLT_INTEGRATION_TESTS)
+    if(NOT DEFINED SKIP_BOLT_INTEGRATION_TESTS AND NOT WIN32)
         find_program(PYTEST_EXECUTABLE pytest)
         if(PYTEST_EXECUTABLE)
             set(BOLT_PYTHON_TEST_SCRIPT "${PROJECT_SOURCE_DIR}/tests/bolt/test_python_driver_matrix.py")
@@ -1572,7 +1622,7 @@ if(EUGRAPH_BUILD_TESTS)
     endif()
 endif()
 
-if(EUGRAPH_BUILD_TESTS AND EUGRAPH_ENABLE_WEB_CONSOLE AND NOT DEFINED SKIP_WEB_CONSOLE_TESTS)
+if(EUGRAPH_BUILD_TESTS AND EUGRAPH_ENABLE_WEB_CONSOLE AND NOT DEFINED SKIP_WEB_CONSOLE_TESTS AND NOT WIN32)
     find_program(PYTEST_EXECUTABLE_WEB pytest)
     if(PYTEST_EXECUTABLE_WEB)
         add_test(NAME web_console_integration_tests

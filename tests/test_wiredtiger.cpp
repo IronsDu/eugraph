@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "test_platform.hpp"
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -9,7 +10,7 @@
 namespace {
 
 std::string getTestDbPath() {
-    return "/tmp/eugraph_wt_test_" + std::to_string(::getpid()) + "_" +
+    return eugraph::test::tempPath("eugraph_wt_test_") + "_" +
            ::testing::UnitTest::GetInstance()->current_test_info()->name();
 }
 

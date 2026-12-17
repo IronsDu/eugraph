@@ -29,6 +29,7 @@
 #include "storage/meta/async_graph_meta_store.hpp"
 #include "storage/meta/sync_graph_meta_store.hpp"
 #include "test_chunk_helpers.hpp"
+#include "test_platform.hpp"
 #include "test_sync_store.hpp"
 
 #include <algorithm>
@@ -51,7 +52,7 @@ std::shared_ptr<SessionPool> makeTestPool(test::TestSyncGraphDataStore& store) {
 }
 
 std::string getTestDbPath() {
-    return "/tmp/eugraph_executor_test_" + std::to_string(getpid());
+    return eugraph::test::tempPath("eugraph_executor_test_");
 }
 
 class QueryExecutorTest : public ::testing::Test {
@@ -370,10 +371,10 @@ std::string getExplainPlanText(QueryExecutor& executor, const std::string& query
 /// when a gtest assertion returns early from the test body.
 struct ScopedEnvVar {
     ScopedEnvVar(const char* name, const char* value) : name_(name) {
-        ::setenv(name, value, 1);
+        eugraph::test::setEnv(name, value, 1);
     }
     ~ScopedEnvVar() {
-        ::unsetenv(name_);
+        eugraph::test::unsetEnv(name_);
     }
     ScopedEnvVar(const ScopedEnvVar&) = delete;
     ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
@@ -1858,7 +1859,7 @@ TEST_F(QueryExecutorTest, ReturnStarWithLimit) {
 // ==================== Restart Persistence Tests ====================
 
 TEST(QueryExecutorRestartTest, DataPersistsAcrossRestart) {
-    const std::string db_path = "/tmp/eugraph_restart_test_" + std::to_string(getpid());
+    const std::string db_path = eugraph::test::tempPath("eugraph_restart_test_");
     std::filesystem::remove_all(db_path);
     std::filesystem::create_directories(db_path + "/data");
     std::filesystem::create_directories(db_path + "/meta");
@@ -1962,7 +1963,7 @@ TEST(QueryExecutorRestartTest, DataPersistsAcrossRestart) {
 }
 
 TEST(QueryExecutorRestartTest, DataWithPropertiesPersistsAcrossRestart) {
-    const std::string db_path = "/tmp/eugraph_restart_props_test_" + std::to_string(getpid());
+    const std::string db_path = eugraph::test::tempPath("eugraph_restart_props_test_");
     std::filesystem::remove_all(db_path);
     std::filesystem::create_directories(db_path + "/data");
     std::filesystem::create_directories(db_path + "/meta");
@@ -2046,7 +2047,7 @@ TEST(QueryExecutorRestartTest, DataWithPropertiesPersistsAcrossRestart) {
 }
 
 TEST(QueryExecutorRestartTest, EdgeDataPersistsAcrossRestart) {
-    const std::string db_path = "/tmp/eugraph_restart_edge_test_" + std::to_string(getpid());
+    const std::string db_path = eugraph::test::tempPath("eugraph_restart_edge_test_");
     std::filesystem::remove_all(db_path);
     std::filesystem::create_directories(db_path + "/data");
     std::filesystem::create_directories(db_path + "/meta");
@@ -2394,10 +2395,10 @@ TEST_F(QueryExecutorTest, SupernodeBypassesNeighborCacheAndStaysCorrect) {
     // edges into the test database.
     struct EnvGuard {
         ~EnvGuard() {
-            unsetenv("EUGRAPH_CACHE_MAX_EDGES_PER_SOURCE");
+            eugraph::test::unsetEnv("EUGRAPH_CACHE_MAX_EDGES_PER_SOURCE");
         }
     } env_guard;
-    ASSERT_EQ(setenv("EUGRAPH_CACHE_MAX_EDGES_PER_SOURCE", "64", 1), 0);
+    ASSERT_EQ(eugraph::test::setEnv("EUGRAPH_CACHE_MAX_EDGES_PER_SOURCE", "64", 1), 0);
 
     ExpandPhysicalOp::resetCacheHitCount();
     auto result =
@@ -2459,10 +2460,10 @@ TEST_F(QueryExecutorTest, PathCountMatchesUnfusedAggregate) {
 TEST_F(QueryExecutorTest, PathCountCacheLimitPreservesResult) {
     struct EnvGuard {
         ~EnvGuard() {
-            unsetenv("EUGRAPH_PATH_COUNT_CACHE_MAX_ENTRIES");
+            eugraph::test::unsetEnv("EUGRAPH_PATH_COUNT_CACHE_MAX_ENTRIES");
         }
     } guard;
-    setenv("EUGRAPH_PATH_COUNT_CACHE_MAX_ENTRIES", "1", 1);
+    eugraph::test::setEnv("EUGRAPH_PATH_COUNT_CACHE_MAX_ENTRIES", "1", 1);
 
     ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name: 'a'}), (b:Person {name: 'b'}), "
                                      "(a)-[:KNOWS]->(b), (b)-[:KNOWS]->(a)")
@@ -3416,7 +3417,7 @@ protected:
     EdgeLabelId KNOWS_LABEL = INVALID_EDGE_LABEL_ID;
 
     void SetUp() override {
-        db_path_ = "/tmp/eugraph_agg_test_" + std::to_string(getpid());
+        db_path_ = eugraph::test::tempPath("eugraph_agg_test_");
         std::filesystem::remove_all(db_path_);
         std::filesystem::create_directories(db_path_ + "/data");
         std::filesystem::create_directories(db_path_ + "/meta");
@@ -3806,7 +3807,7 @@ protected:
     LabelId VIP_LABEL = INVALID_LABEL_ID;
 
     void SetUp() override {
-        db_path_ = "/tmp/eugraph_multilabel_test_" + std::to_string(getpid());
+        db_path_ = eugraph::test::tempPath("eugraph_multilabel_test_");
         std::filesystem::remove_all(db_path_);
         std::filesystem::create_directories(db_path_ + "/data");
         std::filesystem::create_directories(db_path_ + "/meta");
@@ -4613,7 +4614,7 @@ protected:
     EdgeLabelId KNOWS_LABEL = INVALID_EDGE_LABEL_ID;
 
     void SetUp() override {
-        db_path_ = "/tmp/eugraph_with_test_" + std::to_string(getpid());
+        db_path_ = eugraph::test::tempPath("eugraph_with_test_");
         std::filesystem::remove_all(db_path_);
         std::filesystem::create_directories(db_path_ + "/data");
         std::filesystem::create_directories(db_path_ + "/meta");
@@ -13434,7 +13435,7 @@ TEST(PatternComprehensionForkPhysicalTest, BatchBoundaryAndSpoolReplay) {
 /// The spool budget fails the query fast instead of materialising an unbounded
 /// batch.
 TEST(PatternComprehensionForkPhysicalTest, SpoolBudgetFailsFast) {
-    setenv("EUGRAPH_FORK_SPOOL_MAX_ROWS", "1", 1);
+    eugraph::test::setEnv("EUGRAPH_FORK_SPOOL_MAX_ROWS", "1", 1);
     CorrelatedSourcePhysicalOp* anchor_source = nullptr;
     auto fork = makeTestFork(3, &anchor_source);
     auto gen = fork->executeChunk();
@@ -13446,14 +13447,14 @@ TEST(PatternComprehensionForkPhysicalTest, SpoolBudgetFailsFast) {
         threw = true;
         EXPECT_NE(std::string(e.what()).find("spool exceeded"), std::string::npos) << e.what();
     }
-    unsetenv("EUGRAPH_FORK_SPOOL_MAX_ROWS");
+    eugraph::test::unsetEnv("EUGRAPH_FORK_SPOOL_MAX_ROWS");
     EXPECT_TRUE(threw) << "exceeding EUGRAPH_FORK_SPOOL_MAX_ROWS must fail fast";
 }
 
 TEST(OperatorTraceTest, SiblingChildrenAttachToTheirOwnParent) {
-    setenv("EUGRAPH_OP_TRACE", "1", 1);
+    eugraph::test::setEnv("EUGRAPH_OP_TRACE", "1", 1);
     auto ctx = std::make_shared<QueryContext>();
-    unsetenv("EUGRAPH_OP_TRACE");
+    eugraph::test::unsetEnv("EUGRAPH_OP_TRACE");
     ASSERT_TRUE(ctx->opTraceEnabled());
 
     TraceTwoChildOp op(std::make_unique<TraceConstOp>("left", 1), std::make_unique<TraceConstOp>("right", 1));
@@ -14169,14 +14170,14 @@ TEST_F(QueryExecutorTest, GenericHashJoinHonorsBuildBudget) {
 
     const char* old = std::getenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS");
     std::string old_value = old ? old : "";
-    setenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", "1", 1);
+    eugraph::test::setEnv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", "1", 1);
     const std::string query = "MATCH (a:Person), (b:Person) WHERE a.name = b.name RETURN count(*) AS c";
     auto plan = getExplainPlanText(*executor_, query);
     auto result = execSync(*executor_, query);
     if (old)
-        setenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", old_value.c_str(), 1);
+        eugraph::test::setEnv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", old_value.c_str(), 1);
     else
-        unsetenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS");
+        eugraph::test::unsetEnv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS");
 
     ASSERT_TRUE(result.error.empty()) << result.error;
     ASSERT_EQ(result.rows.size(), 1u);

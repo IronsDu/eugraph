@@ -14,6 +14,7 @@
 #include "storage/io_scheduler.hpp"
 #include "storage/meta/async_graph_meta_store.hpp"
 #include "storage/meta/sync_graph_meta_store.hpp"
+#include "test_platform.hpp"
 #include "test_sync_store.hpp"
 
 #include <filesystem>
@@ -26,7 +27,7 @@ using namespace folly::coro;
 namespace {
 
 std::string getTestDbPath() {
-    return "/tmp/eugraph_restart_test_" + std::to_string(getpid());
+    return eugraph::test::tempPath("eugraph_restart_test_");
 }
 
 // Re-usable helper to bootstrap a full storage stack from a db_path.

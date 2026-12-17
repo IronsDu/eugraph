@@ -15,12 +15,14 @@
 #include "storage/meta/async_graph_meta_store.hpp"
 #include "storage/meta/sync_graph_meta_store.hpp"
 
+#include "test_platform.hpp"
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <folly/SocketAddress.h>
 #include <folly/coro/BlockingWait.h>
 #include <thread>
+#if !defined(_WIN32)
 #if defined(__SANITIZE_ADDRESS__)
 #define EUGRAPH_ASAN 1
 #elif defined(__has_feature)
@@ -28,8 +30,9 @@
 #define EUGRAPH_ASAN 1
 #endif
 #endif
+#endif
 
-#if EUGRAPH_ASAN
+#if defined(EUGRAPH_ASAN)
 #include <sanitizer/lsan_interface.h>
 #endif
 
@@ -45,7 +48,7 @@ using namespace folly::coro;
 namespace {
 
 std::string getTestDbPath() {
-    return "/tmp/eugraph_rpc_test_" + std::to_string(getpid());
+    return eugraph::test::tempPath("eugraph_rpc_test_");
 }
 
 // Helper to create a PropertyDefThrift
@@ -83,7 +86,13 @@ protected:
         // run on the shared compute pool and complete their callback on the
         // connection EventBase (see src/service/thrift/eugraph_handler.cpp).
         auto ts = std::make_shared<apache::thrift::ThriftServer>();
+#if defined(_WIN32)
+        // Windows hosts/CI may not have IPv6 loopback enabled; IPv4 loopback is
+        // always available. Linux/macOS keep ::1.
+        ts->setAddress(folly::SocketAddress("127.0.0.1", 0));
+#else
         ts->setAddress(folly::SocketAddress("::1", 0));
+#endif
         ts->setAllowPlaintextOnLoopback(true);
         ts->setInterface(handler_);
         // 4 network IO workers: the reply must still complete on the
@@ -94,20 +103,26 @@ protected:
         ts->setNumCPUWorkerThreads(1);
         ts->setThreadManagerType(apache::thrift::ThriftServer::ThreadManagerType::SIMPLE);
         ts->setMaxFinishedDebugPayloadsPerWorker(0);
+#if !defined(_WIN32)
         ts->setThreadManagerFromExecutor(ts->getIOThreadPool().get());
+#endif
 
         // Suppress LSan for this allocation: the server must be leaked in
         // TearDown to avoid a deadlock when IO pool is shared with ThreadManager.
-#if EUGRAPH_ASAN
+#if defined(EUGRAPH_ASAN)
         __lsan_disable();
 #endif
         server_ = std::make_unique<apache::thrift::ScopedServerInterfaceThread>(ts);
-#if EUGRAPH_ASAN
+#if defined(EUGRAPH_ASAN)
         __lsan_enable();
 #endif
 
         // Connect via real TCP socket, same path as the shell client.
+#if defined(_WIN32)
+        client_ = std::make_unique<shell::EuGraphRpcClient>("127.0.0.1", server_->getPort());
+#else
         client_ = std::make_unique<shell::EuGraphRpcClient>("::1", server_->getPort());
+#endif
         ASSERT_TRUE(client_->connect());
     }
 
@@ -115,7 +130,14 @@ protected:
         client_.reset();
         // Server teardown can deadlock when IO pool is shared with ThreadManager.
         // Release the pointer without blocking; OS will reclaim resources.
+#if defined(_WIN32)
+        // Windows: a normal SIMPLE thread manager avoids the self-owning executor
+        // adapter deadlock; reset tears the server down cleanly instead of leaking
+        // a live server thread that races process exit.
+        server_.reset();
+#else
         (void)server_.release();
+#endif
         handler_.reset();
         graph_manager_->shutdown();
         graph_manager_.reset();

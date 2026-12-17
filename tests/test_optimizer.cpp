@@ -47,6 +47,7 @@
 #include "query/planner/logical_plan/operator/bound_create_node_op.hpp"
 #include "query/planner/logical_plan/operator/bound_index_probe_op.hpp"
 
+#include "test_platform.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <functional>
@@ -5160,12 +5161,12 @@ TEST(CostModelTest, HashJoinPricesBuildSideAndBudget) {
     // lowering. Save/restore the env var because the test process is shared.
     const char* old = std::getenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS");
     std::string old_value = old ? old : "";
-    setenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", "1", 1);
+    eugraph::test::setEnv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", "1", 1);
     const Cost over_budget = findLocalCost(PhysicalOpTag::HashJoin, group_lp, {small, large}, &build_left);
     if (old)
-        setenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", old_value.c_str(), 1);
+        eugraph::test::setEnv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", old_value.c_str(), 1);
     else
-        unsetenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS");
+        eugraph::test::unsetEnv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS");
     EXPECT_TRUE(over_budget.isInfinity()) << "build side above the configured budget must not be a candidate";
 
     // Zero/unknown estimate: never pick HashJoin (CrossProduct is cheaper and
@@ -5782,10 +5783,10 @@ TEST(ExpandPredicatePushdownTest, FullEdgeScanPathStaysDisjoint) {
 TEST(ExpandPredicatePushdownTest, KillSwitchDisablesAnalysis) {
     struct EnvGuard {
         ~EnvGuard() {
-            unsetenv("EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF");
+            eugraph::test::unsetEnv("EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF");
         }
     } env_guard;
-    ASSERT_EQ(setenv("EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF", "1", 1), 0);
+    ASSERT_EQ(eugraph::test::setEnv("EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF", "1", 1), 0);
 
     BoundLogicalOperator plan =
         makePushdownPlan(makeBinary(cypher::BinaryOperator::EQ, makeAgeRef("b"), makeIntLiteral(10)));

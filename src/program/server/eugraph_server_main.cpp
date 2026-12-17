@@ -23,9 +23,10 @@
 #include <iostream>
 #include <memory>
 #include <string>
-#include <sys/resource.h>
-
+#if !defined(_WIN32)
 #include <pthread.h>
+#include <sys/resource.h>
+#endif
 #include <thread>
 #include <vector>
 
@@ -40,6 +41,9 @@ namespace {
 /// process dies with a SEGV far from the real cause. Raise the soft stack limit
 /// before any worker thread is created; the main thread stack is unaffected.
 void raiseThreadStackLimit(size_t desired_mb = 32) {
+#if defined(_WIN32)
+    (void)desired_mb;
+#else
     rlimit rl{};
     if (getrlimit(RLIMIT_STACK, &rl) != 0)
         return;
@@ -66,6 +70,7 @@ void raiseThreadStackLimit(size_t desired_mb = 32) {
         }
         pthread_attr_destroy(&attr);
     }
+#endif
 #endif
 }
 

@@ -8,6 +8,7 @@
 #include <folly/io/async/EventBaseManager.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 
@@ -626,7 +627,9 @@ void BoltServer::start() {
         state->evb = std::make_shared<folly::EventBase>();
 
         state->socket = folly::AsyncServerSocket::newSocket(state->evb.get());
+#if !defined(_WIN32)
         state->socket->setReusePortEnabled(true);
+#endif
         folly::SocketAddress addr;
         addr.setFromLocalPort(port_);
         state->socket->bind(addr);

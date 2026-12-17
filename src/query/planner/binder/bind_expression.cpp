@@ -50,13 +50,13 @@ std::optional<Value> foldNumericBinary(cypher::BinaryOperator op, const Value& l
         const auto* b = std::get_if<int64_t>(&right);
         if (!a || !b)
             return std::nullopt;
-        __int128 r = 0;
+        int128_t r = 0;
         if (op == cypher::BinaryOperator::ADD)
-            r = static_cast<__int128>(*a) + *b;
+            r = static_cast<int128_t>(*a) + *b;
         else if (op == cypher::BinaryOperator::SUB)
-            r = static_cast<__int128>(*a) - *b;
+            r = static_cast<int128_t>(*a) - *b;
         else
-            r = static_cast<__int128>(*a) * *b;
+            r = static_cast<int128_t>(*a) * *b;
         if (r < std::numeric_limits<int64_t>::min() || r > std::numeric_limits<int64_t>::max())
             return std::nullopt;
         return Value(static_cast<int64_t>(r));

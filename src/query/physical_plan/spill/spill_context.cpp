@@ -2,16 +2,23 @@
 
 #include "common/types/query_error.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <sstream>
 #include <vector>
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#if defined(_WIN32)
+#include <io.h>
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 namespace eugraph {
 namespace compute {
@@ -29,7 +36,13 @@ std::string ioError(const char* operation, const std::string& path) {
 void writeAll(int fd, std::string_view data) {
     size_t written = 0;
     while (written < data.size()) {
+#if defined(_WIN32)
+        const unsigned int chunk = static_cast<unsigned int>(
+            std::min<size_t>(data.size() - written, std::numeric_limits<unsigned int>::max()));
+        const int result = ::_write(fd, data.data() + written, chunk);
+#else
         const ssize_t result = ::write(fd, data.data() + written, data.size() - written);
+#endif
         if (result < 0) {
             if (errno == EINTR)
                 continue;
@@ -45,7 +58,15 @@ std::string readUpTo(int fd, uint64_t offset, size_t max_bytes) {
     std::string result(max_bytes, '\0');
     size_t done = 0;
     while (done < max_bytes) {
+#if defined(_WIN32)
+        if (::_lseeki64(fd, static_cast<__int64>(offset + done), SEEK_SET) < 0)
+            throw QueryException(QueryErrorKind::ExecutionFailed, ioError("seek", "spill file"));
+        const unsigned int chunk =
+            static_cast<unsigned int>(std::min<size_t>(max_bytes - done, std::numeric_limits<unsigned int>::max()));
+        const int count = ::_read(fd, result.data() + done, chunk);
+#else
         const ssize_t count = ::pread(fd, result.data() + done, max_bytes - done, static_cast<off_t>(offset + done));
+#endif
         if (count < 0) {
             if (errno == EINTR)
                 continue;
@@ -59,6 +80,14 @@ std::string readUpTo(int fd, uint64_t offset, size_t max_bytes) {
     return result;
 }
 
+uint64_t currentProcessId() {
+#if defined(_WIN32)
+    return static_cast<uint64_t>(::_getpid());
+#else
+    return static_cast<uint64_t>(::getpid());
+#endif
+}
+
 } // namespace
 
 SpillFile::SpillFile(std::shared_ptr<SpillContext> owner, std::string path, int fd)
@@ -67,8 +96,13 @@ SpillFile::SpillFile(std::shared_ptr<SpillContext> owner, std::string path, int 
 SpillFile::~SpillFile() {
     if (owner_)
         owner_->releaseBytes(size_);
-    if (fd_ >= 0)
+    if (fd_ >= 0) {
+#if defined(_WIN32)
+        ::_close(fd_);
+#else
         ::close(fd_);
+#endif
+    }
     if (!path_.empty()) {
         std::error_code ec;
         std::filesystem::remove(path_, ec);
@@ -78,9 +112,9 @@ SpillFile::~SpillFile() {
 SpillContext::SpillContext(std::string root_dir, uint64_t max_bytes, IoScheduler* io_scheduler)
     : root_dir_(std::move(root_dir)), max_bytes_(max_bytes), io_scheduler_(io_scheduler) {
     const uint64_t sequence = g_spill_query_sequence.fetch_add(1, std::memory_order_relaxed);
-    query_directory_ =
-        (std::filesystem::path(root_dir_) / ("q-" + std::to_string(::getpid()) + "-" + std::to_string(sequence)))
-            .string();
+    query_directory_ = (std::filesystem::path(root_dir_) /
+                        ("q-" + std::to_string(currentProcessId()) + "-" + std::to_string(sequence)))
+                           .string();
 }
 
 SpillContext::~SpillContext() {
@@ -123,7 +157,11 @@ std::shared_ptr<SpillFile> SpillContext::createFile(std::string_view prefix) {
     const std::filesystem::path path =
         std::filesystem::path(query_directory_) / (std::string(prefix) + "-" + std::to_string(id) + ".bin");
     const std::string path_string = path.string();
+#if defined(_WIN32)
+    const int fd = ::_wopen(path.c_str(), _O_RDWR | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
     const int fd = ::open(path_string.c_str(), O_RDWR | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR);
+#endif
     if (fd < 0)
         throw QueryException(QueryErrorKind::ExecutionFailed, ioError("open", path_string));
     ++files_created_;
@@ -135,6 +173,9 @@ folly::coro::Task<void> SpillContext::append(SpillFile& file, std::string data) 
         co_return;
     const uint64_t bytes = data.size();
     checkQuota(bytes);
+#if defined(_WIN32)
+    std::lock_guard<std::mutex> lock(file.io_mutex_);
+#endif
     const int fd = file.fd_;
     if (io_scheduler_ != nullptr) {
         co_await io_scheduler_->dispatchVoidOnIoPool(
@@ -152,6 +193,9 @@ folly::coro::Task<void> SpillContext::append(SpillFile& file, std::string data) 
 folly::coro::Task<std::string> SpillContext::readAt(const SpillFile& file, uint64_t offset, size_t max_bytes) {
     if (max_bytes == 0)
         co_return std::string{};
+#if defined(_WIN32)
+    std::lock_guard<std::mutex> lock(file.io_mutex_);
+#endif
     const int fd = file.fd_;
     std::string result;
     if (io_scheduler_ != nullptr) {

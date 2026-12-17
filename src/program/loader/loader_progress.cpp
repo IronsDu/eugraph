@@ -2,9 +2,14 @@
 
 #include <spdlog/spdlog.h>
 
+#if defined(_WIN32)
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -15,6 +20,14 @@ namespace eugraph {
 namespace loader {
 
 namespace {
+
+bool stderrIsTty() {
+#if defined(_WIN32)
+    return ::_isatty(::_fileno(stderr)) != 0;
+#else
+    return ::isatty(::fileno(stderr)) != 0;
+#endif
+}
 
 constexpr std::size_t kOverallBarWidth = 28; ///< 总进度条宽度（字符数）
 constexpr std::size_t kFileBarWidth = 18;    ///< 单文件进度条宽度（字符数）
@@ -247,8 +260,8 @@ std::vector<std::string> formatPlanLines(const LoadPlan& plan) {
 
 ProgressReporter::ProgressReporter(ProgressMode mode, std::ostream& out, bool force_interactive) : out_(out) {
     enabled_ = mode != ProgressMode::OFF;
-    interactive_ = enabled_ && mode == ProgressMode::AUTO &&
-                   (force_interactive || (&out == &std::cerr && ::isatty(::fileno(stderr)) != 0));
+    interactive_ =
+        enabled_ && mode == ProgressMode::AUTO && (force_interactive || (&out == &std::cerr && stderrIsTty()));
     // 测试模式（force_interactive）不启动 ticker：渲染只发生在 begin*/flush/endFile/endPhase，
     // 用例因此与线程调度、机器负载无关（生产路径仍然由 ticker 以 ~10fps 原地刷新）。
     animate_ = (interactive_ && !force_interactive) || (enabled_ && mode == ProgressMode::PLAIN);

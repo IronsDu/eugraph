@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <limits>
 
 namespace eugraph {
 namespace compute {
@@ -108,7 +109,8 @@ QueryExecutor::prepareStream(const std::string& cypher_query, const std::unorder
         }
         if (trimmed.size() >= 7) {
             std::string prefix = trimmed.substr(0, 7);
-            std::transform(prefix.begin(), prefix.end(), prefix.begin(), ::toupper);
+            std::transform(prefix.begin(), prefix.end(), prefix.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
             if ((prefix == "EXPLAIN" || prefix == "PROFILE") &&
                 (trimmed.size() == 7 || std::isspace(static_cast<unsigned char>(trimmed[7])))) {
                 skip_ddl = true;

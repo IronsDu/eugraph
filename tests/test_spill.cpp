@@ -20,7 +20,7 @@
 #include <string_view>
 #include <vector>
 
-#include <unistd.h>
+#include "test_platform.hpp"
 
 using namespace eugraph;
 using namespace eugraph::compute;
@@ -29,8 +29,8 @@ using folly::coro::blockingWait;
 namespace {
 
 std::filesystem::path makeTempDir(const char* name) {
-    const auto dir =
-        std::filesystem::temp_directory_path() / ("eugraph_spill_test_" + std::to_string(::getpid()) + "_" + name);
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("eugraph_spill_test_" + std::to_string(eugraph::test::processId()) + "_" + name);
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
     return dir;

@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-#include <unistd.h>
+#include "test_platform.hpp"
 
 using namespace eugraph;
 using namespace eugraph::server;
@@ -21,13 +21,13 @@ public:
     explicit ScopedEnv(const char* name) : name_(name) {
         if (const char* old = std::getenv(name))
             old_ = old;
-        unsetenv(name);
+        eugraph::test::unsetEnv(name);
     }
     ~ScopedEnv() {
         if (old_.has_value())
-            setenv(name_, old_->c_str(), 1);
+            eugraph::test::setEnv(name_, old_->c_str(), 1);
         else
-            unsetenv(name_);
+            eugraph::test::unsetEnv(name_);
     }
     ScopedEnv(const ScopedEnv&) = delete;
     ScopedEnv& operator=(const ScopedEnv&) = delete;
@@ -48,7 +48,7 @@ protected:
 
     void SetUp() override {
         dir_ = std::filesystem::temp_directory_path() /
-               ("eugraph_server_config_test_" + std::to_string(getpid()) + "_" +
+               ("eugraph_server_config_test_" + std::to_string(eugraph::test::processId()) + "_" +
                 std::to_string(::testing::UnitTest::GetInstance()->current_test_info()->line()));
         std::filesystem::remove_all(dir_);
         std::filesystem::create_directories(dir_);
@@ -131,7 +131,7 @@ TEST_F(ServerConfigTest, PrecedenceIsCliOverEnvOverJsonOverDefaults) {
       "server": {"compute_threads": 2, "thrift_port": 9191},
       "query": {"memory": {"limit": "2GiB"}}
     })");
-    setenv("EUGRAPH_QUERY_MEMORY_BYTES", "3GiB", 1);
+    eugraph::test::setEnv("EUGRAPH_QUERY_MEMORY_BYTES", "3GiB", 1);
     auto parsed = parse({"eugraph-server", "--config", file, "--compute-threads", "8", "--thrift-port", "9292"});
     ASSERT_TRUE(parsed.error.empty()) << parsed.error;
     EXPECT_EQ(parsed.config.compute_threads, 8);                        // explicit CLI
@@ -145,8 +145,8 @@ TEST_F(ServerConfigTest, EnvironmentOverridesJsonButNotExplicitCli) {
       "version": 1,
       "query": {"spill": {"enabled": true, "max_bytes_per_query": "9GiB"}}
     })");
-    setenv("EUGRAPH_SPILL_MAX_BYTES", "10GiB", 1);
-    setenv("EUGRAPH_SPILL_OFF", "1", 1);
+    eugraph::test::setEnv("EUGRAPH_SPILL_MAX_BYTES", "10GiB", 1);
+    eugraph::test::setEnv("EUGRAPH_SPILL_OFF", "1", 1);
     auto parsed = parse({"eugraph-server", "--config", file});
     ASSERT_TRUE(parsed.error.empty()) << parsed.error;
     EXPECT_EQ(parsed.config.query_memory.spill_max_bytes, 10 * kGiB);
@@ -210,7 +210,7 @@ TEST_F(ServerConfigTest, RejectsMissingOrMalformedFile) {
 }
 
 TEST_F(ServerConfigTest, RejectsInvalidEnvironmentValues) {
-    setenv("EUGRAPH_QUERY_MEMORY_BYTES", "not-a-size", 1);
+    eugraph::test::setEnv("EUGRAPH_QUERY_MEMORY_BYTES", "not-a-size", 1);
     auto parsed = parse({"eugraph-server"});
     ASSERT_FALSE(parsed.error.empty());
     EXPECT_NE(parsed.error.find("EUGRAPH_QUERY_MEMORY_BYTES"), std::string::npos) << parsed.error;

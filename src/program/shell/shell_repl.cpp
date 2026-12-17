@@ -8,7 +8,12 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <optional>
@@ -137,7 +142,14 @@ std::string formatEdgeLabelList(const std::vector<std::tuple<int, std::string, s
 std::string formatTimestamp(int64_t ts) {
     auto time_t_val = static_cast<time_t>(ts);
     std::ostringstream oss;
+#if defined(_WIN32)
+    std::tm local_tm{};
+    if (localtime_s(&local_tm, &time_t_val) != 0)
+        return {};
+    oss << std::put_time(&local_tm, "%Y-%m-%d %H:%M:%S");
+#else
     oss << std::put_time(std::localtime(&time_t_val), "%Y-%m-%d %H:%M:%S");
+#endif
     return oss.str();
 }
 
@@ -236,7 +248,14 @@ static void runReplLoop(const std::string& mode_label, const std::string& curren
     linenoiseSetCompletionCallback(completionCallback);
     linenoiseHistorySetMaxLen(256);
 
-    std::string history_path = std::string(getenv("HOME") ? getenv("HOME") : "/tmp") + "/.eugraph_history";
+    const char* home = std::getenv("HOME");
+#if defined(_WIN32)
+    if (home == nullptr || *home == '\0')
+        home = std::getenv("USERPROFILE");
+#endif
+    const std::filesystem::path history_dir =
+        (home != nullptr && *home != '\0') ? std::filesystem::path(home) : std::filesystem::temp_directory_path();
+    std::string history_path = (history_dir / ".eugraph_history").string();
     linenoiseHistoryLoad(history_path.c_str());
 
     std::cout << "EuGraph Shell (" << mode_label << " mode)" << std::endl;
