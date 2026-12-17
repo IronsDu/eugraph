@@ -900,6 +900,12 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
         co_return true;
     };
 
+    // Publish the minimum global group-state reservation before consuming child
+    // chunks so sibling spillable operators sharing the query budget cannot hold
+    // memory that Aggregate needs for its single group.
+    if (spill_state && group_keys_.empty())
+        spill_state->setRequested(group_fixed_bytes);
+
     auto child_gen = cancellable(child_->executeChunkTraced());
     ExpressionEvaluator evaluator(eval_ctx_);
 
