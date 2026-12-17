@@ -31,6 +31,11 @@ public:
         last_table = table;
         return CursorHandle::own(std::make_unique<WtCursor>());
     }
+    [[nodiscard]] CursorHandle acquire_no_overwrite(const std::string& table) override {
+        ++no_overwrite_acquires;
+        last_table = table;
+        return CursorHandle::borrow(*this, borrowed_cursor);
+    }
     void clear() noexcept override {
         ++clears;
     }
@@ -40,6 +45,7 @@ public:
 
     int acquires = 0;
     int scans = 0;
+    int no_overwrite_acquires = 0;
     int clears = 0;
     int releases = 0;
     std::string last_table;

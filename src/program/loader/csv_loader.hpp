@@ -88,6 +88,10 @@ struct FileSpec {
     int64_t expected_rows = -1;
 };
 
+/// expected_rows 的哨兵：loadAll 显式关闭 CSV 预校验时，表示总行数未知且装载阶段
+/// 不应再为了进度补扫文件。
+inline constexpr int64_t kRowsUnknown = -2;
+
 /// schema 里声明的一条待执行 Cypher 语句（before_load / after_load）。
 struct LoadStatement {
     std::string cypher;
@@ -144,7 +148,7 @@ const std::string& resolveDateFormat(const SchemaConfig& config, const FileSpec&
 /// 预扫描每个声明文件的记录数（复用 CSV 记录切分规则，不物化字段）。
 /// 结果写进 FileSpec::expected_rows，作为进度分母与计划表；畸形 CSV 在此一次性抛错
 /// （发生在任何 DDL / 写入之前，不会留下半张图）。
-void scanRowCounts(SchemaConfig& config);
+void scanRowCounts(SchemaConfig& config, ProgressReporter* progress = nullptr);
 
 /// 确保目标图存在（不存在则创建）。返回是否本次新建。
 /// 拒绝空名与 `neo4j` / `system`：它们是服务端对 default 的别名，建出同名图会让
@@ -170,14 +174,14 @@ void createEdgeLabels(shell::EuGraphRpcClient& client, const SchemaConfig& confi
 void createPrimaryKeyIndexes(shell::EuGraphRpcClient& client, const SchemaConfig& config,
                              std::chrono::milliseconds index_wait_timeout = std::chrono::minutes(10));
 
-/// 装载全部顶点文件。返回 {写入顶点数, 主键重复跳过数}。
+/// 装载全部顶点文件。返回 {写入顶点数, 兼容字段=0}（严格唯一下重复主键会失败）。
 std::pair<int64_t, int64_t> loadVertices(const std::vector<shell::EuGraphRpcClient*>& clients,
-                                         const SchemaConfig& config, int batch_size, int concurrency,
+                                         const SchemaConfig& config, int batch_size,
                                          ProgressReporter* progress = nullptr, BatchRetryGate* retry_gate = nullptr);
 
 /// 装载全部边文件。返回 {写入边数, 端点未解析跳过数}。
 std::pair<int64_t, int64_t> loadEdges(const std::vector<shell::EuGraphRpcClient*>& clients, const SchemaConfig& config,
-                                      int batch_size, int concurrency, ProgressReporter* progress = nullptr,
+                                      int batch_size, ProgressReporter* progress = nullptr,
                                       BatchRetryGate* retry_gate = nullptr);
 
 /// after_load 之后的索引等待策略。
@@ -189,16 +193,16 @@ enum class IndexWaitMode {
 /// 统一装载管线的一次运行参数。
 struct LoadOptions {
     int batch_size = 500;
-    int parallel_files = 1;
     ProgressReporter* progress = nullptr; ///< 可空；非空时输出计划表与进度
     IndexWaitMode after_load_index_wait = IndexWaitMode::Settled;
     std::chrono::milliseconds index_wait_timeout{std::chrono::minutes(10)};
+    bool prevalidate_csv = true; ///< false 时跳过全量 CSV 预扫描（格式/行数在装载时暴露）
 };
 
 /// 统一装载管线的一次运行结果。
 struct LoadResult {
     int64_t vertices_written = 0;
-    int64_t vertices_duplicate = 0;
+    int64_t vertices_duplicate = 0; ///< 兼容字段；严格唯一下恒为 0
     int64_t edges_written = 0;
     int64_t edges_skipped = 0;
 };

@@ -46,14 +46,18 @@ std::vector<std::string> formatPlanLines(const LoadPlan& plan);
 ///     ·· Person  person_0_0.csv  78% [#######>········] 123,400/158,000 rows   ← 正在装载：原地刷新（跑马灯）
 ///     ok Place   place_0_0.csv  100% [################]   1,460/1,460 rows     ← 装完定格保留
 ///
-/// 每装完一个文件就定格该行、下一个文件另起一行；`--parallel-files>1` 时最多 N 行同时刷新。
-/// 行数过多时早期完成行会被挤出成普通行（进入终端回滚区），进度块本身保持有界。
+/// 文件串行装载：同一时刻只有一个活跃文件行；装完的行定格保留。实现仍按多活跃行安全计数，
+/// 方便测试与后续扩展。
+/// 文件行在块内保持插入顺序（完成行不跳到其他活跃行上方）；行数过多时最早完成的
+/// 行滚出块成为普通行（进入终端回滚区）。宽高从真实终端查询，避免折行/超高破坏
+/// 原地重绘。
 /// 非 TTY、PLAIN、OFF 都**不输出任何控制字符**。
 class ProgressReporter {
 public:
     /// force_interactive 仅供测试：跳过 isatty 判定，便于在单测里检查原地刷新块的内容
     /// （生产路径永远由真实 TTY 决定）。
-    explicit ProgressReporter(ProgressMode mode, std::ostream& out, bool force_interactive = false);
+    explicit ProgressReporter(ProgressMode mode, std::ostream& out, bool force_interactive = false,
+                              std::size_t force_columns = 0, std::size_t force_rows = 0);
     ~ProgressReporter();
 
     ProgressReporter(const ProgressReporter&) = delete;
@@ -81,6 +85,7 @@ public:
     /// 装载途中打印一行日志：先擦掉进度块、打印后重绘，避免日志与动画交错。
     void info(const std::string& message);
     void warn(const std::string& message);
+    void error(const std::string& message);
 
     // 只读状态（测试与摘要用）
     int64_t phaseRowsDone() const;
@@ -101,13 +106,23 @@ private:
         int64_t total_rows = 0;
         int64_t done_rows = 0;
         std::chrono::steady_clock::time_point started{};
+        bool finished = false;
+        std::string finished_line;
+    };
+
+    enum class MessageSeverity {
+        Info,
+        Warn,
+        Error,
     };
 
     void tickerLoop();
     void sampleSpeedsLocked();
     void renderLocked();
     void eraseBlockLocked();
-    void infoLocked(const std::string& message, bool is_warning);
+    void logMessageLocked(const std::string& message, MessageSeverity severity);
+    void refreshTerminalMetricsLocked();
+    void pruneFinishedLocked();
     std::vector<std::string> composeLocked() const;
     std::string overallLineLocked() const;
 
@@ -129,10 +144,14 @@ private:
     std::size_t items_done_ = 0;
     std::vector<ItemState> items_;
     std::unordered_map<std::string, std::size_t> item_index_;
-    std::vector<FileState> active_;
-    std::vector<std::string> completed_; ///< 仍留在进度块里的完成行（最近若干条）
+    std::vector<FileState> files_;       ///< 活跃 + 仍留在进度块里的完成行（插入序稳定）
     std::vector<std::string> permanent_; ///< 被挤出进度块、下次重绘前永久打印的行
     std::size_t rendered_lines_ = 0;
+    std::size_t line_columns_ = 0;      ///< 当前行宽上限（交互模式取终端宽度）
+    std::size_t block_line_limit_ = 0;  ///< 进度块总行数上限（0 = 不限制）
+    bool use_terminal_metrics_ = false; ///< 只有真实 stderr TTY 才查询终端宽高（测试保持确定性）
+    std::size_t forced_columns_ = 0;    ///< 测试用：模拟终端列数（0 = 不模拟）
+    std::size_t forced_rows_ = 0;       ///< 测试用：模拟终端行数（0 = 不模拟）
     std::size_t anim_ = 0;
     bool color_ = false; ///< 交互模式且非 NO_COLOR/dumb 终端时输出 24bit 颜色
     bool cursor_hidden_ = false;

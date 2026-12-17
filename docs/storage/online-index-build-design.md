@@ -159,7 +159,7 @@ PENDING_PURGE --周期清扫/下次打开，readers==0--> PURGING --> PURGED -->
 | admission `OPEN/CLOSING/CLOSED_PUBLIC/CLOSED_ERROR` 四态 | atomic `open` bool + `inflight++` 后复查 + baton 等待 |
 | PUBLIC 后异步 drop `idx_delta_<id>` | 已实现：PUBLIC 后 drop 空 delta；失败告警，DROP 兜底 |
 | 构建持 `GraphUsageGate::Guard` | 未持；靠 `GraphManager` 先 shutdown 构建服务再关连接 |
-| 唯一索引“CATCHUP 末尾全扫 + 最后一批 point-lookup”两段校验 | 回填逐行查重 + 关闸排空后一次全量相邻键扫描 |
+| 唯一索引“CATCHUP 末尾全扫 + 最后一批 point-lookup”两段校验 | 唯一目标表 no-overwrite 回填 + delta 重放按 value 组校验；无最终全扫 |
 | `version_refcount` 等旧版本引用 | 读句柄 `readers` + `SchemaGenerationTracker` pin 计数 |
 | `replay_rounds` 指标 | 未采集 |
 
@@ -252,7 +252,8 @@ IndexWriteOutcome applyEdgeIndexEntries(ISyncGraphDataStore& store, GraphSession
 
 * 收集器（`storage/index/index_maintenance.hpp`）的产物改为 **`{index_id, values, entity_id, payload}`**，不再携带表名；表名由 router 从注册表解析（单一来源，避免"表名/ID 各算一遍"的错配）。
 * 7 条 DML 路径 + 批量装载（`batchInsertVertices`/`batchInsertEdges`）都必须调用 router；**移除**它们各自对 `insertIndexEntry` / `indexIsLive` 的直接依赖（`indexIsLive` 删除）。
-* 唯一性检查只在 `phase == PUBLIC` 时做（构建期不做，见 §8.4）；unique 冲突语义保持现状（跳过该条 + 计数）。
+* 唯一索引在 `PUBLIC` 时用 no-overwrite 直接写索引表；`BUILDING` 时用户写入只写 delta，不因唯一性失败。
+  SCAN 回填与 delta 重放发现重复 ⇒ 索引构建 `ERROR`；唯一冲突是不可恢复错误（§8.4）。
 
 ### 6.2 每个索引的准入与去向
 
@@ -397,7 +398,9 @@ PUBLIC    开闸（PUBLIC 模式）→ 异步 drop 变更表
 
 **分块扫描的正确性论证**：每批用各自快照读；快照之前提交的数据由扫描覆盖，快照之后提交的数据必然在变更表里（因为写路径按注册表状态分流）。二者互补不重叠；UPDATE 换键写"旧键 DEL + 新键 PUT"，重放幂等 ⇒ 结果与最终状态一致。
 
-**唯一索引**：扫描阶段**不做**唯一性检查（并发写入互相不可见，做也无效）；见 §8.4。
+**唯一索引**：SCAN 回填直接写唯一目标表（key = 索引值，value = entity_id + payload），
+同一扫描批次/已扫描数据中的重复由 no-overwrite 拒绝；构建期并发写入只进 delta，
+由 FINALIZE 的 delta 重放检查；见 §8.4。
 
 ### 8.2 进入 FINALIZE 的前置条件（缺一不可）
 
@@ -419,7 +422,7 @@ PUBLIC    开闸（PUBLIC 模式）→ 异步 drop 变更表
 3. 重放变更表到 EOF（短事务；应用后删行）
 4. 校验（全部通过才允许继续）：
      a. 变更表为空（扫到 EOF，不用计数器）
-     b. 唯一索引无冲突（§8.4）
+     b. 唯一索引：SCAN 回填与 delta 重放均未发现冲突（§8.4）
      c. 空索引护栏：基础扫描计数器 `scanned_with_all_props > 0 ∧ emitted == 0` ⇒ 失败
 5. 持久化：meta 写 state = PUBLIC（数据已提交之后）
 6. admission = CLOSED_PUBLIC；phase = PUBLIC；progress = 100
@@ -437,36 +440,36 @@ PUBLIC    开闸（PUBLIC 模式）→ 异步 drop 变更表
 
 ### 8.4 唯一索引的构建期语义
 
-**一句话**：构建期间**先不保证唯一**，构建完成时**一次性验证**；发现重复 ⇒ 构建失败（`ERROR`，索引不可用），
-**绝不带着重复键上线**。这与 PostgreSQL `CREATE UNIQUE INDEX CONCURRENTLY` 的语义一致。
+**一句话**：唯一索引不再使用“旧 key 后缀 + 最终全表查重”。唯一目标表用 `key = 索引值`、
+`value = entity_id + payload`，SCAN 回填写入时由存储层 no-overwrite 拒绝重复；构建期用户写入仍只写 delta，
+由 FINALIZE 的 delta 重放按 value 组检查；发现重复 ⇒ 构建 `ERROR`（索引不可用）。
 
 **具体行为**
 
 | 阶段 | 唯一性 |
 |---|---|
-| `BUILDING`（SCAN/CATCHUP/FINALIZE） | **不检查**。写入照常成功（写 delta），即使两个实体用了同一个键 |
-| 构建完成校验 | 对最终态（索引 ⊕ 最后一批 delta）验证；有重复 ⇒ **构建 `ERROR`**，报告冲突键与实体 id |
-| `PUBLIC` 之后 | 正常强制：写入先查索引，冲突拒绝（现状行为） |
+| `BUILDING` 用户写入 | 只写 delta，不在写入时检查唯一性；重复是允许的中间态（H5） |
+| SCAN 回填 | 直接写唯一目标表；`overwrite=false`，同一 key 第二次写入 ⇒ 构建 `ERROR` |
+| FINALIZE delta 重放 | 同一 value 的行按组处理：读取当前 owner 与包内 PUT/DEL；两个 PUT、或现有 owner 未被 DEL 又有新 PUT ⇒ 构建 `ERROR`。换 owner 时先删旧 key 再写新 key |
+| 构建完成 | 无独立的全表/相邻键最终校验；冲突已在回填与重放时暴露 |
+| `PUBLIC` 之后 | 写入用 no-overwrite cursor：`WT_DUPLICATE_KEY` 或并发 `WT_ROLLBACK + WT_WRITE_CONFLICT` ⇒ 唯一冲突；不可重试、不跳过 |
 
-**为什么不能构建期强制**：两个并发事务互相看不到对方未提交的写入，"先查再写"两边都会通过（H5）；要真正保证唯一只能给
-每个键加锁或做预留行，代价是把写路径串行化、并且事务会被打回重试——不值得。构建期写 delta 的设计让"重复"在这一阶段
-是**允许的中间态**，由最终校验兜底。
+**为什么构建期用户写入仍不检查**：两个并发事务互相看不到对方未提交的写入，“先查再写”两边都会通过（H5）；
+要真正保证唯一只能给每个键加锁或做预留行，代价是把写路径串行化、并且事务会被打回重试。构建期写 delta 的设计让
+用户写入不失败，重复在构建回填/重放阶段被捕获。
+
+**并发冲突识别**：WT 在并发写同一 key 时返回 `WT_ROLLBACK`，但 session `get_last_error` 的子码是
+`WT_WRITE_CONFLICT`；顺序重复返回 `WT_DUPLICATE_KEY`。两者都归类为 `TxnErrorClass::UniqueConflict`，
+不能按通用 rollback 重试；缓存压力导致的 `WT_ROLLBACK`（如 `WT_OLDEST_FOR_EVICTION`）才保留可重试语义。
 
 **实际影响**
 
-* **工作流 A（先建索引 → 空表 → 再装载）**：空表构建瞬间 `PUBLIC`，之后装载全程强唯一，**不会**遇到这个问题（loader 走这条）；
-* **给已有数据补唯一索引**：如果数据里本来就有重复，或构建期间写入制造了重复 ⇒ 构建 `ERROR`；
-  清理重复后重新 `CREATE INDEX` 即可。错误信息里给冲突键与两个实体 id，便于定位。
+* **工作流 A（先建索引 → 空表 → 再装载）**：空表构建瞬间 `PUBLIC`，之后装载全程 no-overwrite 强唯一（loader 走这条）；
+* **给已有数据补唯一索引**：数据里已有重复，或构建期间写入制造重复 ⇒ 构建 `ERROR`；清理重复后重新 `CREATE INDEX`；
+* **同实体重复写入**：不是唯一冲突（例如边 payload 更新）；不同实体写同一 key 才是冲突。
 
-**最终态校验**分两段，避免在闸门内做 O(索引大小) 的全扫描：
-  1. **CATCHUP 末尾做一次全量相邻键扫描**（不持闸门）：索引按键序，同键不同实体 ⇒ 冲突。若发现 ⇒ 直接 `ERROR`（尽早失败）。
-  2. **关闸排空后只对"最后一批 delta 涉及的键"做 point-lookup + 批内排序**：最终态 = 扫描完成时的索引 ⊕ 最后一批 delta；任何新增冲突必然涉及最后一批的键，因此这一遍是**完备**的。
-  3. 两段都通过才允许 `PUBLIC`。
-* **`PUBLIC` 之后**：写路径按索引查重，冲突拒绝写入（现状语义）。
-
-> **as-built**：回填阶段逐行 `check_unique`（能尽早发现历史重复）；关闸排空后
-> `indexHasDuplicateKeys` 对**整个索引表**做一次相邻键扫描（O(索引大小)），未实现
-> “只查最后一批 delta 键”的两段优化。构建期并发写入制造的重复由这道全扫兜底。
+> **as-built**：SCAN 回填走唯一目标表 no-overwrite；delta 重放按 value 组计算最终 owner 并校验；不再做
+> `indexHasDuplicateKeys` 全表扫描。构建期并发写入制造的重复由 delta 重放拦截。
 
 ### 8.5 空索引护栏
 
@@ -746,8 +749,9 @@ F1 是分布式系统：schema 要传播到多台服务器、事务可能在任�
 （重启后没有在飞 pin），只需启动时保证单调（取持久化值，缺省 0）。**时间租约只在多实例共享同一图时才需要**——
 本设计的计数方案以单进程为前提；若将来多实例部署，必须补 F1 式的租约或跨实例版本协调。
 
-**与唯一索引的关系**：写入的唯一性检查按**注册表当前状态**（不按版本）。否则旧版本事务在唯一索引已 `PUBLIC`
-后写入重复键，就会绕过约束、把重复带进已上线的索引（§8.4）。
+**与唯一索引的关系**：唯一约束的强制按**注册表当前状态**（不按版本）：`PUBLIC` 时用 no-overwrite 写入，
+`BUILDING` 时只写 delta 并在回填/重放阶段校验。否则旧版本事务在唯一索引已 `PUBLIC` 后写入重复键，
+就会绕过约束、把重复带进已上线的索引（§8.4）。
 
 
 ### 10.3 DDL 兼容性分类与影响范围
@@ -837,9 +841,9 @@ F1 是分布式系统：schema 要传播到多台服务器、事务可能在任�
 
 | # | 事项 | 结论/处理 |
 |---|---|---|
-| C1 | 唯一约束对旧版本事务的生效边界 | ✅ 写入按注册表当前状态查重：索引 `PUBLIC` 后，旧事务的重复写入**会被拒**；语义要写进 API 文档 |
+| C1 | 唯一约束对旧版本事务的生效边界 | ✅ 写入按注册表当前状态分流：索引 `PUBLIC` 后走 no-overwrite 索引表，旧事务的重复写入**会被拒**；`BUILDING` 走 delta 由构建重放校验 |
 | C2 | 构建期重复导致 `ERROR` 后的恢复 | ✅ `DROP INDEX` → 清理重复 → 重建；文档写明 |
-| C3 | `encoding_version != 2` 的索引 | ✅ 规划器忽略（现状）；新建索引必须置 2 |
+| C3 | 不支持的 `encoding_version`（非唯一 v2 / 唯一 v3 之外） | ✅ 规划器忽略；启动时置 ERROR；需重建 |
 | C4 | 旧事务看不到新索引 / 新事务看到 `BUILDING` | ✅ 由 pin + registry 决定；`SHOW INDEXES` 读当前 |
 | C5 | DROP 后同名重建 | ✅ 新 id / 新表；旧 pin 仍指向旧表（id 不复用），drain 后才删 |
 
@@ -911,7 +915,7 @@ F1 是分布式系统：schema 要传播到多台服务器、事务可能在任�
 | H2 | 写入"写了但没提交"仍被算作已排空 | 准入按"写调用"而不是"事务"计数 | I6：守卫绑定 `GraphSession` |
 | H3 | 排空被长事务拖死 | 长用户事务在 FINALIZE 时仍持有守卫 | 前置条件②（最老 inflight 年龄）+ 超时回退 CATCHUP |
 | H4 | `PUBLIC` 但索引不全 | 先翻状态后排空；重放失败被忽略 | §8.3 顺序 + 校验失败即 ERROR |
-| H5 | 构建期唯一索引出现重复 | 并发写入互相不可见 | 构建期不强制；最终态两段校验；`PUBLIC` 后强制 |
+| H5 | 构建期唯一索引出现重复 | 并发写入互相不可见 | 用户写入只进 delta；SCAN 回填 no-overwrite + delta 重放检查；冲突 ⇒ 构建 ERROR；`PUBLIC` 后 no-overwrite |
 | H6 | DROP 让在飞查询读到半删状态 | 无读准入 | §9.3 读句柄 + DROPPING 期间继续维护 |
 | H7 | 关图/`DROP DATABASE` 与构建并发 ⇒ 关闭中的连接被使用 | 无生命周期保护 | §9.4：先 shutdown 再关 store + 构建持 `GraphLease` |
 | H8 | 重建后残留旧条目 | ERROR 时未清理部分索引表 | §7.3/§9.1 强制 drop |
@@ -1130,7 +1134,7 @@ GraphInstance
 | 阶段 | 内容 | 验收 | 回退 |
 |---|---|---|---|
 | **P0 基座（无行为变化）** | `IndexRuntime`/注册表；`IndexWriteRouter` 统一 7 条写路径（此阶段仍"直写索引"）；修边索引 `index_id`；启动 `WRITE_ONLY→ERROR`；`indexIsLive` 收敛 | 现网测试全绿；新增"边索引 id != 0"回归；写路径单测覆盖 router 的四种 phase 分支 | 单独 revert；无持久化变化 |
-| **P1a 在线构建（核心）** | delta 表 + 写入分流 + 会话级准入 + builder（SCAN/CATCHUP/FINALIZE）+ 最终化协议 + 空索引护栏 + 唯一两段校验。**此阶段 DDL 仍"语句等待终态"**，便于先验证构建正确性 | T1/T2/T3/T4 通过 | 开关关闭 ⇒ 回到 P0 的直写路径（保留旧实现一版） |
+| **P1a 在线构建（核心）** | delta 表 + 写入分流 + 会话级准入 + builder（SCAN/CATCHUP/FINALIZE）+ 最终化协议 + 空索引护栏 + 唯一回填/delta 重放校验。**此阶段 DDL 仍"语句等待终态"**，便于先验证构建正确性 | T1/T2/T3/T4 通过 | 开关关闭 ⇒ 回到 P0 的直写路径（保留旧实现一版） |
 | **P1b 异步 DDL + schema 版本** | `CREATE/DROP INDEX` 改为投递即返回；`GraphSchema` 不可变快照 + `SchemaPin` + `version_refcount`/`min_alive_version`（§10.1）；touched 集合 + **按元素的提交校验**（§10.2）；**loader/测试改为轮询 `SHOW INDEXES`**（§13.2 迁移清单） | T13/T15/T16/T17/T18 通过；loader 在 sf0.1 上“建 PK 索引 → 轮询 PUBLIC → 装载”跑通 | 作为 P1 的独立提交，可单独回退到"语句等待" |
 | **P2 生命周期与恢复** | 启动恢复（含表清理）、孤儿表登记/回收、`DROP` 两阶段 + 读准入、关图排空 | T5/T6/T7/T12 通过 | 开关关闭 ⇒ 恢复单阶段 DROP（记录风险） |
 | **P3 可观测收尾** | `SHOW INDEXES` 追加列、`db.indexes` 真实 `populationPercent`、指标/日志 | 字段与指标文档同步；T13 的观测部分 | 纯增量 |
@@ -1194,7 +1198,7 @@ GraphInstance
 | R1 | FINALIZE 写入等待上限 | **已修**：事务级准入 + baton，测试覆盖 >1s 等待 |
 | R2 | 批量装载未 pin | **已修**：批量 pin/tracker + 预取准入 + sync applier；补并发用例 |
 | R3 | 旧 pin drain 无上限 | **已加**：`EUGRAPH_INDEX_PIN_WAIT_TIMEOUT_MS`（0=无限）+ 超时 ERROR/日志；默认仍无限 |
-| R4 | 唯一索引 PUBLIC 前不强制 | **保持语义**：文档说明；强约束用空表建唯一索引 |
+| R4 | 唯一索引 PUBLIC 前不强制 | **保持语义**：构建期用户写入不因唯一性被拒；回填/delta 重放发现重复 ⇒ 构建 ERROR |
 | R5 | tracker 注入 | **已修**：DDL 无 tracker 直接失败；测试覆盖 |
 | R6 | `__anon__` 全量 schema 拷贝 | 仍待 COW 子快照（见 §10.3） |
 | R7 | `waitForAdmission` 不支持协作取消 | 构建失败/PUBLIC 会唤醒；客户端取消需等当前 FINALIZE 结束；后续接 CancellationToken |
@@ -1255,7 +1259,7 @@ GraphInstance
 | 1 | `SHOW INDEXES.state` 对外叫 **`BUILDING`**（内部 `WRITE_ONLY` 不泄漏）；`db.indexes` 保持 Neo4j 词表 `ONLINE`/`POPULATING`/`FAILED` |
 | 2 | **`CREATE INDEX` 异步**：建定义/建表/入队后立即返回；构建在后台推进 |
 | 3 | **`DROP INDEX` 异步**：删定义即返回，物理表在后台清理（§9.3） |
-| 4 | **构建期写入不会因"与索引冲突"而失败**：不使用未 `PUBLIC` 的索引做唯一性检查、不拒绝写入；重复只在构建最终校验时暴露并让构建 `ERROR`（§8.4）。FINALIZE 期写者会等待 PUBLIC/ERROR（事务已准入则继续写 delta），不因索引构建失败而失败 |
+| 4 | **构建期用户写入不会因"与索引冲突"而失败**：未 `PUBLIC` 的用户写入只写 delta；SCAN 回填与 delta 重放发现重复时让构建 `ERROR`（§8.4）。FINALIZE 期写者会等待 PUBLIC/ERROR（事务已准入则继续写 delta），不因索引构建失败而失败 |
 | 5 | **对齐 F1 在线 schema 变更**（§10.1 / I11）：事务绑定一个 `SchemaPin`；系统允许 DDL 与长事务并存；**写入维护按注册表当前状态**，所以旧事务也不会漏维护新索引 |
 | 6 | delta 重放冲突**不设数值门限**：先实现"应用即删"，P4 度量；只有出现**用户可见重试**才切 §19.2 备选 |
 | 7 | **显式事务内执行 DDL 一律拒绝**（`DDL cannot run inside an explicit transaction`）；自动提交不受影响 |

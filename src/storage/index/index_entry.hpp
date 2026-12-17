@@ -37,6 +37,8 @@ struct EdgeIndexEntry {
     uint32_t index_id = 0;
     /// 键分量方向（按 values 顺序）；空 = 全部 ASC。
     IndexAccessorDirections directions;
+    /// 边索引 value 的 adjacency payload（`ValueCodec::encodeEdgeAdjacency`）；顶点索引为空。
+    std::string payload;
 };
 
 } // namespace eugraph

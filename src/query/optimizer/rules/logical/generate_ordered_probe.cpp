@@ -163,7 +163,7 @@ std::vector<std::unique_ptr<GroupExpr>> GenerateOrderedProbeJoinRule::substitute
     const LabelDef::IndexDef* chosen = nullptr;
     const size_t start = equality.has_value() ? 1 : 0;
     for (const auto& index : label.indexes) {
-        if (index.index_id == 0 || index.state != IndexState::PUBLIC || index.encoding_version != 2 ||
+        if (index.index_id == 0 || index.state != IndexState::PUBLIC || !indexEncodingSupported(index) ||
             index.accessors.empty())
             continue;
         const auto& first = index.accessors.front();

@@ -5,6 +5,7 @@
 #include "storage/data/i_async_graph_data_store.hpp"
 #include "storage/index/index_entry.hpp"
 #include "storage/index/index_write_applier_sync.hpp"
+#include "storage/kv/value_codec.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -27,7 +28,7 @@ namespace eugraph {
 ///   - 只维护 state ∈ {WRITE_ONLY, PUBLIC} 且 index_id != 0 的索引；
 ///   - 弱 accessor 按属性名在实体的所有标签里取值，多标签冲突则跳过该条目；
 ///   - 任一 accessor 缺值则不产生条目；
-///   - unique 索引先 `checkUniqueConstraint`，冲突时**跳过**（不抛异常、不阻断导入）。
+///   - unique 索引以存储层唯一写入为最终约束；冲突是致命错误（不跳过、不重试）。
 namespace index_maint_detail {
 
 /// 在标签定义里按属性名解析 prop_id；找不到返回 UINT16_MAX。
@@ -132,13 +133,17 @@ collectVertexIndexEntriesFromLabelProps(const std::unordered_map<LabelId, LabelD
 }
 
 /// 依据边属性计算边应当写入的索引条目（边索引按 prop_ids 组织，见 IndexDef）。
+/// 所有边索引条目都携带同一个 adjacency payload；边索引扫描靠它还原
+/// src/dst/label，批量写入路径不得留空。
 inline std::vector<EdgeIndexEntry> collectEdgeIndexEntries(const std::unordered_map<EdgeLabelId, EdgeLabelDef>& defs,
-                                                           EdgeLabelId elid, EdgeId eid, const Properties& props) {
+                                                           EdgeLabelId elid, EdgeId eid, VertexId src_id,
+                                                           VertexId dst_id, const Properties& props) {
     std::vector<EdgeIndexEntry> entries;
     auto def_it = defs.find(elid);
     if (def_it == defs.end())
         return entries;
 
+    const std::string payload = ValueCodec::encodeEdgeAdjacency(src_id, dst_id, elid);
     for (const auto& idx : def_it->second.indexes) {
         if (!index_maint_detail::indexIsLive(idx))
             continue;
@@ -159,13 +164,13 @@ inline std::vector<EdgeIndexEntry> collectEdgeIndexEntries(const std::unordered_
         auto table =
             idx.prop_ids.size() == 1 ? eidxTable(elid, idx.prop_ids[0]) : eidxCompositeTable(elid, idx.prop_ids);
         entries.push_back(EdgeIndexEntry{std::move(table), std::move(values), eid, idx.unique, idx.index_id,
-                                         index_maint_detail::indexDirections(idx)});
+                                         index_maint_detail::indexDirections(idx), payload});
     }
     return entries;
 }
 
 /// 写入顶点索引条目（批量装载路径）。统一走 sync applier：
-/// BUILDING→delta、PUBLIC→索引表、unique 只在 PUBLIC 查重；冲突计数返回给调用方。
+/// BUILDING→delta、PUBLIC→索引表；unique 冲突立即终止当前批次。
 inline int insertVertexIndexEntries(ISyncGraphDataStore& store, GraphSession& session,
                                     const std::vector<VertexIndexEntry>& entries) {
     int conflicts = 0;
@@ -179,9 +184,9 @@ inline int insertVertexIndexEntries(ISyncGraphDataStore& store, GraphSession& se
         item.directions = entry.directions;
         const auto status = applyIndexWriteSync(store, session, store.indexRegistry(), item);
         if (status == IndexWriteStatus::kUniqueConflict) {
-            spdlog::warn("Unique index constraint violated while maintaining index entry for vertex {}", entry.vid);
+            spdlog::error("Unique index constraint violated while maintaining index entry for vertex {}", entry.vid);
             ++conflicts;
-            continue;
+            break;
         }
         if (status == IndexWriteStatus::kRetryLater) {
             spdlog::error("Batch vertex index write could not be admitted (index {}); batch will fail", entry.index_id);
@@ -203,11 +208,12 @@ inline int insertEdgeIndexEntries(ISyncGraphDataStore& store, GraphSession& sess
         item.entity_id = entry.eid;
         item.unique = entry.unique;
         item.directions = entry.directions;
+        item.payload = entry.payload;
         const auto status = applyIndexWriteSync(store, session, store.indexRegistry(), item);
         if (status == IndexWriteStatus::kUniqueConflict) {
-            spdlog::warn("Unique edge index constraint violated while maintaining index entry for edge {}", entry.eid);
+            spdlog::error("Unique edge index constraint violated while maintaining index entry for edge {}", entry.eid);
             ++conflicts;
-            continue;
+            break;
         }
         if (status == IndexWriteStatus::kRetryLater) {
             spdlog::error("Batch edge index write could not be admitted (index {}); batch will fail", entry.index_id);

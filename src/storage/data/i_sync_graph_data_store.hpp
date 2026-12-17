@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <set>
@@ -24,6 +25,12 @@ namespace eugraph {
 /// 本接口**不**建连接 ✗、**不**开/提交/回滚事务 ✗、**不**持有事务表 ✗。
 class GraphSession;
 class IndexRuntimeRegistry;
+
+enum class UniqueIndexInsertResult : uint8_t {
+    Applied = 0,
+    Duplicate = 1,
+    Failed = 2,
+};
 
 class ISyncGraphDataStore {
 public:
@@ -257,7 +264,7 @@ public:
 
     // 索引条目写入/删除/唯一性检查都必须在**调用方的事务**里完成：
     // 否则条目与实体数据落在不同事务，批量导入时会出现「顶点已提交、索引没跟上」
-    // 或者并发装载下唯一性预检读到旧快照（first-wins 语义失效）。
+    // 或者唯一索引与实体写入落在不同事务造成约束/可见性不一致。
     // 方向参数：单列用 bool，复合用按 accessor 顺序的方向表（空 = 全 ASC）。
     virtual bool insertIndexEntry(GraphSession& session, const std::string& table, const PropertyValue& value,
                                   uint64_t entity_id, bool ascending = true) = 0;
@@ -274,6 +281,14 @@ public:
     virtual bool deleteIndexEntry(GraphSession& session, const std::string& table,
                                   const std::vector<PropertyValue>& values, uint64_t entity_id,
                                   const IndexAccessorDirections& directions = {}) = 0;
+    /// 唯一索引写入：key = 索引值，value = entity_id + payload；以 WT no-overwrite insert 写入。
+    virtual UniqueIndexInsertResult insertUniqueIndexEntry(GraphSession& session, const std::string& table,
+                                                           const std::vector<PropertyValue>& values, uint64_t entity_id,
+                                                           std::string_view payload = {},
+                                                           const IndexAccessorDirections& directions = {}) = 0;
+    virtual bool deleteUniqueIndexEntry(GraphSession& session, const std::string& table,
+                                        const std::vector<PropertyValue>& values, uint64_t entity_id,
+                                        const IndexAccessorDirections& directions = {}) = 0;
     virtual bool checkUniqueConstraint(GraphSession& session, const std::string& table, const PropertyValue& value,
                                        bool ascending = true) = 0;
     virtual bool checkUniqueConstraint(GraphSession& session, const std::string& table,
@@ -293,7 +308,7 @@ public:
     /// 返回本批应用行数；`last_key_out` 供续扫（空 = 从头开始）。
     virtual size_t replayDeltaBatch(GraphSession& session, const std::string& index_table,
                                     const std::string& delta_table, size_t max_rows, std::string_view start_after,
-                                    std::string& last_key_out) = 0;
+                                    std::string& last_key_out, bool unique = false) = 0;
 
     /// 唯一性最终校验：索引按键序扫描，相邻 key 的前缀（去掉 8B entity_id）相同 ⇒ 重复。
     /// 返回 nullopt = 扫描失败（会话已标记失败）；false = 无重复。
@@ -302,19 +317,21 @@ public:
     // ==================== Index Scan ====================
 
     virtual void scanIndexEquality(GraphSession& session, const std::string& table, const PropertyValue& value,
-                                   folly::FunctionRef<bool(uint64_t)> callback, bool ascending = true) = 0;
+                                   folly::FunctionRef<bool(uint64_t)> callback, bool ascending = true,
+                                   bool unique = false) = 0;
     virtual void scanIndexEquality(GraphSession& session, const std::string& table,
                                    const std::vector<PropertyValue>& values,
                                    folly::FunctionRef<bool(uint64_t)> callback,
-                                   const IndexAccessorDirections& directions = {}) = 0;
+                                   const IndexAccessorDirections& directions = {}, bool unique = false) = 0;
     virtual void scanIndexRange(GraphSession& session, const std::string& table,
                                 const std::optional<PropertyValue>& start, const std::optional<PropertyValue>& end,
-                                folly::FunctionRef<bool(uint64_t)> callback, bool ascending = true) = 0;
+                                folly::FunctionRef<bool(uint64_t)> callback, bool ascending = true,
+                                bool unique = false) = 0;
     virtual void scanIndexRange(GraphSession& session, const std::string& table,
                                 const std::optional<std::vector<PropertyValue>>& start,
                                 const std::optional<std::vector<PropertyValue>>& end,
                                 folly::FunctionRef<bool(uint64_t)> callback,
-                                const IndexAccessorDirections& directions = {}) = 0;
+                                const IndexAccessorDirections& directions = {}, bool unique = false) = 0;
 
     // ==================== 可恢复的索引扫描 cursor ====================
     // 索引扫描可能命中大量条目；callback 式接口无法跨批次续扫 ⇒ async 层只能先物化全集 ✗。
@@ -331,44 +348,45 @@ public:
 
     virtual std::unique_ptr<IIndexScanCursor> createIndexEqualityCursor(GraphSession& session, const std::string& table,
                                                                         const PropertyValue& value,
-                                                                        bool ascending = true) = 0;
-    virtual std::unique_ptr<IIndexScanCursor>
-    createIndexEqualityCursor(GraphSession& session, const std::string& table, const std::vector<PropertyValue>& values,
-                              const IndexAccessorDirections& directions = {}) = 0;
+                                                                        bool ascending = true, bool unique = false) = 0;
+    virtual std::unique_ptr<IIndexScanCursor> createIndexEqualityCursor(GraphSession& session, const std::string& table,
+                                                                        const std::vector<PropertyValue>& values,
+                                                                        const IndexAccessorDirections& directions = {},
+                                                                        bool unique = false) = 0;
     /// Prefix cursor for a raw, already-encoded string prefix (no terminator).
     /// 调用方用 `IndexKeyCodec::encodePrefix(value, ascending)` 编码后再传入。
     virtual std::unique_ptr<IIndexScanCursor> createIndexPrefixCursor(GraphSession& session, const std::string& table,
-                                                                      const std::string& prefix) = 0;
+                                                                      const std::string& prefix,
+                                                                      bool unique = false) = 0;
     /// range：start/end 是 value-space 上下界，inclusive 标志在 value-space 定义；
     /// 方向由 `ascending`/`directions` 决定（DESC 分量交换上下界）。
     virtual std::unique_ptr<IIndexScanCursor>
     createIndexRangeCursor(GraphSession& session, const std::string& table, const std::optional<PropertyValue>& start,
                            const std::optional<PropertyValue>& end, bool start_inclusive = false,
-                           bool end_inclusive = false, bool ascending = true) = 0;
-    virtual std::unique_ptr<IIndexScanCursor>
-    createIndexRangeCursor(GraphSession& session, const std::string& table,
-                           const std::optional<std::vector<PropertyValue>>& start,
-                           const std::optional<std::vector<PropertyValue>>& end, bool start_inclusive = false,
-                           bool end_inclusive = false, const IndexAccessorDirections& directions = {}) = 0;
+                           bool end_inclusive = false, bool ascending = true, bool unique = false) = 0;
+    virtual std::unique_ptr<IIndexScanCursor> createIndexRangeCursor(
+        GraphSession& session, const std::string& table, const std::optional<std::vector<PropertyValue>>& start,
+        const std::optional<std::vector<PropertyValue>>& end, bool start_inclusive = false, bool end_inclusive = false,
+        const IndexAccessorDirections& directions = {}, bool unique = false) = 0;
 
     // Index scan that also returns the stored value (for edge indexes with adjacency info)
     virtual void scanIndexEqualityWithValue(GraphSession& session, const std::string& table, const PropertyValue& value,
                                             folly::FunctionRef<bool(uint64_t, std::string_view)> callback,
-                                            bool ascending = true) = 0;
+                                            bool ascending = true, bool unique = false) = 0;
     virtual void scanIndexEqualityWithValue(GraphSession& session, const std::string& table,
                                             const std::vector<PropertyValue>& values,
                                             folly::FunctionRef<bool(uint64_t, std::string_view)> callback,
-                                            const IndexAccessorDirections& directions = {}) = 0;
+                                            const IndexAccessorDirections& directions = {}, bool unique = false) = 0;
     virtual void scanIndexRangeWithValue(GraphSession& session, const std::string& table,
                                          const std::optional<PropertyValue>& start,
                                          const std::optional<PropertyValue>& end,
                                          folly::FunctionRef<bool(uint64_t, std::string_view)> callback,
-                                         bool ascending = true) = 0;
+                                         bool ascending = true, bool unique = false) = 0;
     virtual void scanIndexRangeWithValue(GraphSession& session, const std::string& table,
                                          const std::optional<std::vector<PropertyValue>>& start,
                                          const std::optional<std::vector<PropertyValue>>& end,
                                          folly::FunctionRef<bool(uint64_t, std::string_view)> callback,
-                                         const IndexAccessorDirections& directions = {}) = 0;
+                                         const IndexAccessorDirections& directions = {}, bool unique = false) = 0;
 
     // ==================== Index Cleanup ====================
 };

@@ -2,7 +2,7 @@
 //
 // 判据（缺陷存在时必须失败）：
 //   - 计划表漏掉任何标签/边类型，或行数不是预扫描值 → 使用者看不到「要装什么」；
-//   - 并行装载同一标签的多个文件时计数丢失 → 总进度偏小；
+//   - 多线程并发更新同一标签的多个文件时计数丢失 → 总进度偏小；
 //   - 非 TTY 输出 ANSI 控制符 → 日志/CI 被污染；
 //   - OFF 模式仍然输出 → 脚本无法安静运行。
 #include <gtest/gtest.h>
@@ -131,7 +131,18 @@ TEST(LoadPlanFormatTest, ReportsFileCounts) {
     EXPECT_NE(text.find("2 files"), std::string::npos) << text;
 }
 
-TEST(ProgressAccountingTest, AggregatesParallelFilesPerItem) {
+TEST(LoadPlanFormatTest, ReportsUnknownRowsWhenPrevalidationSkipped) {
+    LoadPlan plan;
+    plan.graph = "default";
+    plan.nodes = {{"Person", 2, -1, ""}};
+    plan.edges = {{"KNOWS", 1, 10, "Person -> Person"}};
+    const std::string text = joinLines(formatPlanLines(plan));
+    EXPECT_NE(text.find("? / 10 rows"), std::string::npos) << text;
+    EXPECT_NE(text.find("? rows"), std::string::npos) << text;
+    EXPECT_EQ(text.find("-1"), std::string::npos) << text;
+}
+
+TEST(ProgressAccountingTest, AggregatesConcurrentAdvancesPerItem) {
     std::ostringstream out;
     ProgressReporter progress(ProgressMode::OFF, out);
     progress.beginPhase("vertices", "labels", {{"Person", 2, 200, ""}, {"Place", 1, 50, ""}});
@@ -139,7 +150,7 @@ TEST(ProgressAccountingTest, AggregatesParallelFilesPerItem) {
     progress.beginFile("Person", "b.csv", 100);
     progress.beginFile("Place", "p.csv", 50);
 
-    // 同一标签的两个文件并发推进（--parallel-files>1）：两边的计数都必须计入
+    // 进度实现的计数是线程安全的；同一标签两个文件并发推进时都必须计入。
     std::thread t1([&] {
         for (int i = 0; i < 100; ++i)
             progress.addRows("Person", "a.csv", 1);
@@ -253,6 +264,22 @@ TEST(ProgressInteractiveTest, LongFileNamesKeepBarCountsAndWidth) {
     EXPECT_NE(plain.find("50%"), std::string::npos) << plain;
 }
 
+TEST(ProgressInteractiveTest, NarrowTerminalTruncatesEveryLine) {
+    std::ostringstream out;
+    {
+        ProgressReporter progress(ProgressMode::AUTO, out, /*force_interactive=*/true, /*force_columns=*/60,
+                                  /*force_rows=*/24);
+        progress.beginPhase("vertices", "labels", {{"Person", 1, 200, ""}});
+        progress.beginFile("Person", "person.csv", 200);
+        progress.addRows("Person", "person.csv", 50);
+        progress.flush();
+    }
+    const std::string text = out.str();
+    EXPECT_TRUE(ansiWellFormed(text));
+    for (const auto& line : splitLines(text))
+        EXPECT_LE(visibleWidth(line), 59) << "窄终端下仍输出超宽行，会导致自动折行:\n" << line;
+}
+
 TEST(ProgressInteractiveTest, CompletedPhaseShowsFullBarAndHundredPercent) {
     std::ostringstream out;
     {
@@ -268,4 +295,20 @@ TEST(ProgressInteractiveTest, CompletedPhaseShowsFullBarAndHundredPercent) {
     const std::string plain = stripAnsi(text);
     EXPECT_NE(plain.find("100%"), std::string::npos) << plain;
     EXPECT_NE(plain.find("======"), std::string::npos) << "完成时进度条应被填满\n" << plain;
+}
+
+TEST(ProgressInteractiveTest, UnknownTotalsDoNotClaimPercentOrFullBar) {
+    std::ostringstream out;
+    {
+        ProgressReporter progress(ProgressMode::AUTO, out, /*force_interactive=*/true);
+        progress.beginPhase("vertices", "labels", {{"Person", 1, -1, ""}});
+        progress.beginFile("Person", "person.csv", -1);
+        progress.addRows("Person", "person.csv", 50);
+        progress.flush();
+    }
+    const std::string text = out.str();
+    EXPECT_TRUE(ansiWellFormed(text));
+    const std::string plain = stripAnsi(text);
+    EXPECT_NE(plain.find("total unknown"), std::string::npos) << plain;
+    EXPECT_EQ(plain.find("100%"), std::string::npos) << "未知总数不得显示 100% 假进度\n" << plain;
 }

@@ -6,6 +6,7 @@
 #include "storage/data/i_async_graph_data_store.hpp"
 #include "storage/data/i_sync_graph_data_store.hpp"
 #include "storage/index/index_maintenance.hpp"
+#include "storage/index/index_runtime_factory.hpp"
 #include "storage/io_scheduler.hpp"
 #include "storage/kv/index_key_codec.hpp"
 #include "storage/kv/value_codec.hpp"
@@ -575,6 +576,33 @@ public:
         co_return ok;
     }
 
+    folly::coro::Task<UniqueIndexInsertResult>
+    insertUniqueIndexEntry(const std::string& table, const std::vector<PropertyValue>& values, uint64_t entity_id,
+                           std::string_view payload = {}, const IndexAccessorDirections& directions = {}) override {
+        auto t = table;
+        auto vals = values;
+        auto bytes = std::string(payload);
+        auto dirs = directions;
+        auto result = co_await dispatch([this, t = std::move(t), vals = std::move(vals), entity_id,
+                                         bytes = std::move(bytes), dirs = std::move(dirs)]() {
+            return store_.insertUniqueIndexEntry(session_, t, vals, entity_id, bytes, dirs);
+        });
+        co_return result;
+    }
+
+    folly::coro::Task<bool> deleteUniqueIndexEntry(const std::string& table, const std::vector<PropertyValue>& values,
+                                                   uint64_t entity_id,
+                                                   const IndexAccessorDirections& directions = {}) override {
+        auto t = table;
+        auto vals = values;
+        auto dirs = directions;
+        auto ok =
+            co_await dispatch([this, t = std::move(t), vals = std::move(vals), entity_id, dirs = std::move(dirs)]() {
+                return store_.deleteUniqueIndexEntry(session_, t, vals, entity_id, dirs);
+            });
+        co_return ok;
+    }
+
     folly::coro::Task<bool> putDeltaEntry(const std::string& delta_table, const std::vector<PropertyValue>& values,
                                           uint64_t entity_id, bool is_delete, std::string_view payload = {},
                                           const IndexAccessorDirections& directions = {}) override {
@@ -591,14 +619,15 @@ public:
 
     folly::coro::Task<IndexDeltaReplayResult> replayDeltaBatch(const std::string& index_table,
                                                                const std::string& delta_table, size_t max_rows,
-                                                               std::string_view start_after = {}) override {
+                                                               std::string_view start_after = {},
+                                                               bool unique = false) override {
         auto index = index_table;
         auto delta = delta_table;
         auto start = std::string(start_after);
         auto result = co_await dispatch(
-            [this, index = std::move(index), delta = std::move(delta), max_rows, start = std::move(start)]() {
+            [this, index = std::move(index), delta = std::move(delta), max_rows, start = std::move(start), unique]() {
                 IndexDeltaReplayResult out;
-                out.applied = store_.replayDeltaBatch(session_, index, delta, max_rows, start, out.last_key);
+                out.applied = store_.replayDeltaBatch(session_, index, delta, max_rows, start, out.last_key, unique);
                 return out;
             });
         co_return result;
@@ -638,11 +667,12 @@ public:
                                                                                std::vector<VertexId>& out,
                                                                                bool ascending = true) override {
         std::string table = vidxTable(label_id, prop_id);
+        const bool unique = tableIsUnique(table);
         auto val = value;
         return scanIndexCursor<VertexId>(
             out,
-            [this, table, val, ascending]() {
-                return store_.createIndexEqualityCursor(session_, table, val, ascending);
+            [this, table, val, ascending, unique]() {
+                return store_.createIndexEqualityCursor(session_, table, val, ascending, unique);
             },
             [](const ISyncGraphDataStore::IIndexScanCursor& c) { return static_cast<VertexId>(c.entityId()); });
     }
@@ -652,12 +682,13 @@ public:
                                  const std::vector<PropertyValue>& values, std::vector<VertexId>& out,
                                  const IndexAccessorDirections& directions = {}) override {
         std::string table = vidxCompositeTable(label_id, prop_ids);
+        const bool unique = tableIsUnique(table);
         auto vals = values;
         auto dirs = directions;
         return scanIndexCursor<VertexId>(
             out,
-            [this, table, vals, dirs = std::move(dirs)]() {
-                return store_.createIndexEqualityCursor(session_, table, vals, dirs);
+            [this, table, vals, dirs = std::move(dirs), unique]() {
+                return store_.createIndexEqualityCursor(session_, table, vals, dirs, unique);
             },
             [](const ISyncGraphDataStore::IIndexScanCursor& c) { return static_cast<VertexId>(c.entityId()); });
     }
@@ -667,11 +698,12 @@ public:
                                                                                      std::vector<VertexId>& out,
                                                                                      bool ascending = true) override {
         std::string table = vidxTable(label_id, prop_id);
+        const bool unique = tableIsUnique(table);
         auto encoded = IndexKeyCodec::encodePrefix(prefix, ascending);
         return scanIndexCursor<VertexId>(
             out,
-            [this, table, encoded = std::move(encoded)]() {
-                return store_.createIndexPrefixCursor(session_, table, encoded);
+            [this, table, encoded = std::move(encoded), unique]() {
+                return store_.createIndexPrefixCursor(session_, table, encoded, unique);
             },
             [](const ISyncGraphDataStore::IIndexScanCursor& c) { return static_cast<VertexId>(c.entityId()); });
     }
@@ -681,12 +713,14 @@ public:
                              const std::optional<PropertyValue>& end, std::vector<VertexId>& out,
                              bool start_inclusive = false, bool end_inclusive = false, bool ascending = true) override {
         std::string table = vidxTable(label_id, prop_id);
+        const bool unique = tableIsUnique(table);
         auto s = start;
         auto e = end;
         return scanIndexCursor<VertexId>(
             out,
-            [this, table, s, e, start_inclusive, end_inclusive, ascending]() {
-                return store_.createIndexRangeCursor(session_, table, s, e, start_inclusive, end_inclusive, ascending);
+            [this, table, s, e, start_inclusive, end_inclusive, ascending, unique]() {
+                return store_.createIndexRangeCursor(session_, table, s, e, start_inclusive, end_inclusive, ascending,
+                                                     unique);
             },
             [](const ISyncGraphDataStore::IIndexScanCursor& c) { return static_cast<VertexId>(c.entityId()); });
     }
@@ -696,13 +730,15 @@ public:
         const std::optional<std::vector<PropertyValue>>& end, std::vector<VertexId>& out, bool start_inclusive = false,
         bool end_inclusive = false, const IndexAccessorDirections& directions = {}) override {
         std::string table = vidxCompositeTable(label_id, prop_ids);
+        const bool unique = tableIsUnique(table);
         auto s = start;
         auto e = end;
         auto dirs = directions;
         return scanIndexCursor<VertexId>(
             out,
-            [this, table, s, e, start_inclusive, end_inclusive, dirs = std::move(dirs)]() {
-                return store_.createIndexRangeCursor(session_, table, s, e, start_inclusive, end_inclusive, dirs);
+            [this, table, s, e, start_inclusive, end_inclusive, dirs = std::move(dirs), unique]() {
+                return store_.createIndexRangeCursor(session_, table, s, e, start_inclusive, end_inclusive, dirs,
+                                                     unique);
             },
             [](const ISyncGraphDataStore::IIndexScanCursor& c) { return static_cast<VertexId>(c.entityId()); });
     }
@@ -711,11 +747,12 @@ public:
         LabelId label_id, const std::vector<uint16_t>& prop_ids, const std::vector<PropertyValue>& values,
         size_t prefix_col, std::vector<VertexId>& out, const IndexAccessorDirections& directions = {}) override {
         std::string table = vidxCompositeTable(label_id, prop_ids);
+        const bool unique = tableIsUnique(table);
         auto encoded = IndexKeyCodec::encodePrefix(values, prefix_col, directions);
         return scanIndexCursor<VertexId>(
             out,
-            [this, table, encoded = std::move(encoded)]() {
-                return store_.createIndexPrefixCursor(session_, table, encoded);
+            [this, table, encoded = std::move(encoded), unique]() {
+                return store_.createIndexPrefixCursor(session_, table, encoded, unique);
             },
             [](const ISyncGraphDataStore::IIndexScanCursor& c) { return static_cast<VertexId>(c.entityId()); });
     }
@@ -724,12 +761,13 @@ public:
     scanVerticesByIndexId(uint32_t index_id, const std::vector<PropertyValue>& values, std::vector<VertexId>& out,
                           const IndexAccessorDirections& directions = {}) override {
         std::string table = vidxTableById(index_id);
+        const bool unique = indexIsUnique(index_id);
         auto vals = values;
         auto dirs = directions;
         return scanIndexCursor<VertexId>(
             out,
-            [this, table, vals, dirs = std::move(dirs)]() {
-                return store_.createIndexEqualityCursor(session_, table, vals, dirs);
+            [this, table, vals, dirs = std::move(dirs), unique]() {
+                return store_.createIndexEqualityCursor(session_, table, vals, dirs, unique);
             },
             [](const ISyncGraphDataStore::IIndexScanCursor& c) { return static_cast<VertexId>(c.entityId()); });
     }
@@ -738,11 +776,12 @@ public:
     scanVerticesByIndexIdPrefix(uint32_t index_id, const std::vector<PropertyValue>& values, size_t prefix_col,
                                 std::vector<VertexId>& out, const IndexAccessorDirections& directions = {}) override {
         std::string table = vidxTableById(index_id);
+        const bool unique = indexIsUnique(index_id);
         auto encoded = IndexKeyCodec::encodePrefix(values, prefix_col, directions);
         return scanIndexCursor<VertexId>(
             out,
-            [this, table, encoded = std::move(encoded)]() {
-                return store_.createIndexPrefixCursor(session_, table, encoded);
+            [this, table, encoded = std::move(encoded), unique]() {
+                return store_.createIndexPrefixCursor(session_, table, encoded, unique);
             },
             [](const ISyncGraphDataStore::IIndexScanCursor& c) { return static_cast<VertexId>(c.entityId()); });
     }
@@ -750,11 +789,12 @@ public:
     folly::coro::Task<std::optional<VertexId>>
     lookupVertexByPrimaryKey(uint32_t index_id, const std::vector<PropertyValue>& values) override {
         std::string table = vidxTableById(index_id);
+        const bool unique = indexIsUnique(index_id);
         auto vals = values;
-        // 同一 sortable value 下 index key 按 entity_id 大端排序 ⇒ 第一条就是最小 vid ✓
-        // （与「重复主键 first-wins」语义一致；不必扫完全部重复项）。唯一/PK 索引固定 ASC。
-        auto best = co_await dispatch([this, &table, &vals]() -> std::optional<VertexId> {
-            auto cursor = store_.createIndexEqualityCursor(session_, table, vals);
+        // 唯一/PK 索引 key（索引值）本身唯一，value 里存 entity_id；直接返回其 owner。
+        // 唯一/PK 索引固定 ASC。
+        auto best = co_await dispatch([this, &table, &vals, unique]() -> std::optional<VertexId> {
+            auto cursor = store_.createIndexEqualityCursor(session_, table, vals, {}, unique);
             if (!cursor || !cursor->valid())
                 return std::nullopt;
             return static_cast<VertexId>(cursor->entityId());
@@ -768,13 +808,15 @@ public:
                                bool start_inclusive = false, bool end_inclusive = false,
                                const IndexAccessorDirections& directions = {}) override {
         std::string table = vidxTableById(index_id);
+        const bool unique = indexIsUnique(index_id);
         auto s = start;
         auto e = end;
         auto dirs = directions;
         return scanIndexCursor<VertexId>(
             out,
-            [this, table, s, e, start_inclusive, end_inclusive, dirs = std::move(dirs)]() {
-                return store_.createIndexRangeCursor(session_, table, s, e, start_inclusive, end_inclusive, dirs);
+            [this, table, s, e, start_inclusive, end_inclusive, dirs = std::move(dirs), unique]() {
+                return store_.createIndexRangeCursor(session_, table, s, e, start_inclusive, end_inclusive, dirs,
+                                                     unique);
             },
             [](const ISyncGraphDataStore::IIndexScanCursor& c) { return static_cast<VertexId>(c.entityId()); });
     }
@@ -785,11 +827,12 @@ public:
     scanEdgesByIndex(EdgeLabelId label_id, uint16_t prop_id, const PropertyValue& value,
                      std::vector<EdgeIndexScanEntry>& out, bool ascending = true) override {
         std::string table = eidxTable(label_id, prop_id);
+        const bool unique = tableIsUnique(table);
         auto val = value;
         return scanIndexCursor<EdgeIndexScanEntry>(
             out,
-            [this, table, val, ascending]() {
-                return store_.createIndexEqualityCursor(session_, table, val, ascending);
+            [this, table, val, ascending, unique]() {
+                return store_.createIndexEqualityCursor(session_, table, val, ascending, unique);
             },
             [](const ISyncGraphDataStore::IIndexScanCursor& c) {
                 EdgeIndexScanEntry entry;
@@ -804,12 +847,13 @@ public:
                               const std::vector<PropertyValue>& values, std::vector<EdgeIndexScanEntry>& out,
                               const IndexAccessorDirections& directions = {}) override {
         std::string table = eidxCompositeTable(label_id, prop_ids);
+        const bool unique = tableIsUnique(table);
         auto vals = values;
         auto dirs = directions;
         return scanIndexCursor<EdgeIndexScanEntry>(
             out,
-            [this, table, vals, dirs = std::move(dirs)]() {
-                return store_.createIndexEqualityCursor(session_, table, vals, dirs);
+            [this, table, vals, dirs = std::move(dirs), unique]() {
+                return store_.createIndexEqualityCursor(session_, table, vals, dirs, unique);
             },
             [](const ISyncGraphDataStore::IIndexScanCursor& c) {
                 EdgeIndexScanEntry entry;
@@ -824,12 +868,13 @@ public:
                           const std::optional<PropertyValue>& end, std::vector<EdgeIndexScanEntry>& out,
                           bool ascending = true) override {
         std::string table = eidxTable(label_id, prop_id);
+        const bool unique = tableIsUnique(table);
         auto s = start;
         auto e = end;
         return scanIndexCursor<EdgeIndexScanEntry>(
             out,
-            [this, table, s, e, ascending]() {
-                return store_.createIndexRangeCursor(session_, table, s, e, false, false, ascending);
+            [this, table, s, e, ascending, unique]() {
+                return store_.createIndexRangeCursor(session_, table, s, e, false, false, ascending, unique);
             },
             [](const ISyncGraphDataStore::IIndexScanCursor& c) {
                 EdgeIndexScanEntry entry;
@@ -844,13 +889,14 @@ public:
         const std::optional<std::vector<PropertyValue>>& start, const std::optional<std::vector<PropertyValue>>& end,
         std::vector<EdgeIndexScanEntry>& out, const IndexAccessorDirections& directions = {}) override {
         std::string table = eidxCompositeTable(label_id, prop_ids);
+        const bool unique = tableIsUnique(table);
         auto s = start;
         auto e = end;
         auto dirs = directions;
         return scanIndexCursor<EdgeIndexScanEntry>(
             out,
-            [this, table, s, e, dirs = std::move(dirs)]() {
-                return store_.createIndexRangeCursor(session_, table, s, e, false, false, dirs);
+            [this, table, s, e, dirs = std::move(dirs), unique]() {
+                return store_.createIndexRangeCursor(session_, table, s, e, false, false, dirs, unique);
             },
             [](const ISyncGraphDataStore::IIndexScanCursor& c) {
                 EdgeIndexScanEntry entry;
@@ -902,6 +948,8 @@ public:
                 // 顶点数据与索引条目同事务，避免「顶点已提交、索引没跟上」
                 auto index_entries = collectVertexIndexEntriesFromLabelProps(label_defs, e.label_props, e.vid);
                 insertVertexIndexEntries(store_, session, index_entries);
+                if (session.transaction_failed())
+                    break;
             }
         });
     }
@@ -913,13 +961,56 @@ public:
             GraphSession& session = session_;
             for (const auto& e : entries) {
                 store_.insertEdge(session, e.eid, e.src_id, e.dst_id, edge_label_id, e.props);
-                auto index_entries = collectEdgeIndexEntries(edge_label_defs, edge_label_id, e.eid, e.props);
+                auto index_entries =
+                    collectEdgeIndexEntries(edge_label_defs, edge_label_id, e.eid, e.src_id, e.dst_id, e.props);
                 insertEdgeIndexEntries(store_, session, index_entries);
+                if (session.transaction_failed())
+                    break;
             }
         });
     }
 
 private:
+    IndexRuntimeRegistry* effectiveIndexRegistry() const {
+        return registry_ != nullptr ? registry_ : store_.indexRegistry();
+    }
+
+    bool indexIsUnique(uint32_t index_id) const {
+        if (auto* registry = effectiveIndexRegistry()) {
+            if (auto runtime = registry->find(index_id))
+                return runtime->unique();
+        }
+        const auto& pin = session_.schemaPin();
+        if (pin.valid && pin.schema) {
+            if (auto index = pin.schema->findIndexById(index_id))
+                return index->unique;
+        }
+        return false;
+    }
+
+    bool tableIsUnique(const std::string& table) const {
+        if (auto* registry = effectiveIndexRegistry()) {
+            if (auto unique = registry->tableUnique(table))
+                return *unique;
+        }
+        const auto& pin = session_.schemaPin();
+        if (!pin.valid || !pin.schema)
+            return false;
+        for (const auto& [lid, label] : pin.schema->labels) {
+            for (const auto& index : label.indexes) {
+                if (indexTableName(index, lid, false) == table)
+                    return index.unique;
+            }
+        }
+        for (const auto& [elid, label] : pin.schema->edge_labels) {
+            for (const auto& index : label.indexes) {
+                if (indexTableName(index, elid, true) == table)
+                    return index.unique;
+            }
+        }
+        return false;
+    }
+
     /// 游标式扫描的统一驱动：第一次 dispatch 同时**创建 cursor 并填充首批**，
     /// 后续每批再 dispatch；扫描结果填进调用方传入的 `out`，batch 之间复用
     /// 同一 vector（不每批构造临时 vector），yield 的 span 只在本次 batch 内有效。

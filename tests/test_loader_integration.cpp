@@ -12,6 +12,7 @@
 #include "graph/graph_manager.hpp"
 #include "program/loader/batch_retry.hpp"
 #include "program/loader/csv_loader.hpp"
+#include "program/loader/loader_progress.hpp"
 #include "program/shell/rpc_client.hpp"
 #include "query/executor/query_executor.hpp"
 #include "service/graph_service.hpp"
@@ -38,6 +39,7 @@
 #include <folly/coro/BlockingWait.h>
 #include <fstream>
 #include <future>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -161,7 +163,6 @@ protected:
         config.graph = graph;
         loader::LoadOptions options;
         options.batch_size = 100;
-        options.parallel_files = 1;
         std::vector<shell::EuGraphRpcClient*> clients{client_.get()};
         const auto result = loader::loadAll(clients, config, options);
         return "vertices=" + std::to_string(result.vertices_written) +
@@ -360,23 +361,143 @@ TEST_F(LoaderE2ETest, CompositePrimaryKeyResolvesEndpoints) {
     EXPECT_EQ(*edges, "2");
 }
 
-// ==================== first-wins：重复主键不阻断装载 ====================
+// ==================== 严格唯一：重复主键让装载失败 ====================
 
-TEST_F(LoaderE2ETest, DuplicatePrimaryKeyIsSkippedAndIndexStaysClean) {
+TEST_F(LoaderE2ETest, DuplicatePrimaryKeyFailsLoad) {
     writeFile("p.csv", "id|name\n1|first\n1|second\n2|third\n");
     writeSchema(R"({
       "nodes": { "person": [ { "file": "p.csv", "pk": "id",
                                 "columns": { "id": "INT64", "name": "STRING" } } ] },
       "relationships": {}
     })");
-    auto summary = runLoad();
-    EXPECT_NE(summary.find("vertices=2"), std::string::npos) << summary;
-    EXPECT_NE(summary.find("dup=1"), std::string::npos) << summary;
+    try {
+        auto summary = runLoad();
+        FAIL() << "duplicate primary key must fail the load: " << summary;
+    } catch (const std::exception& e) {
+        const std::string message = e.what();
+        EXPECT_NE(message.find("p.csv"), std::string::npos) << message;
+        EXPECT_NE(message.find("unique"), std::string::npos) << message;
+    }
 
-    // 唯一索引仍可用（预检生效：冲突的顶点根本没写进去）
-    auto by_id = querySingle("MATCH (p:person {id: 1}) RETURN p.name");
-    ASSERT_TRUE(by_id.has_value());
-    EXPECT_NE(by_id->find("first"), std::string::npos) << *by_id;
+    // 重复键发生在唯一索引写入时，整个批量事务必须回滚。
+    auto count = querySingle("MATCH (p:person) RETURN count(*)");
+    ASSERT_TRUE(count.has_value());
+    EXPECT_EQ(*count, "0");
+}
+
+TEST_F(LoaderE2ETest, IntraFileBatchesUseMultipleConnections) {
+    writeFile("p.csv", "id|name\n1|alice\n2|bob\n");
+    writeSchema(R"({
+      "nodes": { "person": [ { "file": "p.csv",
+                                "columns": { "id": "INT64", "name": "STRING" } } ] },
+      "relationships": {}
+    })");
+    auto config = loadConfig();
+    config.graph = "default";
+    (void)loader::ensureGraph(*client_, "default");
+    loader::createLabels(*client_, config);
+
+    auto second_client = std::make_unique<shell::EuGraphRpcClient>("127.0.0.1", server_->getPort());
+    ASSERT_TRUE(second_client->connect());
+    std::vector<shell::EuGraphRpcClient*> clients{client_.get(), second_client.get()};
+
+    // 阻塞第一个 batch 的 commit，观察第二个 batch 是否能在第一条连接尚未返回时进入提交。
+    std::promise<void> release_first;
+    auto release_future = release_first.get_future().share();
+    std::promise<void> first_commit;
+    std::promise<void> second_commit;
+    auto first_future = first_commit.get_future();
+    auto second_future = second_commit.get_future();
+    std::atomic<int> commits{0};
+    session_hooks::install([&](std::string_view point) {
+        if (point != "commit.before_wt")
+            return 0;
+        const int n = ++commits;
+        if (n == 1) {
+            first_commit.set_value();
+            release_future.wait();
+        } else if (n == 2) {
+            second_commit.set_value();
+        }
+        return 0;
+    });
+
+    std::pair<int64_t, int64_t> loaded{};
+    std::exception_ptr failure;
+    std::thread loading([&] {
+        try {
+            loader::BatchRetryGate retry_gate;
+            loaded = loader::loadVertices(clients, config, /*batch_size=*/1, nullptr, &retry_gate);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    });
+    const bool saw_first = first_future.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    const bool saw_second = second_future.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    release_first.set_value();
+    loading.join();
+    session_hooks::clear();
+
+    if (failure)
+        std::rethrow_exception(failure);
+    ASSERT_TRUE(saw_first);
+    ASSERT_TRUE(saw_second) << "两个 batch 没有同时在途（文件内并发未生效）";
+    EXPECT_EQ(loaded.first, 2);
+    auto count = querySingle("MATCH (p:person) RETURN count(*)");
+    ASSERT_TRUE(count.has_value());
+    EXPECT_EQ(*count, "2");
+}
+
+TEST_F(LoaderE2ETest, DuplicatePrimaryKeyAcrossConcurrentBatchesFailsLoad) {
+    writeFile("p.csv", "id|name\n1|first\n1|second\n");
+    writeSchema(R"({
+      "nodes": { "person": [ { "file": "p.csv", "pk": "id",
+                                "columns": { "id": "INT64", "name": "STRING" } } ] },
+      "relationships": {}
+    })");
+
+    auto second_client = std::make_unique<shell::EuGraphRpcClient>("127.0.0.1", server_->getPort());
+    ASSERT_TRUE(second_client->connect());
+    std::vector<shell::EuGraphRpcClient*> clients{client_.get(), second_client.get()};
+
+    auto config = loadConfig();
+    config.graph = "default";
+    loader::LoadOptions options;
+    options.batch_size = 1;
+    try {
+        auto result = loader::loadAll(clients, config, options);
+        FAIL() << "duplicate primary key across batches must fail; vertices=" << result.vertices_written;
+    } catch (const std::exception& e) {
+        const std::string message = e.what();
+        EXPECT_NE(message.find("p.csv"), std::string::npos) << message;
+        EXPECT_NE(message.find("unique"), std::string::npos) << message;
+    }
+}
+
+TEST_F(LoaderE2ETest, DuplicatePrimaryKeyAcrossFilesFailsAfterEarlierFileCommits) {
+    writeFile("p1.csv", "id|name\n1|first\n");
+    writeFile("p2.csv", "id|name\n1|second\n");
+    writeSchema(R"({
+      "nodes": { "person": [
+        { "file": "p1.csv", "pk": "id", "columns": { "id": "INT64", "name": "STRING" } },
+        { "file": "p2.csv", "pk": "id", "columns": { "id": "INT64", "name": "STRING" } }
+      ] },
+      "relationships": {}
+    })");
+
+    try {
+        auto summary = runLoad();
+        FAIL() << "duplicate primary key across files must fail: " << summary;
+    } catch (const std::exception& e) {
+        const std::string message = e.what();
+        EXPECT_NE(message.find("p2.csv"), std::string::npos) << message;
+        EXPECT_NE(message.find("unique"), std::string::npos) << message;
+    }
+
+    // 文件之间按文件边界提交，第一份文件已提交的数据保留；第二份文件失败。
+    auto count = querySingle("MATCH (p:person) RETURN count(*)");
+    ASSERT_TRUE(count.has_value());
+    EXPECT_EQ(*count, "1");
 }
 
 // ==================== 配置校验：启动即报错 ====================
@@ -496,7 +617,6 @@ TEST_F(LoaderE2ETest, MalformedCsvRowIsRejectedByPrescanBeforeGraphCreation) {
 
     loader::LoadOptions options;
     options.batch_size = 100;
-    options.parallel_files = 1;
     std::vector<shell::EuGraphRpcClient*> clients{client_.get()};
     EXPECT_THROW(loader::loadAll(clients, config, options), std::runtime_error);
 
@@ -506,6 +626,57 @@ TEST_F(LoaderE2ETest, MalformedCsvRowIsRejectedByPrescanBeforeGraphCreation) {
             graph_exists = true;
     // 预扫描必须在 ensureGraph / DDL / 写数据之前暴露畸形 CSV。
     EXPECT_FALSE(graph_exists);
+}
+
+TEST_F(LoaderE2ETest, PrevalidateCsvOffSkipsPrescanBeforeGraphCreation) {
+    writeFile("p.csv", "id|name\n1|alice\n2|bob|extra\n");
+    writeSchema(R"({
+      "nodes": { "person": [ { "file": "p.csv", "pk": "id",
+                                "columns": { "id": "INT64", "name": "STRING" } } ] },
+      "relationships": {}
+    })");
+    auto config = loadConfig();
+    ASSERT_FALSE(config.vertex_files.empty());
+    config.graph = "off_prevalidate_graph";
+
+    loader::LoadOptions options;
+    options.batch_size = 100;
+    options.prevalidate_csv = false;
+    std::vector<shell::EuGraphRpcClient*> clients{client_.get()};
+    EXPECT_THROW(loader::loadAll(clients, config, options), std::runtime_error);
+    EXPECT_EQ(config.vertex_files.front().expected_rows, loader::kRowsUnknown);
+
+    bool graph_exists = false;
+    for (const auto& info : client_->listGraphs())
+        if (*info.name() == "off_prevalidate_graph")
+            graph_exists = true;
+    // 关闭预校验后，格式错误不再保证发生在 ensureGraph/DDL 之前。
+    EXPECT_TRUE(graph_exists);
+}
+
+TEST_F(LoaderE2ETest, PrevalidateCsvOffLoadsWithUnknownPlanRows) {
+    writeFile("p.csv", "id|name\n1|alice\n2|bob\n");
+    writeSchema(R"({
+      "nodes": { "person": [ { "file": "p.csv", "pk": "id",
+                                "columns": { "id": "INT64", "name": "STRING" } } ] },
+      "relationships": {}
+    })");
+    auto config = loadConfig();
+    config.graph = "off_valid_graph";
+
+    std::ostringstream out;
+    loader::ProgressReporter progress(loader::ProgressMode::PLAIN, out);
+    loader::LoadOptions options;
+    options.batch_size = 100;
+    options.prevalidate_csv = false;
+    options.progress = &progress;
+    std::vector<shell::EuGraphRpcClient*> clients{client_.get()};
+    const auto result = loader::loadAll(clients, config, options);
+    EXPECT_EQ(result.vertices_written, 2);
+    EXPECT_EQ(config.vertex_files.front().expected_rows, loader::kRowsUnknown);
+    const std::string text = out.str();
+    EXPECT_NE(text.find("? rows"), std::string::npos) << text;
+    EXPECT_NE(text.find("rows unknown"), std::string::npos) << text;
 }
 
 // ==================== 文件级 delimiter 覆盖 ====================
@@ -833,7 +1004,7 @@ TEST_F(LoaderE2ETest, HandlesCommaDelimiterFromSchema) {
     loader::createLabels(*client_, config);
     loader::createPrimaryKeyIndexes(*client_, config);
     std::vector<shell::EuGraphRpcClient*> clients{client_.get()};
-    auto [w, d] = loader::loadVertices(clients, config, 100, 1);
+    auto [w, d] = loader::loadVertices(clients, config, 100);
     EXPECT_EQ(w, 1);
     EXPECT_EQ(d, 0);
     auto name = querySingle("MATCH (p:person) RETURN p.name");
@@ -1231,6 +1402,9 @@ TEST_F(LoaderE2ETest, OnErrorIgnoreAllowsRerun) {
     writeSchema("{" + nodes + rest + ", \"after_load\": [ \"" + create_index + "\" ] }");
     EXPECT_NO_THROW(runLoad());
 
+    // 严格唯一下不能重复装载同主键顶点；后续重跑只验证 schema/DDL 幂等，因此先清空数据行。
+    writeFile("thing.csv", "id|name\n");
+
     // 同一份 schema 重跑：索引已存在，默认必须失败（不静默吞错误）
     EXPECT_THROW(runLoad(), std::runtime_error);
 
@@ -1448,7 +1622,7 @@ TEST_F(LoaderE2ETest, LoaderRetriesConfirmedRetryableBatchFailures) {
         return 0;
     });
     auto [vertex_written, vertex_duplicate] =
-        loader::loadVertices({client_.get()}, config, /*batch_size=*/100, /*concurrency=*/1, nullptr, &retry_gate);
+        loader::loadVertices({client_.get()}, config, /*batch_size=*/100, nullptr, &retry_gate);
     EXPECT_EQ(vertex_written, 2);
     EXPECT_EQ(vertex_duplicate, 0);
     session_hooks::clear();
@@ -1465,7 +1639,7 @@ TEST_F(LoaderE2ETest, LoaderRetriesConfirmedRetryableBatchFailures) {
         return 0;
     });
     auto [edge_written, edge_skipped] =
-        loader::loadEdges({client_.get()}, config, /*batch_size=*/100, /*concurrency=*/1, nullptr, &retry_gate);
+        loader::loadEdges({client_.get()}, config, /*batch_size=*/100, nullptr, &retry_gate);
     EXPECT_EQ(edge_written, 1);
     EXPECT_EQ(edge_skipped, 0);
     session_hooks::clear();
@@ -1498,7 +1672,7 @@ TEST_F(LoaderE2ETest, LoaderFailsFastOnNonRetryableBatchFailure) {
         return 0;
     });
     try {
-        loader::loadVertices({client_.get()}, config, /*batch_size=*/100, /*concurrency=*/1, nullptr, &retry_gate);
+        loader::loadVertices({client_.get()}, config, /*batch_size=*/100, nullptr, &retry_gate);
         FAIL() << "不可重试错误必须立即失败";
     } catch (const std::runtime_error& e) {
         const std::string message = e.what();

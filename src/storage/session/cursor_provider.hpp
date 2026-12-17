@@ -83,6 +83,8 @@ public:
     [[nodiscard]] virtual CursorHandle acquire(const std::string& table) = 0;
     /// 扫描用的**独立** cursor（同表可并发多个 ✓，不复用缓存 ✓）
     [[nodiscard]] virtual CursorHandle acquire_scan(const std::string& table) = 0;
+    /// 唯一索引写入用的无覆盖 cursor（WT insert 必须 overwrite=false）。
+    [[nodiscard]] virtual CursorHandle acquire_no_overwrite(const std::string& table) = 0;
     /// 关闭缓存中的全部 cursor（会话收尾/复用 ✓）
     virtual void clear() noexcept = 0;
     /// borrowed 句柄析构时归还（默认缓存语义无须动作 ✓；池化实现可在此回收 ✓）
@@ -109,13 +111,22 @@ public:
         return CursorHandle::own(std::make_unique<WtCursor>(session_, table));
     }
 
+    [[nodiscard]] CursorHandle acquire_no_overwrite(const std::string& table) override {
+        auto it = no_overwrite_cursors_.find(table);
+        if (it == no_overwrite_cursors_.end())
+            it = no_overwrite_cursors_.emplace(table, WtCursor(session_, table, "overwrite=false")).first;
+        return CursorHandle::borrow(*this, it->second);
+    }
+
     void clear() noexcept override {
         cursors_.clear();
+        no_overwrite_cursors_.clear();
     }
 
 private:
     WT_SESSION* session_ = nullptr;
     std::unordered_map<std::string, WtCursor> cursors_; // 会话级缓存 ✓
+    std::unordered_map<std::string, WtCursor> no_overwrite_cursors_;
 };
 
 // ── CursorHandle 内联实现（需要 CursorProvider 完整定义）────────────────────

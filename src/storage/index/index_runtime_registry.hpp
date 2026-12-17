@@ -25,6 +25,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -249,6 +250,8 @@ public:
     /// 幂等创建：已存在则返回现有 runtime（不覆盖）。`index_id == 0` 拒绝（返回 nullptr）。
     std::shared_ptr<IndexRuntime> createOrUpdate(IndexRuntime::Descriptor desc);
     std::shared_ptr<IndexRuntime> find(uint32_t index_id) const;
+    /// 表名 → 是否唯一索引格式（用于扫描/写入时判定 key/value 布局）。
+    std::optional<bool> tableUnique(std::string_view table) const;
     /// 写路径用：某标签下所有索引（顶点/边分开）。
     std::vector<std::shared_ptr<IndexRuntime>> forLabel(uint32_t label_id, bool is_edge) const;
     /// 仅当 lifecycle 已到 PURGED 时允许移除。
@@ -406,6 +409,15 @@ inline std::shared_ptr<IndexRuntime> IndexRuntimeRegistry::find(uint32_t index_i
     std::lock_guard<std::mutex> lock(mu_);
     auto it = runtimes_.find(index_id);
     return it == runtimes_.end() ? nullptr : it->second;
+}
+
+inline std::optional<bool> IndexRuntimeRegistry::tableUnique(std::string_view table) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto& [id, runtime] : runtimes_) {
+        if (runtime->indexTable() == table)
+            return runtime->unique();
+    }
+    return std::nullopt;
 }
 
 inline std::vector<std::shared_ptr<IndexRuntime>> IndexRuntimeRegistry::forLabel(uint32_t label_id,
