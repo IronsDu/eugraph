@@ -39,6 +39,7 @@
 #include <spdlog/spdlog.h>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
 using namespace eugraph;
 using namespace eugraph::compute;
@@ -860,6 +861,12 @@ TEST_F(IndexE2ETest, EdgeIndexMaintainsOnPropertySetRemove) {
     auto create = execSync(executor, "CREATE (a:Person {name:'alice'}), (b:Person {name:'bob'}), "
                                      "(a)-[:KNOWS {since:123}]->(b)");
     ASSERT_TRUE(create.error.empty()) << create.error;
+    auto endpoints =
+        execSync(executor, "MATCH (a:Person {name:'alice'})-[:KNOWS]->(b:Person {name:'bob'}) RETURN id(a), id(b)");
+    ASSERT_TRUE(endpoints.error.empty()) << endpoints.error;
+    ASSERT_EQ(endpoints.rows.size(), 1u);
+    const VertexId alice_id = static_cast<VertexId>(std::get<int64_t>(endpoints.rows[0][0]));
+    const VertexId bob_id = static_cast<VertexId>(std::get<int64_t>(endpoints.rows[0][1]));
     auto ddl = execSync(executor, "CREATE INDEX idx_knows_since FOR ()-[r:KNOWS]-() ON (r.since)");
     ASSERT_TRUE(ddl.error.empty()) << ddl.error;
 
@@ -872,6 +879,7 @@ TEST_F(IndexE2ETest, EdgeIndexMaintainsOnPropertySetRemove) {
     {
         std::vector<EdgeId> old_hits;
         std::vector<EdgeId> new_hits;
+        std::vector<EdgeIndexScanEntry> new_entries;
         auto txn = env.data_store->beginTransaction();
         env.data_store->scanIndexEquality(txn, table, int64_t(123), [&](uint64_t eid) {
             old_hits.push_back(eid);
@@ -881,9 +889,20 @@ TEST_F(IndexE2ETest, EdgeIndexMaintainsOnPropertySetRemove) {
             new_hits.push_back(eid);
             return true;
         });
+        env.data_store->scanIndexEqualityWithValue(txn, table, int64_t(456), [&](uint64_t eid, std::string_view value) {
+            EdgeIndexScanEntry entry;
+            entry.edge_id = static_cast<EdgeId>(eid);
+            ValueCodec::decodeEdgeAdjacency(value, entry.src_id, entry.dst_id, entry.label_id);
+            new_entries.push_back(entry);
+            return true;
+        });
         env.data_store->commitTransaction(txn);
         EXPECT_TRUE(old_hits.empty());
         ASSERT_EQ(new_hits.size(), 1u);
+        ASSERT_EQ(new_entries.size(), 1u);
+        EXPECT_EQ(new_entries[0].src_id, alice_id);
+        EXPECT_EQ(new_entries[0].dst_id, bob_id);
+        EXPECT_EQ(new_entries[0].label_id, edge_label->id);
     }
 
     auto remove_prop = execSync(executor, "MATCH (:Person {name:'alice'})-[r:KNOWS]->(:Person) REMOVE r.since");
@@ -898,6 +917,70 @@ TEST_F(IndexE2ETest, EdgeIndexMaintainsOnPropertySetRemove) {
         env.data_store->commitTransaction(txn);
         EXPECT_TRUE(hits.empty());
     }
+}
+
+TEST_F(IndexE2ETest, BatchInsertEdgesMaintainsEdgeIndexPayload) {
+    createLabel(env, "Person", {{0, "name", PropertyType::STRING, false, std::nullopt}});
+    createEdgeLabel(env, "KNOWS",
+                    {
+                        {0, "since", PropertyType::INT64, false, std::nullopt},
+                        {1, "weight", PropertyType::INT64, false, std::nullopt},
+                    });
+
+    IndexRuntimeRegistry registry;
+    env.async_data->setIndexRegistry(&registry);
+    QueryExecutor executor(*env.async_data, *env.async_meta, *env.session_pool, {});
+    executor.setSchemaGenerationTracker(env.schema_generations);
+    executor.setIndexRegistry(&registry);
+
+    ASSERT_TRUE(execSync(executor, "CREATE (a:Person {name:'alice'}), (b:Person {name:'bob'})").error.empty());
+    auto ids = execSync(executor, "MATCH (a:Person {name:'alice'}), (b:Person {name:'bob'}) RETURN id(a), id(b)");
+    ASSERT_TRUE(ids.error.empty()) << ids.error;
+    ASSERT_EQ(ids.rows.size(), 1u);
+    const VertexId src_id = static_cast<VertexId>(std::get<int64_t>(ids.rows[0][0]));
+    const VertexId dst_id = static_cast<VertexId>(std::get<int64_t>(ids.rows[0][1]));
+
+    ASSERT_TRUE(execSync(executor, "CREATE INDEX idx_knows_since FOR ()-[r:KNOWS]-() ON (r.since)").error.empty());
+    ASSERT_TRUE(
+        execSync(executor, "CREATE UNIQUE INDEX idx_knows_weight FOR ()-[r:KNOWS]-() ON (r.weight)").error.empty());
+
+    auto edge_label = blockingWait(env.async_meta->getEdgeLabelDef("KNOWS"));
+    ASSERT_TRUE(edge_label.has_value());
+    const EdgeId eid = blockingWait(env.async_meta->nextEdgeIdRange(1));
+
+    IAsyncGraphDataStore::BatchEdgeEntry entry;
+    entry.eid = eid;
+    entry.src_id = src_id;
+    entry.dst_id = dst_id;
+    entry.props = {PropertyValue{int64_t{42}}, PropertyValue{int64_t{43}}};
+    std::unordered_map<EdgeLabelId, EdgeLabelDef> edge_label_defs;
+    edge_label_defs.emplace(edge_label->id, *edge_label);
+    blockingWait(env.async_data->batchInsertEdges(edge_label->id, {entry}, edge_label_defs));
+
+    auto scan_edge_index = [&](uint16_t prop_id, int64_t value) {
+        std::vector<EdgeIndexScanEntry> scratch;
+        auto gen = env.async_data->scanEdgesByIndex(edge_label->id, prop_id, PropertyValue{value}, scratch);
+        std::vector<EdgeIndexScanEntry> hits;
+        blockingWait([&]() -> folly::coro::Task<void> {
+            while (auto batch = co_await gen.next())
+                hits.insert(hits.end(), batch->begin(), batch->end());
+        }());
+        return hits;
+    };
+
+    auto since_hits = scan_edge_index(0, 42);
+    ASSERT_EQ(since_hits.size(), 1u);
+    EXPECT_EQ(since_hits[0].edge_id, eid);
+    EXPECT_EQ(since_hits[0].src_id, src_id);
+    EXPECT_EQ(since_hits[0].dst_id, dst_id);
+    EXPECT_EQ(since_hits[0].label_id, edge_label->id);
+
+    auto weight_hits = scan_edge_index(1, 43);
+    ASSERT_EQ(weight_hits.size(), 1u);
+    EXPECT_EQ(weight_hits[0].edge_id, eid);
+    EXPECT_EQ(weight_hits[0].src_id, src_id);
+    EXPECT_EQ(weight_hits[0].dst_id, dst_id);
+    EXPECT_EQ(weight_hits[0].label_id, edge_label->id);
 }
 
 TEST_F(IndexE2ETest, UniqueIndexSetRollsBackProperty) {

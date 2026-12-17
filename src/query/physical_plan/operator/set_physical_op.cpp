@@ -164,7 +164,8 @@ folly::coro::AsyncGenerator<DataChunk> SetPhysicalOp::executeChunk() {
                                 continue;
                         }
 
-                        auto old_index_entries = co_await collectEdgeIndexEntries(store_, edge_label_defs_, eid, elid);
+                        auto old_index_entries = co_await collectEdgeIndexEntries(store_, edge_label_defs_, eid, elid,
+                                                                                  edge.src_id, edge.dst_id);
 
                         if (std::holds_alternative<std::monostate>(v)) {
                             // Cypher null semantics: SET r.p = null ≡ REMOVE r.p
@@ -180,7 +181,8 @@ folly::coro::AsyncGenerator<DataChunk> SetPhysicalOp::executeChunk() {
                                 edge.properties->resize(pid + 1);
                             (*edge.properties)[pid] = pv;
                         }
-                        auto new_index_entries = co_await collectEdgeIndexEntries(store_, edge_label_defs_, eid, elid);
+                        auto new_index_entries = co_await collectEdgeIndexEntries(store_, edge_label_defs_, eid, elid,
+                                                                                  edge.src_id, edge.dst_id);
                         co_await deleteEdgeIndexEntries(store_, old_index_entries);
                         co_await insertEdgeIndexEntries(store_, new_index_entries);
                         mirrorEdgeToAllReferences(*chunk, static_cast<size_t>(col), row_idx,
@@ -196,7 +198,8 @@ folly::coro::AsyncGenerator<DataChunk> SetPhysicalOp::executeChunk() {
                             continue;
                         const auto& mv = (*std::get<MapValuePtr>(v));
                         bool modified = false;
-                        auto old_index_entries = co_await collectEdgeIndexEntries(store_, edge_label_defs_, eid, elid);
+                        auto old_index_entries = co_await collectEdgeIndexEntries(store_, edge_label_defs_, eid, elid,
+                                                                                  edge.src_id, edge.dst_id);
 
                         // '=' mode: delete all existing edge properties first
                         if (!item.is_add_assign) {
@@ -268,8 +271,8 @@ folly::coro::AsyncGenerator<DataChunk> SetPhysicalOp::executeChunk() {
                         }
 
                         if (modified) {
-                            auto new_index_entries =
-                                co_await collectEdgeIndexEntries(store_, edge_label_defs_, eid, elid);
+                            auto new_index_entries = co_await collectEdgeIndexEntries(store_, edge_label_defs_, eid,
+                                                                                      elid, edge.src_id, edge.dst_id);
                             co_await deleteEdgeIndexEntries(store_, old_index_entries);
                             co_await insertEdgeIndexEntries(store_, new_index_entries);
                             mirrorEdgeToAllReferences(*chunk, static_cast<size_t>(col), row_idx,

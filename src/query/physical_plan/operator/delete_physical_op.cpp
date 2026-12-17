@@ -145,8 +145,9 @@ folly::coro::AsyncGenerator<DataChunk> DeletePhysicalOp::executeChunk() {
                 if (!entity.is_edge)
                     continue;
                 if (deleted_edges.insert(entity.edge_id).second) {
-                    auto edge_index_entries = co_await collectEdgeIndexEntries(store_, edge_label_defs_, entity.edge_id,
-                                                                               entity.edge_label_id);
+                    auto edge_index_entries =
+                        co_await collectEdgeIndexEntries(store_, edge_label_defs_, entity.edge_id, entity.edge_label_id,
+                                                         entity.edge_src, entity.edge_dst);
                     co_await deleteEdgeIndexEntries(store_, edge_index_entries);
                     co_await store_.deleteEdge(entity.edge_id, entity.edge_label_id, entity.edge_src, entity.edge_dst);
                 }

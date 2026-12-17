@@ -961,7 +961,8 @@ public:
             GraphSession& session = session_;
             for (const auto& e : entries) {
                 store_.insertEdge(session, e.eid, e.src_id, e.dst_id, edge_label_id, e.props);
-                auto index_entries = collectEdgeIndexEntries(edge_label_defs, edge_label_id, e.eid, e.props);
+                auto index_entries =
+                    collectEdgeIndexEntries(edge_label_defs, edge_label_id, e.eid, e.src_id, e.dst_id, e.props);
                 insertEdgeIndexEntries(store_, session, index_entries);
                 if (session.transaction_failed())
                     break;

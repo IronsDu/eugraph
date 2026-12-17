@@ -5,6 +5,7 @@
 #include "storage/data/i_async_graph_data_store.hpp"
 #include "storage/index/index_entry.hpp"
 #include "storage/index/index_write_applier_sync.hpp"
+#include "storage/kv/value_codec.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -132,13 +133,17 @@ collectVertexIndexEntriesFromLabelProps(const std::unordered_map<LabelId, LabelD
 }
 
 /// 依据边属性计算边应当写入的索引条目（边索引按 prop_ids 组织，见 IndexDef）。
+/// 所有边索引条目都携带同一个 adjacency payload；边索引扫描靠它还原
+/// src/dst/label，批量写入路径不得留空。
 inline std::vector<EdgeIndexEntry> collectEdgeIndexEntries(const std::unordered_map<EdgeLabelId, EdgeLabelDef>& defs,
-                                                           EdgeLabelId elid, EdgeId eid, const Properties& props) {
+                                                           EdgeLabelId elid, EdgeId eid, VertexId src_id,
+                                                           VertexId dst_id, const Properties& props) {
     std::vector<EdgeIndexEntry> entries;
     auto def_it = defs.find(elid);
     if (def_it == defs.end())
         return entries;
 
+    const std::string payload = ValueCodec::encodeEdgeAdjacency(src_id, dst_id, elid);
     for (const auto& idx : def_it->second.indexes) {
         if (!index_maint_detail::indexIsLive(idx))
             continue;
@@ -159,7 +164,7 @@ inline std::vector<EdgeIndexEntry> collectEdgeIndexEntries(const std::unordered_
         auto table =
             idx.prop_ids.size() == 1 ? eidxTable(elid, idx.prop_ids[0]) : eidxCompositeTable(elid, idx.prop_ids);
         entries.push_back(EdgeIndexEntry{std::move(table), std::move(values), eid, idx.unique, idx.index_id,
-                                         index_maint_detail::indexDirections(idx)});
+                                         index_maint_detail::indexDirections(idx), payload});
     }
     return entries;
 }
@@ -203,6 +208,7 @@ inline int insertEdgeIndexEntries(ISyncGraphDataStore& store, GraphSession& sess
         item.entity_id = entry.eid;
         item.unique = entry.unique;
         item.directions = entry.directions;
+        item.payload = entry.payload;
         const auto status = applyIndexWriteSync(store, session, store.indexRegistry(), item);
         if (status == IndexWriteStatus::kUniqueConflict) {
             spdlog::error("Unique edge index constraint violated while maintaining index entry for edge {}", entry.eid);
