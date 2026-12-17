@@ -64,7 +64,7 @@
 |---|---|---|
 | 1 | 主键**可选**，由配置声明 | 没有主键**不影响导入**；主键的用途是「装载时写入索引、装载边时用索引解析端点」，并顺带让查询点查可走索引 |
 | 2 | 主键 = 一个普通 `UNIQUE` 索引，**不新增任何存储** | 由现有索引管理器承载（`LabelDef.indexes` → `vidx_{index_id}`）；未声明主键的标签零额外开销 |
-| 3 | 主键冲突 | **first-wins**：保留先写入者，仅告警（不阻断装载） |
+| 3 | 主键冲突 | **严格失败**：任何重复主键都让本次装载失败，不做 first-wins 跳过 |
 | 4 | 声明主键 → **必须创建该列的唯一索引**（它就是主键） | 建在 **schema 键（主标签）** 上 + 弱 accessor；一条索引覆盖该标签全部顶点（含行级标签产生的额外标签）（§4 决定 1、§6.3） |
 | 5 | 类型/主键声明载体 | **JSON 配置文件**（`--schema`）——**没有命令行覆盖**：主键/类型/分隔符/时间格式全在 JSON 里，保证「同一份 schema 必然装出同一张图」 |
 | 6 | 行级标签 | **指定即所用**：配置里写 `city` 就是 `city`，写 `City` 就是 `City`，不做隐式转换；它只是**追加**标签，不再抢占主标签（§6.4） |
@@ -110,7 +110,7 @@
 | 需求 | 原方案的独立 PK 表 | 主键即唯一索引（采用） |
 |---|---|---|
 | 端点解析点查 | 自己实现 | `scanVerticesByIndexId(index_id, {pk_value})`（[i_async_graph_data_store.hpp](../../../src/storage/data/i_async_graph_data_store.hpp#L172)） |
-| 唯一性检查 | 自己做 | `checkUniqueConstraint` + `insertVertexIndexEntriesChecked`（[vertex_index_maintenance.hpp](../../../src/query/physical_plan/operator/vertex_index_maintenance.hpp#L207-L220)） |
+| 唯一性检查 | 自己做 | 唯一索引的 no-overwrite 写入 + `TxnErrorClass::UniqueConflict`（存储层） |
 | 查询加速 `MATCH (n:Person {id: $x})` | 接入规划器 = 另一个任务 | **免费**：optimizer 的 IndexProbe/IndexScan 规则只认 `LabelDef.indexes`（见 [index-access.md](../../query/engine/operators/index-access.md)） |
 | 删除 / 改属性时的维护 | 要自己接 | 现有 `collectVertexIndexEntries` / `deleteVertexIndexEntries` 已覆盖全部标签与弱 accessor |
 
@@ -120,16 +120,17 @@
 - 代价是每标签 `2 字节 × 主键列数`，而 `LabelDef` 本来就要持久化索引定义；
 - **两者是同一份事实的两面**：`pk_prop_ids` 说「谁是主键」，`indexes` 说「索引长什么样」；`createLabel` 同时收到并校验一致性（§6.1）。
 
-**问题三**：first-wins 怎么和唯一约束共存？**预检 + 跳过，让冲突根本不发生**：
+**问题三**：主键唯一性和并发冲突怎么处理？**把唯一性交给存储层的唯一索引，不做“先查再写”跳过**：
 
 ```text
 写入一条带主键的顶点时：
-  1. 若该标签已有 live 主键索引：checkUniqueConstraint(该索引, 主键值)
-     - 已存在 → first-wins：跳过该记录、计数 +1、WARN（不写顶点、不写索引）
-  2. 通过 → insertVertex(...) + 写索引条目
+  1. 顶点数据与主键索引条目同一事务写入
+  2. 主键唯一索引用 key-only 布局 + WT overwrite=false
+     - 同一主键、不同实体 → 唯一冲突，整批事务失败
+     - 并发写入同一主键 → WT_WRITE_CONFLICT / WT_DUPLICATE_KEY，同样失败、不重试
 ```
 
-于是重复主键值**永远不会进入索引** → `CREATE UNIQUE INDEX` 的回填不会撞冲突 → 索引正常落到 `PUBLIC`。前两轮设计里 E1/E2 说的「唯一索引与 first-wins 冲突」由此消解：**不是让唯一索引容忍重复，而是在写入前就不产生重复**。
+不再维护 first-wins：已知重复主键也会让装载失败。批量并发下不再存在“两个批量事务同时预检都通过”的歧义，唯一性由写入时的存储约束给出。
 
 **问题四**：索引建在哪个标签上？**建在点文件的文件级标签上，用弱 accessor**：
 
@@ -151,7 +152,7 @@ CREATE UNIQUE INDEX idx_place_id_unique FOR (n:place) ON (n.id)
 resolveEndpoint(label_hint, pk_name, values):
   1. label_hint 有效 → 取该标签的主键索引 index_id → scanVerticesByIndexId(index_id, values)
      - 1 条命中 → 返回
-     - ≥2 条命中 → 取 vid 最小者 + WARN（只可能来自并发双写；first-wins 下不报错）
+     - ≥2 条命中 → 不可能由唯一索引产生；视为索引损坏，报错并保留现场
   2. 未命中 → 遍历 GraphSchema 中「主键名 == pk_name」的其它标签，逐个按 1 查
      - 恰好 1 个命中 → 返回（+ WARN 记录「hint 标签未命中、按同名主键回退」）
      - ≥2 个标签命中 → 取 vid 最小者 + WARN（跨标签同名主键歧义）
@@ -206,7 +207,7 @@ struct BatchInsertVerticesResult {
   1: list<i64> vertex_ids
   2: i32 count
   3: i32 inserted
-  4: i32 duplicate_pk                  // 因主键已存在/批内重复而未写入的记录数（first-wins，不报错）
+  4: i32 duplicate_pk                  // 兼容字段；严格唯一语义下恒为 0
 }
 
 struct BatchInsertEdgesResult {        // 新增（取代 i32 返回）
@@ -462,7 +463,7 @@ service EuGraphService {
 --host 127.0.0.1 --port 9090                         # 连哪个服务端
 --graph <name>                                       # 装到哪张图（默认 default；不存在则自动创建，见 §7.5）
 --progress auto|plain|off                            # 进度显示方式（默认 auto，见 §7.7）
---batch-size 2000 --rpc-connections 2 --parallel-files 2
+--batch-size 2000 --rpc-connections 8
 --no-schema-strict                                   # 未声明的列回落到采样推断（默认 strict：报错并列出列名）
 ```
 
@@ -609,7 +610,7 @@ CREATE UNIQUE INDEX idx_{label}_{pk1}_{pk2}..._unique FOR (n:{label}) ON (n.{pk1
 ```
 
 - 索引名含全部主键列名；若拼接后过长（超过 63 字节）则退化为 `idx_{label}_pk{index_id}_unique` 并在日志里给出实际名字（避免平台长度限制导致静默改名）；
-- 复合键的**唯一性语义**与单列一致：`checkUniqueConstraint(table, values_vector)` 对整元组判重，所以 `(tenant=1,id=5)` 与 `(tenant=2,id=5)` 是两个不同顶点，互不冲突；
+- 复合键的**唯一性语义**与单列一致：唯一索引的 key 编码整元组，所以 `(tenant=1,id=5)` 与 `(tenant=2,id=5)` 是两个不同顶点，互不冲突；
 - 查询侧同样免费获得加速：`MATCH (n:User {tenant: $t, id: $i})` 由 optimizer 的 IndexProbe/IndexScan 规则按 accessor 顺序匹配（前缀列缺失时只能用到前 k 列，与普通复合索引一致）。
 
 **边端点**：`PkRef.keys` 是 `list<PkKey>`，复合键即多个元素，顺序必须与顶点声明一致（§4 决定 2）。loader 侧按该文件点声明的主键列顺序逐列取值与解析。
@@ -655,10 +656,10 @@ service EuGraphService {
     folly::coro::Task<void> batchInsertVertices(std::vector<BatchVertexEntry> entries,
                                                 const std::vector<LabelDef>& label_defs)
   实现：对每条顶点先 insertVertex(...)，再按 label_defs 计算索引条目并写入
-       （唯一索引先 checkUniqueConstraint，冲突则该条不写）
+       （唯一索引用 no-overwrite 写入；冲突则整个批量事务失败）
 ```
 
-- 复用现成 helper 的**判定语义**（`checkUniqueConstraint` → 冲突返回 false，不抛异常，正好是 first-wins 需要的钩子，[vertex_index_maintenance.hpp](../../../src/query/physical_plan/operator/vertex_index_maintenance.hpp#L207-L220)）；
+- `checkUniqueConstraint` 不再作为批量写入的准入钩子；唯一性由唯一索引的 no-overwrite 写入和存储层 `TxnErrorClass::UniqueConflict` 负责；
 - **依赖方向**：索引维护 helper 现在位于 `src/query/physical_plan/operator/`（`compute` 命名空间）。由存储层的 `batchInsertVertices` 去 include query 层头文件是反向依赖，因此必须把「收集条目 / 唯一性检查 / 写条目」的逻辑下沉到 `src/storage/index/`（把 `query/.../vertex_index_maintenance.hpp` 移为存储层组件），query 算子改为调用新位置 —— 行为不变，属 AGENTS.md 要求的依赖方向单一化；
 - 影响面：`batchInsertVertices` 目前**只有 loader 使用**（已确认，§8）。改造后任何批量导入都会顺带维护索引，"索引变脏"这一类问题一次性消除。
 - **同类问题一并覆盖**：`batchInsertEdges` 同样不维护边索引（同一段代码只调 `insertEdge`）。本次一并把边索引维护下沉并接上，否则「批量导入的边搜不到」会在下一步暴露 —— 属 AGENTS.md「同类失败禁止逐条特判、优先补齐统一机制」。
@@ -667,14 +668,11 @@ service EuGraphService {
 
 ```text
 1. 解析主标签/附加标签 id（不变）
-2. 若该标签声明了主键：
-   a. 取主键索引 index_id
-   b. 对本批候选主键做唯一性预检（checkUniqueConstraint / 索引点查）
-      - 已存在 → first-wins：跳过该记录、计入 duplicate_pk、WARN（口径 3）
-      - 批内重复 → 同样 first-wins
-3. 对存活记录 nextVertexIdRange + 构造 BatchVertexEntry
-4. 一次调用 batchInsertVertices(entries, label_defs)：顶点与索引条目同事务写入
-5. 返回 inserted / duplicate_pk / vertex_ids
+2. 若该标签声明了主键：确认存在匹配的唯一索引（没有则配置错误）
+3. 全部记录 nextVertexIdRange + 构造 BatchVertexEntry
+4. 一次调用 batchInsertVertices(entries, label_defs)：顶点与索引条目同事务写入；
+   任一主键唯一冲突让本次事务失败
+5. 返回 inserted / duplicate_pk(=0) / vertex_ids
 ```
 
 `GraphService::batchInsertEdges`：
@@ -684,14 +682,12 @@ service EuGraphService {
 2. 收集本批端点，按 (label_id, pk_name) 分组
 3. 每组 → 主键索引点查（scanVerticesByIndexId）
    - 未解析端点 → 该边跳过（skipped_unresolved）
-   - 同组命中多条 → 取 vid 最小者 + WARN（first-wins，不报错）
+   - 同组命中多条 → 唯一索引不应产生；报错而非按 vid 猜一个
 4. 可解析的边：nextEdgeIdRange(count) + batchInsertEdges（不变）
 5. 返回 BatchInsertEdgesResult
 ```
 
-**并发**：装载期可用多条 RPC 连接并发写（现状能力保持）。索引条目的并发写入由 WT 事务保证；first-wins 语义下**并发写入同一主键值可能双写**（两个连接同时预检、都没命中）——索引 key 末尾带 vid，两条条目会共存，后续解析命中「同标签同主键值多条」。处置：解析时同标签内命中多条 → 取 **vid 最小者**并 WARN，不报错、不阻断装载。
-
-> 可选开关（非本次主线，实现时可一并带上）：`--on-duplicate-pk=error|skip`。`error` 让 loader 在主键冲突时直接失败——调试脏数据时比 first-wins 更快定位；默认值仍为 first-wins，保持与现状一致。
+**并发**：装载期的并发限制在**单个文件内的 batch**，文件之间串行。`--rpc-connections` 同时决定并发 RPC 连接数和单个文件在途 batch 上限。同一主键被并发写入时由 WT 事务与唯一索引拒绝，失败是不可重试的 `UniqueConflict`；不会出现两条同主键索引条目。
 
 ### 6.3 唯一索引（已确认必须创建）
 
@@ -755,7 +751,7 @@ CREATE UNIQUE INDEX idx_membership_tenantId_userId_unique FOR (n:membership) ON 
 `retryable=true`；`WT_PANIC`、`WT_CACHE_OVERFLOW`、`Unknown` 和配置错误均为不可重试。
 
 loader 对 `retryable=true` 的响应做无限重试（每次固定等待 500ms），首次失败后把所有批量
-RPC 降级为单并发，成功提交一次后恢复配置的并发；连续降级失败 5 分钟输出 ERROR。
+RPC 降级为单批并发，成功提交一次后恢复配置的并发；连续降级失败 5 分钟输出 ERROR。
 `loadAll` 在点/边阶段共享同一个 `BatchRetryGate`，`loadVertices`/`loadEdges` 也接受可选的
 共享 gate；任一 worker 遇到不可恢复错误时 abort 该 gate。
 RPC 超时、连接断开和 generic 异常视为结果未知，loader 不自动重试，避免服务端可能已经
@@ -959,7 +955,7 @@ for each edge file:
 |---|---|
 | 预扫描 | `countCsvRecords()` 有两条路径：① **快速路径**用 vendored `third_party/csv/csv.h` 的 `io::LineReader` 按物理行计数（仅当文件里没有引号字符时成立）；② 一旦出现引号字符（可能跨行）或超长行，回落到 `parseCsv` —— 与 `readCsvFile()` **同一个记录切分内核**，保证分母始终等于实际记录数。两条路径都做列数校验（报错文案与解析完全一致），畸形 CSV 在**动 DDL 之前**就暴露。实测 sf0.1 语料 61.6MB / 181 万记录：快速路径 81ms，整文件解析 436ms（约 5.4×） |
 | 渲染 | 进度块整体重绘：擦掉 N 行（`ESC[{N}F` + `ESC[J`）、重画。从真实 stderr TTY 查询宽/高（`TIOCGWINSZ`），行宽取 `min(118, cols-1)`、块高取 `min(24, rows-1)`，避免折行/超高让光标上移错位；文件行按开始顺序留在块内，完成行原地定格、不跳到活跃行上方；超出块高时最早完成行滚出块成为普通行（进入终端回滚区）；滑块在未填充区往返移动（~10fps，独立 ticker 线程） |
-| 并发 | `--parallel-files>1` 时最多 N 行同时原地刷新；计数与渲染共用一把锁，分项进度按「标签/边类型」聚合；进度块高度受终端行数约束，超出时优先把最早完成行移出块（并发数超过终端高度时无法完整显示所有活跃行） |
+| 并发 | 文件之间串行；同一时刻只有一个活跃文件行。一个文件内最多 `--rpc-connections` 个 batch 在途；计数与渲染共用一把锁，分项进度按「标签/边类型」聚合；进度块高度受终端行数约束，已完成行超出时滚入回滚区 |
 | 非 TTY | 自动退化为逐文件日志行，**不输出任何 ANSI 控制符**；`--progress off` 完全静默（脚本/CI） |
 | 视觉 | 已填充段是 24bit 紫色渐变的 `=`、边界是 `==>` 高亮箭头、未填充区有一段缓慢往返的暗色流光；行尾给「已耗时 / 均速（/ 实时速度）」；交互期隐藏光标，结束与析构时恢复。`NO_COLOR` 或 `TERM=dumb` 自动关闭颜色（字符结构不变），非 TTY 完全不输出转义 |
 | 与日志共存 | 进度写 stderr；装载途中的 INFO/WARN/ERROR 走 `ProgressReporter::info()/warn()/error()`（先擦块、再打日志、再重绘），包括批量 RPC 重试/降级/卡住日志，避免日志被动画覆盖；批量 RPC 的「每批一行」日志从 INFO 降为 debug（sf0.1 会产生数千行，足以冲散进度块） |
@@ -1041,7 +1037,7 @@ for each edge file:
 | 主键索引幂等 | **修缺陷**：由「捕获错误文案 `already exists`」改为「先查 `SHOW INDEXES`、按索引名跳过」（§7.6 末） | 同一张图上重跑不再在 DDL 阶段失败；该缺陷此前被「每次都装新图」的用法掩盖 |
 | 主键索引的 filter label | **明确**：建在 schema 键（主标签）上 + 弱 accessor，一条覆盖该标签全部顶点（§6.3） | 行级标签不影响覆盖面；`MATCH (n:place {id:X})` 走索引 |
 | 批量导入路径 | **行为变化（修缺陷）**：`batchInsertVertices` 由「不维护索引」改为「维护索引」（§6.2） | 消除「批量导入后索引静默变脏」；该端点只有 loader 使用 |
-| 重复主键 | **语义不变**（first-wins），现状是静默 | 新增告警日志；可选开关 `--on-duplicate-pk`（取值 `error` 或 `skip`） |
+| 重复主键 | **语义变更**：任何重复主键（批内/跨批/跨文件）都让装载失败 | 不再 first-wins 跳过；失败信息带文件/批次/行号；部分已提交批次不回滚 |
 
 ---
 
@@ -1080,12 +1076,12 @@ for each edge file:
 | 单元：批量写入维护索引 | `batchInsertVertices(entries, label_defs)` 后：唯一索引、非唯一索引、`WRITE_ONLY` 索引都产生条目；accessor 缺值的顶点不产生条目 | 装载后直接 `scanVerticesByIndexId` 能查到刚写入的顶点（缺陷存在时查不到 —— 这是本次机制改造的核心判据）；边侧同理覆盖 `batchInsertEdges` |
 | 单元：复合主键 | 声明 `pk: ["tenantId", "userId"]`（属性名）：① 元组相同才判重（`(t1,5)` 与 `(t2,5)` 是不同顶点）；② 索引 accessor 顺序 = 声明顺序；③ 端点解析按元组查；④ 非法配置：`pk` 引用未声明属性 / 引用未声明类型的属性 / 重复属性 / 在 `pk` 里写了 `header`（应报错） | ①②③ 全部成立；④ 四种非法配置各自报错并指出具体属性（缺陷存在时会出现「元组顺序错位 → 端点全查不到」，边数骤降可判据） |
 | 集成：复合主键端到端 | 构造 `(tenant,id)` 复合键的点文件 + 引用该主键的边文件，装载后查边与点查计划 | 边全部连通（`skipped_unresolved` = 0）；`MATCH (n:User {tenant:$t, id:$i})` 的计划命中复合唯一索引；同一 `id` 不同 `tenant` 的两个顶点都保留 |
-| 单元：主键预检的 first-wins | 同标签同主键值写入两条：第一条成功、第二条被跳过并计数 | 顶点数 = 1、索引里 1 条、`duplicate_pk` = 1；索引 `state` 仍为 `PUBLIC`（不是 `ERROR`） |
+| 集成：严格主键唯一 | 同一文件构造重复 `id` 的 CSV | 装载失败；批量事务回滚；不能出现“先写入者成功、后者跳过” |
 | 集成：装载 | 现有 [test_loader_integration.cpp](../../../tests/test_loader_integration.cpp#L183-L271) 改造（去掉 `id_maps` 断言）后全量装载 + 边连通性 | 顶点数、边数与 CSV 行数一致；`MATCH (a)-[r]->(b)` 可返回 |
 | 集成：主键解析 | **新增**：无 loader 侧映射时 `(:person)-[:knows]->(:person)`、`(:person)-[:isLocatedIn]->(:place)` 仍连通 | 边数必须等于 CSV 行数（147 万量级）；若端点解析有缺陷会显著偏少 —— 该用例在缺陷存在时会失败 |
 | 集成：装载规模 | sf0.1 全量装载后核对图结构（**期望值来自 CSV 本身**，不来自 loader 自己的计数） | 顶点总数 = **327,588**、边总数 = **1,477,965**（逐文件 `wc -l - 1` 求和，本机实测）；主键声明后按标签核对各标签计数 |
 | 集成：无主键导入 | 只声明部分标签的主键，其余不声明 | 未声明者照常导入成功（口径 1）；边引用它 → `skipped_unresolved`，不报错 |
-| 集成：重复主键 | 构造重复 `id` 的 CSV | 顶点数 = 去重后数量 + 告警；边仍能解析到先写入者（first-wins）；`CREATE UNIQUE INDEX` 成功且索引为 `PUBLIC`（预检生效的判据） |
+| 集成：文件内 batch 并发 | 两个 RPC 连接、`batch_size=1`、两行 CSV；用 session hook 阻塞第一个 batch 的 commit | 第二个 batch 在第一个返回前进入 commit（证明同文件在途并发）；两行最终都写入 |
 | 集成：行级标签 | `place.csv` 配 `label.header=type`（值 country/city/continent）装载后 | 顶点带 `[place, <列值>]` 两个标签（`MATCH (n:city)` 可命中）；**属性在 `place` 下**（`MATCH (n:place {name:...})` 命中、`MATCH (n:city {name:...})` 也命中同一顶点）；主键索引条目数 = 该文件行数（1460），一条覆盖全部行级标签 |
 | 集成：主键即普通索引 | 查询侧验证 | 计划中 `MATCH (n:person {id: $id})` 使用该索引 —— 与旧设计（主键表不接规划器）相比这是新增能力 |
 | 集成：类型声明 | sf0.1 + schema JSON 装载后读回类型 | `email` = STRING_ARRAY、`length` = INT64、`birthday` = INT64（按配置而非推断） |
@@ -1166,7 +1162,7 @@ CREATE CONSTRAINT ON (n:Person) ASSERT n.id IS UNIQUE;
 ### 12.5 装载期进度是「已处理行数」
 
 进度按**处理过的记录数**推进（批大小 × 已提交批数），完成行再给出「写入 / 跳过」两个口径
-（主键重复 first-wins、端点未解析都会让写入数小于处理数）。因此进度 100% 不等于「写入数 = 行数」。
+（端点未解析会让写入数小于处理数）。因此进度 100% 不等于「写入数 = 行数」。
 
 ### 12.6 RPC 超时/断连后的重复边风险
 

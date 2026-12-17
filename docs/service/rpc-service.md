@@ -54,8 +54,8 @@ EuGraph 使用 fbthrift 作为 RPC 框架，定义在 `proto/eugraph.thrift`。�
 重试由 loader 负责：
 
 - 只对 `BatchInsertError.retryable == true` 重试；固定等待 500ms，不限制次数直到成功；
-- 首次可重试失败后，loader 把所有批量 RPC 降级为单并发；一次成功提交后恢复配置的
-  `--rpc-connections` / `--parallel-files`；连续降级失败 5 分钟输出 ERROR；
+- 首次可重试失败后，loader 把所有批量 RPC 降级为单批并发；一次成功提交后恢复配置的
+  `--rpc-connections`；连续降级失败 5 分钟输出 ERROR；
 - **不重试** RPC 超时、连接断开、generic 异常：这些情况下服务端可能已经提交或仍在
   处理，自动重试会产生重复边。若以后要让这类未知结果也能自动重试，需要在协议层增加
   batch 幂等标识；

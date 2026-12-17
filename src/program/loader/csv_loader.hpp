@@ -174,14 +174,14 @@ void createEdgeLabels(shell::EuGraphRpcClient& client, const SchemaConfig& confi
 void createPrimaryKeyIndexes(shell::EuGraphRpcClient& client, const SchemaConfig& config,
                              std::chrono::milliseconds index_wait_timeout = std::chrono::minutes(10));
 
-/// 装载全部顶点文件。返回 {写入顶点数, 主键重复跳过数}。
+/// 装载全部顶点文件。返回 {写入顶点数, 兼容字段=0}（严格唯一下重复主键会失败）。
 std::pair<int64_t, int64_t> loadVertices(const std::vector<shell::EuGraphRpcClient*>& clients,
-                                         const SchemaConfig& config, int batch_size, int concurrency,
+                                         const SchemaConfig& config, int batch_size,
                                          ProgressReporter* progress = nullptr, BatchRetryGate* retry_gate = nullptr);
 
 /// 装载全部边文件。返回 {写入边数, 端点未解析跳过数}。
 std::pair<int64_t, int64_t> loadEdges(const std::vector<shell::EuGraphRpcClient*>& clients, const SchemaConfig& config,
-                                      int batch_size, int concurrency, ProgressReporter* progress = nullptr,
+                                      int batch_size, ProgressReporter* progress = nullptr,
                                       BatchRetryGate* retry_gate = nullptr);
 
 /// after_load 之后的索引等待策略。
@@ -193,7 +193,6 @@ enum class IndexWaitMode {
 /// 统一装载管线的一次运行参数。
 struct LoadOptions {
     int batch_size = 500;
-    int parallel_files = 1;
     ProgressReporter* progress = nullptr; ///< 可空；非空时输出计划表与进度
     IndexWaitMode after_load_index_wait = IndexWaitMode::Settled;
     std::chrono::milliseconds index_wait_timeout{std::chrono::minutes(10)};
@@ -203,7 +202,7 @@ struct LoadOptions {
 /// 统一装载管线的一次运行结果。
 struct LoadResult {
     int64_t vertices_written = 0;
-    int64_t vertices_duplicate = 0;
+    int64_t vertices_duplicate = 0; ///< 兼容字段；严格唯一下恒为 0
     int64_t edges_written = 0;
     int64_t edges_skipped = 0;
 };

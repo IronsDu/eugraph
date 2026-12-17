@@ -55,10 +55,9 @@ int main(int argc, char* argv[]) {
     args::ValueFlag<std::string> progress_flag(parser, "mode", "Progress display: auto (bar on a TTY) | plain | off",
                                                {"progress"}, "auto");
     args::ValueFlag<int> batch_size_flag(parser, "n", "Records per RPC batch", {"batch-size"}, 500);
-    args::ValueFlag<int> rpc_connections_flag(parser, "n", "Number of concurrent RPC connections", {"rpc-connections"},
-                                              1);
-    args::ValueFlag<int> parallel_files_flag(parser, "n", "Max number of CSV files loaded in parallel",
-                                             {"parallel-files"}, 1);
+    args::ValueFlag<int> rpc_connections_flag(
+        parser, "n", "Number of concurrent RPC connections (also max in-flight batches per CSV file)",
+        {"rpc-connections"}, 1);
     args::ValueFlag<int> rpc_timeout_flag(parser, "ms",
                                           "RPC timeout in milliseconds (0 = no timeout; index backfill needs more)",
                                           {"rpc-timeout-ms"}, 30000);
@@ -96,7 +95,6 @@ int main(int argc, char* argv[]) {
     const std::string graph_name = args::get(graph_flag);
     const int batch_size = args::get(batch_size_flag);
     const int rpc_connections = args::get(rpc_connections_flag);
-    const int parallel_files = args::get(parallel_files_flag);
     const bool strict_types = !args::get(no_strict_flag);
 
     if (schema_path.empty() || data_dir.empty()) {
@@ -107,9 +105,8 @@ int main(int argc, char* argv[]) {
     }
     const int rpc_timeout_ms = args::get(rpc_timeout_flag);
     const int index_wait_timeout_ms = args::get(index_wait_timeout_flag);
-    if (batch_size <= 0 || rpc_connections <= 0 || parallel_files <= 0 || rpc_timeout_ms < 0 ||
-        index_wait_timeout_ms <= 0) {
-        std::cerr << "Error: --batch-size/--rpc-connections/--parallel-files must be positive; "
+    if (batch_size <= 0 || rpc_connections <= 0 || rpc_timeout_ms < 0 || index_wait_timeout_ms <= 0) {
+        std::cerr << "Error: --batch-size/--rpc-connections must be positive; "
                      "--rpc-timeout-ms must be non-negative (0 disables the RPC timeout); "
                      "--index-wait-timeout-ms must be positive\n";
         return 1;
@@ -207,22 +204,20 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    spdlog::info("[loader] graph='{}', parallel-files={}, batch-size={}", config.graph, parallel_files, batch_size);
+    spdlog::info("[loader] graph='{}', rpc-connections={}, batch-size={}", config.graph, rpc_connections, batch_size);
 
     const auto started = std::chrono::steady_clock::now();
     try {
         eugraph::loader::ProgressReporter progress(progress_mode, std::cerr);
         eugraph::loader::LoadOptions options;
         options.batch_size = batch_size;
-        options.parallel_files = parallel_files;
         options.progress = &progress;
         options.after_load_index_wait = after_load_index_wait;
         options.index_wait_timeout = std::chrono::milliseconds(index_wait_timeout_ms);
         options.prevalidate_csv = prevalidate_csv;
         const auto result = eugraph::loader::loadAll(clients, config, options);
 
-        spdlog::info("[loader] Vertices: {} written, {} skipped (duplicate primary key)", result.vertices_written,
-                     result.vertices_duplicate);
+        spdlog::info("[loader] Vertices: {} written", result.vertices_written);
         spdlog::info("[loader] Edges: {} written, {} skipped (endpoint unresolved)", result.edges_written,
                      result.edges_skipped);
         spdlog::info("[loader] All data loaded into graph '{}' in {}", config.graph,

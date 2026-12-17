@@ -24,12 +24,12 @@ eugraph-loader --schema ./loader-schema.json --data-dir ./csv-data --host 127.0.
 启动时会**先连服务器并做一次真实 RPC 握手**（`listGraphs`），再解析 schema、扫数据目录 ——
 端口写错或服务没起会立刻报 `Cannot reach server ...`，不会白跑完前面几步才失败。
 
-并行装载示例：
+文件内并发装载示例：
 
 ```bash
 eugraph-loader --schema ./loader-schema.json --data-dir ./csv-data \
     --host 127.0.0.1 --port 9090 \
-    --batch-size 2000 --rpc-connections 2 --parallel-files 2
+    --batch-size 2000 --rpc-connections 8
 ```
 
 | 参数 | 默认值 | 说明 |
@@ -39,8 +39,7 @@ eugraph-loader --schema ./loader-schema.json --data-dir ./csv-data \
 | `--host` | 127.0.0.1 | Server 地址 |
 | `--port` | 9090 | Server 端口 |
 | `--batch-size` | 500 | 每 RPC 批次的记录数 |
-| `--rpc-connections` | 1 | 到 server 的并发 RPC 连接数；每个连接对应一个独立 EventBase 线程 |
-| `--parallel-files` | 1 | 最多同时装载多少个 CSV 文件 |
+| `--rpc-connections` | 1 | 到 server 的 RPC 连接数，也是单个 CSV 文件内同时在途 batch 的上限；每个连接对应一个独立 EventBase 线程。文件之间仍串行装载 |
 | `--rpc-timeout-ms` | 30000 | 单次 RPC 的客户端超时；`0` 表示不超时。不控制索引等待轮询时间；批量导入的超时/断连结果未知，loader 不会自动重试该批 |
 | `--prevalidate-csv` | `on` | 装载前是否完整扫描所有 CSV 做格式校验：`on` 检查行格式并计算行数；`off` 跳过，格式错误会延迟到装载阶段暴露 |
 | `--graph` | `default` | 装载到哪张图；**不存在则自动创建**。`neo4j` / `system` 是服务端的 default 别名，会被拒绝（否则写入与查询会落到不同的图） |
@@ -53,7 +52,7 @@ eugraph-loader --schema ./loader-schema.json --data-dir ./csv-data \
 > `--skip-undeclared-check`：这些都是数据声明，已全部收进 schema 文件。传入会直接报未知参数。
 
 批量导入遇到可恢复的服务端错误（`BatchInsertError.retryable == true`）时由 loader 重试：
-固定等待 500ms、不限制次数直到成功；首次失败后降级为单并发，成功提交一次后恢复配置的
+固定等待 500ms、不限制次数直到成功；首次失败后降级为单批并发，成功提交一次后恢复配置的
 并发。RPC 超时、连接断开或 generic 错误不会自动重试，避免服务端已提交时产生重复边；
 任一 worker 遇到不可恢复错误会中止其他 worker 的批量重试并尽快返回错误；批量错误的
 消息会带文件名、批次行数和结束行号，便于定位已处理到的位置。
@@ -178,7 +177,7 @@ schema 是「装载完成时的完整状态」的声明，因此索引这类 DDL
 
 - **主键可选**：不写 `pk` 也能导入，只是不能用它解析边端点。写了 `pk` 就会建一个 `UNIQUE` 索引，
   装载期由它解析边端点，同时让 `MATCH (n:Person {id: 5})` 走索引。
-- **主键冲突是 first-wins**：重复主键的顶点被跳过并告警，不阻断装载。
+- **主键冲突失败**：同一主键值出现多次（批内或跨批/跨文件）会让本次装载失败；不再按 first-wins 跳过。
 - **行级标签是追加标签**，不抢主标签：`place` 文件里 `type=city` 的顶点带 `[Place, City]`，
   属性始终写在 schema 键（`Place`）下。
 - **`label` 是数组**：一个文件可以有**多个**标签来源，结果取**并集去重**（与主标签同名则丢弃）。
@@ -242,7 +241,7 @@ schema 是「装载完成时的完整状态」的声明，因此索引这类 DDL
 交互期隐藏光标、结束恢复。`NO_COLOR=1` 或 `TERM=dumb` 自动去色，非 TTY 完全不输出控制符。
 
 - 开跑前先打印**装载计划**（每个标签/边类型的文件数与总行数），所以一开始就知道要装哪些标签、哪些边；
-- 总进度固定第一行；每个文件一行，正在装载的行原地刷新（滑动方块跑马灯），装完定格保留；`--parallel-files>1` 时最多 N 行同时刷新；
+- 总进度固定第一行；同一时刻只装载一个文件，当前文件原地刷新（滑动方块跑马灯），装完定格保留；
 - 行数分母来自**启动时预扫描**：无引号文件按物理行快速计数（`io::LineReader`），出现引号字段时回落到与解析相同的精确计数（带引号的换行不会被多数）；畸形 CSV 在动 DDL 之前就报错退出；
 - 输出被重定向（管道 / CI）时自动退化为逐文件日志行，不输出任何 ANSI 控制符；`--progress off` 完全静默。
 

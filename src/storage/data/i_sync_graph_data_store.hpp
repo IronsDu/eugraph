@@ -264,7 +264,7 @@ public:
 
     // 索引条目写入/删除/唯一性检查都必须在**调用方的事务**里完成：
     // 否则条目与实体数据落在不同事务，批量导入时会出现「顶点已提交、索引没跟上」
-    // 或者并发装载下唯一性预检读到旧快照（first-wins 语义失效）。
+    // 或者唯一索引与实体写入落在不同事务造成约束/可见性不一致。
     // 方向参数：单列用 bool，复合用按 accessor 顺序的方向表（空 = 全 ASC）。
     virtual bool insertIndexEntry(GraphSession& session, const std::string& table, const PropertyValue& value,
                                   uint64_t entity_id, bool ascending = true) = 0;

@@ -2,7 +2,7 @@
 //
 // 判据（缺陷存在时必须失败）：
 //   - 计划表漏掉任何标签/边类型，或行数不是预扫描值 → 使用者看不到「要装什么」；
-//   - 并行装载同一标签的多个文件时计数丢失 → 总进度偏小；
+//   - 多线程并发更新同一标签的多个文件时计数丢失 → 总进度偏小；
 //   - 非 TTY 输出 ANSI 控制符 → 日志/CI 被污染；
 //   - OFF 模式仍然输出 → 脚本无法安静运行。
 #include <gtest/gtest.h>
@@ -142,7 +142,7 @@ TEST(LoadPlanFormatTest, ReportsUnknownRowsWhenPrevalidationSkipped) {
     EXPECT_EQ(text.find("-1"), std::string::npos) << text;
 }
 
-TEST(ProgressAccountingTest, AggregatesParallelFilesPerItem) {
+TEST(ProgressAccountingTest, AggregatesConcurrentAdvancesPerItem) {
     std::ostringstream out;
     ProgressReporter progress(ProgressMode::OFF, out);
     progress.beginPhase("vertices", "labels", {{"Person", 2, 200, ""}, {"Place", 1, 50, ""}});
@@ -150,7 +150,7 @@ TEST(ProgressAccountingTest, AggregatesParallelFilesPerItem) {
     progress.beginFile("Person", "b.csv", 100);
     progress.beginFile("Place", "p.csv", 50);
 
-    // 同一标签的两个文件并发推进（--parallel-files>1）：两边的计数都必须计入
+    // 进度实现的计数是线程安全的；同一标签两个文件并发推进时都必须计入。
     std::thread t1([&] {
         for (int i = 0; i < 100; ++i)
             progress.addRows("Person", "a.csv", 1);

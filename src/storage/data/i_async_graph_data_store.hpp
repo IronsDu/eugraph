@@ -286,9 +286,8 @@ public:
     scanVerticesByIndexIdPrefix(uint32_t index_id, const std::vector<PropertyValue>& values, size_t prefix_col,
                                 std::vector<VertexId>& out, const IndexAccessorDirections& directions = {}) = 0;
 
-    /// 主键点查：在 index_id 指定的唯一索引上按完整元组做等值查找，取 vid 最小者。
-    /// 找不到返回 nullopt。取最小者与「重复主键 first-wins」的语义一致
-    /// （并发写入同一主键时索引里可能有多条）。唯一/PK 索引固定 ASC。
+    /// 主键点查：在 index_id 指定的唯一索引上按完整元组做等值查找，返回其 owner。
+    /// 找不到返回 nullopt。唯一/PK 索引固定 ASC，key 唯一，至多一条。
     virtual folly::coro::Task<std::optional<VertexId>>
     lookupVertexByPrimaryKey(uint32_t index_id, const std::vector<PropertyValue>& values) = 0;
     virtual folly::coro::AsyncGenerator<std::span<const VertexId>>

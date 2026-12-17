@@ -1,12 +1,10 @@
 #include "service/graph_service.hpp"
 
 #include "storage/index/index_admission.hpp"
-#include "storage/kv/index_key_codec.hpp"
 #include "storage/session/schema_pin.hpp"
 #include "storage/session/session_types.hpp"
 
 #include <unordered_map>
-#include <unordered_set>
 
 #include "common/types/query_error.hpp"
 #include "query/function/function_registry.hpp"
@@ -443,48 +441,21 @@ GraphService::batchInsertVertices(const std::string& label_name, std::vector<Bat
 
     // 主键唯一索引：声明了主键却没建索引属于配置错误，直接报错
     auto pk_index_it = label_defs.find(label_id);
-    std::optional<uint32_t> pk_index_id;
     if (pk_index_it != label_defs.end() && !pk_index_it->second.pk_prop_ids.empty()) {
-        pk_index_id = findPrimaryIndexId(pk_index_it->second);
-        if (!pk_index_id.has_value()) {
+        if (!findPrimaryIndexId(pk_index_it->second).has_value()) {
             throw std::runtime_error("Label '" + label_name +
                                      "' declares a primary key but has no matching unique index");
         }
     }
 
-    // first-wins 预检：批内重复 + 已存在的主键值都跳过（不写顶点、不写索引条目）
-    std::vector<size_t> keep;
-    keep.reserve(entries.size());
-    int32_t duplicate_pk = 0;
-    std::unordered_set<std::string> seen_keys; // 批内已见主键（编码后，PropertyValue 通用）
-    for (size_t i = 0; i < entries.size(); i++) {
-        const auto& pk = entries[i].pk;
-        if (pk.empty()) {
-            keep.push_back(i);
-            continue;
-        }
-        auto encoded = IndexKeyCodec::encodeSortableValues(pk);
-        if (!seen_keys.insert(encoded).second) {
-            ++duplicate_pk;
-            continue;
-        }
-        if (pk_index_id.has_value()) {
-            auto existing = co_await data.lookupVertexByPrimaryKey(*pk_index_id, pk);
-            if (existing.has_value()) {
-                ++duplicate_pk;
-                continue;
-            }
-        }
-        keep.push_back(i);
-    }
-
-    auto count = keep.size();
+    // 严格唯一：不再做 first-wins 跳过。重复主键由索引写入的唯一约束拒绝并让本次批量事务失败。
+    auto count = entries.size();
     VertexId start_vid = co_await inst->async_meta->nextVertexIdRange(count);
 
     std::vector<IAsyncGraphDataStore::BatchVertexEntry> batch_entries;
     batch_entries.reserve(count);
     for (size_t n = 0; n < count; n++) {
-        const auto& src = entries[keep[n]];
+        const auto& src = entries[n];
         IAsyncGraphDataStore::BatchVertexEntry entry;
         entry.vid = start_vid + n;
         entry.label_props.emplace_back(label_id, Properties{});
@@ -528,7 +499,7 @@ GraphService::batchInsertVertices(const std::string& label_name, std::vector<Bat
     }
 
     BatchInsertVerticesOutcome outcome;
-    outcome.duplicate_pk = duplicate_pk;
+    outcome.duplicate_pk = 0;
     outcome.vertex_ids.reserve(count);
     for (size_t n = 0; n < count; n++)
         outcome.vertex_ids.push_back(start_vid + static_cast<VertexId>(n));
