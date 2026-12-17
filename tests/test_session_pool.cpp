@@ -19,6 +19,7 @@ namespace {
 using eugraph::classifyWtError;
 using eugraph::GraphSession;
 using eugraph::is_retryable;
+using eugraph::is_retryable_on_new_session;
 using eugraph::poisons_session;
 using eugraph::SessionLease;
 using eugraph::SessionPool;
@@ -216,6 +217,10 @@ TEST(SessionTypes, TxnOutcomeSemantics) {
     EXPECT_TRUE((TxnOutcome{TxnState::Committed, 0, {}}).committed());
     EXPECT_FALSE((TxnOutcome{TxnState::Committed, 0, {}}).failed());
     EXPECT_TRUE((TxnOutcome{TxnState::Failed, 1, "x"}).failed());
+    EXPECT_FALSE((TxnOutcome{TxnState::Failed, 1, "x"}).retryable_on_new_session());
+    EXPECT_TRUE((TxnOutcome{TxnState::Failed, EBUSY, "busy", TxnErrorClass::Busy}).retryable_on_new_session());
+    EXPECT_TRUE(
+        (TxnOutcome{TxnState::Failed, WT_ROLLBACK, "rollback", TxnErrorClass::Rollback}).retryable_on_new_session());
     EXPECT_EQ(static_cast<int>(TxnKind::Write), 2);
 }
 
@@ -228,6 +233,12 @@ TEST(WtErrorClassification, MapsWtCodesToTxnErrorClass) {
     EXPECT_EQ(classifyWtError(-999999), TxnErrorClass::Unknown);
 
     EXPECT_TRUE(is_retryable(TxnErrorClass::Busy));
+    EXPECT_TRUE(is_retryable_on_new_session(TxnErrorClass::Busy));
+    EXPECT_TRUE(is_retryable_on_new_session(TxnErrorClass::Rollback));
+    EXPECT_FALSE(is_retryable_on_new_session(TxnErrorClass::CacheOverflow));
+    EXPECT_FALSE(is_retryable_on_new_session(TxnErrorClass::Panic));
+    EXPECT_FALSE(is_retryable_on_new_session(TxnErrorClass::Unknown));
+    EXPECT_FALSE(is_retryable_on_new_session(TxnErrorClass::None));
     EXPECT_FALSE(poisons_session(TxnErrorClass::Busy));
     EXPECT_TRUE(poisons_session(TxnErrorClass::Rollback));
     EXPECT_TRUE(poisons_session(TxnErrorClass::CacheOverflow));

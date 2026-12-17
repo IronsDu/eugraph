@@ -14,10 +14,10 @@ namespace eugraph::thrift_service {
 namespace eugraph_constants {
 
 
-::std::string_view _fbthrift_schema_66a2eff1bcc76e27() {
+::std::string_view _fbthrift_schema_a7259279417ffb05() {
   return "";
 }
-::folly::Range<const ::std::string_view*> _fbthrift_schema_66a2eff1bcc76e27_includes() {
+::folly::Range<const ::std::string_view*> _fbthrift_schema_a7259279417ffb05_includes() {
   return {};
 }
 

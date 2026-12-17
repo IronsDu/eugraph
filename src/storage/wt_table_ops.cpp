@@ -151,15 +151,19 @@ int scanWithCursor(WT_CURSOR* c, std::string_view prefix, ScanCallback callback)
 
 // ==================== Table KV Operations (explicit WT session) ====================
 
-bool wt::table_put(WT_SESSION* session, const std::string& table, std::string_view key, std::string_view value) {
+int wt::table_put_code(WT_SESSION* session, const std::string& table, std::string_view key, std::string_view value) {
     if (session == nullptr) {
         spdlog::error("table_put: null session");
-        return false;
+        return EINVAL;
     }
     WtCursor cursor = open_cursor(session, table);
     if (!cursor)
-        return false;
-    return putWithCursor(cursor.get(), table, key, value) == 0;
+        return cursor.error();
+    return putWithCursor(cursor.get(), table, key, value);
+}
+
+bool wt::table_put(WT_SESSION* session, const std::string& table, std::string_view key, std::string_view value) {
+    return table_put_code(session, table, key, value) == 0;
 }
 
 std::optional<std::string> wt::table_get(WT_SESSION* session, const std::string& table, std::string_view key) {

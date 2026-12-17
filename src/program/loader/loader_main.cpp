@@ -59,7 +59,8 @@ int main(int argc, char* argv[]) {
                                               1);
     args::ValueFlag<int> parallel_files_flag(parser, "n", "Max number of CSV files loaded in parallel",
                                              {"parallel-files"}, 1);
-    args::ValueFlag<int> rpc_timeout_flag(parser, "ms", "RPC timeout in milliseconds (index backfill needs more)",
+    args::ValueFlag<int> rpc_timeout_flag(parser, "ms",
+                                          "RPC timeout in milliseconds (0 = no timeout; index backfill needs more)",
                                           {"rpc-timeout-ms"}, 30000);
     args::Flag no_strict_flag(parser, "no-schema-strict",
                               "Infer types for columns not declared in the schema (default: error)",
@@ -97,8 +98,9 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     const int rpc_timeout_ms = args::get(rpc_timeout_flag);
-    if (batch_size <= 0 || rpc_connections <= 0 || parallel_files <= 0 || rpc_timeout_ms <= 0) {
-        std::cerr << "Error: --batch-size/--rpc-connections/--parallel-files/--rpc-timeout-ms must be positive\n";
+    if (batch_size <= 0 || rpc_connections <= 0 || parallel_files <= 0 || rpc_timeout_ms < 0) {
+        std::cerr << "Error: --batch-size/--rpc-connections/--parallel-files must be positive and "
+                     "--rpc-timeout-ms must be non-negative (0 disables the RPC timeout)\n";
         return 1;
     }
 

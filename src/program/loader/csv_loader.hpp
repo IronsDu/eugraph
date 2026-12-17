@@ -15,6 +15,7 @@ namespace eugraph {
 namespace loader {
 
 class ProgressReporter;
+class BatchRetryGate;
 
 /// CSV 列类型。与 thrift PropertyType 一一对应；DATETIME/TIME/DURATION 解析为
 /// 对应的 temporal 值（kind 由类型名决定），数组类型按 ';' 拆分。
@@ -169,11 +170,12 @@ void createPrimaryKeyIndexes(shell::EuGraphRpcClient& client, const SchemaConfig
 /// 装载全部顶点文件。返回 {写入顶点数, 主键重复跳过数}。
 std::pair<int64_t, int64_t> loadVertices(const std::vector<shell::EuGraphRpcClient*>& clients,
                                          const SchemaConfig& config, int batch_size, int concurrency,
-                                         ProgressReporter* progress = nullptr);
+                                         ProgressReporter* progress = nullptr, BatchRetryGate* retry_gate = nullptr);
 
 /// 装载全部边文件。返回 {写入边数, 端点未解析跳过数}。
 std::pair<int64_t, int64_t> loadEdges(const std::vector<shell::EuGraphRpcClient*>& clients, const SchemaConfig& config,
-                                      int batch_size, int concurrency, ProgressReporter* progress = nullptr);
+                                      int batch_size, int concurrency, ProgressReporter* progress = nullptr,
+                                      BatchRetryGate* retry_gate = nullptr);
 
 /// 统一装载管线的一次运行参数。
 struct LoadOptions {

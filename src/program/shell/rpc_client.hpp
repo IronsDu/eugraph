@@ -55,11 +55,11 @@ public:
                      const std::map<std::string, std::string>& params = {});
 
     // Batch import
-    thrift_service::BatchInsertVerticesResult batchInsertVertices(const std::string& label_name,
-                                                                  std::vector<thrift_service::VertexRecord> records,
-                                                                  const std::string& graph_name);
+    thrift_service::BatchInsertVerticesResult
+    batchInsertVertices(const std::string& label_name, const std::vector<thrift_service::VertexRecord>& records,
+                        const std::string& graph_name);
     thrift_service::BatchInsertEdgesResult batchInsertEdges(const std::string& edge_label_name,
-                                                            std::vector<thrift_service::EdgeRecord> records,
+                                                            const std::vector<thrift_service::EdgeRecord>& records,
                                                             const std::string& graph_name);
 
 private:

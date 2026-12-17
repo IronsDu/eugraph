@@ -15,6 +15,7 @@
 #include "common/types/graph_types.hpp"
 #include "storage/index/index_runtime_registry.hpp"
 #include "storage/session/cursor_provider.hpp"
+#include "storage/session/session_test_hooks.hpp"
 #include "storage/session/session_types.hpp"
 #include "storage/session/txn_controller.hpp"
 #include "storage/stats/graph_stats.hpp"
@@ -86,22 +87,62 @@ public:
         if (!session_) {
             out = TxnOutcome{TxnState::Failed, EINVAL, "commit: no WT session", TxnErrorClass::Unknown};
         } else {
+            bool stats_failed = false;
             // journal 必须与用户数据在同一个 WT 事务中；失败则整个事务失败。
             if (stats_delta_pending && stats_journal_writer_) {
                 stats_seq = stats_seq_allocator_ ? stats_seq_allocator_() : 0;
-                if (!stats_journal_writer_(session_.get(), stats_seq, stats_delta_)) {
-                    out = TxnOutcome{TxnState::Failed, EINVAL, "stats journal write failed", TxnErrorClass::Unknown};
-                    txn_.on_commit_result(out);
-                    err_.set(out);
-                    rollback();
-                    return out;
+                const int stats_ret = stats_journal_writer_(session_.get(), stats_seq, stats_delta_);
+                if (stats_ret != 0) {
+                    // commit_transaction 尚未调用，后端事务仍开着；这里按 WT 自身
+                    // 提交失败的路径显式回滚，同时保留真实 WT 错误码/分类。
+                    const int rollback_ret = session_.get()->rollback_transaction(session_.get(), nullptr);
+                    if (rollback_ret != 0) {
+                        out = TxnOutcome{TxnState::Failed, rollback_ret,
+                                         "stats journal write failed, rollback failed: " +
+                                             std::string(describeWtError(rollback_ret)),
+                                         TxnErrorClass::Unknown};
+                        txn_.poison();
+                        err_.set(out);
+                        summary_written_.clear();
+                        clearStatsDelta();
+                        runTransactionEndHooks();
+                        clearSchemaPin();
+                        return out;
+                    }
+                    out = TxnOutcome{TxnState::Failed, stats_ret,
+                                     "stats journal write failed: " + std::string(describeWtError(stats_ret)),
+                                     classifyWtError(stats_ret)};
+                    stats_failed = true;
                 }
             }
-            const int ret = session_.get()->commit_transaction(session_.get(), nullptr);
-            if (ret == 0)
-                out = TxnOutcome{TxnState::Committed, 0, {}, TxnErrorClass::None};
-            else
-                out = TxnOutcome{TxnState::Failed, ret, describeWtError(ret), classifyWtError(ret)};
+            if (!stats_failed) {
+                int ret = 0;
+                const int injected = session_hooks::point("commit.before_wt");
+                if (injected != 0) {
+                    // 测试注入：模拟 WT 提交失败路径（WT 自己在 commit error 里回滚事务）。
+                    const int rollback_ret = session_.get()->rollback_transaction(session_.get(), nullptr);
+                    if (rollback_ret != 0) {
+                        out = TxnOutcome{TxnState::Failed, rollback_ret,
+                                         "injected commit failure, rollback failed: " +
+                                             std::string(describeWtError(rollback_ret)),
+                                         TxnErrorClass::Unknown};
+                        txn_.poison();
+                        err_.set(out);
+                        summary_written_.clear();
+                        clearStatsDelta();
+                        runTransactionEndHooks();
+                        clearSchemaPin();
+                        return out;
+                    }
+                    ret = injected;
+                } else {
+                    ret = session_.get()->commit_transaction(session_.get(), nullptr);
+                }
+                if (ret == 0)
+                    out = TxnOutcome{TxnState::Committed, 0, {}, TxnErrorClass::None};
+                else
+                    out = TxnOutcome{TxnState::Failed, ret, describeWtError(ret), classifyWtError(ret)};
+            }
         }
         txn_.on_commit_result(out);
         err_.set(out);
@@ -225,7 +266,7 @@ public:
         stats_delta_ = {};
     }
     using StatsSeqAllocator = std::function<uint64_t()>;
-    using StatsJournalWriter = std::function<bool(WT_SESSION*, uint64_t, const StatsDelta&)>;
+    using StatsJournalWriter = std::function<int(WT_SESSION*, uint64_t, const StatsDelta&)>;
     using StatsApply = std::function<void(const StatsDelta&, uint64_t)>;
     /// 返回 commit 期间持有的 shared lock；checkpoint 用 unique lock 阻止
     /// journal scan/compact 与尚未提交的 journal 行交错。

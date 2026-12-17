@@ -98,8 +98,20 @@ public:
                     doomed = std::move(it->second);
                     all_.erase(it);
                 }
-                if (session.poisoned())
-                    spdlog::error("[SessionPool] 毒化会话 ⇒ 销毁（不回池）");
+                if (session.poisoned()) {
+                    if (session.error().has()) {
+                        const auto& outcome = session.error().outcome();
+                        if (outcome.retryable_on_new_session())
+                            spdlog::warn("[SessionPool] 毒化会话 ⇒ 销毁（不回池）：class={} wt_error={} message={}",
+                                         to_string(outcome.effective_error_class()), outcome.wt_error, outcome.message);
+                        else
+                            spdlog::error("[SessionPool] 毒化会话 ⇒ 销毁（不回池）：class={} wt_error={} message={}",
+                                          to_string(outcome.effective_error_class()), outcome.wt_error,
+                                          outcome.message);
+                    } else {
+                        spdlog::error("[SessionPool] 毒化会话 ⇒ 销毁（不回池）");
+                    }
+                }
             } else {
                 session.reset_for_reuse();
                 idle_.push_back(&session);

@@ -1,6 +1,7 @@
 #include "program/loader/csv_loader.hpp"
 
 #include "common/types/temporal_value.hpp"
+#include "program/loader/batch_retry.hpp"
 #include "program/loader/loader_progress.hpp"
 
 #include <folly/Try.h>
@@ -1377,7 +1378,7 @@ namespace {
 
 template <typename FileFn>
 void runFilesParallel(const std::vector<shell::EuGraphRpcClient*>& clients, size_t file_count, int concurrency,
-                      FileFn&& fn) {
+                      FileFn&& fn, BatchRetryGate& retry_gate) {
     if (file_count == 0 || clients.empty())
         return;
     if (concurrency <= 1 || file_count == 1) {
@@ -1392,6 +1393,8 @@ void runFilesParallel(const std::vector<shell::EuGraphRpcClient*>& clients, size
     auto worker = [&](int worker_id) {
         shell::EuGraphRpcClient& client = *clients[static_cast<size_t>(worker_id) % clients.size()];
         while (true) {
+            if (retry_gate.aborted())
+                break;
             size_t index = next_index.fetch_add(1);
             if (index >= file_count)
                 break;
@@ -1399,8 +1402,10 @@ void runFilesParallel(const std::vector<shell::EuGraphRpcClient*>& clients, size
                 fn(client, index);
             } catch (...) {
                 std::lock_guard<std::mutex> lock(error_mu);
-                if (!error)
+                if (!error) {
                     error = std::current_exception();
+                    retry_gate.abort();
+                }
                 break;
             }
         }
@@ -1503,7 +1508,7 @@ void createRowLabels(shell::EuGraphRpcClient& client, const FileSpec& fs, const 
 }
 
 void loadOneVertexFile(shell::EuGraphRpcClient& client, const FileSpec& fs, const SchemaConfig& config, int batch_size,
-                       int64_t& written, int64_t& duplicates, ProgressReporter* progress) {
+                       int64_t& written, int64_t& duplicates, ProgressReporter* progress, BatchRetryGate& retry_gate) {
     const CsvDialect dialect = resolveDialect(config, fs);
     // 进度分母优先用预扫描值（记录数）；未预扫描时流式补算。
     const int64_t file_rows =
@@ -1520,11 +1525,21 @@ void loadOneVertexFile(shell::EuGraphRpcClient& client, const FileSpec& fs, cons
     std::vector<thrift_service::VertexRecord> batch;
     batch.reserve(static_cast<size_t>(batch_size));
     int64_t file_written = 0, file_dup = 0;
+    int current_line = 0;
+    const std::string batch_operation =
+        "batchInsertVertices label='" + fs.element + "' file='" + fs.declared_file + "'";
     auto flush_batch = [&]() {
         if (batch.empty())
             return;
         const auto rows_in_batch = static_cast<int64_t>(batch.size());
-        auto resp = client.batchInsertVertices(fs.element, std::move(batch), config.graph);
+        thrift_service::BatchInsertVerticesResult resp;
+        try {
+            resp = runBatchRpcWithRetry(retry_gate, batch_operation,
+                                        [&] { return client.batchInsertVertices(fs.element, batch, config.graph); });
+        } catch (const std::exception& e) {
+            throw std::runtime_error(where + ": batch of " + std::to_string(rows_in_batch) + " rows ending at line " +
+                                     std::to_string(current_line) + " failed: " + e.what());
+        }
         file_written += *resp.inserted();
         file_dup += *resp.duplicate_pk();
         if (progress != nullptr)
@@ -1578,6 +1593,10 @@ void loadOneVertexFile(shell::EuGraphRpcClient& client, const FileSpec& fs, cons
             }
         },
         [&](std::vector<std::string>&& fields, int line_number) {
+            current_line = line_number;
+            if (retry_gate.aborted())
+                throw std::runtime_error(where + ":" + std::to_string(line_number) +
+                                         ": aborted because another worker failed");
             thrift_service::VertexRecord rec;
 
             auto& labels = *rec.labels();
@@ -1622,7 +1641,7 @@ void loadOneVertexFile(shell::EuGraphRpcClient& client, const FileSpec& fs, cons
 }
 
 void loadOneEdgeFile(shell::EuGraphRpcClient& client, const FileSpec& fs, const SchemaConfig& config, int batch_size,
-                     int64_t& written, int64_t& skipped, ProgressReporter* progress) {
+                     int64_t& written, int64_t& skipped, ProgressReporter* progress, BatchRetryGate& retry_gate) {
     const CsvDialect dialect = resolveDialect(config, fs);
     const std::string where = fs.declared_file;
     const int64_t file_rows =
@@ -1679,11 +1698,20 @@ void loadOneEdgeFile(shell::EuGraphRpcClient& client, const FileSpec& fs, const 
 
     std::vector<thrift_service::EdgeRecord> batch;
     batch.reserve(static_cast<size_t>(batch_size));
+    int current_line = 0;
+    const std::string batch_operation = "batchInsertEdges label='" + fs.element + "' file='" + fs.declared_file + "'";
     auto flush_batch = [&]() {
         if (batch.empty())
             return;
         const auto rows_in_batch = static_cast<int64_t>(batch.size());
-        auto resp = client.batchInsertEdges(fs.element, std::move(batch), config.graph);
+        thrift_service::BatchInsertEdgesResult resp;
+        try {
+            resp = runBatchRpcWithRetry(retry_gate, batch_operation,
+                                        [&] { return client.batchInsertEdges(fs.element, batch, config.graph); });
+        } catch (const std::exception& e) {
+            throw std::runtime_error(where + ": batch of " + std::to_string(rows_in_batch) + " rows ending at line " +
+                                     std::to_string(current_line) + " failed: " + e.what());
+        }
         written += *resp.inserted();
         skipped += *resp.skipped_unresolved();
         if (progress != nullptr)
@@ -1748,6 +1776,10 @@ void loadOneEdgeFile(shell::EuGraphRpcClient& client, const FileSpec& fs, const 
             }
         },
         [&](std::vector<std::string>&& fields, int line_number) {
+            current_line = line_number;
+            if (retry_gate.aborted())
+                throw std::runtime_error(where + ":" + std::to_string(line_number) +
+                                         ": aborted because another worker failed");
             thrift_service::EdgeRecord rec;
 
             auto fill_endpoint = [&](thrift_service::PkRef& ref, const std::string& label,
@@ -1797,7 +1829,7 @@ void loadOneEdgeFile(shell::EuGraphRpcClient& client, const FileSpec& fs, const 
 
 std::pair<int64_t, int64_t> loadVertices(const std::vector<shell::EuGraphRpcClient*>& clients,
                                          const SchemaConfig& config, int batch_size, int concurrency,
-                                         ProgressReporter* progress) {
+                                         ProgressReporter* progress, BatchRetryGate* shared_retry_gate) {
     // 行级标签必须在并发装载之前建好（并发阶段边建边写会有竞态）
     if (!clients.empty()) {
         for (const auto& fs : config.vertex_files)
@@ -1805,24 +1837,45 @@ std::pair<int64_t, int64_t> loadVertices(const std::vector<shell::EuGraphRpcClie
     }
 
     std::atomic<int64_t> written{0}, duplicates{0};
-    runFilesParallel(clients, config.vertex_files.size(), concurrency, [&](shell::EuGraphRpcClient& client, size_t i) {
-        int64_t w = 0, d = 0;
-        loadOneVertexFile(client, config.vertex_files[i], config, batch_size, w, d, progress);
-        written += w;
-        duplicates += d;
-    });
+    BatchRetryGate local_retry_gate;
+    BatchRetryGate& retry_gate = shared_retry_gate != nullptr ? *shared_retry_gate : local_retry_gate;
+    try {
+        runFilesParallel(
+            clients, config.vertex_files.size(), concurrency,
+            [&](shell::EuGraphRpcClient& client, size_t i) {
+                int64_t w = 0, d = 0;
+                loadOneVertexFile(client, config.vertex_files[i], config, batch_size, w, d, progress, retry_gate);
+                written += w;
+                duplicates += d;
+            },
+            retry_gate);
+    } catch (...) {
+        retry_gate.abort();
+        throw;
+    }
     return {written.load(), duplicates.load()};
 }
 
 std::pair<int64_t, int64_t> loadEdges(const std::vector<shell::EuGraphRpcClient*>& clients, const SchemaConfig& config,
-                                      int batch_size, int concurrency, ProgressReporter* progress) {
+                                      int batch_size, int concurrency, ProgressReporter* progress,
+                                      BatchRetryGate* shared_retry_gate) {
     std::atomic<int64_t> written{0}, skipped{0};
-    runFilesParallel(clients, config.edge_files.size(), concurrency, [&](shell::EuGraphRpcClient& client, size_t i) {
-        int64_t w = 0, s = 0;
-        loadOneEdgeFile(client, config.edge_files[i], config, batch_size, w, s, progress);
-        written += w;
-        skipped += s;
-    });
+    BatchRetryGate local_retry_gate;
+    BatchRetryGate& retry_gate = shared_retry_gate != nullptr ? *shared_retry_gate : local_retry_gate;
+    try {
+        runFilesParallel(
+            clients, config.edge_files.size(), concurrency,
+            [&](shell::EuGraphRpcClient& client, size_t i) {
+                int64_t w = 0, s = 0;
+                loadOneEdgeFile(client, config.edge_files[i], config, batch_size, w, s, progress, retry_gate);
+                written += w;
+                skipped += s;
+            },
+            retry_gate);
+    } catch (...) {
+        retry_gate.abort();
+        throw;
+    }
     return {written.load(), skipped.load()};
 }
 
@@ -1932,11 +1985,12 @@ LoadResult loadAll(const std::vector<shell::EuGraphRpcClient*>& clients, SchemaC
     runStatements(*clients.front(), config, StatementPhase::BEFORE_LOAD);
     waitForIndexesSettled(*clients.front(), config.graph);
 
+    BatchRetryGate retry_gate;
     LoadResult result;
     if (options.progress != nullptr)
         options.progress->beginPhase("vertices", "labels", plan.nodes);
     auto [vertices_written, vertices_duplicate] =
-        loadVertices(clients, config, options.batch_size, options.parallel_files, options.progress);
+        loadVertices(clients, config, options.batch_size, options.parallel_files, options.progress, &retry_gate);
     result.vertices_written = vertices_written;
     result.vertices_duplicate = vertices_duplicate;
     if (options.progress != nullptr)
@@ -1945,7 +1999,7 @@ LoadResult loadAll(const std::vector<shell::EuGraphRpcClient*>& clients, SchemaC
     if (options.progress != nullptr)
         options.progress->beginPhase("edges", "types", plan.edges);
     auto [edges_written, edges_skipped] =
-        loadEdges(clients, config, options.batch_size, options.parallel_files, options.progress);
+        loadEdges(clients, config, options.batch_size, options.parallel_files, options.progress, &retry_gate);
     result.edges_written = edges_written;
     result.edges_skipped = edges_skipped;
     if (options.progress != nullptr)

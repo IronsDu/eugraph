@@ -28,6 +28,17 @@ enum class TxnErrorClass : uint8_t {
     return cls == TxnErrorClass::Busy;
 }
 
+/// 能否丢弃当前事务、用**新事务/新会话**重试整个操作（而不是复用原会话）：
+///  - Busy：本事务未生效，原会话仍可复用，但整批重放同样合法；
+///  - Rollback：WT 在提交/写入时回滚了整个事务（例如缓存紧张触发
+///    eviction 的 oldest-transaction 回滚），会话已不可信，必须换会话重放。
+///
+/// 与 `is_retryable()`（原会话能否直接复用）区分：Rollback 会毒化会话，
+/// 但批量导入可以在新会话上安全地重放整批事务（WT 返回非 0 表示未提交）。
+[[nodiscard]] constexpr bool is_retryable_on_new_session(TxnErrorClass cls) noexcept {
+    return cls == TxnErrorClass::Busy || cls == TxnErrorClass::Rollback;
+}
+
 /// 是否**必须销毁**该会话（不回池）✓：保守策略——未知错误也算不可信 ✗
 [[nodiscard]] constexpr bool poisons_session(TxnErrorClass cls) noexcept {
     return cls == TxnErrorClass::Rollback || cls == TxnErrorClass::CacheOverflow || cls == TxnErrorClass::Panic ||

@@ -362,6 +362,29 @@ StructMetadata<::eugraph::thrift_service::BatchInsertEdgesResult>::gen(ThriftMet
   return res.first->second;
 }
 const ::apache::thrift::metadata::ThriftStruct&
+StructMetadata<::eugraph::thrift_service::BatchInsertError>::gen(ThriftMetadata& metadata) {
+  auto res = metadata.structs()->emplace("eugraph.BatchInsertError", ::apache::thrift::metadata::ThriftStruct{});
+  if (!res.second) {
+    return res.first->second;
+  }
+  ::apache::thrift::metadata::ThriftStruct& eugraph_BatchInsertError = res.first->second;
+  eugraph_BatchInsertError.name() = "eugraph.BatchInsertError";
+  eugraph_BatchInsertError.is_union() = false;
+  static const auto* const
+  eugraph_BatchInsertError_fields = new std::array<EncodedThriftField, 4>{ {
+    { 1, "retryable", false, std::make_unique<Primitive>(ThriftPrimitiveType::THRIFT_BOOL_TYPE), std::vector<ThriftConstStruct>{ }},    { 2, "error_class", false, std::make_unique<Primitive>(ThriftPrimitiveType::THRIFT_STRING_TYPE), std::vector<ThriftConstStruct>{ }},    { 3, "wt_error", false, std::make_unique<Primitive>(ThriftPrimitiveType::THRIFT_I32_TYPE), std::vector<ThriftConstStruct>{ }},    { 4, "message", false, std::make_unique<Primitive>(ThriftPrimitiveType::THRIFT_STRING_TYPE), std::vector<ThriftConstStruct>{ }},  }};
+  for (const auto& f : *eugraph_BatchInsertError_fields) {
+    ::apache::thrift::metadata::ThriftField field;
+    field.id() = f.id;
+    field.name() = f.name;
+    field.is_optional() = f.is_optional;
+    f.metadata_type_interface->writeAndGenType(*field.type(), metadata);
+    field.structured_annotations() = f.structured_annotations;
+    eugraph_BatchInsertError.fields()->push_back(std::move(field));
+  }
+  return res.first->second;
+}
+const ::apache::thrift::metadata::ThriftStruct&
 StructMetadata<::eugraph::thrift_service::ResultValue>::gen(ThriftMetadata& metadata) {
   auto res = metadata.structs()->emplace("eugraph.ResultValue", ::apache::thrift::metadata::ThriftStruct{});
   if (!res.second) {
@@ -523,6 +546,25 @@ StructMetadata<::eugraph::thrift_service::GraphInfo>::gen(ThriftMetadata& metada
   return res.first->second;
 }
 
+void ExceptionMetadata<::eugraph::thrift_service::BatchInsertError>::gen(ThriftMetadata& metadata) {
+  auto res = metadata.exceptions()->emplace("eugraph.BatchInsertError", ::apache::thrift::metadata::ThriftException{});
+  if (!res.second) {
+    return;
+  }
+  ::apache::thrift::metadata::ThriftException& eugraph_BatchInsertError = res.first->second;
+  eugraph_BatchInsertError.name() = "eugraph.BatchInsertError";
+  static const auto* const
+  eugraph_BatchInsertError_fields = new std::array<EncodedThriftField, 4>{ {
+    { 1, "retryable", false, std::make_unique<Primitive>(ThriftPrimitiveType::THRIFT_BOOL_TYPE), std::vector<ThriftConstStruct>{ }},    { 2, "error_class", false, std::make_unique<Primitive>(ThriftPrimitiveType::THRIFT_STRING_TYPE), std::vector<ThriftConstStruct>{ }},    { 3, "wt_error", false, std::make_unique<Primitive>(ThriftPrimitiveType::THRIFT_I32_TYPE), std::vector<ThriftConstStruct>{ }},    { 4, "message", false, std::make_unique<Primitive>(ThriftPrimitiveType::THRIFT_STRING_TYPE), std::vector<ThriftConstStruct>{ }},  }};
+  for (const auto& f : *eugraph_BatchInsertError_fields) {
+    ::apache::thrift::metadata::ThriftField field;
+    field.id() = f.id;
+    field.name() = f.name;
+    field.is_optional() = f.is_optional;
+    f.metadata_type_interface->writeAndGenType(*field.type(), metadata);
+    eugraph_BatchInsertError.fields()->push_back(std::move(field));
+  }
+}
 void ServiceMetadata<::apache::thrift::ServiceHandler<::eugraph::thrift_service::EuGraphService>>::gen_createGraph([[maybe_unused]] ThriftMetadata& metadata, ThriftService& service) {
   ::apache::thrift::metadata::ThriftFunction func;
   func.name() = "createGraph";
@@ -718,6 +760,14 @@ void ServiceMetadata<::apache::thrift::ServiceHandler<::eugraph::thrift_service:
   auto eugraph_EuGraphService_batchInsertVertices_graph_name_3_type = std::make_unique<Primitive>(ThriftPrimitiveType::THRIFT_STRING_TYPE);
   eugraph_EuGraphService_batchInsertVertices_graph_name_3_type->writeAndGenType(*eugraph_EuGraphService_batchInsertVertices_graph_name_3.type(), metadata);
   func.arguments()->push_back(std::move(eugraph_EuGraphService_batchInsertVertices_graph_name_3));
+  ::apache::thrift::metadata::ThriftField eugraph_EuGraphService_batchInsertVertices_batch_error_1;
+  eugraph_EuGraphService_batchInsertVertices_batch_error_1.id() = 1;
+  eugraph_EuGraphService_batchInsertVertices_batch_error_1.name() = "batch_error";
+  eugraph_EuGraphService_batchInsertVertices_batch_error_1.is_optional() = false;
+  auto eugraph_EuGraphService_batchInsertVertices_batch_error_1_type = std::make_unique<Struct<::eugraph::thrift_service::BatchInsertError>>("eugraph.BatchInsertError");
+  eugraph_EuGraphService_batchInsertVertices_batch_error_1_type->writeAndGenType(*eugraph_EuGraphService_batchInsertVertices_batch_error_1.type(), metadata);
+  func.exceptions()->push_back(std::move(eugraph_EuGraphService_batchInsertVertices_batch_error_1));
+  ExceptionMetadata<::eugraph::thrift_service::BatchInsertError>::gen(metadata);
   func.is_oneway() = false;
   service.functions()->push_back(std::move(func));
 }
@@ -747,6 +797,14 @@ void ServiceMetadata<::apache::thrift::ServiceHandler<::eugraph::thrift_service:
   auto eugraph_EuGraphService_batchInsertEdges_graph_name_3_type = std::make_unique<Primitive>(ThriftPrimitiveType::THRIFT_STRING_TYPE);
   eugraph_EuGraphService_batchInsertEdges_graph_name_3_type->writeAndGenType(*eugraph_EuGraphService_batchInsertEdges_graph_name_3.type(), metadata);
   func.arguments()->push_back(std::move(eugraph_EuGraphService_batchInsertEdges_graph_name_3));
+  ::apache::thrift::metadata::ThriftField eugraph_EuGraphService_batchInsertEdges_batch_error_1;
+  eugraph_EuGraphService_batchInsertEdges_batch_error_1.id() = 1;
+  eugraph_EuGraphService_batchInsertEdges_batch_error_1.name() = "batch_error";
+  eugraph_EuGraphService_batchInsertEdges_batch_error_1.is_optional() = false;
+  auto eugraph_EuGraphService_batchInsertEdges_batch_error_1_type = std::make_unique<Struct<::eugraph::thrift_service::BatchInsertError>>("eugraph.BatchInsertError");
+  eugraph_EuGraphService_batchInsertEdges_batch_error_1_type->writeAndGenType(*eugraph_EuGraphService_batchInsertEdges_batch_error_1.type(), metadata);
+  func.exceptions()->push_back(std::move(eugraph_EuGraphService_batchInsertEdges_batch_error_1));
+  ExceptionMetadata<::eugraph::thrift_service::BatchInsertError>::gen(metadata);
   func.is_oneway() = false;
   service.functions()->push_back(std::move(func));
 }

@@ -14,8 +14,8 @@ namespace eugraph::thrift_service {
 /** Glean {"file": "proto/eugraph.thrift"} */
 namespace eugraph_constants {
 
-  FOLLY_EXPORT ::std::string_view _fbthrift_schema_66a2eff1bcc76e27();
-  FOLLY_EXPORT ::folly::Range<const ::std::string_view*> _fbthrift_schema_66a2eff1bcc76e27_includes();
+  FOLLY_EXPORT ::std::string_view _fbthrift_schema_a7259279417ffb05();
+  FOLLY_EXPORT ::folly::Range<const ::std::string_view*> _fbthrift_schema_a7259279417ffb05_includes();
 
 } // namespace eugraph_constants
 } // namespace eugraph::thrift_service

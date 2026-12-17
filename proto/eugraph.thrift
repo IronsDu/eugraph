@@ -137,6 +137,14 @@ struct BatchInsertEdgesResult {
   2: i32 skipped_unresolved
 }
 
+// 批量导入的事务失败分类：服务端只对确认未提交的失败返回 retryable=true。
+exception BatchInsertError {
+  1: bool retryable
+  2: string error_class
+  3: i32 wt_error
+  4: string message
+}
+
 // ==================== Query Result ====================
 
 union ResultValue {
@@ -233,5 +241,7 @@ service EuGraphService {
 
   // Batch import
   BatchInsertVerticesResult batchInsertVertices(1: string label_name, 2: list<VertexRecord> records, 3: string graph_name)
+    throws (1: BatchInsertError batch_error)
   BatchInsertEdgesResult batchInsertEdges(1: string edge_label_name, 2: list<EdgeRecord> records, 3: string graph_name)
+    throws (1: BatchInsertError batch_error)
 }

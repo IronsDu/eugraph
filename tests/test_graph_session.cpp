@@ -1,6 +1,7 @@
 // GraphSession 测试：直接持 WtSession（无 backend 抽象）⇒ 用真实 WT 连接。
 // 纯事务状态机（TxnController/StickyError）另有不依赖 WT 的单测 ✓。
 #include "storage/session/graph_session.hpp"
+#include "storage/session/session_test_hooks.hpp"
 #include "storage/wt_connection_store.hpp"
 
 #include <gtest/gtest.h>
@@ -13,6 +14,7 @@
 
 namespace {
 using eugraph::GraphSession;
+using eugraph::StatsDelta;
 using eugraph::TxnErrorClass;
 using eugraph::TxnKind;
 using eugraph::TxnState;
@@ -28,6 +30,7 @@ protected:
         ASSERT_TRUE(conn_.open(dir_.string()));
     }
     void TearDown() override {
+        eugraph::session_hooks::clear();
         conn_.close();
         std::filesystem::remove_all(dir_);
     }
@@ -165,7 +168,64 @@ TEST_F(GraphSessionTest, DataOperationFailureRefusesCommitAndRollsBack) {
     const auto out = session->commit();
     EXPECT_TRUE(out.failed());
     EXPECT_TRUE(out.message.find("commit refused") != std::string::npos);
+    EXPECT_EQ(out.wt_error, WT_ROLLBACK);
+    EXPECT_EQ(out.error_class, TxnErrorClass::Rollback);
+    EXPECT_TRUE(out.retryable_on_new_session());
     EXPECT_FALSE(session->active());
+}
+
+TEST_F(GraphSessionTest, InjectedCommitFailureReportsOutcomeAndPoisons) {
+    eugraph::session_hooks::install(
+        [](std::string_view point) { return point == "commit.before_wt" ? WT_ROLLBACK : 0; });
+    auto session = make_session();
+    ASSERT_TRUE(session->begin_write());
+
+    const auto out = session->commit();
+    EXPECT_TRUE(out.failed());
+    EXPECT_EQ(out.wt_error, WT_ROLLBACK);
+    EXPECT_EQ(out.error_class, TxnErrorClass::Rollback);
+    EXPECT_TRUE(out.retryable_on_new_session());
+    EXPECT_TRUE(session->poisoned());
+    EXPECT_FALSE(session->begin_read()) << "WT_ROLLBACK 必须毒化会话 ✓";
+}
+
+TEST_F(GraphSessionTest, InjectedBusyCommitFailureKeepsSessionReusable) {
+    auto remaining = std::make_shared<int>(1);
+    eugraph::session_hooks::install([remaining](std::string_view point) {
+        if (point == "commit.before_wt" && (*remaining)-- > 0)
+            return EBUSY;
+        return 0;
+    });
+    auto session = make_session();
+    ASSERT_TRUE(session->begin_write());
+
+    const auto out = session->commit();
+    EXPECT_TRUE(out.failed());
+    EXPECT_EQ(out.wt_error, EBUSY);
+    EXPECT_EQ(out.error_class, TxnErrorClass::Busy);
+    EXPECT_TRUE(out.retryable_on_new_session());
+    EXPECT_FALSE(session->poisoned()) << "Busy 不得毒化会话 ✓";
+    EXPECT_EQ(session->state(), TxnState::RolledBack);
+
+    EXPECT_TRUE(session->begin_read()) << "注入失败也必须真正结束后端事务 ✓";
+    EXPECT_TRUE(session->commit().committed());
+}
+
+TEST_F(GraphSessionTest, StatsJournalFailurePreservesWtError) {
+    auto session = make_session();
+    session->setStatsSink([] { return uint64_t{1}; },
+                          [](WT_SESSION*, uint64_t, const StatsDelta&) { return WT_ROLLBACK; },
+                          [](const StatsDelta&, uint64_t) {});
+    ASSERT_TRUE(session->begin_write());
+    session->statsDelta().vertex_delta[1] += 1;
+
+    const auto out = session->commit();
+    EXPECT_TRUE(out.failed());
+    EXPECT_EQ(out.wt_error, WT_ROLLBACK);
+    EXPECT_EQ(out.error_class, TxnErrorClass::Rollback);
+    EXPECT_TRUE(out.retryable_on_new_session());
+    EXPECT_NE(out.message.find("stats journal write failed"), std::string::npos);
+    EXPECT_TRUE(session->poisoned());
 }
 
 // ★ 毒化时后端事务可能仍开着 ⇒ close() 必须回滚 ✓

@@ -32,6 +32,8 @@ namespace wt {
 }
 
 // ==================== 显式 WT session 路径（admin / meta）====================
+/// 带原始 WT 返回码的写入（0 = 成功）；需要区分可重试错误时使用。
+int table_put_code(WT_SESSION* session, const std::string& table, std::string_view key, std::string_view value);
 bool table_put(WT_SESSION* session, const std::string& table, std::string_view key, std::string_view value);
 [[nodiscard]] std::optional<std::string> table_get(WT_SESSION* session, const std::string& table, std::string_view key);
 bool table_del(WT_SESSION* session, const std::string& table, std::string_view key);

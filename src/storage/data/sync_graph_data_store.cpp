@@ -557,12 +557,12 @@ bool SyncGraphDataStore::checkpointStats() {
     return true;
 }
 
-bool SyncGraphDataStore::writeStatsJournal(WT_SESSION* session, uint64_t seq, const StatsDelta& delta) {
+int SyncGraphDataStore::writeStatsJournal(WT_SESSION* session, uint64_t seq, const StatsDelta& delta) {
     if (session == nullptr || delta.empty())
-        return true;
+        return 0;
     const std::string key = encodeStatsJournalKey(seq);
     const std::string value = encodeStatsDelta(delta);
-    return wt::table_put(session, TABLE_STATS_JOURNAL, key, value);
+    return wt::table_put_code(session, TABLE_STATS_JOURNAL, key, value);
 }
 
 bool SyncGraphDataStore::insertVertex(GraphSession& gs, VertexId vid,

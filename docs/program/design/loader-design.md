@@ -747,6 +747,23 @@ CREATE UNIQUE INDEX idx_membership_tenantId_userId_unique FOR (n:membership) ON 
 
 > 与 neo4j 的差异：neo4j 那边 `sed` 把 `:LABEL` 值改成首字母大写、并把属性放在该标签下；我们用 `case: capitalize` 得到同样的标签名，但属性始终在 `place` 下。查询写 `MATCH (n:City)` 两边都通（顶点带该标签），但 `MATCH (n:City {name:...})` 的属性解析按各自引擎的规则走。
 
+### 6.5 批量提交错误分类与 loader 重试
+
+服务端不为批量导入做内部重试：每个 `batchInsertVertices` / `batchInsertEdges` RPC 只尝试
+一次事务，失败时返回声明的 Thrift `BatchInsertError`（`retryable` / `error_class` /
+`wt_error` / `message`）。只有 WT 已确认未提交的 `Busy` / `Rollback` 才会标记
+`retryable=true`；`WT_PANIC`、`WT_CACHE_OVERFLOW`、`Unknown` 和配置错误均为不可重试。
+
+loader 对 `retryable=true` 的响应做无限重试（每次固定等待 500ms），首次失败后把所有批量
+RPC 降级为单并发，成功提交一次后恢复配置的并发；连续降级失败 5 分钟输出 ERROR。
+`loadAll` 在点/边阶段共享同一个 `BatchRetryGate`，`loadVertices`/`loadEdges` 也接受可选的
+共享 gate；任一 worker 遇到不可恢复错误时 abort 该 gate。
+RPC 超时、连接断开和 generic 异常视为结果未知，loader 不自动重试，避免服务端可能已经
+提交时重复写入边；要支持未知结果重试需要在协议层引入 batch 幂等标识。任一 worker
+遇到不可恢复错误时立即 abort 共享的重试闸门，唤醒并停止其他 worker 的无限重试；
+CSV 行回调逐行检查 abort，批量失败的错误信息带文件名、批次行数与该批次结束的物理行号，
+其他 worker 也会在下一行/批次边界退出（fail-fast）。
+
 ---
 
 ## 7. Loader 改动
@@ -1105,3 +1122,10 @@ CREATE CONSTRAINT ON (n:Person) ASSERT n.id IS UNIQUE;
 
 进度按**处理过的记录数**推进（批大小 × 已提交批数），完成行再给出「写入 / 跳过」两个口径
 （主键重复 first-wins、端点未解析都会让写入数小于处理数）。因此进度 100% 不等于「写入数 = 行数」。
+
+### 12.6 RPC 超时/断连后的重复边风险
+
+loader 只对服务端明确返回的 `retryable=true`（WT 已确认事务未提交）失败重试。RPC 超时
+或连接断开时结果未知（服务端可能已提交或仍在执行），当前直接失败、不自动重试；用户
+重跑导入可能因此产生重复边（边没有唯一约束）。彻底解决需要协议层 batch 幂等标识，
+见 [known-defects.md](../../development/known-defects.md) §15。

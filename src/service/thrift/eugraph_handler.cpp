@@ -1388,6 +1388,19 @@ PropertyValue EuGraphHandler::thriftToPropertyValue(const thrift_service::Proper
     }
 }
 
+namespace {
+
+[[noreturn]] void throwBatchInsertError(const BatchImportException& e) {
+    thrift_service::BatchInsertError err;
+    err.retryable() = e.retryable();
+    err.error_class() = e.error_class();
+    err.wt_error() = e.wt_error();
+    err.message() = e.what();
+    throw err;
+}
+
+} // namespace
+
 folly::coro::Task<std::unique_ptr<thrift_service::BatchInsertVerticesResult>>
 EuGraphHandler::co_batchInsertVertices(std::unique_ptr<std::string> label_name,
                                        std::unique_ptr<std::vector<thrift_service::VertexRecord>> records,
@@ -1413,7 +1426,12 @@ EuGraphHandler::co_batchInsertVertices(std::unique_ptr<std::string> label_name,
         entries.push_back(std::move(entry));
     }
 
-    auto outcome = co_await graph_service_.batchInsertVertices(*label_name, std::move(entries), *graph_name);
+    GraphService::BatchInsertVerticesOutcome outcome;
+    try {
+        outcome = co_await graph_service_.batchInsertVertices(*label_name, std::move(entries), *graph_name);
+    } catch (const BatchImportException& e) {
+        throwBatchInsertError(e);
+    }
 
     auto resp = std::make_unique<thrift_service::BatchInsertVerticesResult>();
     resp->vertex_ids()->reserve(outcome.vertex_ids.size());
@@ -1459,8 +1477,13 @@ EuGraphHandler::co_batchInsertEdges(std::unique_ptr<std::string> edge_label_name
         entries.push_back(std::move(entry));
     }
 
-    auto [inserted, skipped] =
-        co_await graph_service_.batchInsertEdges(*edge_label_name, std::move(entries), *graph_name);
+    std::pair<int32_t, int32_t> counts{0, 0};
+    try {
+        counts = co_await graph_service_.batchInsertEdges(*edge_label_name, std::move(entries), *graph_name);
+    } catch (const BatchImportException& e) {
+        throwBatchInsertError(e);
+    }
+    auto [inserted, skipped] = counts;
 
     auto resp = std::make_unique<thrift_service::BatchInsertEdgesResult>();
     resp->inserted() = inserted;

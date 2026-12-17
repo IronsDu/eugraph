@@ -157,8 +157,8 @@ class ServiceHandler<::eugraph::thrift_service::EuGraphService> : public apache:
 namespace detail {
 template <> struct TSchemaAssociation<::eugraph::thrift_service::EuGraphService, false> {
   static ::folly::Range<const ::std::string_view*>(*bundle)();
-  static constexpr int64_t programId = 7395737359629119015;
-  static constexpr ::std::string_view definitionKey = {"\x51\xbc\xa4\x51\x0e\x2e\xa1\x71\xce\x6a\x7c\x1b\x4c\x59\x2c\x08", 16};
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\xb5\x97\x83\xcf\x7f\x24\x80\xfa\xff\x96\xb4\x16\xba\x14\x30\x58", 16};
 };
 }
 } // namespace apache::thrift

@@ -72,6 +72,10 @@ struct inserted;
 struct duplicate_pk;
 struct inserted;
 struct skipped_unresolved;
+struct retryable;
+struct error_class;
+struct wt_error;
+struct message;
 struct bool_val;
 struct int_val;
 struct double_val;
@@ -361,6 +365,22 @@ APACHE_THRIFT_DEFINE_ACCESSOR(inserted);
 #ifndef APACHE_THRIFT_ACCESSOR_skipped_unresolved
 #define APACHE_THRIFT_ACCESSOR_skipped_unresolved
 APACHE_THRIFT_DEFINE_ACCESSOR(skipped_unresolved);
+#endif
+#ifndef APACHE_THRIFT_ACCESSOR_retryable
+#define APACHE_THRIFT_ACCESSOR_retryable
+APACHE_THRIFT_DEFINE_ACCESSOR(retryable);
+#endif
+#ifndef APACHE_THRIFT_ACCESSOR_error_class
+#define APACHE_THRIFT_ACCESSOR_error_class
+APACHE_THRIFT_DEFINE_ACCESSOR(error_class);
+#endif
+#ifndef APACHE_THRIFT_ACCESSOR_wt_error
+#define APACHE_THRIFT_ACCESSOR_wt_error
+APACHE_THRIFT_DEFINE_ACCESSOR(wt_error);
+#endif
+#ifndef APACHE_THRIFT_ACCESSOR_message
+#define APACHE_THRIFT_ACCESSOR_message
+APACHE_THRIFT_DEFINE_ACCESSOR(message);
 #endif
 #ifndef APACHE_THRIFT_ACCESSOR_bool_val
 #define APACHE_THRIFT_ACCESSOR_bool_val
@@ -686,6 +706,7 @@ class VertexRecord;
 class EdgeRecord;
 class BatchInsertVerticesResult;
 class BatchInsertEdgesResult;
+class BatchInsertError;
 class ResultValue;
 class ResultRow;
 class QueryStreamMeta;
@@ -5429,6 +5450,319 @@ unsigned long BatchInsertEdgesResult::read(Protocol_* iprot) {
 }
 
 
+/** Glean {"file": "proto/eugraph.thrift", "name": "BatchInsertError", "kind": "exception" } */
+class FOLLY_EXPORT BatchInsertError : public virtual apache::thrift::TException {
+ private:
+  friend struct ::apache::thrift::detail::st::struct_private_access;
+  template<class> friend struct ::apache::thrift::detail::invoke_reffer;
+
+  //  used by a static_assert in the corresponding source
+  static constexpr bool __fbthrift_cpp2_gen_json = false;
+  static constexpr bool __fbthrift_cpp2_is_runtime_annotation = false;
+  static std::string_view __fbthrift_get_field_name(::apache::thrift::FieldOrdinal ord);
+  static std::string_view __fbthrift_get_class_name();
+  template <class ...>
+  FOLLY_ERASE static constexpr std::string_view __fbthrift_get_module_name() noexcept {
+    return "eugraph";
+  }
+  static constexpr std::size_t __fbthrift_num_fields = 4;
+
+  static constexpr const int16_t __fbthrift_reflection_field_ids[] = {0,1,2,3,4};
+
+  using __fbthrift_reflection_idents = folly::tag_t<
+    ::apache::thrift::ident::retryable,
+    ::apache::thrift::ident::error_class,
+    ::apache::thrift::ident::wt_error,
+    ::apache::thrift::ident::message
+  >;
+
+  using __fbthrift_reflection_type_tags = folly::tag_t<
+    ::apache::thrift::type::bool_t,
+    ::apache::thrift::type::string_t,
+    ::apache::thrift::type::i32_t,
+    ::apache::thrift::type::string_t
+  >;
+  void __fbthrift_clear();
+  void __fbthrift_clear_terse_fields();
+  bool __fbthrift_is_empty() const;
+  static constexpr ::apache::thrift::ExceptionKind __fbthrift_cpp2_gen_exception_kind =
+         ::apache::thrift::ExceptionKind::UNSPECIFIED;
+  static constexpr ::apache::thrift::ExceptionSafety __fbthrift_cpp2_gen_exception_safety =
+         ::apache::thrift::ExceptionSafety::UNSPECIFIED;
+  static constexpr ::apache::thrift::ExceptionBlame __fbthrift_cpp2_gen_exception_blame =
+         ::apache::thrift::ExceptionBlame::UNSPECIFIED;
+
+ public:
+  using __fbthrift_cpp2_type = BatchInsertError;
+  static constexpr bool __fbthrift_cpp2_is_union =
+    false;
+  static constexpr bool __fbthrift_cpp2_uses_op_encode =
+    false;
+
+
+ public:
+
+  BatchInsertError();
+
+  // FragileConstructor for use in initialization lists only.
+  [[deprecated("This constructor is deprecated")]]
+  BatchInsertError(apache::thrift::FragileConstructor, bool retryable__arg, ::std::string error_class__arg, ::std::int32_t wt_error__arg, ::std::string message__arg);
+
+  BatchInsertError(BatchInsertError&&) noexcept;
+
+  BatchInsertError(const BatchInsertError& src);
+
+
+  BatchInsertError& operator=(BatchInsertError&&) noexcept;
+  BatchInsertError& operator=(const BatchInsertError& src);
+
+  ~BatchInsertError() override;
+
+ private:
+  bool __fbthrift_field_retryable;
+ private:
+  ::std::string __fbthrift_field_error_class;
+ private:
+  ::std::int32_t __fbthrift_field_wt_error;
+ private:
+  ::std::string __fbthrift_field_message;
+ private:
+  apache::thrift::detail::isset_bitset<4, apache::thrift::detail::IssetBitsetOption::Unpacked> __isset;
+
+ public:
+
+  bool operator==(const BatchInsertError&) const;
+  bool operator<(const BatchInsertError&) const;
+
+  /** Glean { "field": "retryable" } */
+  template <typename..., typename fbthrift_T = bool>
+  FOLLY_ERASE ::apache::thrift::field_ref<const fbthrift_T&> retryable_ref() const& {
+    return {this->__fbthrift_field_retryable, __isset.at(0), __isset.bit(0)};
+  }
+
+  /** Glean { "field": "retryable" } */
+  template <typename..., typename fbthrift_T = bool>
+  FOLLY_ERASE ::apache::thrift::field_ref<fbthrift_T&> retryable_ref() & {
+    return {this->__fbthrift_field_retryable, __isset.at(0), __isset.bit(0)};
+  }
+
+  /** Glean { "field": "retryable" } */
+  template <typename..., typename fbthrift_T = bool>
+  FOLLY_ERASE ::apache::thrift::field_ref<fbthrift_T&&> retryable_ref() && {
+    return {static_cast<fbthrift_T&&>(this->__fbthrift_field_retryable), __isset.at(0), __isset.bit(0)};
+  }
+
+  /** Glean { "field": "retryable" } */
+  template <typename..., typename fbthrift_T = bool>
+  FOLLY_ERASE ::apache::thrift::field_ref<const fbthrift_T&> retryable() const& {
+    return {this->__fbthrift_field_retryable, __isset.at(0), __isset.bit(0)};
+  }
+
+  /** Glean { "field": "retryable" } */
+  template <typename..., typename fbthrift_T = bool>
+  FOLLY_ERASE ::apache::thrift::field_ref<fbthrift_T&> retryable() & {
+    return {this->__fbthrift_field_retryable, __isset.at(0), __isset.bit(0)};
+  }
+
+  /** Glean { "field": "retryable" } */
+  template <typename..., typename fbthrift_T = bool>
+  FOLLY_ERASE ::apache::thrift::field_ref<fbthrift_T&&> retryable() && {
+    return {static_cast<fbthrift_T&&>(this->__fbthrift_field_retryable), __isset.at(0), __isset.bit(0)};
+  }
+
+  /** Glean { "field": "error_class" } */
+  template <typename..., typename fbthrift_T = ::std::string>
+  FOLLY_ERASE ::apache::thrift::field_ref<const fbthrift_T&> error_class_ref() const& {
+    return {this->__fbthrift_field_error_class, __isset.at(1), __isset.bit(1)};
+  }
+
+  /** Glean { "field": "error_class" } */
+  template <typename..., typename fbthrift_T = ::std::string>
+  FOLLY_ERASE ::apache::thrift::field_ref<fbthrift_T&> error_class_ref() & {
+    return {this->__fbthrift_field_error_class, __isset.at(1), __isset.bit(1)};
+  }
+
+  /** Glean { "field": "error_class" } */
+  template <typename..., typename fbthrift_T = ::std::string>
+  FOLLY_ERASE ::apache::thrift::field_ref<fbthrift_T&&> error_class_ref() && {
+    return {static_cast<fbthrift_T&&>(this->__fbthrift_field_error_class), __isset.at(1), __isset.bit(1)};
+  }
+
+  /** Glean { "field": "error_class" } */
+  template <typename..., typename fbthrift_T = ::std::string>
+  FOLLY_ERASE ::apache::thrift::field_ref<const fbthrift_T&> error_class() const& {
+    return {this->__fbthrift_field_error_class, __isset.at(1), __isset.bit(1)};
+  }
+
+  /** Glean { "field": "error_class" } */
+  template <typename..., typename fbthrift_T = ::std::string>
+  FOLLY_ERASE ::apache::thrift::field_ref<fbthrift_T&> error_class() & {
+    return {this->__fbthrift_field_error_class, __isset.at(1), __isset.bit(1)};
+  }
+
+  /** Glean { "field": "error_class" } */
+  template <typename..., typename fbthrift_T = ::std::string>
+  FOLLY_ERASE ::apache::thrift::field_ref<fbthrift_T&&> error_class() && {
+    return {static_cast<fbthrift_T&&>(this->__fbthrift_field_error_class), __isset.at(1), __isset.bit(1)};
+  }
+
+  /** Glean { "field": "wt_error" } */
+  template <typename..., typename fbthrift_T = ::std::int32_t>
+  FOLLY_ERASE ::apache::thrift::field_ref<const fbthrift_T&> wt_error_ref() const& {
+    return {this->__fbthrift_field_wt_error, __isset.at(2), __isset.bit(2)};
+  }
+
+  /** Glean { "field": "wt_error" } */
+  template <typename..., typename fbthrift_T = ::std::int32_t>
+  FOLLY_ERASE ::apache::thrift::field_ref<fbthrift_T&> wt_error_ref() & {
+    return {this->__fbthrift_field_wt_error, __isset.at(2), __isset.bit(2)};
+  }
+
+  /** Glean { "field": "wt_error" } */
+  template <typename..., typename fbthrift_T = ::std::int32_t>
+  FOLLY_ERASE ::apache::thrift::field_ref<fbthrift_T&&> wt_error_ref() && {
+    return {static_cast<fbthrift_T&&>(this->__fbthrift_field_wt_error), __isset.at(2), __isset.bit(2)};
+  }
+
+  /** Glean { "field": "wt_error" } */
+  template <typename..., typename fbthrift_T = ::std::int32_t>
+  FOLLY_ERASE ::apache::thrift::field_ref<const fbthrift_T&> wt_error() const& {
+    return {this->__fbthrift_field_wt_error, __isset.at(2), __isset.bit(2)};
+  }
+
+  /** Glean { "field": "wt_error" } */
+  template <typename..., typename fbthrift_T = ::std::int32_t>
+  FOLLY_ERASE ::apache::thrift::field_ref<fbthrift_T&> wt_error() & {
+    return {this->__fbthrift_field_wt_error, __isset.at(2), __isset.bit(2)};
+  }
+
+  /** Glean { "field": "wt_error" } */
+  template <typename..., typename fbthrift_T = ::std::int32_t>
+  FOLLY_ERASE ::apache::thrift::field_ref<fbthrift_T&&> wt_error() && {
+    return {static_cast<fbthrift_T&&>(this->__fbthrift_field_wt_error), __isset.at(2), __isset.bit(2)};
+  }
+
+  /** Glean { "field": "message" } */
+  template <typename..., typename fbthrift_T = ::std::string>
+  FOLLY_ERASE ::apache::thrift::field_ref<const fbthrift_T&> message_ref() const& {
+    return {this->__fbthrift_field_message, __isset.at(3), __isset.bit(3)};
+  }
+
+  /** Glean { "field": "message" } */
+  template <typename..., typename fbthrift_T = ::std::string>
+  FOLLY_ERASE ::apache::thrift::field_ref<fbthrift_T&> message_ref() & {
+    return {this->__fbthrift_field_message, __isset.at(3), __isset.bit(3)};
+  }
+
+  /** Glean { "field": "message" } */
+  template <typename..., typename fbthrift_T = ::std::string>
+  FOLLY_ERASE ::apache::thrift::field_ref<fbthrift_T&&> message_ref() && {
+    return {static_cast<fbthrift_T&&>(this->__fbthrift_field_message), __isset.at(3), __isset.bit(3)};
+  }
+
+  /** Glean { "field": "message" } */
+  template <typename..., typename fbthrift_T = ::std::string>
+  FOLLY_ERASE ::apache::thrift::field_ref<const fbthrift_T&> message() const& {
+    return {this->__fbthrift_field_message, __isset.at(3), __isset.bit(3)};
+  }
+
+  /** Glean { "field": "message" } */
+  template <typename..., typename fbthrift_T = ::std::string>
+  FOLLY_ERASE ::apache::thrift::field_ref<fbthrift_T&> message() & {
+    return {this->__fbthrift_field_message, __isset.at(3), __isset.bit(3)};
+  }
+
+  /** Glean { "field": "message" } */
+  template <typename..., typename fbthrift_T = ::std::string>
+  FOLLY_ERASE ::apache::thrift::field_ref<fbthrift_T&&> message() && {
+    return {static_cast<fbthrift_T&&>(this->__fbthrift_field_message), __isset.at(3), __isset.bit(3)};
+  }
+
+  /** Glean { "field": "retryable" } */
+  [[deprecated("Use `FOO.retryable().value()` instead of `FOO.get_retryable()`")]]
+  bool get_retryable() const;
+
+  /** Glean { "field": "retryable" } */
+  [[deprecated("Use `FOO.retryable() = BAR` instead of `FOO.set_retryable(BAR)`")]]
+  bool& set_retryable(bool retryable_);
+
+  /** Glean { "field": "error_class" } */
+  [[deprecated("Use `FOO.error_class().value()` instead of `FOO.get_error_class()`")]]
+  const ::std::string& get_error_class() const& {
+    return __fbthrift_field_error_class;
+  }
+
+  /** Glean { "field": "error_class" } */
+  [[deprecated("Use `FOO.error_class().value()` instead of `FOO.get_error_class()`")]]
+  ::std::string get_error_class() && {
+    return static_cast<::std::string&&>(__fbthrift_field_error_class);
+  }
+
+  /** Glean { "field": "error_class" } */
+  template <typename T_BatchInsertError_error_class_struct_setter = ::std::string>
+  [[deprecated("Use `FOO.error_class() = BAR` instead of `FOO.set_error_class(BAR)`")]]
+  ::std::string& set_error_class(T_BatchInsertError_error_class_struct_setter&& error_class_) {
+    error_class_ref() = std::forward<T_BatchInsertError_error_class_struct_setter>(error_class_);
+    return __fbthrift_field_error_class;
+  }
+
+  /** Glean { "field": "wt_error" } */
+  [[deprecated("Use `FOO.wt_error().value()` instead of `FOO.get_wt_error()`")]]
+  ::std::int32_t get_wt_error() const;
+
+  /** Glean { "field": "wt_error" } */
+  [[deprecated("Use `FOO.wt_error() = BAR` instead of `FOO.set_wt_error(BAR)`")]]
+  ::std::int32_t& set_wt_error(::std::int32_t wt_error_);
+
+  /** Glean { "field": "message" } */
+  [[deprecated("Use `FOO.message().value()` instead of `FOO.get_message()`")]]
+  const ::std::string& get_message() const& {
+    return __fbthrift_field_message;
+  }
+
+  /** Glean { "field": "message" } */
+  [[deprecated("Use `FOO.message().value()` instead of `FOO.get_message()`")]]
+  ::std::string get_message() && {
+    return static_cast<::std::string&&>(__fbthrift_field_message);
+  }
+
+  /** Glean { "field": "message" } */
+  template <typename T_BatchInsertError_message_struct_setter = ::std::string>
+  [[deprecated("Use `FOO.message() = BAR` instead of `FOO.set_message(BAR)`")]]
+  ::std::string& set_message(T_BatchInsertError_message_struct_setter&& message_) {
+    message_ref() = std::forward<T_BatchInsertError_message_struct_setter>(message_);
+    return __fbthrift_field_message;
+  }
+
+  template <class Protocol_>
+  unsigned long read(Protocol_* iprot);
+  template <class Protocol_>
+  uint32_t serializedSize(Protocol_ const* prot_) const;
+  template <class Protocol_>
+  uint32_t serializedSizeZC(Protocol_ const* prot_) const;
+  template <class Protocol_>
+  uint32_t write(Protocol_* prot_) const;
+
+  const char* what() const noexcept override {
+    return "::eugraph::thrift_service::BatchInsertError";
+  }
+
+ private:
+  template <class Protocol_>
+  void readNoXfer(Protocol_* iprot);
+
+  friend class ::apache::thrift::Cpp2Ops<BatchInsertError>;
+  friend void swap(BatchInsertError& a, BatchInsertError& b);
+};
+
+template <class Protocol_>
+unsigned long BatchInsertError::read(Protocol_* iprot) {
+  auto _xferStart = iprot->getCursorPosition();
+  readNoXfer(iprot);
+  return iprot->getCursorPosition() - _xferStart;
+}
+
+
 /** Glean {"file": "proto/eugraph.thrift", "name": "ResultValue", "kind": "union" } */
 class ResultValue final  {
  private:
@@ -8621,117 +8955,122 @@ template <> struct TEnumTraits<::eugraph::thrift_service::ResultValue::Type> {
 namespace apache::thrift::detail {
 template <> struct TSchemaAssociation<::eugraph::thrift_service::PropertyDefThrift, false> {
   static ::folly::Range<const ::std::string_view*>(*bundle)();
-  static constexpr int64_t programId = 7395737359629119015;
-  static constexpr ::std::string_view definitionKey = {"\xb5\x29\xf3\x6e\xd3\xcd\xdf\x1b\xcb\x41\x93\x15\xc1\xa9\x1a\xeb", 16};
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\x51\x34\x65\xfe\x2a\x09\x5e\x27\xac\x27\x08\x41\x85\x05\x8f\x78", 16};
 };
 template <> struct TSchemaAssociation<::eugraph::thrift_service::DateTimeValueThrift, false> {
   static ::folly::Range<const ::std::string_view*>(*bundle)();
-  static constexpr int64_t programId = 7395737359629119015;
-  static constexpr ::std::string_view definitionKey = {"\xc3\x3f\x65\x11\xf0\xef\xc5\x65\xa9\xe7\xc9\x76\x82\x4d\xb3\x97", 16};
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\x85\xc5\xbb\x02\xf0\x70\x9c\x24\x75\xb9\xa7\xc0\xca\xa6\xed\xfe", 16};
 };
 template <> struct TSchemaAssociation<::eugraph::thrift_service::TimeValueThrift, false> {
   static ::folly::Range<const ::std::string_view*>(*bundle)();
-  static constexpr int64_t programId = 7395737359629119015;
-  static constexpr ::std::string_view definitionKey = {"\x4a\x2a\x06\x50\x11\x39\x19\x29\x01\xf6\x17\xba\xfd\xf5\x15\x34", 16};
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\x6c\xe3\x99\x12\x76\x2f\xa8\xc2\xb4\x1f\x47\x09\x72\xa9\xfd\xd9", 16};
 };
 template <> struct TSchemaAssociation<::eugraph::thrift_service::DurationValueThrift, false> {
   static ::folly::Range<const ::std::string_view*>(*bundle)();
-  static constexpr int64_t programId = 7395737359629119015;
-  static constexpr ::std::string_view definitionKey = {"\xa5\x86\x9b\xb9\xcf\xfb\x1a\xf8\x69\x89\xdb\xef\xcf\x0c\x4f\x33", 16};
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\x65\xab\x1d\xe2\xf5\x1a\x5e\xe2\x40\x1f\x1d\x9e\x28\x73\xc5\xd1", 16};
 };
 template <> struct TSchemaAssociation<::eugraph::thrift_service::PropertyValueThrift, false> {
   static ::folly::Range<const ::std::string_view*>(*bundle)();
-  static constexpr int64_t programId = 7395737359629119015;
-  static constexpr ::std::string_view definitionKey = {"\x49\xb4\x16\x8a\x68\xa5\x48\xda\xf6\x99\x0b\x35\x08\xdf\x6b\x2d", 16};
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\x87\x7a\x91\x50\x4d\xa0\x03\x3f\x0a\xbf\x22\xe0\x6d\x52\x71\x4d", 16};
 };
 template <> struct TSchemaAssociation<::eugraph::thrift_service::LabelInfo, false> {
   static ::folly::Range<const ::std::string_view*>(*bundle)();
-  static constexpr int64_t programId = 7395737359629119015;
-  static constexpr ::std::string_view definitionKey = {"\x66\x85\x9a\xc3\x46\x52\x89\xcf\x6a\x56\x4b\x59\xdf\xb2\x8d\x14", 16};
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\x6b\xfb\xa3\x60\x32\x2d\xc7\xee\x5d\x02\x79\x2e\xe8\x63\x31\x81", 16};
 };
 template <> struct TSchemaAssociation<::eugraph::thrift_service::EdgeLabelInfo, false> {
   static ::folly::Range<const ::std::string_view*>(*bundle)();
-  static constexpr int64_t programId = 7395737359629119015;
-  static constexpr ::std::string_view definitionKey = {"\x80\x6d\xc6\x46\xc2\x17\x80\x5b\x0c\x5b\x30\x6c\x96\xbc\x8b\x38", 16};
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\x6c\x53\xa8\x73\x41\x11\xc9\xd8\x34\x2f\x82\xa4\x51\xa8\xcd\x23", 16};
 };
 template <> struct TSchemaAssociation<::eugraph::thrift_service::PkKey, false> {
   static ::folly::Range<const ::std::string_view*>(*bundle)();
-  static constexpr int64_t programId = 7395737359629119015;
-  static constexpr ::std::string_view definitionKey = {"\x28\x7c\xda\x0b\xef\x96\x3b\x04\x6c\x4c\xa0\xb9\x24\xc4\x06\xb3", 16};
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\x1f\x41\x59\xd9\xb5\x28\xf7\x02\x6b\xf9\x35\x6a\x20\x4f\xa9\xfb", 16};
 };
 template <> struct TSchemaAssociation<::eugraph::thrift_service::PkRef, false> {
   static ::folly::Range<const ::std::string_view*>(*bundle)();
-  static constexpr int64_t programId = 7395737359629119015;
-  static constexpr ::std::string_view definitionKey = {"\x4e\x53\xf5\xc0\xba\xb3\xb3\xe4\xec\xba\x80\xd6\x8a\x01\x65\xaf", 16};
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\xff\xb2\xa3\x54\x9b\xa4\xa6\x58\xf7\x82\xc4\x4c\x22\xb8\x50\xe6", 16};
 };
 template <> struct TSchemaAssociation<::eugraph::thrift_service::VertexRecord, false> {
   static ::folly::Range<const ::std::string_view*>(*bundle)();
-  static constexpr int64_t programId = 7395737359629119015;
-  static constexpr ::std::string_view definitionKey = {"\x07\xc0\xfe\x52\xeb\x30\xeb\x94\x7d\xca\xda\x7e\x4b\x99\x85\x9d", 16};
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\x19\xc2\x25\x62\x5f\x38\x80\x33\x77\xf2\x3e\x96\x2a\xf7\x33\xb4", 16};
 };
 template <> struct TSchemaAssociation<::eugraph::thrift_service::EdgeRecord, false> {
   static ::folly::Range<const ::std::string_view*>(*bundle)();
-  static constexpr int64_t programId = 7395737359629119015;
-  static constexpr ::std::string_view definitionKey = {"\x7b\xc7\x80\xf6\xc1\x37\xac\xf3\x3e\x68\x1f\x9c\x59\x06\x2b\x59", 16};
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\x57\xa7\xc8\x52\x0a\xe5\x1f\x15\x2f\x2c\xd7\xca\xda\xaa\xf9\xdd", 16};
 };
 template <> struct TSchemaAssociation<::eugraph::thrift_service::BatchInsertVerticesResult, false> {
   static ::folly::Range<const ::std::string_view*>(*bundle)();
-  static constexpr int64_t programId = 7395737359629119015;
-  static constexpr ::std::string_view definitionKey = {"\xf3\xc5\x2f\x3f\x9f\x93\x76\x1e\xc2\x17\x8a\xf9\x7d\x9e\xc5\x88", 16};
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\x79\x13\x85\x41\x90\xa3\x08\x3b\xeb\x91\x38\x27\x81\xa8\x25\x45", 16};
 };
 template <> struct TSchemaAssociation<::eugraph::thrift_service::BatchInsertEdgesResult, false> {
   static ::folly::Range<const ::std::string_view*>(*bundle)();
-  static constexpr int64_t programId = 7395737359629119015;
-  static constexpr ::std::string_view definitionKey = {"\xf2\x9a\x66\x06\xb3\xac\x2f\xb1\xaa\x65\x79\x21\x93\x76\x16\x44", 16};
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\xd8\x55\x09\x80\xd3\xcd\x44\x41\xb5\x71\x58\x2e\x7a\xd3\xe9\x2f", 16};
+};
+template <> struct TSchemaAssociation<::eugraph::thrift_service::BatchInsertError, false> {
+  static ::folly::Range<const ::std::string_view*>(*bundle)();
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\x3d\xc2\x3d\xd4\xd2\xb7\x64\xce\xce\xad\x0a\x1e\x55\xe7\x1e\x32", 16};
 };
 template <> struct TSchemaAssociation<::eugraph::thrift_service::ResultValue, false> {
   static ::folly::Range<const ::std::string_view*>(*bundle)();
-  static constexpr int64_t programId = 7395737359629119015;
-  static constexpr ::std::string_view definitionKey = {"\x47\x45\x12\xa3\x3d\x89\x64\x51\x08\x61\xc1\xb1\xb5\xe2\x97\x6e", 16};
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\x01\xa9\x36\x8b\xbc\x4f\xc8\xf5\xb5\x75\x4f\x3f\xe9\x22\x9e\x4d", 16};
 };
 template <> struct TSchemaAssociation<::eugraph::thrift_service::ResultRow, false> {
   static ::folly::Range<const ::std::string_view*>(*bundle)();
-  static constexpr int64_t programId = 7395737359629119015;
-  static constexpr ::std::string_view definitionKey = {"\xb6\x9b\xa6\x64\x0a\x35\x2c\xa6\x41\xd1\x78\x36\x05\x4e\xea\x37", 16};
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\xc4\xe8\x02\x64\xaf\x1b\xa5\x34\x23\xa0\x06\x75\x7f\x47\x43\x5e", 16};
 };
 template <> struct TSchemaAssociation<::eugraph::thrift_service::QueryStreamMeta, false> {
   static ::folly::Range<const ::std::string_view*>(*bundle)();
-  static constexpr int64_t programId = 7395737359629119015;
-  static constexpr ::std::string_view definitionKey = {"\xf0\x56\x1d\x1e\x0c\x94\xa3\x61\x0f\xc2\x4e\xef\xe6\x3d\x77\x85", 16};
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\x03\x01\xec\xfc\xa4\x91\x85\xa6\x82\x91\x11\x2d\xe6\x5e\x56\xd5", 16};
 };
 template <> struct TSchemaAssociation<::eugraph::thrift_service::ProfileNode, false> {
   static ::folly::Range<const ::std::string_view*>(*bundle)();
-  static constexpr int64_t programId = 7395737359629119015;
-  static constexpr ::std::string_view definitionKey = {"\xd0\x7a\x5d\x82\x5f\xe5\x8a\xd7\x92\x86\x86\x1f\xdb\x02\x92\x02", 16};
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\x23\x63\x68\xb8\xd1\x4e\x5d\x5f\x66\xda\xa2\x56\xe9\x2a\x89\xb8", 16};
 };
 template <> struct TSchemaAssociation<::eugraph::thrift_service::QueryProfile, false> {
   static ::folly::Range<const ::std::string_view*>(*bundle)();
-  static constexpr int64_t programId = 7395737359629119015;
-  static constexpr ::std::string_view definitionKey = {"\xe3\x60\x8b\x4c\xdf\xf2\x1b\x03\x7e\x0c\x1b\xfa\xf7\xa0\x9f\x17", 16};
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\xb2\xae\xbe\x30\x0f\x9e\x92\x11\x36\x7d\x2a\x14\x4d\x4a\x05\xe4", 16};
 };
 template <> struct TSchemaAssociation<::eugraph::thrift_service::ResultRowBatch, false> {
   static ::folly::Range<const ::std::string_view*>(*bundle)();
-  static constexpr int64_t programId = 7395737359629119015;
-  static constexpr ::std::string_view definitionKey = {"\x57\x93\x78\xf6\xaf\x40\x45\xdc\xc4\xe4\xdf\xfd\x1b\xc5\xf6\xa0", 16};
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\x2a\x03\x9c\x35\x03\xae\xa8\xd4\x12\xe8\xa9\xc4\x6a\x34\x56\x7a", 16};
 };
 template <> struct TSchemaAssociation<::eugraph::thrift_service::GraphInfo, false> {
   static ::folly::Range<const ::std::string_view*>(*bundle)();
-  static constexpr int64_t programId = 7395737359629119015;
-  static constexpr ::std::string_view definitionKey = {"\x03\x0d\x0a\xb5\x6c\xcd\x64\x40\x85\x06\x30\x42\x48\xf9\x7f\xa2", 16};
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\xf1\x93\xd3\xc9\x2b\x9c\xdd\x8e\x99\x78\xef\xb1\x71\xfd\xed\x91", 16};
 };
 template <> struct TSchemaAssociation<::eugraph::thrift_service::PropertyType, true> {
   static ::folly::Range<const ::std::string_view*>(*bundle)();
-  static constexpr int64_t programId = 7395737359629119015;
-  static constexpr ::std::string_view definitionKey = {"\x25\xba\x29\x79\x02\x49\x0c\x15\xe5\xce\xac\xb1\xd8\x66\xe0\x3c", 16};
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\xc2\x35\xae\x29\x5e\xf1\xa0\x6d\x7d\xc3\x65\xfb\xdd\x18\xc0\xc6", 16};
 };
 template <> struct TSchemaAssociation<::eugraph::thrift_service::DateTimeKind, true> {
   static ::folly::Range<const ::std::string_view*>(*bundle)();
-  static constexpr int64_t programId = 7395737359629119015;
-  static constexpr ::std::string_view definitionKey = {"\xb0\x84\x38\xa5\x57\x27\xce\x69\x34\xf6\xc8\x57\x03\x39\x6c\x5f", 16};
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\xe0\x14\xf7\x27\x67\x9b\x21\x2f\x6d\x92\x8d\x10\x78\xf4\xee\xb0", 16};
 };
 template <> struct TSchemaAssociation<::eugraph::thrift_service::TimeKind, true> {
   static ::folly::Range<const ::std::string_view*>(*bundle)();
-  static constexpr int64_t programId = 7395737359629119015;
-  static constexpr ::std::string_view definitionKey = {"\x7b\xb4\x35\x7b\xb4\x8e\x46\x9c\x16\x07\x23\x48\xd6\xa3\x20\x73", 16};
+  static constexpr int64_t programId = -6402550245749687547;
+  static constexpr ::std::string_view definitionKey = {"\x44\x95\xa0\x51\x47\x5c\x49\x85\xa2\xd9\x95\x55\x3a\x90\x50\x35", 16};
 };
 } // namespace apache::thrift::detail
