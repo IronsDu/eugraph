@@ -431,6 +431,31 @@ std::unique_ptr<GraphInstance> GraphManager::openGraphInstanceUnchecked(uint32_t
         spdlog::error("[index] graph '{}': failed to recover/cleanup indexes: {}", name, e.what());
     }
 
+    // 2b) 不兼容索引格式：旧 unique key 布局必须重建，不能把新格式写入旧表。
+    //     规划器本来就不选，这里同时把它们落到 ERROR，避免写路径继续维护。
+    {
+        const GraphSchema schema_now = instance->async_meta->schemaSnapshot();
+        auto invalidate = [&](const LabelDef::IndexDef& idx) {
+            if (idx.index_id == 0 || indexEncodingSupported(idx))
+                return;
+            spdlog::error("[index] graph '{}': index '{}' uses unsupported encoding version {} (unique={}); "
+                          "marking ERROR (drop and rebuild required)",
+                          name, idx.name, idx.encoding_version, idx.unique);
+            if (idx.state != IndexState::ERROR)
+                folly::coro::blockingWait(instance->async_meta->updateIndexState(idx.name, IndexState::ERROR));
+        };
+        for (const auto& [lid, label] : schema_now.labels) {
+            (void)lid;
+            for (const auto& idx : label.indexes)
+                invalidate(idx);
+        }
+        for (const auto& [elid, elabel] : schema_now.edge_labels) {
+            (void)elid;
+            for (const auto& idx : elabel.indexes)
+                invalidate(idx);
+        }
+    }
+
     // 3) 运行时注册表：从持久化定义播种（PUBLIC 可被规划器选中；ERROR 只用于观测）。
     //    注册表先于 executor 声明 ⇒ executor 先销毁。
     instance->index_registry = std::make_shared<IndexRuntimeRegistry>();
@@ -442,7 +467,10 @@ std::unique_ptr<GraphInstance> GraphManager::openGraphInstanceUnchecked(uint32_t
             for (const auto& idx : label.indexes) {
                 if (idx.index_id == 0)
                     continue;
-                if (instance->index_registry->createOrUpdate(makeIndexRuntimeDescriptor(idx, lid, false)))
+                auto desc = makeIndexRuntimeDescriptor(idx, lid, false);
+                if (!indexEncodingSupported(idx))
+                    desc.initial_phase = IndexPhase::kError;
+                if (instance->index_registry->createOrUpdate(std::move(desc)))
                     ++seeded;
             }
         }
@@ -450,7 +478,10 @@ std::unique_ptr<GraphInstance> GraphManager::openGraphInstanceUnchecked(uint32_t
             for (const auto& idx : elabel.indexes) {
                 if (idx.index_id == 0)
                     continue;
-                if (instance->index_registry->createOrUpdate(makeIndexRuntimeDescriptor(idx, elid, true)))
+                auto desc = makeIndexRuntimeDescriptor(idx, elid, true);
+                if (!indexEncodingSupported(idx))
+                    desc.initial_phase = IndexPhase::kError;
+                if (instance->index_registry->createOrUpdate(std::move(desc)))
                     ++seeded;
             }
         }

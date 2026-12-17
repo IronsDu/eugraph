@@ -27,7 +27,7 @@ namespace eugraph {
 ///   - 只维护 state ∈ {WRITE_ONLY, PUBLIC} 且 index_id != 0 的索引；
 ///   - 弱 accessor 按属性名在实体的所有标签里取值，多标签冲突则跳过该条目；
 ///   - 任一 accessor 缺值则不产生条目；
-///   - unique 索引先 `checkUniqueConstraint`，冲突时**跳过**（不抛异常、不阻断导入）。
+///   - unique 索引以存储层唯一写入为最终约束；冲突是致命错误（不跳过、不重试）。
 namespace index_maint_detail {
 
 /// 在标签定义里按属性名解析 prop_id；找不到返回 UINT16_MAX。
@@ -165,7 +165,7 @@ inline std::vector<EdgeIndexEntry> collectEdgeIndexEntries(const std::unordered_
 }
 
 /// 写入顶点索引条目（批量装载路径）。统一走 sync applier：
-/// BUILDING→delta、PUBLIC→索引表、unique 只在 PUBLIC 查重；冲突计数返回给调用方。
+/// BUILDING→delta、PUBLIC→索引表；unique 冲突立即终止当前批次。
 inline int insertVertexIndexEntries(ISyncGraphDataStore& store, GraphSession& session,
                                     const std::vector<VertexIndexEntry>& entries) {
     int conflicts = 0;
@@ -179,9 +179,9 @@ inline int insertVertexIndexEntries(ISyncGraphDataStore& store, GraphSession& se
         item.directions = entry.directions;
         const auto status = applyIndexWriteSync(store, session, store.indexRegistry(), item);
         if (status == IndexWriteStatus::kUniqueConflict) {
-            spdlog::warn("Unique index constraint violated while maintaining index entry for vertex {}", entry.vid);
+            spdlog::error("Unique index constraint violated while maintaining index entry for vertex {}", entry.vid);
             ++conflicts;
-            continue;
+            break;
         }
         if (status == IndexWriteStatus::kRetryLater) {
             spdlog::error("Batch vertex index write could not be admitted (index {}); batch will fail", entry.index_id);
@@ -205,9 +205,9 @@ inline int insertEdgeIndexEntries(ISyncGraphDataStore& store, GraphSession& sess
         item.directions = entry.directions;
         const auto status = applyIndexWriteSync(store, session, store.indexRegistry(), item);
         if (status == IndexWriteStatus::kUniqueConflict) {
-            spdlog::warn("Unique edge index constraint violated while maintaining index entry for edge {}", entry.eid);
+            spdlog::error("Unique edge index constraint violated while maintaining index entry for edge {}", entry.eid);
             ++conflicts;
-            continue;
+            break;
         }
         if (status == IndexWriteStatus::kRetryLater) {
             spdlog::error("Batch edge index write could not be admitted (index {}); batch will fail", entry.index_id);

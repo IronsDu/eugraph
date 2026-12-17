@@ -107,18 +107,22 @@ inline folly::coro::Task<IndexFinalizeResult> drainDelta(const IndexFinalizeCont
         std::string last_key;
         while (true) {
             const auto result =
-                co_await store.replayDeltaBatch(ctx.index_table, ctx.delta_table, kReplayBatch, last_key);
+                co_await store.replayDeltaBatch(ctx.index_table, ctx.delta_table, kReplayBatch, last_key, ctx.unique);
             applied_total += result.applied;
             if (ctx.registry != nullptr && result.applied > 0) {
                 if (auto runtime = ctx.registry->find(ctx.index_id))
                     runtime->adjustDeltaBacklog(-static_cast<int64_t>(result.applied));
             }
             last_key = result.last_key;
+            if (auto* session = store.graphSession(); session != nullptr && session->transaction_failed())
+                break;
             if (result.applied < kReplayBatch)
                 break;
         }
         const auto outcome = co_await store.commitSession();
         if (!outcome.committed()) {
+            if (!outcome.retryable_on_new_session())
+                co_return IndexFinalizeResult{false, "drain delta: " + outcome.message};
             // WT_ROLLBACK：整批回滚后重试（设计 §7.2：不能只重试 cursor 操作）。
             continue;
         }
@@ -164,11 +168,8 @@ inline folly::coro::Task<IndexFinalizeResult> finalizeIndexBuild(const IndexFina
     if (!drained.ok)
         co_return drained;
 
-    if (ctx.unique) {
-        auto validated = co_await index_builder_detail::validateUnique(ctx);
-        if (!validated.ok)
-            co_return validated;
-    }
+    // 唯一索引的新 key 不包含 entity_id，key 本身承担唯一约束；
+    // delta 重放已在每个 value 组内完成 owner 冲突检查，无需旧布局的后缀扫描。
     co_return IndexFinalizeResult{true, {}};
 }
 

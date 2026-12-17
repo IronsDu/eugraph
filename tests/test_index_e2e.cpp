@@ -1193,6 +1193,10 @@ TEST_F(IndexE2ETest, DdlCreateUniqueIndexWithUniqueData) {
     ASSERT_TRUE(info.has_value());
     EXPECT_EQ(info->state, IndexState::PUBLIC);
     EXPECT_TRUE(info->unique);
+
+    // v3 唯一索引必须仍被规划器选中（不能因为格式版本提升而退化成全表扫）
+    const auto plan = explainQuery(executor, "MATCH (n:Person) WHERE n.name = 'alice' RETURN n");
+    EXPECT_NE(plan.find("IndexScan"), std::string::npos) << plan;
 }
 
 // ==================== Write Path Unique Constraint ====================
@@ -2222,6 +2226,72 @@ TEST_F(IndexE2ETest, UniqueBuildFailsOnConcurrentDuplicate) {
     auto rows = runQuery(writer, "MATCH (n:Person) WHERE n.email = 'dup-x' RETURN count(*)");
     ASSERT_FALSE(rows.empty());
     EXPECT_EQ(std::get<int64_t>(rows[0][0]), 2); // 全表扫仍能看到两条（约束未上线）
+}
+
+TEST_F(IndexE2ETest, UniqueBuildSucceedsWithConcurrentUniqueWrites) {
+    createLabel(
+        env, "Person",
+        {{0, "id", PropertyType::INT64, false, std::nullopt}, {1, "email", PropertyType::STRING, false, std::nullopt}});
+
+    IndexRuntimeRegistry registry;
+    env.async_data->setIndexRegistry(&registry);
+    QueryExecutor writer(*env.async_data, *env.async_meta, *env.session_pool, {});
+    writer.setSchemaGenerationTracker(env.schema_generations);
+    writer.setIndexRegistry(&registry);
+    QueryExecutor ddl(*env.async_data, *env.async_meta, *env.session_pool, {});
+    ddl.setSchemaGenerationTracker(env.schema_generations);
+    ddl.setIndexRegistry(&registry);
+
+    for (int base = 0; base < 100; base += 50) {
+        std::string query = "CREATE ";
+        for (int i = base; i < base + 50; ++i) {
+            if (i > base)
+                query += ", ";
+            query += "(p" + std::to_string(i) + ":Person {id:" + std::to_string(i) + ", email:'e" + std::to_string(i) +
+                     "'})";
+        }
+        ASSERT_TRUE(execSync(writer, query).error.empty());
+    }
+
+    ScopedEnvVar batch_env(config::kEnvIndexBackfillBatch, "32");
+    std::promise<void> batch_done;
+    auto batch_done_future = batch_done.get_future();
+    std::promise<void> release_scan;
+    auto release_future = release_scan.get_future().share();
+    std::atomic<bool> hit_once{false};
+    index_hooks::install([&](std::string_view point, uint64_t) {
+        if (point == "scan.batch_committed" && !hit_once.exchange(true)) {
+            batch_done.set_value();
+            release_future.wait();
+        }
+    });
+
+    ExecutionResult build_result;
+    std::thread build_thread(
+        [&] { build_result = execSync(ddl, "CREATE UNIQUE INDEX idx_person_email FOR (n:Person) ON (n.email)"); });
+    batch_done_future.wait();
+
+    // 构建期并发写不同 value：用户写入只进 delta，重放应把多组新条目正确并入唯一目标表。
+    ASSERT_TRUE(execSync(writer, "CREATE (a:Person {id:900, email:'new-x'}), (b:Person {id:901, email:'new-y'})")
+                    .error.empty());
+
+    release_scan.set_value();
+    build_thread.join();
+    index_hooks::clear();
+    ASSERT_TRUE(build_result.error.empty()) << build_result.error;
+
+    auto info = blockingWait(env.async_meta->getIndex("idx_person_email"));
+    ASSERT_TRUE(info.has_value());
+    EXPECT_EQ(info->state, IndexState::PUBLIC);
+    const auto plan = explainQuery(writer, "MATCH (n:Person) WHERE n.email = 'new-x' RETURN n");
+    EXPECT_NE(plan.find("IndexScan"), std::string::npos) << plan;
+
+    auto count_new = runQuery(writer, "MATCH (n:Person) WHERE n.email = 'new-x' RETURN count(*)");
+    ASSERT_FALSE(count_new.empty());
+    EXPECT_EQ(std::get<int64_t>(count_new[0][0]), 1);
+    auto count_old = runQuery(writer, "MATCH (n:Person) WHERE n.email = 'e0' RETURN count(*)");
+    ASSERT_FALSE(count_old.empty());
+    EXPECT_EQ(std::get<int64_t>(count_old[0][0]), 1);
 }
 
 // ==================== P1b：索引可见性冻结在事务开始 ====================

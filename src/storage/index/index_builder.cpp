@@ -173,13 +173,14 @@ folly::coro::Task<IndexBuildOutcome> buildVertex(const IndexBuildContext& ctx, c
                     continue;
                 ++scanned_with_all_props;
 
-                if (spec.unique && !(co_await write_store.checkUniqueConstraint(spec.index_table, values, dirs))) {
-                    spdlog::warn("Unique index '{}' backfill found duplicate value on vertex {}", spec.index_name, vid);
-                    failure_message = "Index creation failed: duplicate values found during backfill";
-                    co_await write_store.rollbackSession();
-                    co_return false;
-                }
-                if (!co_await write_store.insertIndexEntry(spec.index_table, values, vid, dirs)) {
+                if (spec.unique) {
+                    auto inserted = co_await write_store.insertUniqueIndexEntry(spec.index_table, values, vid);
+                    if (inserted != UniqueIndexInsertResult::Applied) {
+                        failure_message = "Unique index creation failed: duplicate values found during backfill";
+                        co_await write_store.rollbackSession();
+                        co_return false;
+                    }
+                } else if (!co_await write_store.insertIndexEntry(spec.index_table, values, vid, dirs)) {
                     failure_message = "Index backfill failed to insert an entry";
                     co_await write_store.rollbackSession();
                     co_return false;
@@ -288,18 +289,18 @@ folly::coro::Task<IndexBuildOutcome> buildEdge(const IndexBuildContext& ctx, con
                     continue;
                 ++scanned_with_all_props;
 
-                if (spec.unique &&
-                    !(co_await write_store.checkUniqueConstraint(spec.index_table, values, spec.edge_directions))) {
-                    spdlog::warn("Unique edge index '{}' backfill found duplicate value on edge {}", spec.index_name,
-                                 entry.edge_id);
-                    failure_message = "Unique edge index creation failed: duplicate values found during backfill";
-                    co_await write_store.rollbackSession();
-                    co_return false;
-                }
                 auto adj_value =
                     ValueCodec::encodeEdgeAdjacency(entry.src_vertex_id, entry.dst_vertex_id, spec.label_id);
-                if (!co_await write_store.insertIndexEntry(spec.index_table, values, entry.edge_id,
-                                                           std::move(adj_value), spec.edge_directions)) {
+                if (spec.unique) {
+                    auto inserted = co_await write_store.insertUniqueIndexEntry(spec.index_table, values, entry.edge_id,
+                                                                                adj_value, spec.edge_directions);
+                    if (inserted != UniqueIndexInsertResult::Applied) {
+                        failure_message = "Unique edge index creation failed: duplicate values found during backfill";
+                        co_await write_store.rollbackSession();
+                        co_return false;
+                    }
+                } else if (!co_await write_store.insertIndexEntry(spec.index_table, values, entry.edge_id,
+                                                                  std::move(adj_value), spec.edge_directions)) {
                     failure_message = "Edge index backfill failed to insert an entry";
                     co_await write_store.rollbackSession();
                     co_return false;

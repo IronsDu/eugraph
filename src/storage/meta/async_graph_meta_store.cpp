@@ -307,6 +307,7 @@ AsyncGraphMetaStore::createVertexIndexWithAccessors(const std::string& name, con
     idx_def.accessors = resolved;
     idx_def.unique = unique;
     idx_def.state = IndexState::WRITE_ONLY;
+    idx_def.encoding_version = unique ? kUniqueIndexEncodingVersion : kLegacyIndexEncodingVersion;
 
     auto same_accessors = [](const auto& a, const auto& b) {
         if (a.size() != b.size())
@@ -449,6 +450,7 @@ AsyncGraphMetaStore::createEdgeIndexWithAccessors(const std::string& name, const
     idx_def.prop_ids = new_prop_ids;
     idx_def.unique = unique;
     idx_def.state = IndexState::WRITE_ONLY;
+    idx_def.encoding_version = unique ? kUniqueIndexEncodingVersion : kLegacyIndexEncodingVersion;
 
     EdgeLabelDef updated_elabel = schema_.edge_labels[elabel_opt->id];
     updated_elabel.indexes.push_back(idx_def);

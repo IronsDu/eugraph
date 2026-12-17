@@ -32,7 +32,7 @@ std::vector<std::unique_ptr<GroupExpr>> ResolveIndexProbeRule::substitute(GroupE
         return {};
 
     for (const auto& index : label_it->second.indexes) {
-        if (index.index_id == 0 || index.state != IndexState::PUBLIC || index.encoding_version != 2 ||
+        if (index.index_id == 0 || index.state != IndexState::PUBLIC || !indexEncodingSupported(index) ||
             index.accessors.size() != 1)
             continue;
         const auto& accessor = index.accessors.front();

@@ -222,6 +222,12 @@ public:
     virtual folly::coro::Task<bool> deleteIndexEntry(const std::string& table, const std::vector<PropertyValue>& values,
                                                      uint64_t entity_id,
                                                      const IndexAccessorDirections& directions = {}) = 0;
+    virtual folly::coro::Task<UniqueIndexInsertResult>
+    insertUniqueIndexEntry(const std::string& table, const std::vector<PropertyValue>& values, uint64_t entity_id,
+                           std::string_view payload = {}, const IndexAccessorDirections& directions = {}) = 0;
+    virtual folly::coro::Task<bool> deleteUniqueIndexEntry(const std::string& table,
+                                                           const std::vector<PropertyValue>& values, uint64_t entity_id,
+                                                           const IndexAccessorDirections& directions = {}) = 0;
     virtual folly::coro::Task<bool> checkUniqueConstraint(const std::string& table, const PropertyValue& value,
                                                           bool ascending = true) = 0;
     virtual folly::coro::Task<bool> checkUniqueConstraint(const std::string& table,
@@ -244,7 +250,8 @@ public:
     /// 重放一批：按键序应用到索引表、删除已应用的 delta 行；调用方负责事务。
     virtual folly::coro::Task<IndexDeltaReplayResult> replayDeltaBatch(const std::string& index_table,
                                                                        const std::string& delta_table, size_t max_rows,
-                                                                       std::string_view start_after = {}) = 0;
+                                                                       std::string_view start_after = {},
+                                                                       bool unique = false) = 0;
 
     /// 唯一性最终校验（相邻 key 前缀比较）；nullopt = 失败。
     virtual folly::coro::Task<std::optional<bool>> indexHasDuplicateKeys(const std::string& table) = 0;
