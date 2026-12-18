@@ -12,6 +12,7 @@
 #endif
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -274,8 +275,8 @@ ProgressReporter::ProgressReporter(ProgressMode mode, std::ostream& out, bool fo
                                    std::size_t force_columns, std::size_t force_rows)
     : out_(out), forced_columns_(force_columns), forced_rows_(force_rows) {
     enabled_ = mode != ProgressMode::OFF;
-    interactive_ = enabled_ && mode == ProgressMode::AUTO &&
-                   (force_interactive || (&out == &std::cerr && stderrIsTty()));
+    interactive_ =
+        enabled_ && mode == ProgressMode::AUTO && (force_interactive || (&out == &std::cerr && stderrIsTty()));
     use_terminal_metrics_ = interactive_ && !force_interactive && &out == &std::cerr;
     // 测试模式（force_interactive）不启动 ticker：渲染只发生在 begin*/flush/endFile/endPhase，
     // 用例因此与线程调度、机器负载无关（生产路径仍然由 ticker 以 ~10fps 原地刷新）。
