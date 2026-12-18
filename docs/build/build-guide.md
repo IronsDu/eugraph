@@ -202,9 +202,12 @@ CI 使用 `windows-release`（命令相同，替换 preset 名即可）；`windo
   测试临时目录统一使用 `std::filesystem::temp_directory_path()` / `test_platform.hpp`，
   不再写死 `/tmp`。
 - 栈与测试 teardown：MSVC 可执行文件以 `/STACK:33554432` 预留 32 MiB 线程栈（Windows 默认
-  1 MiB），避免深层递归计划（如 200 节点 `CREATE` 列表）溢出；RPC/Loader 集成测试在 Windows
-  使用普通 SIMPLE thread manager 并在 `TearDown` 中 `reset()` `ThriftServer`，避免 fbthrift
-  `ThreadManagerExecutorAdapter` 自持有服务器 IO 池时的析构死锁，以及泄漏线程与进程退出竞争。
+  1 MiB），避免深层递归计划（如 200 节点 `CREATE` 列表）溢出；RPC/Loader 集成测试与 Windows
+  生产服务器使用普通 SIMPLE thread manager，并在 `TearDown` 中 `reset()` `ThriftServer`，避免
+  fbthrift `ThreadManagerExecutorAdapter` 自持有服务器 IO 池时的析构死锁，以及泄漏线程与进程退出竞争。
+  Windows 生产服务器注册控制台 Ctrl+C / Ctrl+Break / 关闭事件处理，触发 Thrift stop 并完成
+  Bolt 停机、GraphManager shutdown 后以 0 退出（日志输出 `Shutting down...` / `Bye.`）；
+  `rpc_integration_tests` 会启动真实 `eugraph-server.exe` 进程验证该优雅停机路径。
 - `DynamicIndexJoin` spill 转换在 `std::move(key_row)` 前先计算分区，避免参数求值顺序导致的
   空行下标越界（MSVC 从右向左求值，原写法在 Debug/Release 都可能触发）。
 - Aggregate 全局聚合在消费子算子前向共享 spill 内存管理器发布 `group_fixed_bytes` 最小预留，

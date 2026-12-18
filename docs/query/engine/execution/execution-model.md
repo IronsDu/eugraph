@@ -40,7 +40,7 @@ Server 进程内有 4 个可配置线程池（另有 WiredTiger 自身的 evicti
 | 线程池 | 类型 | 规模参数 | 职责 |
 |--------|------|---------|------|
 | Compute | `CPUThreadPoolExecutor` | `--compute-threads` | **进程共享**（`GraphManager` 持有）：Bolt session 消息处理；Thrift 查询的解析/绑定/计划/算子执行/批次生成 |
-| Thrift IO / handler | `IOThreadPoolExecutor`（`ThriftIO`） | `--thrift-io-threads` | Thrift 网络 IO；经 `setThreadManagerFromExecutor` 同时作为 handler 与流循环执行池 |
+| Thrift IO / handler | `IOThreadPoolExecutor`（`ThriftIO`） | `--thrift-io-threads` | Thrift 网络 IO；Linux/macOS 经 `setThreadManagerFromExecutor` 同时作为 handler 与流循环执行池；Windows 使用独立 SIMPLE thread manager（handler 仍由 Compute 池执行并回到连接 EventBase 完成），避免共享 IO 池析构死锁 |
 | Storage IO | `IOThreadPoolExecutor`（`IoScheduler` 内部） | `--storage-io-threads` | 所有 WiredTiger 调用（scan、get、insert、commit） |
 | Bolt EventBase | `BoltServer` | `--bolt-io-threads` | Bolt 连接的网络 EventBase |
 
