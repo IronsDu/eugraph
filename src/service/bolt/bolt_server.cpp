@@ -89,7 +89,7 @@ void BoltConnection::getReadBuffer(void** buf, size_t* len) {
         }
         read_buf_ = std::move(moved);
     }
-    *buf = read_buf_->writableData();
+    *buf = read_buf_->writableTail();
     *len = read_buf_->tailroom();
 }
 
@@ -104,6 +104,8 @@ void BoltConnection::readDataAvailable(size_t len) noexcept {
         if (!read_buf_)
             return;
         read_buf_->append(len);
+        if (phase_ == Phase::CLOSED || close_after_write_)
+            return;
 
         if (transport_ == Transport::DETECTING) {
             detectProtocol();
@@ -125,19 +127,16 @@ void BoltConnection::readDataAvailable(size_t len) noexcept {
             return;
         }
 
-        // BOLT_RAW — existing handshake + chunked-transfer logic
+        // BOLT_RAW — existing handshake + chunked-transfer logic. The Bolt
+        // handshake preamble is always 20 bytes (magic + four proposal slots);
+        // wait for the full preamble before negotiating so TCP fragmentation
+        // cannot truncate the proposal list or leave proposals in the stream.
         if (phase_ == Phase::HANDSHAKE) {
-            if (read_buf_->length() >= 20) {
-                processHandshake();
-                if (phase_ == Phase::CLOSED || !read_buf_ || read_buf_->length() == 0)
-                    return;
-            } else if (read_buf_->length() >= 8) {
-                processHandshake();
-                if (phase_ == Phase::CLOSED || !read_buf_ || read_buf_->length() == 0)
-                    return;
-            } else {
+            if (read_buf_->length() < 20)
                 return;
-            }
+            processHandshake();
+            if (phase_ == Phase::CLOSED || close_after_write_ || !read_buf_ || read_buf_->length() == 0)
+                return;
         }
 
         if (phase_ == Phase::MESSAGES) {
@@ -179,6 +178,8 @@ void BoltConnection::writeErr(size_t /*bytesWritten*/, const folly::AsyncSocketE
 }
 
 void BoltConnection::processHandshake() {
+    if (!read_buf_ || read_buf_->length() < 20)
+        return;
     auto data = read_buf_->data();
     auto len = read_buf_->length();
 
@@ -190,20 +191,27 @@ void BoltConnection::processHandshake() {
         closeConnection();
         return;
     }
+    const bool rejected = session_.isClosed();
 
-    phase_ = Phase::MESSAGES;
-
-    // Trim only the handshake bytes (20 bytes standard).
+    // Trim only the handshake preamble (20 bytes standard).
     // Keep any extra bytes that arrived with the handshake packet
     // — they are part of the next message (HELLO).
-    size_t consumed = std::min(len, size_t(20));
+    const size_t consumed = std::min(len, size_t(20));
     read_buf_->trimStart(consumed);
-    if (read_buf_->length() == 0) {
+    if (read_buf_->length() == 0)
         read_buf_.reset();
-    }
 
-    // Handshake response is NOT chunked — write raw bytes directly
+    // Handshake response is NOT chunked — write raw bytes directly.
     auto buf = folly::IOBuf::copyBuffer(response.data(), response.size());
+    if (rejected) {
+        // Send the 0.0 rejection response, then close without ever entering
+        // message dispatch (the session must not be revivable by RESET).
+        spdlog::info("[bolt] closing connection after rejecting Bolt handshake");
+        close_after_write_ = true;
+        socket_->writeChain(this, std::move(buf));
+        return;
+    }
+    phase_ = Phase::MESSAGES;
     socket_->writeChain(this, std::move(buf));
 }
 
@@ -567,6 +575,11 @@ void BoltConnection::processWsFrame() {
             }
 
             if (phase_ == Phase::HANDSHAKE) {
+                if (hdr.payload_len < 20) {
+                    spdlog::error("[bolt] WebSocket Bolt handshake too short: {} bytes", hdr.payload_len);
+                    closeConnection();
+                    return;
+                }
                 // First WS message is the Bolt handshake (magic + versions)
                 auto response = session_.negotiateHandshake(payload_start, hdr.payload_len);
                 if (response.empty()) {
@@ -574,10 +587,17 @@ void BoltConnection::processWsFrame() {
                     closeConnection();
                     return;
                 }
-                phase_ = Phase::MESSAGES;
+                const bool rejected = session_.isClosed();
                 // Handshake response (4 bytes version) is NOT chunked — wrap directly
                 auto frame = websocket::buildFrame(response.data(), response.size(), websocket::Opcode::BINARY);
                 auto buf = folly::IOBuf::copyBuffer(frame.data(), frame.size());
+                if (rejected) {
+                    spdlog::info("[bolt] closing WebSocket connection after rejecting Bolt handshake");
+                    close_after_write_ = true;
+                    socket_->writeChain(this, std::move(buf));
+                    return;
+                }
+                phase_ = Phase::MESSAGES;
                 socket_->writeChain(this, std::move(buf));
             } else {
                 // Feed WS frame payload through chunked transfer decoder.

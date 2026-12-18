@@ -199,9 +199,10 @@ PackMap profileSummaryEugraph(const compute::QueryProfile& profile) {
 // ==================== Handshake ====================
 
 std::vector<uint8_t> BoltSession::negotiateHandshake(const uint8_t* data, size_t len) {
-    // Client sends: 4 bytes magic + 4*N bytes version proposals (4 bytes each).
-    // We need at least 4 + 4 = 8 bytes.
-    if (len < 8) {
+    // Standard Bolt handshake preamble: 4-byte magic + four 4-byte version
+    // proposal slots (zero-padded when unused). Negotiate only on a complete
+    // 20-byte preamble.
+    if (len < 20) {
         spdlog::error("[bolt] handshake too short: {} bytes", len);
         return {};
     }
