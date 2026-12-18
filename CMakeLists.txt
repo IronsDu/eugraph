@@ -1098,8 +1098,10 @@ if(EUGRAPH_BUILD_TESTS)
         ${CMAKE_DL_LIBS}
     )
     if(WIN32)
-        # Windows-only BoltServer lifecycle coverage in test_rpc_integration.cpp.
+        # Windows-only BoltServer lifecycle and graceful shutdown coverage in
+        # test_rpc_integration.cpp.
         target_link_libraries(rpc_integration_tests PRIVATE eugraph_bolt ws2_32)
+        add_dependencies(rpc_integration_tests eugraph-server)
     endif()
 
     add_dependencies(rpc_integration_tests wiredtiger_ext)
