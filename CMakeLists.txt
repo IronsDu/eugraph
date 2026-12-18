@@ -958,6 +958,11 @@ if(EUGRAPH_BUILD_TESTS)
 
     gtest_add_tests(TARGET spill_tests)
 
+    # Explicit, standalone diagnostics. Leave normal builds and CTest registration unchanged.
+    if(WIN32 AND EUGRAPH_WINDOWS_REPRO)
+        add_subdirectory(tests/windows)
+    endif()
+
     # Exercise the opt-in [io-trace] statement log path (StreamContext destructor,
     # dispatch counter/summary). The normal gtest run keeps EUGRAPH_IO_TRACE unset.
     add_test(NAME io_trace_logging

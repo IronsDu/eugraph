@@ -1,0 +1,136 @@
+name: Windows regression probes
+
+# Push works even when the PR has conflicts. Keep unrelated branches and normal CI untouched.
+on:
+  push:
+    branches: [feature/windows-native-ci]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-repro-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  reproduce:
+    runs-on: windows-2022
+    timeout-minutes: 360
+    env:
+      VCPKG_MAX_CONCURRENCY: 2
+      LOGS: build/windows-repro-logs
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Initialize MSVC and vcpkg
+        id: setup
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force $env:LOGS | Out-Null
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          "VCVARS=$vs\VC\Auxiliary\Build\vcvars64.bat" >> $env:GITHUB_ENV
+          cmd /c "vcpkg\bootstrap-vcpkg.bat -disableMetrics"
+
+      # A failed probe must not skip subsequent builds or probes. Keep failures red.
+      - name: WiredTiger patch idempotence and Debug to Release
+        id: wt
+        run: python -u tests/windows/repro.py wiredtiger 2>&1 | Tee-Object "$env:LOGS/wiredtiger.log"
+
+      - uses: actions/cache/restore@v4
+        id: cache
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        with:
+          path: ~/AppData/Local/vcpkg/archives
+          key: ${{ runner.os }}-vcpkg-archives-windows-x64-static-release-${{ hashFiles('vcpkg.json', 'ports/**', 'triplets/**', 'CMakePresets.json') }}
+          restore-keys: |
+            ${{ runner.os }}-vcpkg-archives-windows-x64-static-release-
+
+      - name: Configure Windows Release
+        id: configure
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        shell: cmd
+        run: call "%VCVARS%" && cmake --preset=windows-release -G Ninja -DEUGRAPH_WINDOWS_REPRO=ON
+
+      - uses: actions/cache/save@v4
+        if: ${{ !cancelled() && steps.configure.outcome == 'success' && steps.cache.outputs.cache-hit != 'true' && steps.cache.outputs.cache-primary-key != '' }}
+        with:
+          path: ~/AppData/Local/vcpkg/archives
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - name: Build unmodified spill implementation
+        id: spill_build
+        if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
+        shell: cmd
+        run: call "%VCVARS%" && cmake --build --preset=windows-release --target windows_spill_repro --parallel 2
+
+      - name: Spill append after partial read
+        id: append
+        if: ${{ !cancelled() && steps.spill_build.outcome == 'success' }}
+        timeout-minutes: 2
+        run: ./build/windows-release/tests/windows/windows_spill_repro.exe 2>&1 | Tee-Object "$env:LOGS/append.log"
+
+      - name: Build isolated lock ownership probe
+        id: owner_build
+        if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
+        shell: cmd
+        run: call "%VCVARS%" && cmake --build --preset=windows-release --target windows_spill_owner_repro --parallel 2
+
+      - name: Spill append lock ownership
+        id: write_owner
+        if: ${{ !cancelled() && steps.owner_build.outcome == 'success' }}
+        timeout-minutes: 2
+        run: ./build/windows-release/tests/windows/windows_spill_owner_repro.exe --gtest_filter=WindowsSpill.AppendOwner 2>&1 | Tee-Object "$env:LOGS/write-owner.log"
+
+      - name: Spill read lock ownership
+        id: read_owner
+        if: ${{ !cancelled() && steps.owner_build.outcome == 'success' }}
+        timeout-minutes: 2
+        run: ./build/windows-release/tests/windows/windows_spill_owner_repro.exe --gtest_filter=WindowsSpill.ReadOwner 2>&1 | Tee-Object "$env:LOGS/read-owner.log"
+
+      - name: Build production server
+        id: server
+        if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
+        shell: cmd
+        run: call "%VCVARS%" && cmake --build --preset=windows-release --target eugraph-server --parallel 2
+
+      - name: Bolt single listener control
+        id: bolt1
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        timeout-minutes: 3
+        run: python -u tests/windows/repro.py bolt-1
+
+      - name: Bolt four listeners
+        id: bolt4
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        timeout-minutes: 3
+        run: python -u tests/windows/repro.py bolt-4
+
+      - name: Summarize independent outcomes
+        if: always()
+        run: |
+          @"
+          ## Windows x64 probes at $env:GITHUB_SHA
+          | Probe | Outcome |
+          |---|---|
+          | WT patch repeat and Debug → Release | ${{ steps.wt.outcome }} |
+          | Spill append after partial read | ${{ steps.append.outcome }} |
+          | Spill append lock owner | ${{ steps.write_owner.outcome }} |
+          | Spill read lock owner | ${{ steps.read_owner.outcome }} |
+          | Bolt 1 listener, 64 handshakes | ${{ steps.bolt1.outcome }} |
+          | Bolt 4 listeners, 64 handshakes | ${{ steps.bolt4.outcome }} |
+
+          Exit 42 indicates a different thread reached unlock. Skipped probes give no evidence.
+          Bolt checks connectivity, not balanced distribution or graceful shutdown.
+          "@ >> $env:GITHUB_STEP_SUMMARY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-repro-${{ github.run_attempt }}
+          path: build/windows-repro-logs
+          retention-days: 7
