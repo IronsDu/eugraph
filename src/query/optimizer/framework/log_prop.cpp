@@ -1,4 +1,5 @@
 #include "query/optimizer/framework/log_prop.hpp"
+#include "common/config/env_vars.hpp"
 #include "query/planner/logical_plan/operator/bound_index_probe_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_index_probe_op.hpp"
 
@@ -35,9 +36,68 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 
 namespace eugraph {
 namespace optimizer {
+
+namespace {
+
+/// A/B diagnostic: the four log-prop fixes are independently useful, but the
+/// same binary must be able to serve the old estimates for an interleaved plan
+/// comparison. `EUGRAPH_CBO_STATS_FIX_OFF=1` restores the legacy paths.
+bool cboStatsFixesEnabled() {
+    const char* value = std::getenv(config::kEnvCboStatsFixOff);
+    if (value == nullptr || *value == '\0')
+        return true;
+    return !(std::strcmp(value, "1") == 0 || std::strcmp(value, "true") == 0 || std::strcmp(value, "TRUE") == 0);
+}
+
+std::string expressionVariableName(const binder::BoundExpression& expr) {
+    if (const auto* col = std::get_if<binder::BoundColumnRef>(&expr))
+        return col->name;
+    if (const auto* var = std::get_if<binder::BoundVariableRef>(&expr))
+        return var->name;
+    if (const auto* cast = std::get_if<std::unique_ptr<binder::BoundLabelCast>>(&expr); cast && *cast)
+        return expressionVariableName((*cast)->object);
+    return {};
+}
+
+bool hasEdgeStatistics(const catalog::Catalog* catalog, const std::vector<EdgeLabelId>& edge_labels) {
+    if (catalog == nullptr)
+        return false;
+    for (EdgeLabelId elid : edge_labels)
+        if (catalog->getAvgOutDegree(elid) > 0.0 || catalog->getEdgeCount(elid) > 0)
+            return true;
+    return false;
+}
+
+/// Sum the known cardinalities of a destination label set. Zero/unknown counts
+/// are skipped so an unavailable statistic never creates a zero-row plan.
+double knownLabelRows(const catalog::Catalog* catalog, const std::vector<LabelId>& labels) {
+    if (catalog == nullptr)
+        return 0.0;
+    double rows = 0.0;
+    for (LabelId lid : labels) {
+        const uint64_t count = catalog->getVertexCount(lid);
+        if (count > 0)
+            rows += static_cast<double>(count);
+    }
+    return rows;
+}
+
+bool isUniqueEqualityIndex(const catalog::Catalog* catalog, uint32_t index_id, size_t equality_count, bool prefix,
+                           bool has_lower, bool has_upper) {
+    if (catalog == nullptr || index_id == 0 || prefix || has_lower || has_upper)
+        return false;
+    const auto* index = catalog->lookupIndexById(index_id);
+    return index != nullptr && index->unique && index->accessors.size() == 1 &&
+           equality_count == index->accessors.size() && index->state == IndexState::PUBLIC &&
+           indexEncodingSupported(*index);
+}
+
+} // namespace
 
 // ============================================================
 // Main derive dispatch — visits BoundLogicalOperator variant
@@ -285,6 +345,15 @@ LogProp LogPropDeriver::deriveExpand(const binder::BoundExpandOp& op, const LogP
     LogProp lp;
     const double avgDeg = expandDegree(op.edge_label_ids, input, op.src_variable);
     lp.cardinality = input.cardinality * avgDeg;
+    const bool cbo_fixes = cboStatsFixesEnabled();
+    if (cbo_fixes && hasEdgeStatistics(catalog_, op.edge_label_ids) && !op.dst_label_ids.empty()) {
+        // A cross-label edge-count average can overstate a destination that is
+        // much smaller than the source label(s). A known destination label
+        // cardinality is a hard upper bound for the expansion result.
+        const double dst_rows = knownLabelRows(catalog_, op.dst_label_ids);
+        if (dst_rows > 0.0)
+            lp.cardinality = std::min(lp.cardinality, dst_rows);
+    }
 
     // Schema: input columns + edge + dst
     lp.columns = input.columns;
@@ -299,6 +368,8 @@ LogProp LogPropDeriver::deriveExpand(const binder::BoundExpandOp& op, const LogP
     dstCol.variable = op.dst_variable;
     dstCol.column_index = op.dst_column_index;
     dstCol.type_kind = binder::BoundTypeKind::VERTEX_REF;
+    if (cbo_fixes)
+        dstCol.label_ids = op.dst_label_ids;
     lp.columns.push_back(std::move(dstCol));
 
     lp.valid = true;
@@ -383,6 +454,8 @@ LogProp LogPropDeriver::deriveVarLenExpand(const binder::BoundVarLenExpandOp& op
         dstCol.variable = op.dst_variable;
         dstCol.column_index = op.dst_column_index;
         dstCol.type_kind = binder::BoundTypeKind::VERTEX_REF;
+        if (cboStatsFixesEnabled())
+            dstCol.label_ids = op.dst_label_ids;
         lp.columns.push_back(std::move(dstCol));
     }
 
@@ -462,7 +535,7 @@ double LogPropDeriver::estimateAnchoredVarLenRows(const binder::BoundVarLenExpan
 
 LogProp LogPropDeriver::deriveFilter(const binder::BoundFilterOp& op, const LogProp& input) const {
     LogProp lp;
-    double sel = estimateSelectivity(op.predicate);
+    double sel = estimateSelectivity(op.predicate, input);
     lp.cardinality = input.cardinality * sel;
     lp.columns = input.columns; // passthrough schema
     lp.valid = true;
@@ -472,11 +545,23 @@ LogProp LogPropDeriver::deriveFilter(const binder::BoundFilterOp& op, const LogP
 LogProp LogPropDeriver::deriveProject(const binder::BoundProjectOp& op, const LogProp& input) const {
     LogProp lp;
     lp.cardinality = input.cardinality;
+    const bool cbo_fixes = cboStatsFixesEnabled();
     // Schema: aliases become output columns
     for (const auto& item : op.items) {
         ColumnInfo ci;
         ci.variable = item.alias;
         ci.type_kind = item.result_type.kind;
+        if (cbo_fixes) {
+            const std::string source_var = expressionVariableName(item.expr);
+            if (!source_var.empty()) {
+                for (const auto& column : input.columns) {
+                    if (column.variable == source_var) {
+                        ci.label_ids = column.label_ids;
+                        break;
+                    }
+                }
+            }
+        }
         lp.columns.push_back(std::move(ci));
     }
     lp.valid = true;
@@ -649,29 +734,56 @@ LogProp LogPropDeriver::deriveIndexProbe(const binder::BoundIndexProbeOp& op) co
     // one edge step from the target to the source variable (the join key).
     // The scan is over the *target* label; the edge degree multiplies rows.
     LogProp lp;
-    double target_rows = 0.0;
+    double target_label_rows = 0.0;
     for (LabelId lid : op.target_label_ids) {
         uint64_t cnt = catalog_ ? catalog_->getVertexCount(lid) : 0;
-        target_rows += (cnt > 0) ? static_cast<double>(cnt) : kDefaultVertexCount;
+        target_label_rows += (cnt > 0) ? static_cast<double>(cnt) : kDefaultVertexCount;
     }
     if (op.target_label_ids.empty())
-        target_rows = kDefaultVertexCount; // label not resolved yet
+        target_label_rows = kDefaultVertexCount; // label not resolved yet
 
-    double selectivity = kDefaultSelectivity;
-    if (op.equality)
-        selectivity = kIndexedSelectivity;
-    else if (op.lower || op.upper)
-        selectivity = kIndexRangeSelectivity;
+    const bool cbo_fixes = cboStatsFixesEnabled();
+    double selected_target_rows = target_label_rows * kDefaultSelectivity;
+    if (op.equality) {
+        selected_target_rows = target_label_rows * kIndexedSelectivity;
+        if (cbo_fixes && isUniqueEqualityIndex(catalog_, op.index_id, 1, /*prefix=*/false, op.lower.has_value(),
+                                               op.upper.has_value())) {
+            // A unique equality matches at most one target vertex.
+            selected_target_rows = 1.0;
+        }
+    } else if (op.lower || op.upper) {
+        selected_target_rows = target_label_rows * kIndexRangeSelectivity;
+    }
 
     double avg_deg = 1.0; // one edge per probe row is the common case
-    for (EdgeLabelId elid : op.edge_label_ids) {
-        double deg = catalog_ ? catalog_->getAvgOutDegree(elid) : 0.0;
-        if (deg > 0.0) {
-            avg_deg = deg;
-            break;
+    if (cbo_fixes) {
+        double best_deg = 0.0;
+        for (EdgeLabelId elid : op.edge_label_ids)
+            best_deg = std::max(best_deg, catalog_ ? catalog_->getAvgOutDegree(elid) : 0.0);
+        if (best_deg > 0.0) {
+            avg_deg = best_deg;
+        } else {
+            // The reverse probe walks target -> source. When neither an
+            // average degree nor an edge count exists the old 1.0 fallback is
+            // unavoidable; with an edge count we can at least use the
+            // target-label average, which keeps a broad reverse edge from
+            // looking like one row per probe.
+            double edge_count = 0.0;
+            for (EdgeLabelId elid : op.edge_label_ids)
+                edge_count += catalog_ ? static_cast<double>(catalog_->getEdgeCount(elid)) : 0.0;
+            if (edge_count > 0.0 && target_label_rows > 0.0)
+                avg_deg = edge_count / target_label_rows;
+        }
+    } else {
+        for (EdgeLabelId elid : op.edge_label_ids) {
+            double deg = catalog_ ? catalog_->getAvgOutDegree(elid) : 0.0;
+            if (deg > 0.0) {
+                avg_deg = deg;
+                break;
+            }
         }
     }
-    lp.cardinality = target_rows * selectivity * avg_deg;
+    lp.cardinality = selected_target_rows * avg_deg;
 
     // Schema: scanned target vertex, traversed edge, source (join key) vertex.
     auto push_vertex = [&lp](const std::string& name, const std::vector<LabelId>& labels) {
@@ -742,9 +854,18 @@ double LogPropDeriver::deriveCandidateCardinality(const binder::BoundLogicalOper
                 if (val.cost_cardinality_hint >= 0.0)
                     return val.cost_cardinality_hint;
                 if (val.index_scan && val.index_id != 0) {
-                    if (!val.index_eq_values.empty())
-                        total *= kIndexedSelectivity;
-                    else if (val.index_lower || val.index_upper)
+                    if (!val.index_eq_values.empty()) {
+                        if (cboStatsFixesEnabled() &&
+                            isUniqueEqualityIndex(catalog_, val.index_id, val.index_eq_values.size(), val.index_prefix,
+                                                  val.index_lower.has_value(), val.index_upper.has_value())) {
+                            // A unique equality leaf returns one row, not a
+                            // fixed 1% of the label. Using 1 keeps the parent
+                            // VLE/Expand propagation at its real scale.
+                            total = 1.0;
+                        } else {
+                            total *= kIndexedSelectivity;
+                        }
+                    } else if (val.index_lower || val.index_upper)
                         total *= kIndexRangeSelectivity;
                 }
                 return total;
@@ -756,13 +877,20 @@ double LogPropDeriver::deriveCandidateCardinality(const binder::BoundLogicalOper
                 // descriptor (probe label/range/degree).
                 return fallback;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundFilterOp>>) {
-                return in0 >= 0.0 && val ? in0 * estimateSelectivity(val->predicate) : fallback;
+                return in0 >= 0.0 && val ? in0 * estimateSelectivity(val->predicate, group_lp) : fallback;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundExpandOp>>) {
                 if (!val || in0 < 0.0)
                     return fallback;
                 LogProp pseudo = group_lp;
                 pseudo.cardinality = in0;
-                return in0 * expandDegree(val->edge_label_ids, pseudo, val->src_variable);
+                double rows = in0 * expandDegree(val->edge_label_ids, pseudo, val->src_variable);
+                if (cboStatsFixesEnabled() && hasEdgeStatistics(catalog_, val->edge_label_ids) &&
+                    !val->dst_label_ids.empty()) {
+                    const double dst_rows = knownLabelRows(catalog_, val->dst_label_ids);
+                    if (dst_rows > 0.0)
+                        rows = std::min(rows, dst_rows);
+                }
+                return rows;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundVarLenExpandOp>>) {
                 if (val && val->cost_cardinality_hint >= 0.0)
                     return val->cost_cardinality_hint;
@@ -837,9 +965,9 @@ LogProp LogPropDeriver::derivePassthrough(const LogProp& input) const {
 // Selectivity estimation
 // ============================================================
 
-double LogPropDeriver::estimateSelectivity(const binder::BoundExpression& pred) const {
+double LogPropDeriver::estimateSelectivity(const binder::BoundExpression& pred, const LogProp& input) const {
     return std::visit(
-        [this](const auto& val) -> double {
+        [this, &input](const auto& val) -> double {
             using T = std::decay_t<decltype(val)>;
             if constexpr (std::is_same_v<T, binder::BoundLiteral>) {
                 // Literal predicate: true → 1.0, false → 0.0
@@ -851,18 +979,19 @@ double LogPropDeriver::estimateSelectivity(const binder::BoundExpression& pred) 
                 using cypher::BinaryOperator;
                 switch (val->op) {
                 case BinaryOperator::AND:
-                    return estimateSelectivity(val->left) * estimateSelectivity(val->right);
+                    return estimateSelectivity(val->left, input) * estimateSelectivity(val->right, input);
                 case BinaryOperator::OR: {
-                    double s1 = estimateSelectivity(val->left);
-                    double s2 = estimateSelectivity(val->right);
+                    double s1 = estimateSelectivity(val->left, input);
+                    double s2 = estimateSelectivity(val->right, input);
                     return 1.0 - (1.0 - s1) * (1.0 - s2);
                 }
                 case BinaryOperator::EQ:
                 case BinaryOperator::NEQ:
                     // Check if LHS is a property ref with index
                     if (std::holds_alternative<std::unique_ptr<binder::BoundPropertyRef>>(val->left)) {
-                        return estimatePropertyRefSelectivity(
-                            *std::get<std::unique_ptr<binder::BoundPropertyRef>>(val->left));
+                        const auto& pref = std::get<std::unique_ptr<binder::BoundPropertyRef>>(val->left);
+                        if (pref)
+                            return estimatePropertyRefSelectivity(*pref, input, val->op == BinaryOperator::EQ);
                     }
                     return kDefaultSelectivity;
                 case BinaryOperator::LT:
@@ -876,25 +1005,113 @@ double LogPropDeriver::estimateSelectivity(const binder::BoundExpression& pred) 
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundUnaryOp>>) {
                 // NOT: 1 - child selectivity
                 if (val->op == cypher::UnaryOperator::NOT) {
-                    return 1.0 - estimateSelectivity(val->operand);
+                    return 1.0 - estimateSelectivity(val->operand, input);
                 }
                 return kUnknownSelectivity;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPropertyRef>>) {
-                return estimatePropertyRefSelectivity(*val);
+                if (val)
+                    return estimatePropertyRefSelectivity(*val, input, false);
             }
             return kUnknownSelectivity;
         },
         pred);
 }
 
-double LogPropDeriver::estimatePropertyRefSelectivity(const binder::BoundPropertyRef& pref) const {
-    // Check if any candidate has an index on this property
-    if (catalog_) {
+double LogPropDeriver::estimatePropertyRefSelectivity(const binder::BoundPropertyRef& pref, const LogProp& input,
+                                                      bool equality) const {
+    if (catalog_ == nullptr)
+        return kDefaultSelectivity;
+
+    if (!cboStatsFixesEnabled()) {
+        // Legacy path (also the A/B baseline): the old opt-in check only saw
+        // idx.prop_ids, not vertex index accessors.
         for (const auto& cand : pref.candidates) {
-            if (catalog_->hasIndex(cand.label_id, cand.prop_id)) {
+            if (catalog_->hasIndex(cand.label_id, cand.prop_id))
                 return kIndexedSelectivity;
+        }
+        return kDefaultSelectivity;
+    }
+
+    if (!equality) {
+        // Keep NEQ / truthiness at the historical indexed/default estimate.
+        // The unique-equality correction below applies only to `=`.
+        for (const auto& cand : pref.candidates) {
+            if (catalog_->hasIndexOnProperty(cand.label_id, pref.property_name) ||
+                catalog_->hasIndex(cand.label_id, cand.prop_id))
+                return kIndexedSelectivity;
+        }
+        return kDefaultSelectivity;
+    }
+
+    std::vector<LabelId> candidates;
+    for (const auto& cand : pref.candidates) {
+        if (cand.label_id == INVALID_LABEL_ID)
+            continue;
+        if (std::find(candidates.begin(), candidates.end(), cand.label_id) == candidates.end())
+            candidates.push_back(cand.label_id);
+    }
+    if (candidates.empty())
+        return kDefaultSelectivity;
+
+    // The input column's labels narrow the property ref's bind-time candidates.
+    // In particular `person.id` binds to every label declaring `id`, but after
+    // LabelScan(Person) / Expand(dstLabels=[Person]) only Person can match.
+    std::vector<LabelId> effective;
+    const std::string variable = expressionVariableName(pref.object);
+    std::vector<LabelId> input_labels;
+    if (!variable.empty()) {
+        for (const auto& column : input.columns) {
+            if (column.variable == variable && !column.label_ids.empty()) {
+                input_labels = column.label_ids;
+                break;
             }
         }
+    }
+    if (input_labels.empty()) {
+        effective = candidates;
+    } else {
+        for (LabelId lid : input_labels) {
+            if (std::find(candidates.begin(), candidates.end(), lid) != candidates.end() &&
+                std::find(effective.begin(), effective.end(), lid) == effective.end())
+                effective.push_back(lid);
+        }
+    }
+    if (effective.empty()) {
+        for (const auto& cand : pref.candidates) {
+            if (catalog_->hasIndexOnProperty(cand.label_id, pref.property_name) ||
+                catalog_->hasIndex(cand.label_id, cand.prop_id))
+                return kIndexedSelectivity;
+        }
+        return kDefaultSelectivity;
+    }
+
+    // Weighted per-label selectivity. A PUBLIC single-column unique index
+    // matches at most one row, regardless of the label's cardinality; a
+    // non-unique index keeps the historical indexed-selectivity constant.
+    double total_rows = 0.0;
+    double selected_rows = 0.0;
+    bool all_counts_known = true;
+    for (LabelId lid : effective) {
+        const uint64_t count = catalog_->getVertexCount(lid);
+        if (count == 0) {
+            all_counts_known = false;
+            break;
+        }
+        total_rows += static_cast<double>(count);
+        if (catalog_->hasUniqueIndexOnProperty(lid, pref.property_name))
+            selected_rows += 1.0;
+        else if (catalog_->hasIndexOnProperty(lid, pref.property_name))
+            selected_rows += static_cast<double>(count) * kIndexedSelectivity;
+        else
+            selected_rows += static_cast<double>(count) * kDefaultSelectivity;
+    }
+    if (all_counts_known && total_rows > 0.0)
+        return std::clamp(selected_rows / total_rows, 0.0, 1.0);
+
+    for (const auto& cand : pref.candidates) {
+        if (catalog_->hasIndexOnProperty(cand.label_id, pref.property_name) ||
+            catalog_->hasIndex(cand.label_id, cand.prop_id))
+            return kIndexedSelectivity;
     }
     return kDefaultSelectivity;
 }

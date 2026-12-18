@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "common/config/env_vars.hpp"
 #include "query/catalog/catalog.hpp"
 #include "query/optimizer/analysis/expand_strategy.hpp"
 #include "query/optimizer/analysis/index_condition.hpp"
@@ -7173,4 +7174,644 @@ TEST(GenerateOrderedProbeJoinTest, RefusesWhenOrderOrWindowDoesNotMatch) {
     };
     EXPECT_EQ(run(/*with_limit=*/true, /*sort_ascending=*/true), 0u) << "DESC index cannot provide ASC order";
     EXPECT_EQ(run(/*with_limit=*/false, /*sort_ascending=*/false), 0u) << "candidate is for limit windows";
+}
+
+// ============================================================
+// Label-aware / unique-index CBO statistics
+// ============================================================
+
+namespace {
+
+class ScopedCboOff {
+public:
+    ScopedCboOff() : name_(config::kEnvCboStatsFixOff) {
+        const char* old = std::getenv(name_.c_str());
+        if (old != nullptr) {
+            had_old_ = true;
+            old_ = old;
+        }
+        setenv(name_.c_str(), "1", 1);
+    }
+    ~ScopedCboOff() {
+        if (had_old_)
+            setenv(name_.c_str(), old_.c_str(), 1);
+        else
+            unsetenv(name_.c_str());
+    }
+    ScopedCboOff(const ScopedCboOff&) = delete;
+    ScopedCboOff& operator=(const ScopedCboOff&) = delete;
+
+private:
+    std::string name_;
+    std::string old_;
+    bool had_old_ = false;
+};
+
+std::shared_ptr<GraphSchema> makeIdIndexSchema() {
+    auto schema = std::make_shared<GraphSchema>();
+    LabelDef person;
+    person.id = LabelId{5};
+    person.name = "Person";
+    PropertyDef id_prop;
+    id_prop.id = 0;
+    id_prop.name = "id";
+    id_prop.type = PropertyType::INT64;
+    person.properties.push_back(id_prop);
+    LabelDef::IndexDef unique_index;
+    unique_index.index_id = 77;
+    unique_index.name = "idx_Person_id_unique";
+    unique_index.unique = true;
+    unique_index.state = IndexState::PUBLIC;
+    unique_index.encoding_version = 3;
+    IndexAccessorDef accessor;
+    accessor.is_strong = true;
+    accessor.source_label_id = LabelId{5};
+    accessor.property_name = "id";
+    unique_index.accessors.push_back(accessor);
+    person.indexes.push_back(unique_index);
+    schema->labels[LabelId{5}] = person;
+    schema->label_name_to_id["Person"] = LabelId{5};
+
+    LabelDef company;
+    company.id = LabelId{10};
+    company.name = "Company";
+    company.properties.push_back(id_prop);
+    schema->labels[LabelId{10}] = company;
+    schema->label_name_to_id["Company"] = LabelId{10};
+    return schema;
+}
+
+std::vector<LabelId> labelsOf(const LogProp& lp, const std::string& variable) {
+    for (const auto& column : lp.columns)
+        if (column.variable == variable)
+            return column.label_ids;
+    return {};
+}
+
+BoundLogicalOperator makePersonIdFilter() {
+    BoundLabelScanOp scan;
+    scan.variable = "person";
+    scan.column_index = 0;
+    scan.label_ids = {LabelId{5}};
+    auto pref = std::make_unique<BoundPropertyRef>();
+    pref->property_name = "id";
+    pref->object = BoundVariableRef("person", BoundType::Vertex());
+    BoundPropertyRef::ResolvedProperty person_candidate;
+    person_candidate.label_id = LabelId{5};
+    person_candidate.prop_id = 0;
+    person_candidate.type = BoundType::Int64();
+    pref->candidates.push_back(person_candidate);
+    BoundPropertyRef::ResolvedProperty company_candidate;
+    company_candidate.label_id = LabelId{10};
+    company_candidate.prop_id = 0;
+    company_candidate.type = BoundType::Int64();
+    pref->candidates.push_back(company_candidate);
+    pref->result_type = BoundType::Int64();
+    auto eq = std::make_unique<BoundBinaryOp>();
+    eq->op = cypher::BinaryOperator::EQ;
+    eq->left = BoundExpression(std::move(pref));
+    eq->right = BoundLiteral(int64_t{42});
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = BoundExpression(std::move(eq));
+    filter->child = BoundLogicalOperator(scan);
+    return filter;
+}
+
+} // namespace
+
+TEST(LogPropTest, LabelAwareUniqueEqualityAndIndexScanCardinality) {
+    auto schema = makeIdIndexSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{5}, 1000);
+    catalog.setLabelStats(LabelId{10}, 100);
+
+    auto scan = makeLabelScanWithLabel("person", 0, LabelId{5});
+    LogPropDeriver deriver(&catalog);
+    LogProp scan_lp = deriver.derive(scan, {});
+    auto filter_op = makePersonIdFilter();
+
+    // The property ref's two candidates span Person(id, unique) and
+    // Company(id, no index), but the input column is Person. The unique
+    // equality must be priced as one row, not 0.1*input or 0.5*input.
+    auto filtered = deriver.derive(filter_op, {scan_lp});
+    EXPECT_NEAR(filtered.cardinality, 1.0, 1e-9);
+
+    BoundLabelScanOp eq_scan;
+    eq_scan.variable = "person";
+    eq_scan.column_index = 0;
+    eq_scan.label_ids = {LabelId{5}};
+    eq_scan.index_scan = true;
+    eq_scan.index_id = 77;
+    eq_scan.index_eq_values = {PropertyValue{int64_t{42}}};
+    BoundLogicalOperator eq_op = eq_scan;
+    EXPECT_NEAR(deriver.deriveCandidateCardinality(eq_op, scan_lp, {}), 1.0, 1e-9);
+
+    {
+        ScopedCboOff off;
+        LogPropDeriver legacy(&catalog);
+        // Legacy path: vertex indexes were invisible to hasIndex(prop_id), so
+        // the equality fell back to the default 0.1 selectivity.
+        auto legacy_filtered = legacy.derive(filter_op, {scan_lp});
+        EXPECT_NEAR(legacy_filtered.cardinality, 100.0, 1e-9);
+        EXPECT_NEAR(legacy.deriveCandidateCardinality(eq_op, scan_lp, {}), 10.0, 1e-9);
+    }
+}
+
+TEST(LogPropTest, LabelIdsPropagateThroughExpandVarLenAndProject) {
+    catalog::Catalog catalog;
+    catalog.setLabelStats(LabelId{5}, 1000);
+    catalog.setLabelStats(LabelId{10}, 100);
+    catalog.setEdgeLabelStats(EdgeLabelId{7}, 1000000, 5.0);
+    catalog.setEdgeLabelStats(EdgeLabelId{8}, 100000, 3.0);
+
+    auto scan = makeLabelScanWithLabel("person", 0, LabelId{5});
+    LogPropDeriver deriver(&catalog);
+    LogProp person_lp = deriver.derive(scan, {});
+
+    BoundExpandOp expand;
+    expand.src_variable = "person";
+    expand.src_column_index = 0;
+    expand.edge_variable = "work";
+    expand.edge_column_index = 1;
+    expand.dst_variable = "company";
+    expand.dst_column_index = 2;
+    expand.direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    expand.edge_label_ids = {EdgeLabelId{7}};
+    expand.dst_label_ids = {LabelId{10}};
+    BoundLogicalOperator expand_op = std::make_unique<BoundExpandOp>(std::move(expand));
+    LogProp expand_lp = deriver.derive(expand_op, {person_lp});
+    EXPECT_EQ(labelsOf(expand_lp, "company"), (std::vector<LabelId>{LabelId{10}}));
+
+    BoundProjectOp project;
+    BoundProjectOp::ProjectItem item;
+    item.expr = BoundExpression(BoundVariableRef("company", BoundType::Vertex()));
+    item.alias = "company";
+    item.result_type = BoundType::Vertex();
+    project.items.push_back(std::move(item));
+    BoundLogicalOperator project_op = std::make_unique<BoundProjectOp>(std::move(project));
+    LogProp project_lp = deriver.derive(project_op, {expand_lp});
+    EXPECT_EQ(labelsOf(project_lp, "company"), (std::vector<LabelId>{LabelId{10}}));
+
+    BoundVarLenExpandOp vle;
+    vle.src_variable = "person";
+    vle.src_column_index = 0;
+    vle.dst_variable = "friend";
+    vle.dst_column_index = 2;
+    vle.edge_label_ids = {EdgeLabelId{8}};
+    vle.direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    vle.min_hops = 1;
+    vle.max_hops = 2;
+    vle.dst_label_ids = {LabelId{5}};
+    BoundLogicalOperator vle_op = std::make_unique<BoundVarLenExpandOp>(std::move(vle));
+    LogProp vle_lp = deriver.derive(vle_op, {person_lp});
+    EXPECT_EQ(labelsOf(vle_lp, "friend"), (std::vector<LabelId>{LabelId{5}}));
+
+    {
+        ScopedCboOff off;
+        LogPropDeriver legacy(&catalog);
+        auto legacy_expand = legacy.derive(expand_op, {person_lp});
+        EXPECT_TRUE(labelsOf(legacy_expand, "company").empty());
+        auto legacy_project = legacy.derive(project_op, {legacy_expand});
+        EXPECT_TRUE(labelsOf(legacy_project, "company").empty());
+        auto legacy_vle = legacy.derive(vle_op, {person_lp});
+        EXPECT_TRUE(labelsOf(legacy_vle, "friend").empty());
+    }
+}
+
+TEST(LogPropTest, ExpandDestinationCapRequiresEdgeStatistics) {
+    catalog::Catalog with_edges;
+    with_edges.setLabelStats(LabelId{1}, 1000);
+    with_edges.setLabelStats(LabelId{10}, 100);
+    with_edges.setEdgeLabelStats(EdgeLabelId{100}, 1000000, 5.0);
+
+    auto scan = makeLabelScanWithLabel("n", 0, LabelId{1});
+    BoundExpandOp expand;
+    expand.src_variable = "n";
+    expand.src_column_index = 0;
+    expand.edge_variable = "e";
+    expand.edge_column_index = 1;
+    expand.dst_variable = "m";
+    expand.dst_column_index = 2;
+    expand.direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    expand.edge_label_ids = {EdgeLabelId{100}};
+    expand.dst_label_ids = {LabelId{10}};
+    BoundLogicalOperator expand_op = std::make_unique<BoundExpandOp>(std::move(expand));
+
+    {
+        LogPropDeriver deriver(&with_edges);
+        auto scan_lp = deriver.derive(scan, {});
+        auto expand_lp = deriver.derive(expand_op, {scan_lp});
+        EXPECT_NEAR(expand_lp.cardinality, 100.0, 1e-9);
+        EXPECT_NEAR(deriver.deriveCandidateCardinality(expand_op, expand_lp, {1000.0}), 100.0, 1e-9);
+    }
+    {
+        // Without edge statistics, a default degree must not be silently
+        // capped by the destination label count (that would turn a plan-shape
+        // independence test into a different cost model).
+        catalog::Catalog without_edges;
+        without_edges.setLabelStats(LabelId{1}, 1000);
+        without_edges.setLabelStats(LabelId{10}, 100);
+        LogPropDeriver deriver(&without_edges);
+        auto scan_lp = deriver.derive(scan, {});
+        auto expand_lp = deriver.derive(expand_op, {scan_lp});
+        EXPECT_DOUBLE_EQ(expand_lp.cardinality, 10000.0);
+    }
+}
+
+TEST(LogPropTest, IndexProbeReverseDegreeUsesEdgeCount) {
+    catalog::Catalog catalog;
+    catalog.setLabelStats(LabelId{10}, 100);
+    catalog.setEdgeLabelStats(EdgeLabelId{2}, 1000000, 0.0);
+
+    BoundIndexProbeOp probe;
+    probe.target_variable = "country";
+    probe.source_variable = "user";
+    probe.edge_variable = "e";
+    probe.target_label_ids = {LabelId{10}};
+    probe.edge_label_ids = {EdgeLabelId{2}};
+    probe.equality = PropertyValue{int64_t{5}};
+    BoundLogicalOperator op = std::make_unique<BoundIndexProbeOp>(std::move(probe));
+    LogPropDeriver deriver(&catalog);
+    auto lp = deriver.derive(op, {});
+    // 1 target row x (1M edges / 100 target vertices) = 10,000 rows.
+    EXPECT_NEAR(lp.cardinality, 10000.0, 1e-9);
+
+    {
+        ScopedCboOff off;
+        LogPropDeriver legacy(&catalog);
+        auto legacy_lp = legacy.derive(op, {});
+        EXPECT_NEAR(legacy_lp.cardinality, 1.0, 1e-9);
+    }
+}
+
+TEST(IndexProbeCascadeTest, ForwardWinsWithEdgeStatsAndDestinationCap) {
+    auto schema = makeProbeCatalogSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{5}, 1000);
+    catalog.setLabelStats(LabelId{10}, 1000);
+    catalog.setEdgeLabelStats(EdgeLabelId{2}, 1000000, 0.0);
+
+    binder::SlotSemanticMap semantics;
+    {
+        BoundLogicalPlan plan;
+        plan.root = makeFilterOverExpandPlan(/*explicit_destination_label=*/true);
+        QueryOptimizer optimizer;
+        auto chosen = optimizer.optimize(plan, &catalog, &semantics);
+        ASSERT_TRUE(chosen);
+        EXPECT_EQ(chosen->tag, PhysicalOpTag::Filter)
+            << "edge statistics + destination cardinality must price the forward Expand above the reverse probe";
+    }
+    {
+        ScopedCboOff off;
+        BoundLogicalPlan plan;
+        plan.root = makeFilterOverExpandPlan(/*explicit_destination_label=*/true);
+        QueryOptimizer optimizer;
+        auto chosen = optimizer.optimize(plan, &catalog, &semantics);
+        ASSERT_TRUE(chosen);
+        EXPECT_EQ(chosen->tag, PhysicalOpTag::IndexProbeJoin)
+            << "the A/B kill switch must restore the legacy probe estimate";
+    }
+}
+
+// ============================================================
+// Late materialization at the CVP boundary and identity comparisons
+// ============================================================
+
+TEST(DemandClassificationTest, VertexEqualityIsIdentityOnly) {
+    // `NOT (person = friend)` compares graph entities by id. It must not force
+    // a whole VertexValue for either operand; runtime equality already folds
+    // VertexRef/VertexValue to the same identity.
+    auto eq = std::make_unique<BoundBinaryOp>();
+    eq->op = cypher::BinaryOperator::EQ;
+    eq->left = BoundExpression(BoundColumnRef(0, BoundType::Vertex(), "a", SlotId{1}));
+    eq->right = BoundExpression(BoundColumnRef(0, BoundType::Vertex(), "b", SlotId{4}));
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = BoundExpression(std::move(eq));
+    filter->child = makeLabelScan("a", 0);
+
+    NameSlotMap names{{"a", 1}, {"b", 4}};
+    AliasSlotMap aliases;
+    SlotResolver resolver(names, aliases);
+    auto reqs = collectPlanRequirements(BoundLogicalOperator(std::move(filter)), resolver);
+    EXPECT_FALSE(reqs[1].need_whole_vertex);
+    EXPECT_FALSE(reqs[4].need_whole_vertex);
+}
+
+TEST(MaterializationBoundaryTest, EndpointProbeRightPropertiesDeferAboveCvp) {
+    // CVP matches its right LabelScan by vertex id. `a.id` loaded for the
+    // endpoint Filter above may therefore be materialised above the CVP rather
+    // than for every anchor row. The optimizer records the flat/coalesced PE
+    // columns; lowering only consumes the map when it actually chooses CVP.
+    auto join = std::make_unique<BoundBinaryJoinOp>();
+    join->join_type = JoinType::Cross;
+    join->left = makeLabelScan("e", 0);
+    binder::BoundLabelScanOp anchor;
+    anchor.variable = "a";
+    anchor.column_index = 1;
+    anchor.slot_id = SlotId{1};
+    anchor.label_ids = {LabelId{5}};
+    join->right = BoundLogicalOperator(anchor);
+    join->endpoint_probe_edge_var = "e";
+
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = BoundExpression(BoundColumnRef(0, BoundType::Int64(), "a_id", SlotId{11}));
+    filter->child = BoundLogicalOperator(std::move(join));
+    BoundLogicalOperator root = BoundLogicalOperator(std::move(filter));
+
+    PEPlan pe;
+    pe.source_slot_id = SlotId{1};
+    pe.prop_order = {{LabelId{5}, 0}};
+    pe.prop_slot_ids = {SlotId{11}};
+    PEPlans plans;
+    plans.emplace(SlotId{1}, pe);
+
+    NameSlotMap names{{"a", 1}, {"a_id", 11}};
+    AliasSlotMap aliases;
+    SlotResolver resolver(names, aliases);
+    SplitPEPlans split;
+    catalog::Catalog catalog;
+    catalog.setLabelStats(LabelId{5}, config::cvpCacheMaxRows() + 1);
+    computeMaterializationBoundaries(root, plans, resolver, split, &catalog);
+
+    auto* filter_node = std::get_if<std::unique_ptr<BoundFilterOp>>(&root);
+    ASSERT_TRUE(filter_node && *filter_node);
+    auto* join_node = std::get_if<std::unique_ptr<BoundBinaryJoinOp>>(&(*filter_node)->child);
+    ASSERT_TRUE(join_node && *join_node);
+    auto it = split.endpoint_probe_deferrals.find(join_node->get());
+    ASSERT_NE(it, split.endpoint_probe_deferrals.end());
+    EXPECT_TRUE(it->second.contains(SlotId{11}));
+    // The Filter itself still needs the property for its predicate, so the
+    // ordinary filter boundary must not also defer it above the Filter.
+    auto filter_it = split.filter_deferrals.find(filter_node->get());
+    if (filter_it != split.filter_deferrals.end())
+        EXPECT_FALSE(filter_it->second.contains(SlotId{11}));
+}
+
+TEST(MaterializationBoundaryTest, FilterDefersFlatPropertyCarriedByInternalForwarding) {
+    // `Project(friend, __fwd_friend_v_...)` is how a WITH-alias keeps a PE
+    // property alive. The internal forwarding item is a carrier, not a
+    // consumer: a Filter above it may still defer the property and materialise
+    // it on the surviving rows. The fwd item must then disappear from the
+    // Project below the boundary. A property the Filter predicate reads stays.
+    auto project = std::make_unique<BoundProjectOp>();
+    {
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundExpression(BoundColumnRef(0, BoundType::Vertex(), "n", SlotId{1}));
+        item.alias = "n";
+        item.result_type = BoundType::Vertex();
+        item.slot = SlotId{1};
+        project->items.push_back(std::move(item));
+    }
+    for (SlotId prop : {SlotId{11}, SlotId{12}}) {
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundExpression(BoundColumnRef(0, BoundType::Int64(), "__fwd", prop));
+        item.alias = "__fwd_n_v_1_" + std::to_string(prop);
+        item.result_type = BoundType::Int64();
+        item.slot = INVALID_SLOT_ID;
+        project->items.push_back(std::move(item));
+    }
+    project->child = makeLabelScan("n", 0);
+
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = BoundExpression(BoundColumnRef(0, BoundType::Bool(), "x", SlotId{12}));
+    filter->child = BoundLogicalOperator(std::move(project));
+    BoundLogicalOperator root = BoundLogicalOperator(std::move(filter));
+
+    PEPlan pe;
+    pe.source_slot_id = SlotId{1};
+    pe.prop_order = {{LabelId{1}, 1}, {LabelId{1}, 2}};
+    pe.prop_slot_ids = {SlotId{11}, SlotId{12}};
+    PEPlans plans;
+    plans.emplace(SlotId{1}, pe);
+
+    NameSlotMap names{{"n", 1}};
+    AliasSlotMap aliases;
+    SlotResolver resolver(names, aliases);
+    SplitPEPlans split;
+    computeMaterializationBoundaries(root, plans, resolver, split);
+
+    auto* filter_node = std::get_if<std::unique_ptr<BoundFilterOp>>(&root);
+    ASSERT_TRUE(filter_node && *filter_node);
+    auto it = split.filter_deferrals.find(filter_node->get());
+    ASSERT_NE(it, split.filter_deferrals.end());
+    EXPECT_TRUE(it->second.contains(SlotId{11}));
+    EXPECT_FALSE(it->second.contains(SlotId{12})) << "the predicate reads this property";
+
+    auto* project_node = std::get_if<std::unique_ptr<BoundProjectOp>>(&(*filter_node)->child);
+    ASSERT_TRUE(project_node && *project_node);
+    bool has_11 = false;
+    bool has_12 = false;
+    for (const auto& item : (*project_node)->items) {
+        if (const auto* cr = std::get_if<BoundColumnRef>(&item.expr)) {
+            has_11 = has_11 || cr->slot_id == SlotId{11};
+            has_12 = has_12 || cr->slot_id == SlotId{12};
+        }
+    }
+    EXPECT_FALSE(has_11) << "the deferred forwarding column must not remain below the Filter";
+    EXPECT_TRUE(has_12) << "the non-deferred forwarding column must be restored";
+}
+
+TEST(MaterializationBoundaryTest, LimitKeepsForwardedPropertyDemand) {
+    // LIMIT(Project(n, __fwd_n.name)) -> LIMIT moves the Project above the
+    // LIMIT. The internal forwarding item is a real Project output for that
+    // demand analysis, even though it is lifted for other boundary decisions;
+    // otherwise n.name would not be deferred above the LIMIT.
+    auto project = std::make_unique<BoundProjectOp>();
+    {
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundExpression(BoundColumnRef(0, BoundType::Vertex(), "n", SlotId{1}));
+        item.alias = "n";
+        item.result_type = BoundType::Vertex();
+        item.slot = SlotId{1};
+        project->items.push_back(std::move(item));
+    }
+    {
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundExpression(BoundColumnRef(0, BoundType::Int64(), "__fwd", SlotId{11}));
+        item.alias = "__fwd_n_v_1_0";
+        item.result_type = BoundType::Int64();
+        item.slot = INVALID_SLOT_ID;
+        project->items.push_back(std::move(item));
+    }
+    project->child = makeLabelScan("n", 0);
+
+    auto limit = std::make_unique<BoundLimitOp>();
+    limit->constant = 10;
+    limit->child = BoundLogicalOperator(std::move(project));
+    BoundLogicalOperator root = BoundLogicalOperator(std::move(limit));
+
+    PEPlan pe;
+    pe.source_slot_id = SlotId{1};
+    pe.prop_order = {{LabelId{1}, 0}};
+    pe.prop_slot_ids = {SlotId{11}};
+    PEPlans plans;
+    plans.emplace(SlotId{1}, pe);
+
+    NameSlotMap names{{"n", 1}};
+    AliasSlotMap aliases;
+    SlotResolver resolver(names, aliases);
+    SplitPEPlans split;
+    computeMaterializationBoundaries(root, plans, resolver, split);
+
+    auto* limit_node = std::get_if<std::unique_ptr<BoundLimitOp>>(&root);
+    ASSERT_TRUE(limit_node && *limit_node);
+    auto deferred_it = split.limit_deferrals.find(limit_node->get());
+    ASSERT_NE(deferred_it, split.limit_deferrals.end());
+    EXPECT_TRUE(deferred_it->second.contains(SlotId{11}));
+
+    auto* project_node = std::get_if<std::unique_ptr<BoundProjectOp>>(&(*limit_node)->child);
+    ASSERT_TRUE(project_node && *project_node);
+    bool has_forwarded_prop = false;
+    for (const auto& item : (*project_node)->items) {
+        if (const auto* cr = std::get_if<BoundColumnRef>(&item.expr))
+            has_forwarded_prop = has_forwarded_prop || cr->slot_id == SlotId{11};
+    }
+    EXPECT_TRUE(has_forwarded_prop);
+}
+
+TEST(MaterializationBoundaryTest, LimitSeesThroughDeeperForwardingItems) {
+    // The final Project above the LIMIT reads n.name, while a lower Project
+    // forwards it through an internal `__fwd_*` item. The lower carrier is not
+    // a required-below consumer; only the direct Limit Project's own carriers
+    // count as output. n.name must therefore still be deferred above the LIMIT.
+    auto deeper_project = std::make_unique<BoundProjectOp>();
+    {
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundExpression(BoundColumnRef(0, BoundType::Vertex(), "n", SlotId{1}));
+        item.alias = "n";
+        item.result_type = BoundType::Vertex();
+        item.slot = SlotId{1};
+        deeper_project->items.push_back(std::move(item));
+    }
+    {
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundExpression(BoundColumnRef(0, BoundType::Int64(), "__fwd", SlotId{11}));
+        item.alias = "__fwd_n_v_1_0";
+        item.result_type = BoundType::Int64();
+        item.slot = INVALID_SLOT_ID;
+        deeper_project->items.push_back(std::move(item));
+    }
+    deeper_project->child = makeLabelScan("n", 0);
+
+    auto final_project = std::make_unique<BoundProjectOp>();
+    {
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundExpression(BoundColumnRef(0, BoundType::Int64(), "n_name", SlotId{11}));
+        item.alias = "name";
+        item.result_type = BoundType::Int64();
+        item.slot = SlotId{2};
+        final_project->items.push_back(std::move(item));
+    }
+    final_project->child = BoundLogicalOperator(std::move(deeper_project));
+
+    auto limit = std::make_unique<BoundLimitOp>();
+    limit->constant = 10;
+    limit->child = BoundLogicalOperator(std::move(final_project));
+    BoundLogicalOperator root = BoundLogicalOperator(std::move(limit));
+
+    PEPlan pe;
+    pe.source_slot_id = SlotId{1};
+    pe.prop_order = {{LabelId{1}, 0}};
+    pe.prop_slot_ids = {SlotId{11}};
+    PEPlans plans;
+    plans.emplace(SlotId{1}, pe);
+
+    NameSlotMap names{{"n", 1}};
+    AliasSlotMap aliases;
+    SlotResolver resolver(names, aliases);
+    SplitPEPlans split;
+    computeMaterializationBoundaries(root, plans, resolver, split);
+
+    auto* limit_node = std::get_if<std::unique_ptr<BoundLimitOp>>(&root);
+    ASSERT_TRUE(limit_node && *limit_node);
+    auto deferred_it = split.limit_deferrals.find(limit_node->get());
+    ASSERT_NE(deferred_it, split.limit_deferrals.end());
+    EXPECT_TRUE(deferred_it->second.contains(SlotId{11}));
+}
+
+TEST(MaterializationBoundaryTest, EndpointProbeRightPropertiesStayForCacheFitAnchor) {
+    // High-fanout safety: when the anchor label fits the CVP cache budget,
+    // deferring the property to every emitted match can multiply loads. Keep
+    // the property load on the right side in that case.
+    auto join = std::make_unique<BoundBinaryJoinOp>();
+    join->join_type = JoinType::Cross;
+    join->left = makeLabelScan("e", 0);
+    binder::BoundLabelScanOp anchor;
+    anchor.variable = "a";
+    anchor.column_index = 1;
+    anchor.slot_id = SlotId{1};
+    anchor.label_ids = {LabelId{5}};
+    join->right = BoundLogicalOperator(anchor);
+    join->endpoint_probe_edge_var = "e";
+
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = BoundExpression(BoundColumnRef(0, BoundType::Int64(), "a_id", SlotId{11}));
+    filter->child = BoundLogicalOperator(std::move(join));
+    BoundLogicalOperator root = BoundLogicalOperator(std::move(filter));
+
+    PEPlan pe;
+    pe.source_slot_id = SlotId{1};
+    pe.prop_order = {{LabelId{5}, 0}};
+    pe.prop_slot_ids = {SlotId{11}};
+    PEPlans plans;
+    plans.emplace(SlotId{1}, pe);
+
+    NameSlotMap names{{"a", 1}, {"a_id", 11}};
+    AliasSlotMap aliases;
+    SlotResolver resolver(names, aliases);
+    SplitPEPlans split;
+    catalog::Catalog catalog;
+    catalog.setLabelStats(LabelId{5}, config::cvpCacheMaxRows());
+    computeMaterializationBoundaries(root, plans, resolver, split, &catalog);
+
+    auto* filter_node = std::get_if<std::unique_ptr<BoundFilterOp>>(&root);
+    ASSERT_TRUE(filter_node && *filter_node);
+    auto* join_node = std::get_if<std::unique_ptr<BoundBinaryJoinOp>>(&(*filter_node)->child);
+    ASSERT_TRUE(join_node && *join_node);
+    EXPECT_TRUE(split.endpoint_probe_deferrals.find(join_node->get()) == split.endpoint_probe_deferrals.end());
+}
+
+TEST(DemandClassificationTest, EdgeEqualityIsIdentityOnly) {
+    auto eq = std::make_unique<BoundBinaryOp>();
+    eq->op = cypher::BinaryOperator::EQ;
+    eq->left = BoundExpression(BoundColumnRef(0, BoundType::Edge(), "r", SlotId{4}));
+    eq->right = BoundExpression(BoundColumnRef(0, BoundType::Edge(), "s", SlotId{5}));
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = BoundExpression(std::move(eq));
+    filter->child = makeLabelScan("n", 0);
+
+    NameSlotMap names{{"r", 4}, {"s", 5}, {"n", 1}};
+    AliasSlotMap aliases;
+    SlotResolver resolver(names, aliases);
+    auto reqs = collectPlanRequirements(BoundLogicalOperator(std::move(filter)), resolver);
+    EXPECT_FALSE(reqs[4].need_whole_edge);
+    EXPECT_FALSE(reqs[5].need_whole_edge);
+}
+
+TEST(DemandClassificationTest, VertexEqualityStillCollectsPropertyOperand) {
+    auto eq = std::make_unique<BoundBinaryOp>();
+    eq->op = cypher::BinaryOperator::EQ;
+    eq->left = BoundExpression(BoundColumnRef(0, BoundType::Vertex(), "a", SlotId{1}));
+    auto prop = std::make_unique<BoundPropertyRef>();
+    prop->property_name = "name";
+    prop->object = BoundExpression(BoundColumnRef(0, BoundType::Vertex(), "b", SlotId{4}));
+    BoundPropertyRef::ResolvedProperty candidate;
+    candidate.label_id = LabelId{5};
+    candidate.prop_id = 0;
+    candidate.type = BoundType::String();
+    prop->candidates.push_back(candidate);
+    eq->right = BoundExpression(std::move(prop));
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = BoundExpression(std::move(eq));
+    filter->child = makeLabelScan("n", 0);
+
+    NameSlotMap names{{"a", 1}, {"b", 4}, {"n", 1}};
+    AliasSlotMap aliases;
+    SlotResolver resolver(names, aliases);
+    auto reqs = collectPlanRequirements(BoundLogicalOperator(std::move(filter)), resolver);
+    EXPECT_FALSE(reqs[1].need_whole_vertex);
+    EXPECT_FALSE(reqs[4].need_whole_vertex);
+    EXPECT_FALSE(reqs[4].vertex_props.empty());
 }

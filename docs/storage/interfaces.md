@@ -74,6 +74,11 @@ public:
 - **批量读取允许重复 id**：`getVertexLabelsBatch` / `getVertexPropertiesBatch` /
   `getVertexPropertiesBatchProjected` 内部先按唯一 vid 查询，再按输入顺序展开；返回值长度/顺序
   与输入一致。调用方可以把同一 bound vertex 重复 1024 次，不应因此产生 1024 次 WT 查询。
+- **只问成员时不要取全标签集合**：`matchVertexLabelsBatch(vids, required_labels)` 返回与
+  输入对齐的 `uint8_t`（是否拥有所有 required labels）；WT store 对每个 required label
+  精确探测 `label_fwd_{label}`，不读 `vertex_summary`/`vertex_data` 的全标签前缀，也不构造
+  `LabelIdSet`。接口默认实现回退 `getVertexLabelsBatch`，保证测试/mock 兼容；需要完整
+  label 集合的调用仍使用 `getVertexLabelsBatch`。
 - **失败必须粘到会话**：表原语返回 WT 错误码，会话路径一律 `session.fail_from_wt(...)`；即使 op 的
   `bool/optional` 返回值被忽略，`commit()` 也会拒绝提交并回滚（`StickyError` / `TxnErrorClass`）。
   只有 `WT_NOTFOUND`（点查/删除）是正常结果，不粘错误。

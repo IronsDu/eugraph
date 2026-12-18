@@ -1496,33 +1496,34 @@ folly::coro::Task<void> ExpandPhysicalOp::filterDstLabels(std::vector<EdgeEntryS
     // cardinality and forwards it as a fetch budget; this operator only
     // enforces the runtime distinct-destination count against it.
     std::vector<VertexId> label_neighbors;
-    std::unordered_set<VertexId> label_neighbors_seen;
-    for (const auto& e : list)
-        if (label_neighbors_seen.insert(e.dst_id).second)
+    label_neighbors.reserve(list.size());
+    // One map serves both the fetch path's lookup and the scan path's
+    // membership test. The fetch path no longer needs a LabelIdSet per vertex,
+    // so the old separate seen-set + label-map pair disappears.
+    std::unordered_map<VertexId, size_t> label_neighbors_index;
+    label_neighbors_index.reserve(list.size() * 2);
+    for (const auto& e : list) {
+        auto [it, inserted] = label_neighbors_index.emplace(e.dst_id, static_cast<size_t>(label_neighbors.size()));
+        if (inserted)
             label_neighbors.push_back(e.dst_id);
+    }
 
     const bool prefer_fetch = label_neighbors.size() <= dst_label_fetch_budget_;
     if (prefer_fetch) {
         label_fetch_count_.fetch_add(1, std::memory_order_relaxed);
-        std::unordered_map<VertexId, LabelIdSet> label_map;
-        auto labels_batch = co_await store_.getVertexLabelsBatch(label_neighbors);
-        for (size_t i = 0; i < label_neighbors.size() && i < labels_batch.size(); ++i)
-            label_map[label_neighbors[i]] = std::move(labels_batch[i]);
+        auto label_matches = co_await store_.matchVertexLabelsBatch(label_neighbors, dst_label_ids_);
         list.erase(std::remove_if(list.begin(), list.end(),
                                   [&](const EdgeEntryScratch& e) {
-                                      auto it = label_map.find(e.dst_id);
-                                      if (it == label_map.end())
+                                      auto it = label_neighbors_index.find(e.dst_id);
+                                      if (it == label_neighbors_index.end() || it->second >= label_matches.size())
                                           return true;
-                                      for (LabelId need : dst_label_ids_)
-                                          if (it->second.find(need) == it->second.end())
-                                              return true;
-                                      return false;
+                                      return label_matches[it->second] == 0;
                                   }),
                    list.end());
         co_return;
     }
 
-    const std::unordered_set<VertexId>& neighbor_set = label_neighbors_seen;
+    const std::unordered_map<VertexId, size_t>& neighbor_set = label_neighbors_index;
 
     std::vector<VertexId> label_batch;
     // Resolve every required label to a membership set. A label small enough

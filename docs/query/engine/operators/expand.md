@@ -643,6 +643,34 @@ complex-3 的这一步约 5.8 万邻居，实测旧实现约 60.6ms。
 验证以“标签过滤结果与逐邻居 `getVertexLabelsBatch` 逐行一致”为准；性能回归按同机
 A/B 与 benchmark 文档记录，不在本文重复原始测量表。
 
+### 4.1 2026-12：membership-only 点查改走 `label_fwd`
+
+§2/§3 记录的是更早的 “fetch 全标签 vs 全量 scan memo” 实现；当前是否 fetch
+仍由 optimizer/analysis 的 `ExpandStrategy.dst_label_fetch_budget` 决定。本次
+只改 **fetch 分支内部** 的存储访问：
+
+- 新的 `matchVertexLabelsBatch(vids, required_labels)` 对每个 required label
+  在 `label_fwd_{label}` 上做精确成员探测，返回与输入对齐的 `uint8_t` 结果；
+  不读 `vertex_summary`/`vertex_data` 的全标签前缀，不构造每顶点 `LabelIdSet`；
+- Expand fetch 分支使用该 API，并用一个 `vid -> 邻居位置` 的 map 同时承担
+  去重和结果对齐；旧的全标签读取路径可用
+  `EUGRAPH_LABEL_MEMBERSHIP_PATH=summary` 在同一二进制上复现；
+- VLE 的邻居标签预加载、SemiJoin 的 EXISTS 标签检查同样只做 membership，
+  复用该 API；需要完整 label 集合的 `ProjectionExtract`/`Call` 仍走
+  `getVertexLabelsBatch`；
+- **可观测性**：PROFILE 中 label_fwd 成员探测计入 `wtS`（精确 search），旧的
+  summary 路径计入 `wtN`（`search_near`）；结果语义由
+  `WTGraphStoreTest.MatchVertexLabelsBatchMatchesFullFetch` 覆盖；
+- **多 required label**：逐 label 探测并短路；不按查询/标签名分支。
+  是否所有多标签形状都优于一次 summary 读取，需要在全量 21 条查询 A/B 中继续
+  验证；开关保留旧路径作为回退。
+
+SF30 c10 的 `Expand(friend<-HAS_CREATOR-post, dstLabels=[Post])` 在 433,561 个
+候选 message 上做标签检查：旧 summary 路径 warm profile 约 2.4s，label_fwd
+路径约 0.21–0.24s；同二进制 A/B 的 c10 min 从 3.21s 降到 0.77s，结果行一致。
+存储背景（`vertex_summary` 12GB vs `label_fwd_Post` 215MB）和 Neo4j 计划/CPU
+对照见 [ldbc-snb-sf30-comparison.md](../../../benchmark/ldbc-snb-sf30-comparison.md)。
+
 ### 5. 无类型 Expand 的单次邻接扫描与计划显示
 
 无类型的 `-[]->` 在 binder 阶段仍会把所有 edge label 放入 `BoundExpandOp.edge_label_ids`，

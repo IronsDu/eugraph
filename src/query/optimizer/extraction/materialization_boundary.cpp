@@ -1,9 +1,12 @@
 #include "query/optimizer/extraction/materialization_boundary.hpp"
+#include "common/config/env_vars.hpp"
+#include "query/catalog/catalog.hpp"
 #include "query/optimizer/analysis/expression_slots.hpp"
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
 #include "query/optimizer/analysis/plan_refs.hpp"
 #include "query/optimizer/analysis/property_demand.hpp"
 #include "query/optimizer/analysis/slot_refs.hpp"
+#include "query/planner/logical_plan/operator/bound_binary_join_op.hpp"
 #include <cstdlib>
 #include <unordered_set>
 
@@ -84,6 +87,27 @@ std::unordered_set<binder::SlotId> allPEOutputSlots(const PEPlans& plans) {
     return out;
 }
 
+/// Flat vertex-property / coalesced-property PE outputs. Internal forwarding
+/// items for these columns may be lifted while computing a boundary because
+/// they are transparent carriers, not consumers. Object/labels/type (and edge
+/// properties) are deliberately excluded from this transparency.
+bool isFlatVertexPropertySlot(const PEPlans& plans, binder::SlotId slot) {
+    if (slot == binder::INVALID_SLOT_ID)
+        return false;
+    for (const auto& [canon, plan] : plans) {
+        (void)canon;
+        for (binder::SlotId s : plan.prop_slot_ids)
+            if (s == slot)
+                return true;
+        for (const auto& [name, coalesce] : plan.coalesce_vertices) {
+            (void)name;
+            if (coalesce.slot_id == slot)
+                return true;
+        }
+    }
+    return false;
+}
+
 /// True when two slots denote the same binding after alias canonicalisation.
 bool sameBinding(const SlotResolver& resolver, binder::SlotId a, binder::SlotId b) {
     if (a == b)
@@ -151,6 +175,51 @@ void collectIntroducedSlots(const binder::BoundLogicalOperator& op, std::unorder
         },
         op);
     forEachLogicalChild(op, [&](const binder::BoundLogicalOperator& child) { collectIntroducedSlots(child, out); });
+}
+
+using InternalForwardingMap =
+    std::unordered_map<binder::BoundProjectOp*, std::vector<binder::BoundProjectOp::ProjectItem>>;
+
+/// Walk-local state. Kept out of SplitPEPlans so the extraction data contract
+/// contains only boundary decisions that lowering consumes.
+struct BoundaryWalkContext {
+    std::unordered_map<const binder::BoundProjectOp*, std::unordered_set<binder::SlotId>> project_deferred;
+    const catalog::Catalog* catalog = nullptr;
+};
+
+/// Lift lowering-appended flat vertex-property forwarding items out of the
+/// logical tree for the boundary walk. They are pure carriers: a Filter above
+/// the Project only needs the property to survive to its consumer, not to be
+/// materialised below the Filter. Lifting them lets the existing demand walk
+/// decide the boundary; `computeMaterializationBoundaries` restores the items
+/// whose property is not deferred above their Project.
+void extractFlatVertexForwarding(binder::BoundLogicalOperator& op, const PEPlans& plans,
+                                 InternalForwardingMap& extracted) {
+    std::visit(
+        [&](auto& v) {
+            using T = std::decay_t<decltype(v)>;
+            if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundProjectOp>>) {
+                if (!v)
+                    return;
+                std::vector<binder::BoundProjectOp::ProjectItem> lifted;
+                for (auto it = v->items.begin(); it != v->items.end();) {
+                    if (it->slot == binder::INVALID_SLOT_ID && it->alias.rfind("__fwd_", 0) == 0) {
+                        const auto* cr = std::get_if<binder::BoundColumnRef>(&it->expr);
+                        if (cr != nullptr && isFlatVertexPropertySlot(plans, cr->slot_id)) {
+                            lifted.push_back(std::move(*it));
+                            it = v->items.erase(it);
+                            continue;
+                        }
+                    }
+                    ++it;
+                }
+                if (!lifted.empty())
+                    extracted[v.get()] = std::move(lifted);
+            }
+        },
+        op);
+    forEachLogicalChild(
+        op, [&](binder::BoundLogicalOperator& child) { extractFlatVertexForwarding(child, plans, extracted); });
 }
 
 /// Columns a Filter may defer: PE columns that neither the predicate nor any
@@ -362,27 +431,115 @@ std::unordered_set<binder::SlotId> suppressedPeForCorrelatedRight(const PEPlans&
     return out;
 }
 
+/// Flat/coalesced properties of the right-side label-scan anchor that a
+/// CorrelatedVertexProbe does not need for matching. The probe matches the
+/// anchor by vertex id; property values are consumed by operators above it
+/// (typically the endpoint Filter), so they can be materialised above the CVP.
+///
+/// Representation columns (whole vertex / labels / edge type) are deliberately
+/// not moved here: this boundary only covers property loads, and keeping the
+/// representation below avoids changing the probe's input contract.
+std::unordered_set<binder::SlotId> endpointProbeRightDeferrals(const PEPlans& plans, const SlotResolver& resolver,
+                                                               const binder::BoundBinaryJoinOp& join,
+                                                               const std::unordered_set<binder::SlotId>& inherited,
+                                                               const catalog::Catalog* catalog) {
+    if (join.endpoint_probe_edge_var.empty() || !std::holds_alternative<binder::BoundLabelScanOp>(join.right))
+        return {};
+    const auto& anchor_scan = std::get<binder::BoundLabelScanOp>(join.right);
+    // Cost guard: only defer anchor properties when the right side is a plain,
+    // single-label scan larger than the CVP cache budget. When the whole right
+    // side fits the probe cache, loading properties on the right is bounded by
+    // the label size; deferring to every emitted match can multiply property
+    // loads on high-fanout probes. Index-backed scans can be much smaller than
+    // the label count, so they keep the right-side loads as well.
+    if (anchor_scan.label_ids.size() != 1 || anchor_scan.index_scan || anchor_scan.index_scan_values ||
+        anchor_scan.index_id != 0 || catalog == nullptr ||
+        catalog->getVertexCount(anchor_scan.label_ids.front()) <= config::cvpCacheMaxRows())
+        return {};
+    std::unordered_set<binder::SlotId> introduced;
+    collectIntroducedSlots(join.right, introduced);
+    if (introduced.empty())
+        return {};
+
+    auto inSet = [&](const std::unordered_set<binder::SlotId>& set, binder::SlotId slot) {
+        if (slot == binder::INVALID_SLOT_ID)
+            return false;
+        for (binder::SlotId s : set) {
+            if (sameBinding(resolver, s, slot))
+                return true;
+        }
+        return false;
+    };
+    auto can_defer = [&](binder::SlotId slot) { return slot != binder::INVALID_SLOT_ID && !inSet(inherited, slot); };
+
+    std::unordered_set<binder::SlotId> out;
+    for (const auto& [source, plan] : plans) {
+        if (source == binder::INVALID_SLOT_ID || !inSet(introduced, source))
+            continue;
+        for (binder::SlotId slot : plan.prop_slot_ids)
+            if (can_defer(slot))
+                out.insert(slot);
+        for (const auto& [name, coalesce] : plan.coalesce_vertices) {
+            (void)name;
+            if (can_defer(coalesce.slot_id))
+                out.insert(coalesce.slot_id);
+        }
+    }
+    return out;
+}
+
+/// LIMIT boundaries need the direct Project's forwarding carriers as output
+/// columns, while forwarding items deeper below the LIMIT must stay transparent
+/// (they are not real consumers for `required_below_limit`). Compute from the
+/// lifted tree and add back only the direct Limit Project's lifted items; the
+/// walk below then only consumes the map.
+void precomputeLimitDeferrals(const binder::BoundLogicalOperator& root, const PEPlans& plans,
+                              const InternalForwardingMap& lifted, SplitPEPlans& split) {
+    forEachPlanNode(root, [&](const binder::BoundLogicalOperator& node) {
+        const auto* limit = std::get_if<std::unique_ptr<binder::BoundLimitOp>>(&node);
+        if (limit == nullptr || !*limit)
+            return;
+        const auto* project = std::get_if<std::unique_ptr<binder::BoundProjectOp>>(&(*limit)->child);
+        if (project == nullptr || !*project || planHasWriteOperator((*project)->child))
+            return;
+        const auto demand = analyzePropertyDemand(**project, (*project)->child);
+        std::unordered_set<binder::SlotId> deferred;
+        for (binder::SlotId slot : demand.output_only) {
+            if (isPEOutputSlot(plans, slot))
+                deferred.insert(slot);
+        }
+        const auto lifted_it = lifted.find(project->get());
+        if (lifted_it != lifted.end()) {
+            for (const auto& item : lifted_it->second) {
+                const auto* cr = std::get_if<binder::BoundColumnRef>(&item.expr);
+                if (cr != nullptr && !demand.required_below_limit.contains(cr->slot_id) &&
+                    isPEOutputSlot(plans, cr->slot_id))
+                    deferred.insert(cr->slot_id);
+            }
+        }
+        if (!deferred.empty())
+            split.limit_deferrals[limit->get()] = std::move(deferred);
+    });
+}
+
 void walkMaterializationBoundaries(const binder::BoundLogicalOperator& node, const PEPlans& plans,
                                    const SlotResolver& resolver, SplitPEPlans& split, bool pc_statement,
-                                   const std::unordered_set<binder::SlotId>& inherited, bool suppress_filter) {
+                                   const std::unordered_set<binder::SlotId>& inherited, bool suppress_filter,
+                                   BoundaryWalkContext& context) {
     // LIMIT boundary: Limit(Project(...)) -> Project on top of a late-materialised LIMIT.
     if (const auto* limit = std::get_if<std::unique_ptr<binder::BoundLimitOp>>(&node); limit && *limit) {
         const auto* project = std::get_if<std::unique_ptr<binder::BoundProjectOp>>(&(*limit)->child);
-        if (project != nullptr && *project && !planHasWriteOperator((*project)->child)) {
-            const auto demand = analyzePropertyDemand(**project, (*project)->child);
-            std::unordered_set<binder::SlotId> deferred;
-            for (binder::SlotId slot : demand.output_only) {
-                if (isPEOutputSlot(plans, slot))
-                    deferred.insert(slot);
-            }
-            if (!deferred.empty()) {
-                split.limit_deferrals[limit->get()] = deferred;
-                // The LIMIT boundary replaces the inherited set for its child:
-                // surviving rows materialise these columns above the LIMIT.
-                walkMaterializationBoundaries((*project)->child, plans, resolver, split, pc_statement, deferred,
-                                              suppress_filter);
-                return;
-            }
+        const auto defer_it = split.limit_deferrals.find(limit->get());
+        if (project != nullptr && *project && defer_it != split.limit_deferrals.end() && !defer_it->second.empty()) {
+            // Lowering moves this Project above the LIMIT, so it is still
+            // below any outer boundary. Its own lift context is therefore
+            // the inherited set, not the LIMIT's deferred set.
+            context.project_deferred[project->get()] = inherited;
+            // The LIMIT boundary replaces the inherited set for its child:
+            // surviving rows materialise these columns above the LIMIT.
+            walkMaterializationBoundaries((*project)->child, plans, resolver, split, pc_statement, defer_it->second,
+                                          suppress_filter, context);
+            return;
         }
     }
     // FILTER boundary.
@@ -394,7 +551,7 @@ void walkMaterializationBoundaries(const binder::BoundLogicalOperator& node, con
                 auto combined = inherited;
                 combined.insert(deferred.begin(), deferred.end());
                 walkMaterializationBoundaries((*filter)->child, plans, resolver, split, pc_statement, combined,
-                                              suppress_filter);
+                                              suppress_filter, context);
                 return;
             }
         }
@@ -402,12 +559,13 @@ void walkMaterializationBoundaries(const binder::BoundLogicalOperator& node, con
     // A Project/Aggregate that forwards a whole entity suppresses the boundary
     // for the Filter directly below it (the alias would read the deferred slot).
     if (const auto* project = std::get_if<std::unique_ptr<binder::BoundProjectOp>>(&node); project && *project) {
+        context.project_deferred[project->get()] = inherited;
         bool forwards = false;
         for (const auto& item : (*project)->items)
             forwards = forwards || boundaryForwardsWholeEntity(item.expr);
         const bool child_is_filter = std::holds_alternative<std::unique_ptr<binder::BoundFilterOp>>((*project)->child);
         walkMaterializationBoundaries((*project)->child, plans, resolver, split, pc_statement, inherited,
-                                      forwards && child_is_filter);
+                                      forwards && child_is_filter, context);
         return;
     }
     if (const auto* agg = std::get_if<std::unique_ptr<binder::BoundAggregateOp>>(&node); agg && *agg) {
@@ -424,15 +582,17 @@ void walkMaterializationBoundaries(const binder::BoundLogicalOperator& node, con
             }
         }
         walkMaterializationBoundaries((*agg)->child, plans, resolver, split, pc_statement, combined,
-                                      forwards && child_is_filter);
+                                      forwards && child_is_filter, context);
         return;
     }
     // The right side of a correlated join/apply is planned with its own demand
     // model in lowering (the deferred scope is reset), so an outer boundary's
     // deferral set must not leak into it here either.
     if (const auto* semi = std::get_if<std::unique_ptr<binder::BoundSemiJoinOp>>(&node); semi && *semi) {
-        walkMaterializationBoundaries((*semi)->left, plans, resolver, split, pc_statement, inherited, suppress_filter);
-        walkMaterializationBoundaries((*semi)->right, plans, resolver, split, pc_statement, {}, suppress_filter);
+        walkMaterializationBoundaries((*semi)->left, plans, resolver, split, pc_statement, inherited, suppress_filter,
+                                      context);
+        walkMaterializationBoundaries((*semi)->right, plans, resolver, split, pc_statement, {}, suppress_filter,
+                                      context);
         return;
     }
     if (const auto* left = std::get_if<std::unique_ptr<binder::BoundLeftJoinOp>>(&node); left && *left) {
@@ -441,19 +601,24 @@ void walkMaterializationBoundaries(const binder::BoundLogicalOperator& node, con
             if (!suppressed.empty())
                 split.left_join_suppressed_pe[left->get()] = std::move(suppressed);
         }
-        walkMaterializationBoundaries((*left)->left, plans, resolver, split, pc_statement, inherited, suppress_filter);
-        walkMaterializationBoundaries((*left)->right, plans, resolver, split, pc_statement, {}, suppress_filter);
+        walkMaterializationBoundaries((*left)->left, plans, resolver, split, pc_statement, inherited, suppress_filter,
+                                      context);
+        walkMaterializationBoundaries((*left)->right, plans, resolver, split, pc_statement, {}, suppress_filter,
+                                      context);
         return;
     }
     if (const auto* apply = std::get_if<std::unique_ptr<binder::BoundPatternComprehensionApplyOp>>(&node);
         apply && *apply) {
-        walkMaterializationBoundaries((*apply)->left, plans, resolver, split, pc_statement, inherited, suppress_filter);
-        walkMaterializationBoundaries((*apply)->right, plans, resolver, split, pc_statement, {}, suppress_filter);
+        walkMaterializationBoundaries((*apply)->left, plans, resolver, split, pc_statement, inherited, suppress_filter,
+                                      context);
+        walkMaterializationBoundaries((*apply)->right, plans, resolver, split, pc_statement, {}, suppress_filter,
+                                      context);
         return;
     }
     if (const auto* fork = std::get_if<std::unique_ptr<binder::BoundPatternComprehensionForkOp>>(&node);
         fork && *fork) {
-        walkMaterializationBoundaries((*fork)->left, plans, resolver, split, pc_statement, inherited, suppress_filter);
+        walkMaterializationBoundaries((*fork)->left, plans, resolver, split, pc_statement, inherited, suppress_filter,
+                                      context);
         // The fork's anchor/branches are plain correlated sub-plans, not an
         // Apply right side: the branch label filter consumes `labels(target)`
         // only after the anchor's endpoint Filter, so the labels PE column may
@@ -461,22 +626,67 @@ void walkMaterializationBoundaries(const binder::BoundLogicalOperator& node, con
         // is flagged as a PC statement and every Filter boundary is disabled,
         // materialising labels for every pre-filter row.
         walkMaterializationBoundaries((*fork)->anchor, plans, resolver, split, /*pc_statement=*/false, {},
-                                      suppress_filter);
+                                      suppress_filter, context);
         for (const auto& branch : (*fork)->branches)
-            walkMaterializationBoundaries(branch, plans, resolver, split, /*pc_statement=*/false, {}, suppress_filter);
+            walkMaterializationBoundaries(branch, plans, resolver, split, /*pc_statement=*/false, {}, suppress_filter,
+                                          context);
         return;
     }
+    if (const auto* join = std::get_if<std::unique_ptr<binder::BoundBinaryJoinOp>>(&node); join && *join) {
+        // The endpoint-probe candidate is a CrossProduct(CorrelatedSource(edge),
+        // LabelScan(anchor)) candidate. Its right-side anchor identity is all
+        // the probe consumes; property loads demanded by a Filter above belong
+        // above the probe. The optimizer/extraction records the set; lowering
+        // only instantiates the boundary when the CBO actually picked CVP.
+        if (!(*join)->endpoint_probe_edge_var.empty() &&
+            std::holds_alternative<binder::BoundLabelScanOp>((*join)->right)) {
+            auto deferred = endpointProbeRightDeferrals(plans, resolver, **join, inherited, context.catalog);
+            if (!deferred.empty()) {
+                split.endpoint_probe_deferrals[join->get()] = deferred;
+                walkMaterializationBoundaries((*join)->left, plans, resolver, split, pc_statement, inherited,
+                                              suppress_filter, context);
+                walkMaterializationBoundaries((*join)->right, plans, resolver, split, pc_statement, deferred,
+                                              suppress_filter, context);
+                return;
+            }
+        }
+    }
     forEachLogicalChild(node, [&](const binder::BoundLogicalOperator& child) {
-        walkMaterializationBoundaries(child, plans, resolver, split, pc_statement, inherited, suppress_filter);
+        walkMaterializationBoundaries(child, plans, resolver, split, pc_statement, inherited, suppress_filter, context);
     });
 }
 
 } // namespace
 
-void computeMaterializationBoundaries(const binder::BoundLogicalOperator& root, const PEPlans& plans,
-                                      const SlotResolver& resolver, SplitPEPlans& split) {
+void computeMaterializationBoundaries(binder::BoundLogicalOperator& root, const PEPlans& plans,
+                                      const SlotResolver& resolver, SplitPEPlans& split,
+                                      const catalog::Catalog* catalog) {
+    split.limit_deferrals.clear();
+    BoundaryWalkContext context;
+    context.catalog = catalog;
+    InternalForwardingMap lifted;
+    extractFlatVertexForwarding(root, plans, lifted);
+    // The LIMIT Project is moved above the LIMIT: its own lifted forwarding
+    // carriers are real output columns, while forwarding items deeper below
+    // must remain transparent for required_below_limit.
+    precomputeLimitDeferrals(root, plans, lifted, split);
+
     const bool pc_statement = planContainsPatternComprehension(root);
-    walkMaterializationBoundaries(root, plans, resolver, split, pc_statement, {}, false);
+    walkMaterializationBoundaries(root, plans, resolver, split, pc_statement, {}, false, context);
+
+    // A lifted forwarding item survives only when its property was not deferred
+    // by a boundary above its Project. If a Filter deferred it, the Project
+    // below must not carry a column that is now materialised above the Filter.
+    for (auto& [project, items] : lifted) {
+        const auto context_it = context.project_deferred.find(project);
+        for (auto& item : items) {
+            const auto* cr = std::get_if<binder::BoundColumnRef>(&item.expr);
+            if (cr != nullptr && context_it != context.project_deferred.end() &&
+                context_it->second.contains(cr->slot_id))
+                continue;
+            project->items.push_back(std::move(item));
+        }
+    }
 }
 
 SplitPEPlans splitPEPlans(const PEPlans& plans, const PropertyDemand& demand, const AliasSlotMap& alias_map) {

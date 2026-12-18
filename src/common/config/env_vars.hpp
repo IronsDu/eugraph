@@ -1,5 +1,8 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdlib>
+
 namespace eugraph::config {
 
 /// Runtime environment variables read by the server/query engine.
@@ -74,6 +77,37 @@ inline constexpr const char* kEnvExpandPushdownGuardMin = "EUGRAPH_EXPAND_PUSHDO
 /// Storage dispatch mode override for A/B runs: pool | inline | same.
 inline constexpr const char* kEnvIoMode = "EUGRAPH_IO_MODE";
 inline constexpr const char* kEnvLabelMemoMaxVids = "EUGRAPH_LABEL_MEMO_MAX_VIDS";
+/// A/B diagnostic: destination-label membership access path. `summary` keeps
+/// the old vertex_summary lookup; the default probes the per-label forward
+/// tables. Results must be identical.
+inline constexpr const char* kEnvLabelMembershipPath = "EUGRAPH_LABEL_MEMBERSHIP_PATH";
+/// A/B diagnostic: disable the label-aware/unique-index CBO statistics fixes
+/// (default on). Used only to compare old and new plan estimates with the same
+/// binary; it is not a query switch.
+inline constexpr const char* kEnvCboStatsFixOff = "EUGRAPH_CBO_STATS_FIX_OFF";
+/// CorrelatedVertexProbe (pattern-comprehension anchor) cache/fallback knobs.
+/// The defaults keep the 64K cache and the left-batch overflow fallback; the
+/// legacy switch restores per-left-row right re-execution for A/B runs.
+inline constexpr const char* kEnvCvpCacheMaxRows = "EUGRAPH_CVP_CACHE_MAX_ROWS";
+inline constexpr const char* kEnvCvpMaxBufferedMatches = "EUGRAPH_CVP_MAX_BUFFERED_MATCHES";
+inline constexpr const char* kEnvCvpLegacyFallback = "EUGRAPH_CVP_LEGACY_FALLBACK";
+inline constexpr std::size_t kDefaultCvpCacheMaxRows = 65536;
+
+/// Parse a positive decimal environment value; invalid/zero/empty falls back.
+inline std::size_t envPositiveSize(const char* name, std::size_t fallback) {
+    const char* value = std::getenv(name);
+    if (value == nullptr || *value == '\0')
+        return fallback;
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(value, &end, 10);
+    if (end == value || end == nullptr || *end != '\0' || parsed == 0)
+        return fallback;
+    return static_cast<std::size_t>(parsed);
+}
+
+inline std::size_t cvpCacheMaxRows() {
+    return envPositiveSize(kEnvCvpCacheMaxRows, kDefaultCvpCacheMaxRows);
+}
 inline constexpr const char* kEnvIndexBackfillBatch = "EUGRAPH_INDEX_BACKFILL_BATCH";
 /// 构建 SCAN 前等待旧 schema pin 的上限（ms）；0/未设置 = 无限等待。
 inline constexpr const char* kEnvIndexPinWaitTimeoutMs = "EUGRAPH_INDEX_PIN_WAIT_TIMEOUT_MS";

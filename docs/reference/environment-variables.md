@@ -48,6 +48,11 @@
 | `EUGRAPH_EXPAND_BATCH_ROWS` | 1024 | Expand 执行 | 输入缓冲中一次展开批处理的最大行数；上限 4096 | 0/非法值回退默认；放大到 1024 可摊薄 per-batch 扫描/过滤开销；仍受输入切片上限约束 |
 | `EUGRAPH_EXPAND_OUTPUT_BUDGET` | 131072 | Expand 执行 | 单个 Expand 输出 chunk 的行预算；上限 1,048,576；`0` 关闭并回退到 128 行切片旧路径（同二进制 A/B/回退开关） | 行边界优先；单行 degree 超预算时该行单独成 chunk（允许超预算，不截断）；见 [expand.md](../query/engine/operators/expand.md) |
 | `EUGRAPH_LABEL_MEMO_MAX_VIDS` | 65536 | Expand 目的端标签过滤 | 扫描路径按算子 memo 的 vid 总预算；超过后该标签不缓存、逐 chunk 重扫 | 0 或非法值回退默认；只影响缓存，结果不变 |
+| `EUGRAPH_LABEL_MEMBERSHIP_PATH` | `label_fwd` | storage：批量标签成员判定 | `label_fwd`（默认）对每个 required label 精确探测 `label_fwd_{id}`；`summary` 走旧的 `vertex_summary` 全标签读取 | 同二进制 A/B/回退；结果不变，只影响 storage 访问路径；不读取/解码完整的 label 集合 |
+| `EUGRAPH_CBO_STATS_FIX_OFF` | 未设置（修正启用） | optimizer/analysis | 值为 `1`/`true` 时禁用标签感知属性选择性、唯一索引等值、Expand/VLE/Project 标签传播、IndexProbe 反查度数、Expand 的 dst-label 基数上限 | A/B 诊断；只影响基数估算/计划选择；结果不变 |
+| `EUGRAPH_CVP_CACHE_MAX_ROWS` | 65536 | CorrelatedVertexProbe 执行 + extraction 成本 guard | 右子计划 cache 的行数上限；当前 chunk 超过上限即禁用 cache，进入 left-batch fallback。同时作为 CVP 右锚点属性迟物化的成本阈值：只有普通单标签 LabelScan 的 label 基数大于此值才把属性加载移到 CVP 上方，避免 high-fanout 小 anchor 每次匹配重复加载 | 0/非法值回退默认；只影响 cache/回退与属性加载位置，结果不变 |
+| `EUGRAPH_CVP_MAX_BUFFERED_MATCHES` | 65536 | CorrelatedVertexProbe 执行 | 右子计划溢出后，left-batch fallback 累积匹配行的上限；超过即丢弃缓冲并回退旧的逐 left-row 重扫路径 | 0/非法值回退默认；限制峰值内存，结果不变 |
+| `EUGRAPH_CVP_LEGACY_FALLBACK` | 关闭 | CorrelatedVertexProbe 执行 | 值为 `1` 时，右子计划超过 cache 上限后恢复逐 left-row 重扫右子计划 | 同二进制 A/B/回退；结果不变 |
 | `EUGRAPH_INDEX_BACKFILL_BATCH` | 20000 | 索引回填 | 索引回填事务的行数；上限 1,000,000 | 0 或非法值回退默认 |
 | `EUGRAPH_INDEX_PIN_WAIT_TIMEOUT_MS` | 0 | 索引构建 | SCAN 前等待旧 schema pin 的上限；0=无限等待 | 超时索引置 ERROR，不扫描数据 |
 | `EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS` | 1000000 | 查询规划 | 通用 HashJoin 构建侧最大估算行数；0=禁用 HashJoin | 超限回退 CrossProduct+Filter；运行期超限报错避免 OOM |

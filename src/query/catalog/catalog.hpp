@@ -57,6 +57,7 @@ public:
     // ── Index lookup ──
 
     const LabelDef::IndexDef* lookupIndex(LabelId lid, const std::string& index_name) const;
+    const LabelDef::IndexDef* lookupIndexById(uint32_t index_id) const;
 
     // ── Bulk access ──
 
@@ -99,6 +100,12 @@ public:
     }
     /// Returns true if label has an index on the given property id.
     bool hasIndex(LabelId lid, uint16_t prop_id) const;
+    /// Vertex indexes carry their key columns in `accessors` (prop_ids is
+    /// edge-only). These helpers keep the accessor/property convention in the
+    /// catalog so the optimizer can tell a single-column unique equality from
+    /// an ordinary indexed property without re-parsing schema details.
+    bool hasIndexOnProperty(LabelId lid, const std::string& property_name) const;
+    bool hasUniqueIndexOnProperty(LabelId lid, const std::string& property_name) const;
 
     // ── Name-id mappings ──
 

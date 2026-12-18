@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <numeric>
@@ -1123,6 +1124,56 @@ std::vector<LabelIdSet> SyncGraphDataStore::getVertexLabelsBatch(GraphSession& g
     if (!all_unique) {
         for (size_t i = 0; i < vids.size(); ++i)
             out[i] = unique_out[unique_of[i]];
+    }
+    return out;
+}
+
+std::vector<uint8_t> SyncGraphDataStore::matchVertexLabelsBatch(GraphSession& gs, const std::vector<VertexId>& vids,
+                                                                const std::vector<LabelId>& required_labels) {
+    if (vids.empty())
+        return {};
+    if (required_labels.empty())
+        return std::vector<uint8_t>(vids.size(), 1);
+
+    // A/B diagnostic: keep the old full-label summary read available in the
+    // same binary. Results are identical; only the storage access path differs.
+    const char* membership_path = std::getenv(config::kEnvLabelMembershipPath);
+    if (membership_path != nullptr && std::strcmp(membership_path, "summary") == 0)
+        return ISyncGraphDataStore::matchVertexLabelsBatch(gs, vids, required_labels);
+
+    // Membership needs only "does this vertex have label L?", not the vertex's
+    // full label set. The per-label forward table is the authoritative
+    // (label, vid) index and is far smaller than vertex_summary, which also
+    // carries inline properties. Probe it directly and avoid constructing a
+    // LabelIdSet for every candidate.
+    std::vector<uint8_t> out(vids.size(), 1);
+    for (LabelId label_id : required_labels) {
+        if (label_id == INVALID_LABEL_ID) {
+            std::fill(out.begin(), out.end(), 0);
+            return out;
+        }
+        const std::string table = labelFwdTable(label_id);
+        CursorHandle cursor = gs.acquire_scan_cursor(table);
+        if (!cursor) {
+            const int error = cursor.error();
+            gs.fail_from_wt(error, "matchVertexLabelsBatch: cannot open cursor on " + table);
+            return std::vector<uint8_t>(vids.size(), 0);
+        }
+        auto* c = cursor.get();
+        for (size_t i = 0; i < vids.size(); ++i) {
+            if (out[i] == 0)
+                continue;
+            setItem(c, KeyCodec::encodeLabelForwardKey(vids[i]));
+            const int ret = (recordWtSearch(), c->search(c));
+            if (ret == WT_NOTFOUND) {
+                out[i] = 0;
+                continue;
+            }
+            if (ret != 0) {
+                gs.fail_from_wt(ret, "matchVertexLabelsBatch: label forward search failed");
+                return std::vector<uint8_t>(vids.size(), 0);
+            }
+        }
     }
     return out;
 }
