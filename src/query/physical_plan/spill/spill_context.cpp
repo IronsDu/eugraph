@@ -158,7 +158,7 @@ std::shared_ptr<SpillFile> SpillContext::createFile(std::string_view prefix) {
         std::filesystem::path(query_directory_) / (std::string(prefix) + "-" + std::to_string(id) + ".bin");
     const std::string path_string = path.string();
 #if defined(_WIN32)
-    const int fd = ::_wopen(path.c_str(), _O_RDWR | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+    const int fd = ::_wopen(path.c_str(), _O_RDWR | _O_CREAT | _O_EXCL | _O_BINARY | _O_APPEND, _S_IREAD | _S_IWRITE);
 #else
     const int fd = ::open(path_string.c_str(), O_RDWR | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR);
 #endif
@@ -173,15 +173,20 @@ folly::coro::Task<void> SpillContext::append(SpillFile& file, std::string data) 
         co_return;
     const uint64_t bytes = data.size();
     checkQuota(bytes);
-#if defined(_WIN32)
-    std::lock_guard<std::mutex> lock(file.io_mutex_);
-#endif
     const int fd = file.fd_;
+    // The lock (Windows CRT descriptors share one file pointer) must be acquired
+    // and released inside one synchronous callable on the IO worker: holding it
+    // across co_await could release it on a different compute thread.
+    auto write_batch = [&file, fd, payload = std::move(data)]() mutable {
+#if defined(_WIN32)
+        std::lock_guard<std::mutex> lock(file.io_mutex_);
+#endif
+        writeAll(fd, payload);
+    };
     if (io_scheduler_ != nullptr) {
-        co_await io_scheduler_->dispatchVoidOnIoPool(
-            [fd, payload = std::move(data)]() mutable { writeAll(fd, payload); });
+        co_await io_scheduler_->dispatchVoidOnIoPool(std::move(write_batch));
     } else {
-        writeAll(fd, data);
+        write_batch();
     }
     file.size_ += bytes;
     current_bytes_ += bytes;
@@ -193,16 +198,18 @@ folly::coro::Task<void> SpillContext::append(SpillFile& file, std::string data) 
 folly::coro::Task<std::string> SpillContext::readAt(const SpillFile& file, uint64_t offset, size_t max_bytes) {
     if (max_bytes == 0)
         co_return std::string{};
-#if defined(_WIN32)
-    std::lock_guard<std::mutex> lock(file.io_mutex_);
-#endif
     const int fd = file.fd_;
+    auto read_batch = [&file, fd, offset, max_bytes]() {
+#if defined(_WIN32)
+        std::lock_guard<std::mutex> lock(file.io_mutex_);
+#endif
+        return readUpTo(fd, offset, max_bytes);
+    };
     std::string result;
     if (io_scheduler_ != nullptr) {
-        result = co_await io_scheduler_->dispatchOnIoPool(
-            [fd, offset, max_bytes]() { return readUpTo(fd, offset, max_bytes); });
+        result = co_await io_scheduler_->dispatchOnIoPool(std::move(read_batch));
     } else {
-        result = readUpTo(fd, offset, max_bytes);
+        result = read_batch();
     }
     total_read_bytes_ += result.size();
     co_return result;
