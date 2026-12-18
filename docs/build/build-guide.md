@@ -181,12 +181,20 @@ CI 使用 `windows-release`（命令相同，替换 preset 名即可）；`windo
 
 - CMake：`dl` 改为 `${CMAKE_DL_LIBS}`（Windows 为空），`pthread` 改为 `Threads::Threads`，
   `-latomic` / `-w` / `-Wno-error` 等 GCC/Clang 选项按编译器分支处理；WiredTiger 静态库改为
-  `wiredtiger.lib`，并在 Debug 构建下把 WT 的 `/MT` 改为 `/MTd` 以匹配 vcpkg 静态 CRT；
-  tcmalloc 在 Windows 上禁用。
+  `wiredtiger.lib`；`scripts/patch-wiredtiger.cmake` 的 Windows 补丁是配置无关且幂等的：
+  Python 探测条件只包一次，CRT 选项改写为 `add_compile_options("/MT$<$<CONFIG:Debug>:d>")`
+  / `"/MD$<$<CONFIG:Debug>:d>"` 并迁移旧的 `/MTd`、`/MDd` 写法，Debug 与 Release 可共享同一
+  子模块 checkout；tcmalloc 在 Windows 上禁用。
 - 源码：`__int128` 在 MSVC 上由 `src/common/types/int128.hpp` 的两 limb 实现兼容；
-  `__builtin_bswap32/64` 改为可移植移位；spill 文件在 Windows 使用 `_O_BINARY` + `_wopen`
-  并串行化定位读写；Web 控制台探测改用 Winsock（`SO_EXCLUSIVEADDRUSE`）；服务端/线程/NUMA
-  的 POSIX 专属代码按平台隔离。
+  `__builtin_bswap32/64` 改为可移植移位；spill 文件在 Windows 使用 `_O_BINARY | _O_APPEND` +
+  `_wopen`，文件锁在同步 IO callable 内覆盖完整的 seek/读写循环（不跨 `co_await` 持有），
+  避免异线程解锁与读后追加覆盖；Web 控制台探测改用 Winsock（`SO_EXCLUSIVEADDRUSE`）；
+  服务端/线程/NUMA 的 POSIX 专属代码按平台隔离。
+- 网络监听：Windows 上 Bolt 使用一个关闭 `SO_REUSEADDR` 的监听器，显式绑定 `0.0.0.0` 与 `::`
+  两个通配地址（Folly 的 `bind(uint16_t)` 在 Windows 上会解析到具体网卡地址而非通配），
+  通过 Folly 的多个 `AcceptCallback` 将连接轮询分发到 `--bolt-io-threads` 个 EventBase worker；
+  停机在所属 EventBase 上停止接收、关闭活动连接并排空在途回调。Windows 的 Thrift 同样显式绑定
+  `0.0.0.0` 与 `::`，保证 IPv4/IPv6 回环都可达。
 - Shell：Windows 编译 `third_party/linenoise/linenoise_win32.c`（基础 `fgets` 行输入 +
   历史/补全 API 兼容），Linux/macOS 继续使用原 `linenoise.c`。
 - 测试：所有 C++ 单测与集成测试目标都会构建并注册到 CTest；依赖 bash/POSIX 进程组的
@@ -199,6 +207,8 @@ CI 使用 `windows-release`（命令相同，替换 preset 名即可）；`windo
   `ThreadManagerExecutorAdapter` 自持有服务器 IO 池时的析构死锁，以及泄漏线程与进程退出竞争。
 - `DynamicIndexJoin` spill 转换在 `std::move(key_row)` 前先计算分区，避免参数求值顺序导致的
   空行下标越界（MSVC 从右向左求值，原写法在 Debug/Release 都可能触发）。
+- Aggregate 全局聚合在消费子算子前向共享 spill 内存管理器发布 `group_fixed_bytes` 最小预留，
+  避免 `HashJoin + count(*)` 在紧凑预算下因哈希分片分布差异被 HashJoin 占满预算。
 
 ## 4. Sanitizer 构建
 
