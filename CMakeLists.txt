@@ -1097,10 +1097,11 @@ if(EUGRAPH_BUILD_TESTS)
         GTest::gtest
         ${CMAKE_DL_LIBS}
     )
+    # Bolt handshake and WebSocket rejection coverage runs on all platforms;
+    # Windows also covers Bolt/Thrift lifecycle and real-process graceful shutdown.
+    target_link_libraries(rpc_integration_tests PRIVATE eugraph_bolt)
     if(WIN32)
-        # Windows-only BoltServer lifecycle and graceful shutdown coverage in
-        # test_rpc_integration.cpp.
-        target_link_libraries(rpc_integration_tests PRIVATE eugraph_bolt ws2_32)
+        target_link_libraries(rpc_integration_tests PRIVATE ws2_32)
         add_dependencies(rpc_integration_tests eugraph-server)
     endif()
 

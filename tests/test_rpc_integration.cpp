@@ -5,10 +5,8 @@
 #include "graph/graph_manager.hpp"
 #include "program/shell/rpc_client.hpp"
 #include "query/executor/query_executor.hpp"
-#if defined(_WIN32)
 #include "service/bolt/bolt_server.hpp"
 #include "service/bolt/packstream/encoder.hpp"
-#endif
 #include "service/graph_service.hpp"
 #include "service/thrift/eugraph_handler.hpp"
 #include "service/thrift/gen-cpp2/eugraph_types.h"
@@ -53,6 +51,13 @@
 #include <windows.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <cerrno>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
 #endif
 
 using Clock = std::chrono::steady_clock;
@@ -797,9 +802,61 @@ TEST_F(RpcIntegrationTest, StreamingQueryCompletesWithoutStall) {
 }
 
 #if defined(_WIN32)
+using TestSocket = SOCKET;
+constexpr TestSocket kInvalidTestSocket = INVALID_SOCKET;
+using TestSocketTimeout = DWORD;
+#else
+using TestSocket = int;
+constexpr TestSocket kInvalidTestSocket = -1;
+using TestSocketTimeout = int;
+#endif
+
+void closeTestSocket(TestSocket fd) {
+#if defined(_WIN32)
+    ::closesocket(fd);
+#else
+    ::close(fd);
+#endif
+}
+
+int lastSocketError() {
+#if defined(_WIN32)
+    return WSAGetLastError();
+#else
+    return errno;
+#endif
+}
+
+bool isReceiveTimeoutError(int err) {
+#if defined(_WIN32)
+    return err == WSAETIMEDOUT;
+#else
+    return err == EAGAIN || err == EWOULDBLOCK;
+#endif
+}
+
+bool isPeerCloseError(int err) {
+#if defined(_WIN32)
+    return err == WSAECONNRESET || err == WSAECONNABORTED;
+#else
+    return err == ECONNRESET || err == ECONNABORTED || err == EPIPE;
+#endif
+}
+
+void setRecvTimeout(TestSocket fd, TestSocketTimeout timeout_ms) {
+#if defined(_WIN32)
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+#else
+    timeval tv{};
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+}
+
 uint16_t findFreeLoopbackPort() {
-    const SOCKET fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (fd == INVALID_SOCKET)
+    const TestSocket fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd == kInvalidTestSocket)
         return 0;
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -807,39 +864,53 @@ uint16_t findFreeLoopbackPort() {
     addr.sin_port = 0;
     uint16_t port = 0;
     if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+#if defined(_WIN32)
         int len = sizeof(addr);
+#else
+        socklen_t len = sizeof(addr);
+#endif
         if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0)
             port = ntohs(addr.sin_port);
     }
-    ::closesocket(fd);
+    closeTestSocket(fd);
     return port;
 }
 
-void setRecvTimeout(SOCKET fd, DWORD timeout_ms) {
-    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+TestSocket connectLoopback(uint16_t port) {
+    auto tryConnect = [port](int family, const sockaddr* address, int address_len) -> TestSocket {
+        const TestSocket fd = ::socket(family, SOCK_STREAM, IPPROTO_TCP);
+        if (fd == kInvalidTestSocket)
+            return kInvalidTestSocket;
+        setRecvTimeout(fd, 3000);
+        if (::connect(fd, address, static_cast<socklen_t>(address_len)) != 0) {
+            closeTestSocket(fd);
+            return kInvalidTestSocket;
+        }
+        return fd;
+    };
+    sockaddr_in v4{};
+    v4.sin_family = AF_INET;
+    v4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    v4.sin_port = htons(port);
+    const TestSocket fd = tryConnect(AF_INET, reinterpret_cast<const sockaddr*>(&v4), sizeof(v4));
+    if (fd != kInvalidTestSocket)
+        return fd;
+    sockaddr_in6 v6{};
+    v6.sin6_family = AF_INET6;
+    v6.sin6_addr = in6addr_loopback;
+    v6.sin6_port = htons(port);
+    return tryConnect(AF_INET6, reinterpret_cast<const sockaddr*>(&v6), sizeof(v6));
 }
 
-SOCKET connectLoopback(uint16_t port) {
-    const SOCKET fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (fd == INVALID_SOCKET)
-        return INVALID_SOCKET;
-    setRecvTimeout(fd, 3000);
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons(port);
-    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        ::closesocket(fd);
-        return INVALID_SOCKET;
-    }
-    return fd;
-}
-
-bool sendAll(SOCKET fd, const void* data, size_t len) {
+bool sendAll(TestSocket fd, const void* data, size_t len) {
     const auto* bytes = static_cast<const char*>(data);
     size_t sent = 0;
     while (sent < len) {
+#if defined(_WIN32)
         const int n = ::send(fd, bytes + sent, static_cast<int>(len - sent), 0);
+#else
+        const ssize_t n = ::send(fd, bytes + sent, len - sent, 0);
+#endif
         if (n <= 0)
             return false;
         sent += static_cast<size_t>(n);
@@ -847,11 +918,15 @@ bool sendAll(SOCKET fd, const void* data, size_t len) {
     return true;
 }
 
-bool recvExact(SOCKET fd, void* data, size_t len) {
+bool recvExact(TestSocket fd, void* data, size_t len) {
     auto* bytes = static_cast<char*>(data);
     size_t received = 0;
     while (received < len) {
+#if defined(_WIN32)
         const int n = ::recv(fd, bytes + received, static_cast<int>(len - received), 0);
+#else
+        const ssize_t n = ::recv(fd, bytes + received, len - received, 0);
+#endif
         if (n <= 0)
             return false;
         received += static_cast<size_t>(n);
@@ -859,35 +934,43 @@ bool recvExact(SOCKET fd, void* data, size_t len) {
     return true;
 }
 
-int recvWithTimeout(SOCKET fd, void* data, size_t len, DWORD timeout_ms) {
+int recvWithTimeout(TestSocket fd, void* data, size_t len, TestSocketTimeout timeout_ms, int* error_out = nullptr) {
     setRecvTimeout(fd, timeout_ms);
+#if defined(_WIN32)
     const int n = ::recv(fd, static_cast<char*>(data), static_cast<int>(len), 0);
+#else
+    const int n = static_cast<int>(::recv(fd, static_cast<char*>(data), len, 0));
+#endif
+    const int err = n < 0 ? lastSocketError() : 0;
     setRecvTimeout(fd, 3000);
+    if (error_out)
+        *error_out = err;
     return n;
 }
 
-bool noBytesWithin(SOCKET fd, DWORD timeout_ms) {
+bool noBytesWithin(TestSocket fd, TestSocketTimeout timeout_ms) {
     setRecvTimeout(fd, timeout_ms);
     char byte = 0;
-    const int n = ::recv(fd, &byte, 1, MSG_PEEK);
-    const int err = WSAGetLastError();
+    const int n = static_cast<int>(::recv(fd, &byte, 1, MSG_PEEK));
+    const int err = n < 0 ? lastSocketError() : 0;
     setRecvTimeout(fd, 3000);
-    return n == SOCKET_ERROR && err == WSAETIMEDOUT;
+    return n < 0 && isReceiveTimeoutError(err);
 }
 
-void expectPeerClosed(SOCKET fd) {
+void expectPeerClosed(TestSocket fd) {
     char byte = 0;
-    const int n = recvWithTimeout(fd, &byte, 1, 2000);
-    if (n == SOCKET_ERROR) {
-        const int err = WSAGetLastError();
-        EXPECT_NE(err, WSAETIMEDOUT) << "peer left connection open instead of closing";
-        EXPECT_TRUE(err == WSAECONNRESET || err == WSAECONNABORTED) << "unexpected recv error " << err;
+    int err = 0;
+    const int n = recvWithTimeout(fd, &byte, 1, 2000, &err);
+    if (n < 0) {
+        EXPECT_FALSE(isReceiveTimeoutError(err))
+            << "peer left connection open instead of closing (error " << err << ")";
+        EXPECT_TRUE(isPeerCloseError(err)) << "unexpected recv error " << err;
     } else {
         EXPECT_EQ(n, 0) << "unexpected bytes after connection should close";
     }
 }
 
-bool sendBoltHandshake51(SOCKET fd) {
+bool sendBoltHandshake51(TestSocket fd) {
     const uint8_t request[20] = {0x60, 0x60, 0xb0, 0x17, 0x00, 0x00, 0x01, 0x05, 0x00, 0x00,
                                  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
     if (!sendAll(fd, request, sizeof(request)))
@@ -903,6 +986,13 @@ constexpr uint8_t kBoltManifestThen51[20] = {0x60, 0x60, 0xb0, 0x17, 0x00, 0x00,
 constexpr uint8_t kBoltUnsupportedPreamble[20] = {0x60, 0x60, 0xb0, 0x17, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00,
                                                   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
 constexpr uint8_t kBoltChunkedReset[] = {0x00, 0x02, 0xb0, 0x0f, 0x00, 0x00};
+constexpr uint8_t kBoltChunkedGoodbye[] = {0x00, 0x02, 0xb0, 0x02, 0x00, 0x00};
+
+void closeBoltConnection(TestSocket fd) {
+    EXPECT_TRUE(sendAll(fd, kBoltChunkedGoodbye, sizeof(kBoltChunkedGoodbye)));
+    expectPeerClosed(fd);
+    closeTestSocket(fd);
+}
 
 std::vector<uint8_t> wrapBoltChunked(const std::vector<uint8_t>& payload) {
     std::vector<uint8_t> out;
@@ -948,7 +1038,7 @@ std::vector<uint8_t> makePullMessage(int64_t n) {
     return wrapBoltChunked(enc.release());
 }
 
-std::vector<uint8_t> recvChunkedBoltMessage(SOCKET fd) {
+std::vector<uint8_t> recvChunkedBoltMessage(TestSocket fd) {
     std::vector<uint8_t> out;
     while (true) {
         uint8_t header[2] = {};
@@ -977,7 +1067,7 @@ std::vector<uint8_t> buildMaskedWsBinaryFrame(const uint8_t* payload, size_t len
     return out;
 }
 
-bool upgradeWebSocket(SOCKET fd) {
+bool upgradeWebSocket(TestSocket fd) {
     static constexpr char request[] = "GET / HTTP/1.1\r\n"
                                       "Host: localhost:7687\r\n"
                                       "Upgrade: websocket\r\n"
@@ -999,7 +1089,7 @@ bool upgradeWebSocket(SOCKET fd) {
     return headers.rfind("HTTP/1.1 101 ", 0) == 0;
 }
 
-std::vector<uint8_t> recvWsBinaryFrame(SOCKET fd) {
+std::vector<uint8_t> recvWsBinaryFrame(TestSocket fd) {
     uint8_t header[2] = {};
     if (!recvExact(fd, header, sizeof(header)))
         return {};
@@ -1023,8 +1113,8 @@ TEST_F(RpcIntegrationTest, BoltTcpHandshakeWaitsForFullPreambleAndRejectsUnsuppo
     // Split the 20-byte preamble at every boundary that used to trigger early
     // negotiation; the server must wait for all 20 bytes before replying.
     for (const size_t split : {size_t{8}, size_t{11}, size_t{12}, size_t{19}}) {
-        const SOCKET fd = connectLoopback(port);
-        ASSERT_NE(fd, INVALID_SOCKET);
+        const TestSocket fd = connectLoopback(port);
+        ASSERT_NE(fd, kInvalidTestSocket);
         ASSERT_TRUE(sendAll(fd, kBoltManifestThen51, split));
         EXPECT_TRUE(noBytesWithin(fd, 200)) << "split=" << split << " negotiated before full preamble";
         ASSERT_TRUE(sendAll(fd, kBoltManifestThen51 + split, sizeof(kBoltManifestThen51) - split));
@@ -1034,14 +1124,14 @@ TEST_F(RpcIntegrationTest, BoltTcpHandshakeWaitsForFullPreambleAndRejectsUnsuppo
         EXPECT_EQ(reply[1], 0x00);
         EXPECT_EQ(reply[2], 0x01);
         EXPECT_EQ(reply[3], 0x05);
-        ::closesocket(fd);
+        closeBoltConnection(fd);
     }
 
     // Unsupported versions: send 0.0 then close, never dispatching the pipelined
     // RESET message (and never letting RESET revive the session).
     {
-        const SOCKET fd = connectLoopback(port);
-        ASSERT_NE(fd, INVALID_SOCKET);
+        const TestSocket fd = connectLoopback(port);
+        ASSERT_NE(fd, kInvalidTestSocket);
         std::vector<uint8_t> bytes(kBoltUnsupportedPreamble, kBoltUnsupportedPreamble + 20);
         bytes.insert(bytes.end(), kBoltChunkedReset, kBoltChunkedReset + sizeof(kBoltChunkedReset));
         ASSERT_TRUE(sendAll(fd, bytes.data(), bytes.size()));
@@ -1052,15 +1142,15 @@ TEST_F(RpcIntegrationTest, BoltTcpHandshakeWaitsForFullPreambleAndRejectsUnsuppo
         EXPECT_EQ(reply[2], 0x00);
         EXPECT_EQ(reply[3], 0x00);
         expectPeerClosed(fd);
-        ::closesocket(fd);
+        closeTestSocket(fd);
     }
 
     // The listener stays healthy for a valid handshake after rejection.
     {
-        const SOCKET fd = connectLoopback(port);
-        ASSERT_NE(fd, INVALID_SOCKET);
+        const TestSocket fd = connectLoopback(port);
+        ASSERT_NE(fd, kInvalidTestSocket);
         EXPECT_TRUE(sendBoltHandshake51(fd));
-        ::closesocket(fd);
+        closeBoltConnection(fd);
     }
     EXPECT_NO_THROW(server.stop());
 }
@@ -1072,8 +1162,8 @@ TEST_F(RpcIntegrationTest, BoltWebSocketHandshakeRejectsUnsupportedVersion) {
     ASSERT_NO_THROW(server.start());
 
     {
-        const SOCKET fd = connectLoopback(port);
-        ASSERT_NE(fd, INVALID_SOCKET);
+        const TestSocket fd = connectLoopback(port);
+        ASSERT_NE(fd, kInvalidTestSocket);
         ASSERT_TRUE(upgradeWebSocket(fd));
         auto frame = buildMaskedWsBinaryFrame(kBoltUnsupportedPreamble, sizeof(kBoltUnsupportedPreamble));
         auto reset = buildMaskedWsBinaryFrame(kBoltChunkedReset, sizeof(kBoltChunkedReset));
@@ -1086,13 +1176,13 @@ TEST_F(RpcIntegrationTest, BoltWebSocketHandshakeRejectsUnsupportedVersion) {
         EXPECT_EQ(payload[2], 0x00);
         EXPECT_EQ(payload[3], 0x00);
         expectPeerClosed(fd);
-        ::closesocket(fd);
+        closeTestSocket(fd);
     }
 
     // A supported WebSocket handshake still negotiates normally.
     {
-        const SOCKET fd = connectLoopback(port);
-        ASSERT_NE(fd, INVALID_SOCKET);
+        const TestSocket fd = connectLoopback(port);
+        ASSERT_NE(fd, kInvalidTestSocket);
         ASSERT_TRUE(upgradeWebSocket(fd));
         auto frame = buildMaskedWsBinaryFrame(kBoltManifestThen51, sizeof(kBoltManifestThen51));
         ASSERT_TRUE(sendAll(fd, frame.data(), frame.size()));
@@ -1102,10 +1192,15 @@ TEST_F(RpcIntegrationTest, BoltWebSocketHandshakeRejectsUnsupportedVersion) {
         EXPECT_EQ(payload[1], 0x00);
         EXPECT_EQ(payload[2], 0x01);
         EXPECT_EQ(payload[3], 0x05);
-        ::closesocket(fd);
+        auto goodbye = buildMaskedWsBinaryFrame(kBoltChunkedGoodbye, sizeof(kBoltChunkedGoodbye));
+        ASSERT_TRUE(sendAll(fd, goodbye.data(), goodbye.size()));
+        expectPeerClosed(fd);
+        closeTestSocket(fd);
     }
     EXPECT_NO_THROW(server.stop());
 }
+
+#if defined(_WIN32)
 
 TEST_F(RpcIntegrationTest, BoltServerRepeatedStartPortConflictAndActiveConnectionStop) {
     const uint16_t port = findFreeLoopbackPort();
@@ -1113,33 +1208,33 @@ TEST_F(RpcIntegrationTest, BoltServerRepeatedStartPortConflictAndActiveConnectio
     service::bolt::BoltServer server(*graph_service_, port, 4);
     ASSERT_NO_THROW(server.start());
 
-    const SOCKET active = connectLoopback(port);
-    ASSERT_NE(active, INVALID_SOCKET);
+    const TestSocket active = connectLoopback(port);
+    ASSERT_NE(active, kInvalidTestSocket);
     ASSERT_TRUE(sendBoltHandshake51(active));
 
     // A second listener on the same port must fail and clean up its workers
     // without disturbing the existing listener.
     service::bolt::BoltServer conflicting(*graph_service_, port, 2);
     EXPECT_THROW(conflicting.start(), std::exception);
-    const SOCKET probe = connectLoopback(port);
-    ASSERT_NE(probe, INVALID_SOCKET);
+    const TestSocket probe = connectLoopback(port);
+    ASSERT_NE(probe, kInvalidTestSocket);
     EXPECT_TRUE(sendBoltHandshake51(probe));
-    ::closesocket(probe);
+    closeTestSocket(probe);
 
     // Stopping with an active connection closes it and returns without hanging.
     const auto stop_begin = Clock::now();
     EXPECT_NO_THROW(server.stop());
     EXPECT_LT(Clock::now() - stop_begin, std::chrono::seconds(5));
     expectPeerClosed(active);
-    ::closesocket(active);
+    closeTestSocket(active);
     EXPECT_EQ(server.port(), port);
 
     // The same server object can be started again after stop().
     ASSERT_NO_THROW(server.start());
-    const SOCKET restarted = connectLoopback(port);
-    ASSERT_NE(restarted, INVALID_SOCKET);
+    const TestSocket restarted = connectLoopback(port);
+    ASSERT_NE(restarted, kInvalidTestSocket);
     EXPECT_TRUE(sendBoltHandshake51(restarted));
-    ::closesocket(restarted);
+    closeTestSocket(restarted);
     EXPECT_NO_THROW(server.stop());
 }
 
@@ -1149,8 +1244,8 @@ TEST_F(RpcIntegrationTest, BoltServerStopDrainsInFlightQuery) {
     service::bolt::BoltServer server(*graph_service_, port, 2);
     ASSERT_NO_THROW(server.start());
 
-    const SOCKET active = connectLoopback(port);
-    ASSERT_NE(active, INVALID_SOCKET);
+    const TestSocket active = connectLoopback(port);
+    ASSERT_NE(active, kInvalidTestSocket);
     ASSERT_TRUE(sendBoltHandshake51(active));
 
     const auto hello = makeHelloMessage();
@@ -1169,7 +1264,7 @@ TEST_F(RpcIntegrationTest, BoltServerStopDrainsInFlightQuery) {
     EXPECT_NO_THROW(server.stop());
     EXPECT_LT(Clock::now() - stop_begin, std::chrono::seconds(4));
     expectPeerClosed(active);
-    ::closesocket(active);
+    closeTestSocket(active);
 }
 
 struct WinProcess {
@@ -1288,9 +1383,9 @@ TEST(BoltServerProcessTest, WindowsServerGracefulShutdown) {
         DWORD code = 0;
         if (server.exitCode(&code) && code != STILL_ACTIVE)
             break;
-        const SOCKET fd = connectLoopback(thrift_port);
-        if (fd != INVALID_SOCKET) {
-            ::closesocket(fd);
+        const TestSocket fd = connectLoopback(thrift_port);
+        if (fd != kInvalidTestSocket) {
+            closeTestSocket(fd);
             ready = true;
             break;
         }
