@@ -3,6 +3,7 @@
 #include "service/bolt/packstream/decoder.hpp"
 #include "service/bolt/websocket.hpp"
 
+#include <folly/IPAddress.h>
 #include <folly/coro/Invoke.h>
 #include <folly/coro/Task.h>
 #include <folly/io/async/EventBaseManager.h>
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <exception>
 
 namespace eugraph {
 namespace service {
@@ -34,6 +36,9 @@ struct ListenerState {
 
 BoltConnection::BoltConnection(folly::AsyncSocket::UniquePtr socket, service::GraphService& service)
     : socket_(std::move(socket)), service_(service), session_(service_) {
+#if defined(_WIN32)
+    connection_event_base_ = socket_ ? socket_->getEventBase() : nullptr;
+#endif
     closed_ = std::make_shared<std::atomic<bool>>(false);
     session_.setConnectionClosedFlag(closed_);
 }
@@ -280,6 +285,10 @@ void BoltConnection::processMessage() {
 
 void BoltConnection::dispatchMessage(std::vector<uint8_t> message) {
     message_processing_ = true;
+#if defined(_WIN32)
+    if (pending_messages_counter_)
+        pending_messages_counter_->fetch_add(1, std::memory_order_relaxed);
+#endif
     auto self = shared_from_this();
 
     // Run BoltSession/query evaluation on the graph compute pool so the
@@ -320,6 +329,10 @@ void BoltConnection::dispatchMessage(std::vector<uint8_t> message) {
 }
 
 void BoltConnection::finishMessage(std::vector<uint8_t> response) {
+#if defined(_WIN32)
+    if (pending_messages_counter_)
+        pending_messages_counter_->fetch_sub(1, std::memory_order_relaxed);
+#endif
     if (phase_ == Phase::CLOSED) {
         // The socket is gone and the in-flight message has just finished, so no
         // coroutine is running: this is the safe moment to drop the stream. Both
@@ -612,7 +625,11 @@ void BoltConnection::processWsFrame() {
 // ==================== BoltServer ====================
 
 BoltServer::BoltServer(service::GraphService& service, uint16_t port, size_t io_threads)
-    : service_(service), port_(port), io_threads_(io_threads > 0 ? io_threads : 1) {}
+    : service_(service), port_(port), io_threads_(io_threads > 0 ? io_threads : 1) {
+#if defined(_WIN32)
+    pending_messages_counter_ = std::make_shared<std::atomic<size_t>>(0);
+#endif
+}
 
 BoltServer::~BoltServer() {
     stop();
@@ -622,14 +639,66 @@ void BoltServer::start() {
     if (running_.exchange(true))
         return;
 
+#if defined(_WIN32)
+    try {
+        listeners_.reserve(io_threads_);
+        for (size_t i = 0; i < io_threads_; ++i) {
+            auto state = std::make_unique<ListenerState>();
+            state->evb = std::make_shared<folly::EventBase>();
+            state->accept_callback = std::make_unique<ListenerAcceptCallback>(this, state->evb.get());
+            listeners_.push_back(std::move(state));
+        }
+        for (auto& state : listeners_)
+            state->thread = std::thread([evb = state->evb]() { evb->loopForever(); });
+
+        // One listener binding explicit IPv4/IPv6 wildcard sockets (Folly's
+        // port-only bind resolves concrete interfaces on Windows) and
+        // distributing accepted connections round-robin across all workers.
+        std::exception_ptr startup_error;
+        auto* primary = listeners_.front()->evb.get();
+        primary->runInEventBaseThreadAndWait([&]() {
+            try {
+                auto socket = folly::AsyncServerSocket::newSocket(primary);
+                socket->setEnableReuseAddr(false);
+                socket->bind(std::vector<folly::IPAddress>{folly::IPAddress("0.0.0.0"), folly::IPAddress("::")},
+                             static_cast<uint16_t>(port_));
+                socket->listen(128);
+                for (auto& state : listeners_)
+                    socket->addAcceptCallback(state->accept_callback.get(), state->evb.get());
+                socket->startAccepting();
+                listeners_.front()->socket = std::move(socket);
+            } catch (...) {
+                startup_error = std::current_exception();
+            }
+        });
+        if (startup_error)
+            std::rethrow_exception(startup_error);
+        spdlog::info("[bolt] listener started on port {} with {} worker eventbase(s)", port_, io_threads_);
+    } catch (...) {
+        spdlog::error("[bolt] failed to start listener on port {}", port_);
+        for (auto& state : listeners_) {
+            if (state->evb)
+                state->evb->terminateLoopSoon();
+        }
+        for (auto& state : listeners_) {
+            if (state->thread.joinable())
+                state->thread.join();
+        }
+        for (auto& state : listeners_) {
+            state->socket.reset();
+            state->accept_callback.reset();
+        }
+        listeners_.clear();
+        running_.store(false);
+        throw;
+    }
+#else
     for (size_t i = 0; i < io_threads_; ++i) {
         auto state = std::make_unique<ListenerState>();
         state->evb = std::make_shared<folly::EventBase>();
 
         state->socket = folly::AsyncServerSocket::newSocket(state->evb.get());
-#if !defined(_WIN32)
         state->socket->setReusePortEnabled(true);
-#endif
         folly::SocketAddress addr;
         addr.setFromLocalPort(port_);
         state->socket->bind(addr);
@@ -642,12 +711,81 @@ void BoltServer::start() {
         listeners_.push_back(std::move(state));
         spdlog::info("[bolt] listener {} started on port {}", i, port_);
     }
+#endif
 }
 
 void BoltServer::stop() {
     if (!running_.exchange(false))
         return;
 
+#if defined(_WIN32)
+    bool all_accept_stopped = true;
+    if (!listeners_.empty() && listeners_.front() && listeners_.front()->evb) {
+        auto* primary = listeners_.front()->evb.get();
+        primary->runInEventBaseThreadAndWait([this]() {
+            if (!listeners_.empty() && listeners_.front()->socket)
+                listeners_.front()->socket->stopAccepting();
+        });
+        for (auto& state : listeners_) {
+            if (state->accept_callback && !state->accept_callback->stopped().try_wait_for(std::chrono::seconds(5))) {
+                spdlog::error("[bolt] acceptStopped() did not fire within 5s for listener");
+                all_accept_stopped = false;
+            }
+        }
+        // Only release callbacks/socket before stopping the loops once every
+        // callback reported stopped; a timed-out callback may still be invoked.
+        if (all_accept_stopped) {
+            for (size_t i = 1; i < listeners_.size(); ++i) {
+                if (listeners_[i] && listeners_[i]->evb)
+                    listeners_[i]->evb->runInEventBaseThreadAndWait([]() {});
+            }
+            primary->runInEventBaseThreadAndWait([this]() {
+                if (!listeners_.empty()) {
+                    listeners_.front()->socket.reset();
+                    for (auto& state : listeners_)
+                        state->accept_callback.reset();
+                }
+            });
+        }
+    }
+
+    std::vector<std::shared_ptr<BoltConnection>> conns;
+    {
+        std::lock_guard<std::mutex> lock(connections_mu_);
+        conns.assign(active_connections_.begin(), active_connections_.end());
+    }
+    for (auto& conn : conns) {
+        if (!conn->connection_event_base_)
+            continue;
+        conn->connection_event_base_->runInEventBaseThreadAndWait([conn]() {
+            conn->server_ = nullptr;
+            conn->closeConnection();
+        });
+    }
+    {
+        std::lock_guard<std::mutex> lock(connections_mu_);
+        active_connections_.clear();
+    }
+    if (pending_messages_counter_) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (pending_messages_counter_->load(std::memory_order_relaxed) > 0 &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (const size_t remaining = pending_messages_counter_->load(std::memory_order_relaxed); remaining > 0)
+            spdlog::error("[bolt] {} in-flight message(s) did not finish within 5s during shutdown", remaining);
+    }
+
+    for (auto& state : listeners_) {
+        if (state->evb)
+            state->evb->terminateLoopSoon();
+    }
+    for (auto& state : listeners_) {
+        if (state->thread.joinable())
+            state->thread.join();
+    }
+    listeners_.clear();
+#else
     // Tear down the acceptor while its EventBase is still running. Destroying
     // the AsyncServerSocket after the loop has stopped makes folly's
     // RemoteAcceptor::stop run on a dead loop (observed as a segfault on the
@@ -688,6 +826,7 @@ void BoltServer::stop() {
         conn->server_ = nullptr;
         conn->closeConnection();
     }
+#endif
 }
 
 void BoltServer::handleAccepted(folly::NetworkSocket fd, const folly::SocketAddress& clientAddr,
@@ -697,6 +836,9 @@ void BoltServer::handleAccepted(folly::NetworkSocket fd, const folly::SocketAddr
     auto async_socket = folly::AsyncSocket::newSocket(evb, fd);
     auto conn = std::make_shared<BoltConnection>(std::move(async_socket), service_);
     conn->server_ = this;
+#if defined(_WIN32)
+    conn->pending_messages_counter_ = pending_messages_counter_;
+#endif
     conn->setBookmarkGenerator([this]() { return nextBookmark(); });
     conn->setBoltPort(port_);
     {

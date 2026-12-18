@@ -30,6 +30,10 @@ eugraph-server --thrift-port 9090 --data-dir ./eugraph-data --compute-threads 4
 | `--wt-evict-threads-max` | 4 | WiredTiger 最大 eviction 线程数 |
 | `--wt-txn-sync` | fsync | WiredTiger commit 同步策略：`fsync` 或 `none` |
 
+Windows 上 `--bolt-io-threads` 使用一个关闭 `SO_REUSEADDR` 的监听器，分别绑定 `0.0.0.0` 与 `::`，
+通过 Folly 的多个 accept callback 将连接轮询分发到各 EventBase worker；Linux/macOS 保持每个 worker
+一个 `SO_REUSEPORT` listener。Windows 的 Thrift 服务同时绑定 `0.0.0.0` 与 `::`，IPv4/IPv6 回环均可用。
+
 ### JSON 配置文件
 
 `eugraph-server --config ./eugraph.json` 读取 JSON 配置；不传 `--config` 不读取文件。

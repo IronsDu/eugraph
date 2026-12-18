@@ -13,6 +13,7 @@
 
 #include <thrift/lib/cpp2/server/ThriftServer.h>
 
+#include <folly/SocketAddress.h>
 #include <folly/init/Init.h>
 #include <spdlog/spdlog.h>
 
@@ -133,7 +134,14 @@ int main(int argc, char* argv[]) {
             *graph_service, static_cast<uint16_t>(config.bolt_port), static_cast<size_t>(config.bolt_io_threads));
         bolt_server->setOriginValidator(
             [origin_policy](std::string_view origin) { return origin_policy->allows(origin); });
-        bolt_server->start();
+        try {
+            bolt_server->start();
+        } catch (const std::exception& ex) {
+            spdlog::error("Failed to start Bolt server on port {}: {}", config.bolt_port, ex.what());
+            bolt_server.reset();
+            graph_manager->shutdown();
+            return 1;
+        }
         spdlog::info("Bolt server listening on port {}...", config.bolt_port);
     }
 
@@ -162,7 +170,15 @@ int main(int argc, char* argv[]) {
 
     auto handler = std::make_shared<service::thrift::EuGraphHandler>(*graph_service);
     auto server = std::make_shared<apache::thrift::ThriftServer>();
+#if defined(_WIN32)
+    // On Windows, setFromLocalPort()/AI_ADDRCONFIG can resolve only the IPv6
+    // wildcard, leaving IPv4 loopback unreachable. Bind both wildcard families
+    // explicitly (the IPv6 socket is v6-only by default on Windows).
+    const auto thrift_port = static_cast<uint16_t>(config.thrift_port);
+    server->setAddresses({folly::SocketAddress("0.0.0.0", thrift_port), folly::SocketAddress("::", thrift_port)});
+#else
     server->setPort(config.thrift_port);
+#endif
     server->setAllowPlaintextOnLoopback(true);
     server->setInterface(handler);
 

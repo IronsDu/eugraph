@@ -1097,6 +1097,10 @@ if(EUGRAPH_BUILD_TESTS)
         GTest::gtest
         ${CMAKE_DL_LIBS}
     )
+    if(WIN32)
+        # Windows-only BoltServer lifecycle coverage in test_rpc_integration.cpp.
+        target_link_libraries(rpc_integration_tests PRIVATE eugraph_bolt ws2_32)
+    endif()
 
     add_dependencies(rpc_integration_tests wiredtiger_ext)
     gtest_add_tests(TARGET rpc_integration_tests)

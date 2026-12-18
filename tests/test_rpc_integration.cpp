@@ -5,6 +5,9 @@
 #include "graph/graph_manager.hpp"
 #include "program/shell/rpc_client.hpp"
 #include "query/executor/query_executor.hpp"
+#if defined(_WIN32)
+#include "service/bolt/bolt_server.hpp"
+#endif
 #include "service/graph_service.hpp"
 #include "service/thrift/eugraph_handler.hpp"
 #include "service/thrift/gen-cpp2/eugraph_types.h"
@@ -38,6 +41,13 @@
 
 #include <thrift/lib/cpp2/server/ThriftServer.h>
 #include <thrift/lib/cpp2/util/ScopedServerInterfaceThread.h>
+
+#if defined(_WIN32)
+// Include after project headers: Windows' minwindef.h defines IN/OUT, which
+// collide with Direction enumerators when included before graph_types.hpp.
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#endif
 
 using Clock = std::chrono::steady_clock;
 
@@ -779,6 +789,102 @@ TEST_F(RpcIntegrationTest, StreamingQueryCompletesWithoutStall) {
     ASSERT_EQ(result.rows.size(), 3000u);
     EXPECT_LT(elapsed_ms, 5000.0) << "streaming query took " << elapsed_ms << "ms";
 }
+
+#if defined(_WIN32)
+uint16_t findFreeLoopbackPort() {
+    const SOCKET fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd == INVALID_SOCKET)
+        return 0;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    uint16_t port = 0;
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+        int len = sizeof(addr);
+        if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0)
+            port = ntohs(addr.sin_port);
+    }
+    ::closesocket(fd);
+    return port;
+}
+
+SOCKET connectLoopback(uint16_t port) {
+    const SOCKET fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd == INVALID_SOCKET)
+        return INVALID_SOCKET;
+    DWORD timeout_ms = 3000;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::closesocket(fd);
+        return INVALID_SOCKET;
+    }
+    return fd;
+}
+
+bool sendBoltHandshake51(SOCKET fd) {
+    const uint8_t request[20] = {0x60, 0x60, 0xb0, 0x17, 0x00, 0x00, 0x01, 0x05, 0x00, 0x00,
+                                 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    int sent = 0;
+    while (sent < static_cast<int>(sizeof(request))) {
+        const int n = ::send(fd, reinterpret_cast<const char*>(request) + sent, sizeof(request) - sent, 0);
+        if (n <= 0)
+            return false;
+        sent += n;
+    }
+    uint8_t reply[4] = {};
+    int received = 0;
+    while (received < static_cast<int>(sizeof(reply))) {
+        const int n = ::recv(fd, reinterpret_cast<char*>(reply) + received, sizeof(reply) - received, 0);
+        if (n <= 0)
+            return false;
+        received += n;
+    }
+    return reply[0] == 0x00 && reply[1] == 0x00 && reply[2] == 0x01 && reply[3] == 0x05;
+}
+
+TEST_F(RpcIntegrationTest, BoltServerRepeatedStartPortConflictAndActiveConnectionStop) {
+    const uint16_t port = findFreeLoopbackPort();
+    ASSERT_NE(port, 0u);
+    service::bolt::BoltServer server(*graph_service_, port, 4);
+    ASSERT_NO_THROW(server.start());
+
+    const SOCKET active = connectLoopback(port);
+    ASSERT_NE(active, INVALID_SOCKET);
+    ASSERT_TRUE(sendBoltHandshake51(active));
+
+    // A second listener on the same port must fail and clean up its workers
+    // without disturbing the existing listener.
+    service::bolt::BoltServer conflicting(*graph_service_, port, 2);
+    EXPECT_THROW(conflicting.start(), std::exception);
+    const SOCKET probe = connectLoopback(port);
+    ASSERT_NE(probe, INVALID_SOCKET);
+    EXPECT_TRUE(sendBoltHandshake51(probe));
+    ::closesocket(probe);
+
+    // Stopping with an active connection closes it and returns without hanging.
+    const auto stop_begin = Clock::now();
+    EXPECT_NO_THROW(server.stop());
+    EXPECT_LT(Clock::now() - stop_begin, std::chrono::seconds(5));
+    uint8_t drain[4];
+    const int closed = ::recv(active, reinterpret_cast<char*>(drain), sizeof(drain), 0);
+    EXPECT_TRUE(closed == 0 || closed == SOCKET_ERROR);
+    ::closesocket(active);
+    EXPECT_EQ(server.port(), port);
+
+    // The same server object can be started again after stop().
+    ASSERT_NO_THROW(server.start());
+    const SOCKET restarted = connectLoopback(port);
+    ASSERT_NE(restarted, INVALID_SOCKET);
+    EXPECT_TRUE(sendBoltHandshake51(restarted));
+    ::closesocket(restarted);
+    EXPECT_NO_THROW(server.stop());
+}
+#endif
 
 } // anonymous namespace
 
