@@ -5,7 +5,7 @@
 >
 > 来源复盘见 Git 历史。
 >
-> **状态总览（更新至 2026-12-12）**：
+> **状态总览（更新至 2026-12-18）**：
 >
 > | # | 缺陷 | 状态 |
 > |---|---|---|
@@ -24,6 +24,7 @@
 > | 13 | 零或多跳 VLE lowering 丢谓词 | ✅ 已修复（2026-11-29） |
 > | 14 | dynamic-key IndexJoin 缺 source key 列导致规划失败（#345） | ⏳ 待办 |
 > | 15 | 批量导入 RPC 超时/断连后的重复边风险（#392 后续） | ⏳ 待办（需幂等标识） |
+> | 16 | 批量导入失败的首个 WT_ROLLBACK 丢失，loader 收到 Unknown/22 不重试 | ⏳ 待定位（数据已恢复） |
 >
 > 新会话的待办入口见 [roadmap.md](optimizer-roadmap.md) §3。
 
@@ -502,3 +503,45 @@ source 子树输出；lowering 找不到该列即失败。
 **后续方向**：在协议层增加 batch 幂等标识（batch id + 服务端去重状态，最好持久化），
 或让服务端明确返回可安全重试的结果；这属于 T2 协议/存储设计。相关讨论见
 https://github.com/IronsDu/eugraph/issues/392 。
+
+## 16. 批量导入失败的首个 WT_ROLLBACK 丢失，loader 收到 Unknown/22 —— 待定位
+
+**现象**（2026-12 SF30 导入）：首次用新的 loader 全量导入在
+`dynamic/person_likes_post_0_0.csv` 第 9,862,001 行失败。server 日志中可见
+`table_put failed on table:edge_index: error -31800`（WT_ROLLBACK），但
+`GraphService::batchInsertEdges` 最终返回给 loader 的错误为：
+
+```text
+batchInsertEdges label='LIKES' ... failed:
+error_class=Unknown, wt_error=22, message=Batch edge-insert transaction failed: WiredTiger error
+```
+
+`TxnOutcome`/`StickyError` 的设计要求“首个失败粘住”，但这里首个
+WT_ROLLBACK 没有传到 `BatchImportException`，变成了后续的 Unknown/22；loader 因此
+没有走重试路径，直接中止了全量导入。受影响的是 4 个并发 batch（不是 CSV 数据错误）。
+
+**与 issue #392 的关系**：#392（2026-12-17 已关闭，相关提交 #395/#398）修的是
+batch commit 失败时丢失底层 WT 错误并让 loader 重试；本次 SF30 导入发生在该修复之后，
+仍出现首个 WT_ROLLBACK 未粘住、最终变成 Unknown/22 的残余路径。因此 #16 不按
+“已修复”处理，需单独定位或作为 #392 的回归复核。
+
+**证据**：`/home/dodo/sf30-opt-import.log`（loader 错误与已提交行进度）、
+`/home/dodo/eugraph-sf30-opt-server.log`（`table_put edge_index -31800`）。
+后续按 batch 逐行探测已提交集合：LIKES post 已提交 batches 1..4928、4930、
+4934..4939，共 9,870,000 行；再用新 loader 补导 18,835,355 行 LIKES post，以及
+REPLY_OF / STUDY_AT / WORK_AT 等其余边。数据核验为 88,789,833 顶点 /
+540,915,383 边 / 17 索引 PUBLIC。
+
+**影响**：批量导入遇到可重试的 WT rollback 时可能被误报为不可重试并中止；需要人工
+按 batch 恢复。与 #15 的“RPC 超时未知结果”不同，这里服务端已经明确知道事务失败。
+
+**定位起点**（根因尚未确认）：`AsyncGraphDataStore`/`SyncGraphDataStore` 的
+`batchInsertEdges` 失败路径、`GraphSession::commit` 对事务首个失败的保留、
+`TxnOutcome::effective_error_class()` 与 `StickyError`，以及 loader 的
+`BatchImportException.retryable` 分类。先复现“table_put 返回 WT_ROLLBACK 后
+commit 返回另一个错误码”的最小场景，确认是哪一层覆盖/丢失了首个 outcome；再决定
+是否恢复 retryable 语义。修复前不要放宽 loader 对 Unknown 的自动重试（避免重复边）。
+
+**当前处理**：未修代码；本次 SF30 数据已通过逐批恢复补齐并完成查询验证。
+用户确认该错误分类问题后续单独解决，本轮不修；修复前保持“Unknown 不自动重试”
+的保守行为，避免重复边。
