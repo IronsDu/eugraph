@@ -90,10 +90,10 @@ prepareStream() → StreamContext{session lease, query_store, gen} → 协议层
 
 ```
 pool.acquire → begin_write → async_data.for_session(session)
-             → 读预检（主键 first-wins）+ 写实体 + 写索引条目 → commit
+             → 写实体 + 写索引条目（唯一冲突由存储层拒绝） → commit
 ```
 
-读预检与写在同一事务（MVCC：跨事务写入不可见）。提交失败 ⇒ 明确抛错，
+实体与索引写入在同一事务。提交失败 ⇒ 明确抛错，
 绝不把“提交失败”当成成功返回。
 
 ---

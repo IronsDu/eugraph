@@ -9,7 +9,7 @@
 /// 语义：
 ///   * registry 为空或 index_id==0 ⇒ **legacy**：直接写 `legacy_table`（与改造前逐位一致）；
 ///   * BUILDING ⇒ 写变更表（准入名额挂到本事务，I6）；
-///   * PUBLIC   ⇒ 直写索引表；unique 先查重；
+///   * PUBLIC   ⇒ 直写索引表；unique 用 no-overwrite 写入；
 ///   * FINALIZE ⇒ 无事务准入时等闸门（baton），有事务准入时继续写 delta（绝不直写索引表）；
 ///   * ERROR/PURGING/不存在 ⇒ 跳过。
 
@@ -33,13 +33,26 @@ namespace eugraph {
 namespace index_write_detail {
 
 inline folly::coro::Task<IndexWriteStatus> applyLegacy(IAsyncGraphDataStore& store, const IndexWriteItem& item) {
+    if (item.unique) {
+        if (item.is_delete) {
+            co_return (
+                co_await store.deleteUniqueIndexEntry(item.legacy_table, item.values, item.entity_id, item.directions))
+                ? IndexWriteStatus::kApplied
+                : IndexWriteStatus::kRetryLater;
+        }
+        const auto inserted = co_await store.insertUniqueIndexEntry(item.legacy_table, item.values, item.entity_id,
+                                                                    item.payload, item.directions);
+        if (inserted == UniqueIndexInsertResult::Applied)
+            co_return IndexWriteStatus::kApplied;
+        if (inserted == UniqueIndexInsertResult::Duplicate)
+            co_return IndexWriteStatus::kUniqueConflict;
+        co_return IndexWriteStatus::kRetryLater;
+    }
     if (item.is_delete) {
         co_return (co_await store.deleteIndexEntry(item.legacy_table, item.values, item.entity_id, item.directions))
             ? IndexWriteStatus::kApplied
             : IndexWriteStatus::kRetryLater;
     }
-    if (item.unique && !(co_await store.checkUniqueConstraint(item.legacy_table, item.values, item.directions)))
-        co_return IndexWriteStatus::kUniqueConflict;
     co_return (
         co_await store.insertIndexEntry(item.legacy_table, item.values, item.entity_id, item.payload, item.directions))
         ? IndexWriteStatus::kApplied
@@ -106,15 +119,27 @@ inline folly::coro::Task<IndexWriteStatus> applyIndexWrite(IAsyncGraphDataStore&
             co_return IndexWriteStatus::kRetryLater;
         }
         case IndexWriteDestination::kIndexTable: {
+            if (decision.check_unique) {
+                if (item.is_delete) {
+                    co_return (co_await store.deleteUniqueIndexEntry(decision.table, item.values, item.entity_id,
+                                                                     item.directions))
+                        ? IndexWriteStatus::kApplied
+                        : IndexWriteStatus::kRetryLater;
+                }
+                const auto inserted = co_await store.insertUniqueIndexEntry(decision.table, item.values, item.entity_id,
+                                                                            item.payload, item.directions);
+                if (inserted == UniqueIndexInsertResult::Applied)
+                    co_return IndexWriteStatus::kApplied;
+                if (inserted == UniqueIndexInsertResult::Duplicate)
+                    co_return IndexWriteStatus::kUniqueConflict;
+                co_return IndexWriteStatus::kRetryLater;
+            }
             if (item.is_delete) {
                 co_return (
                     co_await store.deleteIndexEntry(decision.table, item.values, item.entity_id, item.directions))
                     ? IndexWriteStatus::kApplied
                     : IndexWriteStatus::kRetryLater;
             }
-            if (decision.check_unique &&
-                !(co_await store.checkUniqueConstraint(decision.table, item.values, item.directions)))
-                co_return IndexWriteStatus::kUniqueConflict;
             co_return (co_await store.insertIndexEntry(decision.table, item.values, item.entity_id, item.payload,
                                                        item.directions))
                 ? IndexWriteStatus::kApplied

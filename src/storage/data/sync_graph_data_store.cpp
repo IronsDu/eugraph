@@ -167,6 +167,14 @@ void setItem(WT_CURSOR* cursor, std::string_view data) {
     cursor->set_key(cursor, &item);
 }
 
+void setValueItem(WT_CURSOR* cursor, std::string_view data) {
+    WT_ITEM item;
+    std::memset(&item, 0, sizeof(item));
+    item.data = data.data();
+    item.size = data.size();
+    cursor->set_value(cursor, &item);
+}
+
 std::string_view getKeyViewFromCursor(WT_CURSOR* cursor) {
     WT_ITEM item;
     std::memset(&item, 0, sizeof(item));
@@ -202,6 +210,196 @@ int getValueChecked(WT_CURSOR* cursor, std::string& out) {
 /// 索引 key = sortable-value + 8 字节 entity_id；区间上界比较需剥掉该后缀 ✓
 std::string_view stripEntityIdSuffix(std::string_view key) {
     return key.size() >= 8 ? key.substr(0, key.size() - 8) : key;
+}
+
+bool decodeUniqueIndexValueForScan(GraphSession& gs, std::string_view value, IndexKeyCodec::UniqueIndexValue& out) {
+    auto decoded = IndexKeyCodec::decodeUniqueIndexValue(value);
+    if (!decoded) {
+        gs.fail_from_wt(EINVAL, "corrupt unique index value");
+        return false;
+    }
+    out = *decoded;
+    return true;
+}
+
+/// 唯一索引的 delta 重放：delta key 仍是 (values..., entity_id)，目标表 key 是 values。
+/// 同一 values 的行连续存放；整组读完再计算最终 owner，避免把「换 owner」误判为冲突。
+size_t replayUniqueDeltaBatch(GraphSession& gs, const std::string& index_table, const std::string& delta_table,
+                              size_t max_rows, std::string_view start_after, std::string& last_key_out) {
+    last_key_out.clear();
+    if (max_rows == 0)
+        return 0;
+
+    CursorHandle cursor = gs.acquire_scan_cursor(delta_table);
+    if (!cursor) {
+        gs.fail_from_wt(cursor.error(), "replayDeltaBatch: cannot open cursor on " + delta_table);
+        return 0;
+    }
+    WT_CURSOR* c = cursor.get();
+    int ret = 0;
+    if (!start_after.empty()) {
+        setItem(c, start_after);
+        int cmp = 0;
+        ret = c->search_near(c, &cmp);
+        if (ret == WT_NOTFOUND)
+            return 0;
+        if (ret != 0) {
+            gs.fail_from_wt(ret, "replayDeltaBatch: search_near failed on " + delta_table);
+            return 0;
+        }
+        if (cmp <= 0) {
+            ret = c->next(c);
+            if (ret == WT_NOTFOUND)
+                return 0;
+            if (ret != 0) {
+                gs.fail_from_wt(ret, "replayDeltaBatch: next failed on " + delta_table);
+                return 0;
+            }
+        }
+    } else {
+        ret = c->reset(c);
+        if (ret != 0) {
+            gs.fail_from_wt(ret, "replayDeltaBatch: reset failed on " + delta_table);
+            return 0;
+        }
+        ret = c->next(c);
+        if (ret == WT_NOTFOUND)
+            return 0;
+        if (ret != 0) {
+            gs.fail_from_wt(ret, "replayDeltaBatch: next failed on " + delta_table);
+            return 0;
+        }
+    }
+
+    struct UniqueDeltaRow {
+        std::string key;
+        uint64_t entity_id = 0;
+        bool is_delete = false;
+        std::string payload;
+    };
+
+    auto read_row = [&](UniqueDeltaRow& row) -> bool {
+        if ((ret = getKeyChecked(c, row.key)) != 0) {
+            gs.fail_from_wt(ret, "replayDeltaBatch: get_key failed on " + delta_table);
+            return false;
+        }
+        if (row.key.size() < 8) {
+            gs.fail_from_wt(EINVAL, "replayDeltaBatch: corrupt delta key in " + delta_table);
+            return false;
+        }
+        std::string raw_value;
+        if ((ret = getValueChecked(c, raw_value)) != 0) {
+            gs.fail_from_wt(ret, "replayDeltaBatch: get_value failed on " + delta_table);
+            return false;
+        }
+        auto delta = decodeIndexDeltaValue(raw_value);
+        if (!delta) {
+            gs.fail_from_wt(EINVAL, "replayDeltaBatch: corrupt delta value in " + delta_table);
+            return false;
+        }
+        row.entity_id = IndexKeyCodec::decodeEntityId(row.key);
+        row.is_delete = delta->op == IndexDeltaOp::kDelete;
+        row.payload = std::move(delta->payload);
+        return true;
+    };
+
+    UniqueDeltaRow pending;
+    bool has_pending = read_row(pending);
+    if (!has_pending)
+        return 0;
+
+    size_t applied = 0;
+    while (has_pending && applied < max_rows) {
+        std::string group_key = pending.key.substr(0, pending.key.size() - 8);
+        std::vector<UniqueDeltaRow> group;
+        while (has_pending) {
+            if (std::string_view(pending.key).substr(0, pending.key.size() - 8) != group_key)
+                break;
+            group.push_back(std::move(pending));
+            ret = c->next(c);
+            if (ret == WT_NOTFOUND) {
+                has_pending = false;
+                break;
+            }
+            if (ret != 0) {
+                gs.fail_from_wt(ret, "replayDeltaBatch: next failed on " + delta_table);
+                return applied;
+            }
+            if (!read_row(pending))
+                return applied;
+        }
+
+        auto existing = wt::table_get(gs, index_table, group_key);
+        if (!existing && gs.transaction_failed())
+            return applied;
+        std::optional<uint64_t> current_owner;
+        std::string current_payload;
+        if (existing.has_value()) {
+            auto decoded = IndexKeyCodec::decodeUniqueIndexValue(*existing);
+            if (!decoded) {
+                gs.fail_from_wt(EINVAL, "replayDeltaBatch: corrupt unique index value on " + index_table);
+                return applied;
+            }
+            current_owner = decoded->entity_id;
+            current_payload = std::string(decoded->payload);
+        }
+
+        const UniqueDeltaRow* put_row = nullptr;
+        size_t put_count = 0;
+        bool current_deleted = false;
+        for (const auto& row : group) {
+            if (current_owner.has_value() && row.entity_id == *current_owner && row.is_delete)
+                current_deleted = true;
+            if (!row.is_delete) {
+                ++put_count;
+                if (put_row == nullptr)
+                    put_row = &row;
+            }
+        }
+        if (put_count > 1) {
+            gs.fail(TxnErrorClass::UniqueConflict, WT_DUPLICATE_KEY,
+                    "unique index delta contains duplicate values on " + index_table);
+            return applied;
+        }
+        if (put_row != nullptr && current_owner.has_value() && *current_owner != put_row->entity_id &&
+            !current_deleted) {
+            gs.fail(TxnErrorClass::UniqueConflict, WT_DUPLICATE_KEY,
+                    "unique index delta conflicts with existing value on " + index_table);
+            return applied;
+        }
+
+        std::optional<uint64_t> final_owner;
+        std::string final_payload;
+        if (put_row != nullptr) {
+            final_owner = put_row->entity_id;
+            final_payload = put_row->payload;
+        } else if (current_owner.has_value() && !current_deleted) {
+            final_owner = current_owner;
+            final_payload = current_payload;
+        }
+
+        if (current_owner.has_value() && (!final_owner.has_value() || *final_owner != *current_owner)) {
+            if (!wt::table_del(gs, index_table, group_key))
+                return applied;
+        }
+        if (final_owner.has_value()) {
+            const bool unchanged =
+                current_owner.has_value() && *current_owner == *final_owner && current_payload == final_payload;
+            if (!unchanged) {
+                auto encoded_value = IndexKeyCodec::encodeUniqueIndexValue(*final_owner, final_payload);
+                if (!wt::table_put(gs, index_table, group_key, encoded_value))
+                    return applied;
+            }
+        }
+
+        for (const auto& row : group) {
+            if (!wt::table_del(gs, delta_table, row.key))
+                return applied;
+        }
+        applied += group.size();
+        last_key_out = group.back().key;
+    }
+    return applied;
 }
 
 } // anonymous namespace
@@ -2389,6 +2587,101 @@ bool SyncGraphDataStore::deleteIndexEntry(GraphSession& gs, const std::string& t
     return wt::table_del(gs, table, key);
 }
 
+UniqueIndexInsertResult SyncGraphDataStore::insertUniqueIndexEntry(GraphSession& gs, const std::string& table,
+                                                                   const std::vector<PropertyValue>& values,
+                                                                   uint64_t entity_id, std::string_view payload,
+                                                                   const IndexAccessorDirections& directions) {
+    auto key = IndexKeyCodec::encodeUniqueIndexKey(values, directions);
+    auto value = IndexKeyCodec::encodeUniqueIndexValue(entity_id, payload);
+    CursorHandle cursor = gs.acquire_no_overwrite_cursor(table);
+    if (!cursor) {
+        gs.fail_from_wt(cursor.error(), "insertUniqueIndexEntry: cannot open cursor on " + table);
+        return UniqueIndexInsertResult::Failed;
+    }
+    WT_CURSOR* c = cursor.get();
+    setItem(c, key);
+    setValueItem(c, value);
+    const int ret = c->insert(c);
+    if (ret == 0)
+        return UniqueIndexInsertResult::Applied;
+
+    if (ret == WT_DUPLICATE_KEY) {
+        std::string existing;
+        if (getValueChecked(c, existing) != 0) {
+            gs.fail(TxnErrorClass::UniqueConflict, WT_DUPLICATE_KEY, "unique index duplicate value unreadable");
+            return UniqueIndexInsertResult::Failed;
+        }
+        auto decoded = IndexKeyCodec::decodeUniqueIndexValue(existing);
+        if (!decoded) {
+            gs.fail_from_wt(EINVAL, "corrupt unique index value in " + table);
+            return UniqueIndexInsertResult::Failed;
+        }
+        if (decoded->entity_id != entity_id) {
+            gs.fail(TxnErrorClass::UniqueConflict, WT_DUPLICATE_KEY, "unique index constraint violated on " + table);
+            return UniqueIndexInsertResult::Duplicate;
+        }
+        // 同一实体的重复写入是索引更新（例如边 payload 变化），不是唯一冲突。
+        if (decoded->payload == payload)
+            return UniqueIndexInsertResult::Applied;
+        if (!wt::table_put(gs, table, key, value))
+            return UniqueIndexInsertResult::Failed;
+        return UniqueIndexInsertResult::Applied;
+    }
+
+    if (ret == WT_ROLLBACK) {
+        int err = 0;
+        int sub_level = 0;
+        const char* message = nullptr;
+        gs.wt_session()->get_last_error(gs.wt_session(), &err, &sub_level, &message);
+        if (sub_level == WT_WRITE_CONFLICT) {
+            gs.fail(TxnErrorClass::UniqueConflict, WT_ROLLBACK,
+                    "unique index conflict with a concurrent transaction on " + table);
+            return UniqueIndexInsertResult::Duplicate;
+        }
+    }
+
+    gs.fail_from_wt(ret, "insertUniqueIndexEntry failed on " + table);
+    return UniqueIndexInsertResult::Failed;
+}
+
+bool SyncGraphDataStore::deleteUniqueIndexEntry(GraphSession& gs, const std::string& table,
+                                                const std::vector<PropertyValue>& values, uint64_t entity_id,
+                                                const IndexAccessorDirections& directions) {
+    auto key = IndexKeyCodec::encodeUniqueIndexKey(values, directions);
+    CursorHandle cursor = gs.acquire_cursor(table);
+    if (!cursor) {
+        gs.fail_from_wt(cursor.error(), "deleteUniqueIndexEntry: cannot open cursor on " + table);
+        return false;
+    }
+    WT_CURSOR* c = cursor.get();
+    setItem(c, key);
+    const int search_ret = c->search(c);
+    if (search_ret == WT_NOTFOUND)
+        return true;
+    if (search_ret != 0) {
+        gs.fail_from_wt(search_ret, "deleteUniqueIndexEntry: search failed on " + table);
+        return false;
+    }
+    std::string existing;
+    if (getValueChecked(c, existing) != 0) {
+        gs.fail_from_wt(EINVAL, "deleteUniqueIndexEntry: cannot read value on " + table);
+        return false;
+    }
+    auto decoded = IndexKeyCodec::decodeUniqueIndexValue(existing);
+    if (!decoded) {
+        gs.fail_from_wt(EINVAL, "deleteUniqueIndexEntry: corrupt unique index value on " + table);
+        return false;
+    }
+    if (decoded->entity_id != entity_id)
+        return true; // 该 key 已不属于要删除的实体：不能误删
+    const int remove_ret = c->remove(c);
+    if (remove_ret != 0 && remove_ret != WT_NOTFOUND) {
+        gs.fail_from_wt(remove_ret, "deleteUniqueIndexEntry: remove failed on " + table);
+        return false;
+    }
+    return true;
+}
+
 bool SyncGraphDataStore::putDeltaEntry(GraphSession& gs, const std::string& delta_table,
                                        const std::vector<PropertyValue>& values, uint64_t entity_id, bool is_delete,
                                        std::string_view payload, const IndexAccessorDirections& directions) {
@@ -2399,7 +2692,10 @@ bool SyncGraphDataStore::putDeltaEntry(GraphSession& gs, const std::string& delt
 
 size_t SyncGraphDataStore::replayDeltaBatch(GraphSession& gs, const std::string& index_table,
                                             const std::string& delta_table, size_t max_rows,
-                                            std::string_view start_after, std::string& last_key_out) {
+                                            std::string_view start_after, std::string& last_key_out, bool unique) {
+    if (unique)
+        return replayUniqueDeltaBatch(gs, index_table, delta_table, max_rows, start_after, last_key_out);
+
     last_key_out.clear();
     if (max_rows == 0)
         return 0;
@@ -2571,33 +2867,44 @@ bool SyncGraphDataStore::checkUniqueConstraint(GraphSession& gs, const std::stri
 // ==================== Index Scan ====================
 
 void SyncGraphDataStore::scanIndexEquality(GraphSession& gs, const std::string& table, const PropertyValue& value,
-                                           folly::FunctionRef<bool(uint64_t)> callback, bool ascending) {
+                                           folly::FunctionRef<bool(uint64_t)> callback, bool ascending, bool unique) {
     auto prefix = IndexKeyCodec::encodeEqualityPrefix(value, ascending);
-    wt::table_scan(gs, table, prefix, [&](std::string_view key, std::string_view /*val*/) {
-        auto entity_id = IndexKeyCodec::decodeEntityId(key);
-        return callback(entity_id);
+    wt::table_scan(gs, table, prefix, [&](std::string_view key, std::string_view val) {
+        if (unique) {
+            IndexKeyCodec::UniqueIndexValue decoded;
+            if (!decodeUniqueIndexValueForScan(gs, val, decoded))
+                return false;
+            return callback(decoded.entity_id);
+        }
+        return callback(IndexKeyCodec::decodeEntityId(key));
     });
 }
 
 void SyncGraphDataStore::scanIndexEquality(GraphSession& gs, const std::string& table,
                                            const std::vector<PropertyValue>& values,
                                            folly::FunctionRef<bool(uint64_t)> callback,
-                                           const IndexAccessorDirections& directions) {
+                                           const IndexAccessorDirections& directions, bool unique) {
     auto prefix = IndexKeyCodec::encodeEqualityPrefix(values, directions);
-    wt::table_scan(gs, table, prefix, [&](std::string_view key, std::string_view /*val*/) {
-        auto entity_id = IndexKeyCodec::decodeEntityId(key);
-        return callback(entity_id);
+    wt::table_scan(gs, table, prefix, [&](std::string_view key, std::string_view val) {
+        if (unique) {
+            IndexKeyCodec::UniqueIndexValue decoded;
+            if (!decodeUniqueIndexValueForScan(gs, val, decoded))
+                return false;
+            return callback(decoded.entity_id);
+        }
+        return callback(IndexKeyCodec::decodeEntityId(key));
     });
 }
 
 void SyncGraphDataStore::scanIndexRange(GraphSession& gs, const std::string& table,
                                         const std::optional<PropertyValue>& start,
                                         const std::optional<PropertyValue>& end,
-                                        folly::FunctionRef<bool(uint64_t)> callback, bool ascending) {
+                                        folly::FunctionRef<bool(uint64_t)> callback, bool ascending, bool unique) {
     // 回调式 range 的语义：start 为排他下界、end 为排他上界（value-space）。
     const IndexAccessorDirections directions{ascending};
     const auto bounds = IndexKeyCodec::encodeRangeBounds({}, start, /*lower_inclusive=*/false, end,
-                                                         /*upper_inclusive=*/false, directions);
+                                                         /*upper_inclusive=*/false, directions,
+                                                         /*entity_id_suffix=*/!unique);
 
     CursorHandle cursor = gs.acquire_scan_cursor(table);
     if (!cursor) {
@@ -2606,8 +2913,18 @@ void SyncGraphDataStore::scanIndexRange(GraphSession& gs, const std::string& tab
         return;
     }
     const int ret = wt::scan_range(
-        cursor.get(), bounds.start, /*exclusive_start=*/true, bounds.end, stripEntityIdSuffix,
-        [&](std::string_view key, std::string_view /*value*/) { return callback(IndexKeyCodec::decodeEntityId(key)); });
+        cursor.get(), bounds.start, /*exclusive_start=*/true, bounds.end,
+        unique ? folly::FunctionRef<std::string_view(std::string_view)>([](std::string_view key) { return key; })
+               : folly::FunctionRef<std::string_view(std::string_view)>(stripEntityIdSuffix),
+        [&](std::string_view key, std::string_view value) {
+            if (unique) {
+                IndexKeyCodec::UniqueIndexValue decoded;
+                if (!decodeUniqueIndexValueForScan(gs, value, decoded))
+                    return false;
+                return callback(decoded.entity_id);
+            }
+            return callback(IndexKeyCodec::decodeEntityId(key));
+        });
     if (ret != 0)
         gs.fail_from_wt(ret, "scanIndexRange failed on " + table);
 }
@@ -2616,7 +2933,7 @@ void SyncGraphDataStore::scanIndexRange(GraphSession& gs, const std::string& tab
                                         const std::optional<std::vector<PropertyValue>>& start,
                                         const std::optional<std::vector<PropertyValue>>& end,
                                         folly::FunctionRef<bool(uint64_t)> callback,
-                                        const IndexAccessorDirections& directions) {
+                                        const IndexAccessorDirections& directions, bool unique) {
     // 复合向量：最后一个是 range 分量，前面是等值前缀；start/end 均为排他。
     const std::vector<PropertyValue>* shape = start.has_value() ? &*start : (end.has_value() ? &*end : nullptr);
     std::vector<PropertyValue> eq_prefix;
@@ -2629,7 +2946,8 @@ void SyncGraphDataStore::scanIndexRange(GraphSession& gs, const std::string& tab
     if (end.has_value() && !end->empty())
         upper = end->back();
     const auto bounds = IndexKeyCodec::encodeRangeBounds(eq_prefix, lower, /*lower_inclusive=*/false, upper,
-                                                         /*upper_inclusive=*/false, directions);
+                                                         /*upper_inclusive=*/false, directions,
+                                                         /*entity_id_suffix=*/!unique);
 
     CursorHandle cursor = gs.acquire_scan_cursor(table);
     if (!cursor) {
@@ -2638,8 +2956,18 @@ void SyncGraphDataStore::scanIndexRange(GraphSession& gs, const std::string& tab
         return;
     }
     const int ret = wt::scan_range(
-        cursor.get(), bounds.start, /*exclusive_start=*/true, bounds.end, stripEntityIdSuffix,
-        [&](std::string_view key, std::string_view /*value*/) { return callback(IndexKeyCodec::decodeEntityId(key)); });
+        cursor.get(), bounds.start, /*exclusive_start=*/true, bounds.end,
+        unique ? folly::FunctionRef<std::string_view(std::string_view)>([](std::string_view key) { return key; })
+               : folly::FunctionRef<std::string_view(std::string_view)>(stripEntityIdSuffix),
+        [&](std::string_view key, std::string_view value) {
+            if (unique) {
+                IndexKeyCodec::UniqueIndexValue decoded;
+                if (!decodeUniqueIndexValueForScan(gs, value, decoded))
+                    return false;
+                return callback(decoded.entity_id);
+            }
+            return callback(IndexKeyCodec::decodeEntityId(key));
+        });
     if (ret != 0)
         gs.fail_from_wt(ret, "scanIndexRange failed on " + table);
 }
@@ -2647,22 +2975,32 @@ void SyncGraphDataStore::scanIndexRange(GraphSession& gs, const std::string& tab
 void SyncGraphDataStore::scanIndexEqualityWithValue(GraphSession& gs, const std::string& table,
                                                     const PropertyValue& value,
                                                     folly::FunctionRef<bool(uint64_t, std::string_view)> callback,
-                                                    bool ascending) {
+                                                    bool ascending, bool unique) {
     auto prefix = IndexKeyCodec::encodeEqualityPrefix(value, ascending);
     wt::table_scan(gs, table, prefix, [&](std::string_view key, std::string_view val) {
-        auto entity_id = IndexKeyCodec::decodeEntityId(key);
-        return callback(entity_id, val);
+        if (unique) {
+            IndexKeyCodec::UniqueIndexValue decoded;
+            if (!decodeUniqueIndexValueForScan(gs, val, decoded))
+                return false;
+            return callback(decoded.entity_id, decoded.payload);
+        }
+        return callback(IndexKeyCodec::decodeEntityId(key), val);
     });
 }
 
 void SyncGraphDataStore::scanIndexEqualityWithValue(GraphSession& gs, const std::string& table,
                                                     const std::vector<PropertyValue>& values,
                                                     folly::FunctionRef<bool(uint64_t, std::string_view)> callback,
-                                                    const IndexAccessorDirections& directions) {
+                                                    const IndexAccessorDirections& directions, bool unique) {
     auto prefix = IndexKeyCodec::encodeEqualityPrefix(values, directions);
     wt::table_scan(gs, table, prefix, [&](std::string_view key, std::string_view val) {
-        auto entity_id = IndexKeyCodec::decodeEntityId(key);
-        return callback(entity_id, val);
+        if (unique) {
+            IndexKeyCodec::UniqueIndexValue decoded;
+            if (!decodeUniqueIndexValueForScan(gs, val, decoded))
+                return false;
+            return callback(decoded.entity_id, decoded.payload);
+        }
+        return callback(IndexKeyCodec::decodeEntityId(key), val);
     });
 }
 
@@ -2670,10 +3008,11 @@ void SyncGraphDataStore::scanIndexRangeWithValue(GraphSession& gs, const std::st
                                                  const std::optional<PropertyValue>& start,
                                                  const std::optional<PropertyValue>& end,
                                                  folly::FunctionRef<bool(uint64_t, std::string_view)> callback,
-                                                 bool ascending) {
+                                                 bool ascending, bool unique) {
     const IndexAccessorDirections directions{ascending};
     const auto bounds = IndexKeyCodec::encodeRangeBounds({}, start, /*lower_inclusive=*/false, end,
-                                                         /*upper_inclusive=*/false, directions);
+                                                         /*upper_inclusive=*/false, directions,
+                                                         /*entity_id_suffix=*/!unique);
 
     CursorHandle cursor = gs.acquire_scan_cursor(table);
     if (!cursor) {
@@ -2681,10 +3020,19 @@ void SyncGraphDataStore::scanIndexRangeWithValue(GraphSession& gs, const std::st
         gs.fail_from_wt(error, "scanIndexRangeWithValue: cannot open cursor on " + table);
         return;
     }
-    const int ret = wt::scan_range(cursor.get(), bounds.start, /*exclusive_start=*/true, bounds.end,
-                                   stripEntityIdSuffix, [&](std::string_view key, std::string_view value) {
-                                       return callback(IndexKeyCodec::decodeEntityId(key), value);
-                                   });
+    const int ret = wt::scan_range(
+        cursor.get(), bounds.start, /*exclusive_start=*/true, bounds.end,
+        unique ? folly::FunctionRef<std::string_view(std::string_view)>([](std::string_view key) { return key; })
+               : folly::FunctionRef<std::string_view(std::string_view)>(stripEntityIdSuffix),
+        [&](std::string_view key, std::string_view value) {
+            if (unique) {
+                IndexKeyCodec::UniqueIndexValue decoded;
+                if (!decodeUniqueIndexValueForScan(gs, value, decoded))
+                    return false;
+                return callback(decoded.entity_id, decoded.payload);
+            }
+            return callback(IndexKeyCodec::decodeEntityId(key), value);
+        });
     if (ret != 0)
         gs.fail_from_wt(ret, "scanIndexRangeWithValue failed on " + table);
 }
@@ -2693,7 +3041,7 @@ void SyncGraphDataStore::scanIndexRangeWithValue(GraphSession& gs, const std::st
                                                  const std::optional<std::vector<PropertyValue>>& start,
                                                  const std::optional<std::vector<PropertyValue>>& end,
                                                  folly::FunctionRef<bool(uint64_t, std::string_view)> callback,
-                                                 const IndexAccessorDirections& directions) {
+                                                 const IndexAccessorDirections& directions, bool unique) {
     const std::vector<PropertyValue>* shape = start.has_value() ? &*start : (end.has_value() ? &*end : nullptr);
     std::vector<PropertyValue> eq_prefix;
     if (shape != nullptr && !shape->empty())
@@ -2705,7 +3053,8 @@ void SyncGraphDataStore::scanIndexRangeWithValue(GraphSession& gs, const std::st
     if (end.has_value() && !end->empty())
         upper = end->back();
     const auto bounds = IndexKeyCodec::encodeRangeBounds(eq_prefix, lower, /*lower_inclusive=*/false, upper,
-                                                         /*upper_inclusive=*/false, directions);
+                                                         /*upper_inclusive=*/false, directions,
+                                                         /*entity_id_suffix=*/!unique);
 
     CursorHandle cursor = gs.acquire_scan_cursor(table);
     if (!cursor) {
@@ -2713,10 +3062,19 @@ void SyncGraphDataStore::scanIndexRangeWithValue(GraphSession& gs, const std::st
         gs.fail_from_wt(error, "scanIndexRangeWithValue: cannot open cursor on " + table);
         return;
     }
-    const int ret = wt::scan_range(cursor.get(), bounds.start, /*exclusive_start=*/true, bounds.end,
-                                   stripEntityIdSuffix, [&](std::string_view key, std::string_view value) {
-                                       return callback(IndexKeyCodec::decodeEntityId(key), value);
-                                   });
+    const int ret = wt::scan_range(
+        cursor.get(), bounds.start, /*exclusive_start=*/true, bounds.end,
+        unique ? folly::FunctionRef<std::string_view(std::string_view)>([](std::string_view key) { return key; })
+               : folly::FunctionRef<std::string_view(std::string_view)>(stripEntityIdSuffix),
+        [&](std::string_view key, std::string_view value) {
+            if (unique) {
+                IndexKeyCodec::UniqueIndexValue decoded;
+                if (!decodeUniqueIndexValueForScan(gs, value, decoded))
+                    return false;
+                return callback(decoded.entity_id, decoded.payload);
+            }
+            return callback(IndexKeyCodec::decodeEntityId(key), value);
+        });
     if (ret != 0)
         gs.fail_from_wt(ret, "scanIndexRangeWithValue failed on " + table);
 }
@@ -2789,11 +3147,15 @@ void IndexScanCursorImpl::readCurrent() {
         if (!key.starts_with(spec_.start_key))
             return; // 前缀结束（正常）
     }
-    if (!spec_.end_key.empty()) {
+    if (!spec_.unique_layout && !spec_.end_key.empty()) {
         const std::string_view sortable =
             key.size() >= 8 ? std::string_view(key).substr(0, key.size() - 8) : std::string_view(key);
         if (sortable >= spec_.end_key)
             return; // 上界结束（正常）
+    }
+    if (spec_.unique_layout && !spec_.end_key.empty()) {
+        if (spec_.end_inclusive ? key > spec_.end_key : key >= spec_.end_key)
+            return;
     }
     std::string value;
     ret = getValueChecked(c, value);
@@ -2801,8 +3163,18 @@ void IndexScanCursorImpl::readCurrent() {
         fail(ret, "get_value failed");
         return;
     }
-    entity_id_ = IndexKeyCodec::decodeEntityId(key);
-    value_ = std::move(value);
+    if (spec_.unique_layout) {
+        auto decoded = IndexKeyCodec::decodeUniqueIndexValue(value);
+        if (!decoded) {
+            fail(EINVAL, "corrupt unique index value");
+            return;
+        }
+        entity_id_ = decoded->entity_id;
+        value_ = std::string(decoded->payload);
+    } else {
+        entity_id_ = IndexKeyCodec::decodeEntityId(key);
+        value_ = std::move(value);
+    }
     valid_ = true;
 }
 
@@ -2837,7 +3209,7 @@ std::string_view IndexScanCursorImpl::value() const {
 
 std::unique_ptr<ISyncGraphDataStore::IIndexScanCursor>
 SyncGraphDataStore::createIndexEqualityCursor(GraphSession& gs, const std::string& table, const PropertyValue& value,
-                                              bool ascending) {
+                                              bool ascending, bool unique) {
     auto prefix = IndexKeyCodec::encodeEqualityPrefix(value, ascending);
     CursorHandle cursor = gs.acquire_scan_cursor(table);
     if (!cursor) {
@@ -2845,14 +3217,14 @@ SyncGraphDataStore::createIndexEqualityCursor(GraphSession& gs, const std::strin
         gs.fail_from_wt(error, "createIndexEqualityCursor: cannot open cursor on " + table);
         return nullptr;
     }
-    return std::make_unique<IndexScanCursorImpl>(gs, std::move(cursor),
-                                                 IndexScanCursorImpl::Spec{prefix, {}, false, /*prefix_mode=*/true});
+    return std::make_unique<IndexScanCursorImpl>(
+        gs, std::move(cursor), IndexScanCursorImpl::Spec{prefix, {}, false, /*prefix_mode=*/true, false, unique});
 }
 
 std::unique_ptr<ISyncGraphDataStore::IIndexScanCursor>
 SyncGraphDataStore::createIndexEqualityCursor(GraphSession& gs, const std::string& table,
                                               const std::vector<PropertyValue>& values,
-                                              const IndexAccessorDirections& directions) {
+                                              const IndexAccessorDirections& directions, bool unique) {
     auto prefix = IndexKeyCodec::encodeEqualityPrefix(values, directions);
     CursorHandle cursor = gs.acquire_scan_cursor(table);
     if (!cursor) {
@@ -2860,27 +3232,29 @@ SyncGraphDataStore::createIndexEqualityCursor(GraphSession& gs, const std::strin
         gs.fail_from_wt(error, "createIndexEqualityCursor: cannot open cursor on " + table);
         return nullptr;
     }
-    return std::make_unique<IndexScanCursorImpl>(gs, std::move(cursor),
-                                                 IndexScanCursorImpl::Spec{prefix, {}, false, /*prefix_mode=*/true});
+    return std::make_unique<IndexScanCursorImpl>(
+        gs, std::move(cursor), IndexScanCursorImpl::Spec{prefix, {}, false, /*prefix_mode=*/true, false, unique});
 }
 
 std::unique_ptr<ISyncGraphDataStore::IIndexScanCursor>
-SyncGraphDataStore::createIndexPrefixCursor(GraphSession& gs, const std::string& table, const std::string& prefix) {
+SyncGraphDataStore::createIndexPrefixCursor(GraphSession& gs, const std::string& table, const std::string& prefix,
+                                            bool unique) {
     CursorHandle cursor = gs.acquire_scan_cursor(table);
     if (!cursor) {
         const int error = cursor.error();
         gs.fail_from_wt(error, "createIndexPrefixCursor: cannot open cursor on " + table);
         return nullptr;
     }
-    return std::make_unique<IndexScanCursorImpl>(gs, std::move(cursor),
-                                                 IndexScanCursorImpl::Spec{prefix, {}, false, /*prefix_mode=*/true});
+    return std::make_unique<IndexScanCursorImpl>(
+        gs, std::move(cursor), IndexScanCursorImpl::Spec{prefix, {}, false, /*prefix_mode=*/true, false, unique});
 }
 
 std::unique_ptr<ISyncGraphDataStore::IIndexScanCursor> SyncGraphDataStore::createIndexRangeCursor(
     GraphSession& gs, const std::string& table, const std::optional<PropertyValue>& start,
-    const std::optional<PropertyValue>& end, bool start_inclusive, bool end_inclusive, bool ascending) {
+    const std::optional<PropertyValue>& end, bool start_inclusive, bool end_inclusive, bool ascending, bool unique) {
     const IndexAccessorDirections directions{ascending};
-    const auto bounds = IndexKeyCodec::encodeRangeBounds({}, start, start_inclusive, end, end_inclusive, directions);
+    const auto bounds = IndexKeyCodec::encodeRangeBounds({}, start, start_inclusive, end, end_inclusive, directions,
+                                                         /*entity_id_suffix=*/!unique);
 
     CursorHandle cursor = gs.acquire_scan_cursor(table);
     if (!cursor) {
@@ -2890,14 +3264,15 @@ std::unique_ptr<ISyncGraphDataStore::IIndexScanCursor> SyncGraphDataStore::creat
     }
     return std::make_unique<IndexScanCursorImpl>(
         gs, std::move(cursor),
-        IndexScanCursorImpl::Spec{bounds.start, bounds.end, bounds.start_exclusive, /*prefix_mode=*/false});
+        IndexScanCursorImpl::Spec{bounds.start, bounds.end, bounds.start_exclusive, /*prefix_mode=*/false,
+                                  unique && bounds.end_inclusive, unique});
 }
 
 std::unique_ptr<ISyncGraphDataStore::IIndexScanCursor>
 SyncGraphDataStore::createIndexRangeCursor(GraphSession& gs, const std::string& table,
                                            const std::optional<std::vector<PropertyValue>>& start,
                                            const std::optional<std::vector<PropertyValue>>& end, bool start_inclusive,
-                                           bool end_inclusive, const IndexAccessorDirections& directions) {
+                                           bool end_inclusive, const IndexAccessorDirections& directions, bool unique) {
     // 复合向量：最后一个是 range 分量，前面是等值前缀（方向按 accessor 顺序）。
     const std::vector<PropertyValue>* shape = start.has_value() ? &*start : (end.has_value() ? &*end : nullptr);
     std::vector<PropertyValue> eq_prefix;
@@ -2909,8 +3284,8 @@ SyncGraphDataStore::createIndexRangeCursor(GraphSession& gs, const std::string& 
     std::optional<PropertyValue> upper;
     if (end.has_value() && !end->empty())
         upper = end->back();
-    const auto bounds =
-        IndexKeyCodec::encodeRangeBounds(eq_prefix, lower, start_inclusive, upper, end_inclusive, directions);
+    const auto bounds = IndexKeyCodec::encodeRangeBounds(eq_prefix, lower, start_inclusive, upper, end_inclusive,
+                                                         directions, /*entity_id_suffix=*/!unique);
 
     CursorHandle cursor = gs.acquire_scan_cursor(table);
     if (!cursor) {
@@ -2920,7 +3295,8 @@ SyncGraphDataStore::createIndexRangeCursor(GraphSession& gs, const std::string& 
     }
     return std::make_unique<IndexScanCursorImpl>(
         gs, std::move(cursor),
-        IndexScanCursorImpl::Spec{bounds.start, bounds.end, bounds.start_exclusive, /*prefix_mode=*/false});
+        IndexScanCursorImpl::Spec{bounds.start, bounds.end, bounds.start_exclusive, /*prefix_mode=*/false,
+                                  unique && bounds.end_inclusive, unique});
 }
 
 } // namespace eugraph

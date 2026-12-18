@@ -85,10 +85,11 @@ protected:
         return ids;
     }
 
-    size_t replayDelta() {
+    size_t replayDelta(bool unique = false) {
         auto txn = store_->beginTransaction();
         std::string last;
-        const size_t applied = store_->replayDeltaBatch(txn, vidxTableById(1), indexDeltaTable(1), 1024, {}, last);
+        const size_t applied =
+            store_->replayDeltaBatch(txn, vidxTableById(1), indexDeltaTable(1), 1024, {}, last, unique);
         EXPECT_TRUE(store_->commitTransaction(txn));
         return applied;
     }
@@ -161,7 +162,7 @@ TEST_F(IndexWriteApplierTest, UniqueIsCheckedOnlyAfterPublic) {
         EXPECT_EQ(blockingWait(applyIndexWrite(async, makeItem(false, /*unique=*/true))), IndexWriteStatus::kApplied);
         ASSERT_TRUE(store_->commitTransaction(txn));
     }
-    EXPECT_EQ(replayDelta(), 1u); // 同一 (key,entity) 去重
+    EXPECT_EQ(replayDelta(/*unique=*/true), 1u); // 同一 (key,entity) 去重
 
     // PUBLIC 后：重复键被拒
     auto runtime = registry_->find(1);
@@ -172,9 +173,10 @@ TEST_F(IndexWriteApplierTest, UniqueIsCheckedOnlyAfterPublic) {
     auto txn = store_->beginTransaction();
     AsyncGraphDataStore async(*store_, *io_, txn.get());
     async.setIndexRegistry(registry_.get());
-    EXPECT_EQ(blockingWait(applyIndexWrite(async, makeItem(false, /*unique=*/true))),
-              IndexWriteStatus::kUniqueConflict);
-    ASSERT_TRUE(store_->commitTransaction(txn));
+    auto conflicting = makeItem(false, /*unique=*/true);
+    conflicting.entity_id = 43; // 同一 value、不同实体 ⇒ 唯一约束冲突
+    EXPECT_EQ(blockingWait(applyIndexWrite(async, conflicting)), IndexWriteStatus::kUniqueConflict);
+    ASSERT_FALSE(store_->commitTransaction(txn)); // 唯一冲突已毒化事务，不能提交
 }
 
 TEST_F(IndexWriteApplierTest, ErrorAndPurgingAreSkipped) {

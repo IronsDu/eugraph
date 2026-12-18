@@ -82,7 +82,7 @@ CREATE INDEX idx_edge FOR ()-[r:KNOWS]-() ON (r.creationDate DESC)
   `createEdgeIndexWithAccessors`；edge 表名/扫描仍用 `prop_ids`（不变）；
 - schema/meta 的序列化/反序列化包含方向；
 - index id/unique/state/encoding_version 不变逻辑，但 encoding_version 可以提升
-  （不做旧版本读取）。
+  （不做旧版本读取）；当前非唯一索引 v2，唯一索引 v3。
 
 #### 3.3 范围限制（设计决策，不是阶段）
 
@@ -107,6 +107,10 @@ string: 0x04 + escaped bytes + 0x00 0x00
 ```
 
 `encodeIndexKey(values, entity_id)` = 各分量 ASC 编码 + 8 字节大端 entity_id。
+
+> 上面的 entity_id 后缀布局只适用于**非唯一 v2**。唯一索引（含 PK）使用 v3：
+> key = 索引值编码，value = 8 字节 entity_id + payload；详见
+> [index_design.md](../../../storage/index_design.md) 的「唯一索引布局」。
 
 #### 4.2 方向编码
 

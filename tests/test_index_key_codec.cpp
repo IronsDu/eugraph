@@ -64,6 +64,61 @@ TEST(IndexKeyCodec, EntityIdRoundTrip) {
     }
 }
 
+TEST(IndexKeyCodec, UniqueKeyAndValueLayout) {
+    const std::vector<PropertyValue> values{int64_t(42), std::string("Alice")};
+    auto key = IndexKeyCodec::encodeUniqueIndexKey(values);
+    EXPECT_EQ(key, IndexKeyCodec::encodeSortableValues(values));
+    EXPECT_EQ(key, IndexKeyCodec::encodeIndexKey(values, 7).substr(0, key.size()));
+
+    auto encoded = IndexKeyCodec::encodeUniqueIndexValue(7, "adj-payload");
+    ASSERT_GE(encoded.size(), 8u);
+    auto decoded = IndexKeyCodec::decodeUniqueIndexValue(encoded);
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_EQ(decoded->entity_id, 7u);
+    EXPECT_EQ(decoded->payload, "adj-payload");
+
+    auto empty_payload = IndexKeyCodec::encodeUniqueIndexValue(0xFFFFFFFFFFFFFFFFULL);
+    auto decoded_empty = IndexKeyCodec::decodeUniqueIndexValue(empty_payload);
+    ASSERT_TRUE(decoded_empty.has_value());
+    EXPECT_EQ(decoded_empty->entity_id, 0xFFFFFFFFFFFFFFFFULL);
+    EXPECT_TRUE(decoded_empty->payload.empty());
+    EXPECT_FALSE(IndexKeyCodec::decodeUniqueIndexValue("short").has_value());
+}
+
+TEST(IndexKeyCodec, UniqueRangeBoundsHaveNoEntitySuffix) {
+    const IndexAccessorDirections directions{true};
+    const auto range =
+        IndexKeyCodec::encodeRangeBounds({}, std::optional<PropertyValue>{int64_t(1)}, /*lower_inclusive=*/false,
+                                         std::optional<PropertyValue>{int64_t(3)}, /*upper_inclusive=*/true, directions,
+                                         /*entity_id_suffix=*/false);
+    EXPECT_EQ(range.start, IndexKeyCodec::encodeSortableValue(int64_t(1)));
+    EXPECT_TRUE(range.start_exclusive);
+    EXPECT_EQ(range.end, IndexKeyCodec::encodeSortableValue(int64_t(3)));
+    EXPECT_TRUE(range.end_inclusive);
+
+    const auto inclusive_lower = IndexKeyCodec::encodeRangeBounds(
+        {}, std::optional<PropertyValue>{int64_t(1)}, /*lower_inclusive=*/true,
+        std::optional<PropertyValue>{int64_t(3)}, /*upper_inclusive=*/false, directions,
+        /*entity_id_suffix=*/false);
+    EXPECT_FALSE(inclusive_lower.start_exclusive);
+    EXPECT_FALSE(inclusive_lower.end_inclusive);
+}
+
+TEST(IndexKeyCodec, EncodingVersionMatchesLayout) {
+    LabelDef::IndexDef index;
+    index.unique = false;
+    index.encoding_version = 2;
+    EXPECT_TRUE(indexEncodingSupported(index));
+    index.encoding_version = 3;
+    EXPECT_FALSE(indexEncodingSupported(index));
+
+    index.unique = true;
+    index.encoding_version = 2;
+    EXPECT_FALSE(indexEncodingSupported(index)); // 旧 unique 布局不读取
+    index.encoding_version = 3;
+    EXPECT_TRUE(indexEncodingSupported(index));
+}
+
 TEST(IndexKeyCodec, IndexKeyOrdering) {
     auto key1 = IndexKeyCodec::encodeIndexKey(int64_t(10), 1);
     auto key2 = IndexKeyCodec::encodeIndexKey(int64_t(20), 1);

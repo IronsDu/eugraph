@@ -6,6 +6,7 @@
 /// generic 异常直接向上传播，绝不自动重放（结果未知，重放可能重复写边）。
 
 #include "program/loader/batch_retry_gate.hpp"
+#include "program/loader/loader_progress.hpp"
 #include "service/thrift/gen-cpp2/eugraph_types.h"
 
 #include <spdlog/spdlog.h>
@@ -28,7 +29,20 @@ inline std::string describeBatchInsertError(const thrift_service::BatchInsertErr
 }
 
 template <typename Rpc>
-auto runBatchRpcWithRetry(BatchRetryGate& gate, const std::string& operation, Rpc&& rpc) -> decltype(rpc()) {
+auto runBatchRpcWithRetry(BatchRetryGate& gate, const std::string& operation, Rpc&& rpc,
+                          ProgressReporter* progress = nullptr) -> decltype(rpc()) {
+    auto log_warn = [progress](const std::string& message) {
+        if (progress != nullptr)
+            progress->warn(message);
+        else
+            spdlog::warn("{}", message);
+    };
+    auto log_error = [progress](const std::string& message) {
+        if (progress != nullptr)
+            progress->error(message);
+        else
+            spdlog::error("{}", message);
+    };
     uint64_t attempt = 0;
     for (;;) {
         ++attempt;
@@ -45,17 +59,16 @@ auto runBatchRpcWithRetry(BatchRetryGate& gate, const std::string& operation, Rp
             const auto now = std::chrono::steady_clock::now();
             const bool became_degraded = gate.on_failure(now);
             if (became_degraded) {
-                spdlog::warn("[loader] {} failed with retryable storage error; degrading batch-import concurrency "
-                             "to 1: {}",
-                             operation, detail);
+                log_warn("[loader] " + operation +
+                         " failed with retryable storage error; degrading batch-import concurrency to 1: " + detail);
             } else if (attempt == 1 || attempt % kBatchRetryLogEvery == 0) {
-                spdlog::warn("[loader] {} retryable failure (attempt {}); retrying in {}ms: {}", operation, attempt,
-                             kBatchRetryWait.count(), detail);
+                log_warn("[loader] " + operation + " retryable failure (attempt " + std::to_string(attempt) +
+                         "); retrying in " + std::to_string(kBatchRetryWait.count()) + "ms: " + detail);
             }
             if (gate.shouldLogStuck(now, kBatchStuckLogInterval)) {
-                spdlog::error("[loader] {} still failing after repeated retries in single-concurrency mode "
-                              "(attempt {}): {}",
-                              operation, attempt, detail);
+                log_error("[loader] " + operation +
+                          " still failing after repeated retries in single-concurrency mode (attempt " +
+                          std::to_string(attempt) + "): " + detail);
             }
             permit.reset();
             std::this_thread::sleep_for(kBatchRetryWait);

@@ -22,13 +22,25 @@ namespace eugraph {
 inline IndexWriteStatus applyIndexWriteSync(ISyncGraphDataStore& store, GraphSession& session,
                                             IndexRuntimeRegistry* registry, const IndexWriteItem& item) {
     const auto legacy = [&]() -> IndexWriteStatus {
+        if (item.unique) {
+            if (item.is_delete)
+                return store.deleteUniqueIndexEntry(session, item.legacy_table, item.values, item.entity_id,
+                                                    item.directions)
+                           ? IndexWriteStatus::kApplied
+                           : IndexWriteStatus::kRetryLater;
+            const auto inserted = store.insertUniqueIndexEntry(session, item.legacy_table, item.values, item.entity_id,
+                                                               item.payload, item.directions);
+            if (inserted == UniqueIndexInsertResult::Applied)
+                return IndexWriteStatus::kApplied;
+            if (inserted == UniqueIndexInsertResult::Duplicate)
+                return IndexWriteStatus::kUniqueConflict;
+            return IndexWriteStatus::kRetryLater;
+        }
         if (item.is_delete) {
             return store.deleteIndexEntry(session, item.legacy_table, item.values, item.entity_id, item.directions)
                        ? IndexWriteStatus::kApplied
                        : IndexWriteStatus::kRetryLater;
         }
-        if (item.unique && !store.checkUniqueConstraint(session, item.legacy_table, item.values, item.directions))
-            return IndexWriteStatus::kUniqueConflict;
         return store.insertIndexEntry(session, item.legacy_table, item.values, item.entity_id, item.payload,
                                       item.directions)
                    ? IndexWriteStatus::kApplied
@@ -67,14 +79,25 @@ inline IndexWriteStatus applyIndexWriteSync(ISyncGraphDataStore& store, GraphSes
         return IndexWriteStatus::kRetryLater;
     }
     case IndexWriteDestination::kIndexTable: {
+        if (decision.check_unique) {
+            if (item.is_delete)
+                return store.deleteUniqueIndexEntry(session, decision.table, item.values, item.entity_id,
+                                                    item.directions)
+                           ? IndexWriteStatus::kApplied
+                           : IndexWriteStatus::kRetryLater;
+            const auto inserted = store.insertUniqueIndexEntry(session, decision.table, item.values, item.entity_id,
+                                                               item.payload, item.directions);
+            if (inserted == UniqueIndexInsertResult::Applied)
+                return IndexWriteStatus::kApplied;
+            if (inserted == UniqueIndexInsertResult::Duplicate)
+                return IndexWriteStatus::kUniqueConflict;
+            return IndexWriteStatus::kRetryLater;
+        }
         if (item.is_delete) {
             return store.deleteIndexEntry(session, decision.table, item.values, item.entity_id, item.directions)
                        ? IndexWriteStatus::kApplied
                        : IndexWriteStatus::kRetryLater;
         }
-        if (decision.check_unique &&
-            !store.checkUniqueConstraint(session, decision.table, item.values, item.directions))
-            return IndexWriteStatus::kUniqueConflict;
         return store.insertIndexEntry(session, decision.table, item.values, item.entity_id, item.payload,
                                       item.directions)
                    ? IndexWriteStatus::kApplied

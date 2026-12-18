@@ -21,7 +21,8 @@ enum class TxnErrorClass : uint8_t {
     Rollback,      // WT_ROLLBACK：事务失效 ⇒ 毒化，语句边界可换会话重试 ✓
     CacheOverflow, // WT_CACHE_OVERFLOW：事务过大 ⇒ 毒化 ✓
     Panic,         // WT_PANIC：引擎不可信 ⇒ 毒化并停止服务 ✓
-    Unknown        // 未知错误 ⇒ 保守毒化 ✓
+    Unknown,       // 未知错误 ⇒ 保守毒化 ✓
+    UniqueConflict // 唯一索引冲突 ⇒ 不可重试（loader/语句必须失败）
 };
 
 [[nodiscard]] constexpr bool is_retryable(TxnErrorClass cls) noexcept {
@@ -42,7 +43,7 @@ enum class TxnErrorClass : uint8_t {
 /// 是否**必须销毁**该会话（不回池）✓：保守策略——未知错误也算不可信 ✗
 [[nodiscard]] constexpr bool poisons_session(TxnErrorClass cls) noexcept {
     return cls == TxnErrorClass::Rollback || cls == TxnErrorClass::CacheOverflow || cls == TxnErrorClass::Panic ||
-           cls == TxnErrorClass::Unknown;
+           cls == TxnErrorClass::Unknown || cls == TxnErrorClass::UniqueConflict;
 }
 
 [[nodiscard]] constexpr const char* to_string(TxnErrorClass cls) noexcept {
@@ -59,6 +60,8 @@ enum class TxnErrorClass : uint8_t {
         return "Panic";
     case TxnErrorClass::Unknown:
         return "Unknown";
+    case TxnErrorClass::UniqueConflict:
+        return "UniqueConflict";
     }
     return "Unknown";
 }

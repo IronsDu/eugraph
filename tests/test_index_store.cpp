@@ -112,6 +112,115 @@ TEST_F(IndexStoreTest, ScanRange) {
     commit();
 }
 
+TEST_F(IndexStoreTest, UniqueIndexInsertScanAndValue) {
+    auto table = vidxTable(1, 0);
+    ASSERT_TRUE(store_->createIndex(table));
+    ASSERT_EQ(store_->insertUniqueIndexEntry(txn(), table, std::vector<PropertyValue>{int64_t(25)}, 7, "payload"),
+              UniqueIndexInsertResult::Applied);
+    commit();
+
+    auto txn = store_->beginTransaction();
+    std::vector<std::pair<uint64_t, std::string>> rows;
+    store_->scanIndexEqualityWithValue(
+        txn, table, int64_t(25),
+        [&](uint64_t id, std::string_view value) {
+            rows.emplace_back(id, std::string(value));
+            return true;
+        },
+        /*ascending=*/true, /*unique=*/true);
+    store_->commitTransaction(txn);
+
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].first, 7u);
+    EXPECT_EQ(rows[0].second, "payload");
+    commit();
+}
+
+TEST_F(IndexStoreTest, UniqueIndexRangeRespectsValueBounds) {
+    auto table = vidxTable(1, 0);
+    ASSERT_TRUE(store_->createIndex(table));
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_EQ(store_->insertUniqueIndexEntry(txn(), table, std::vector<PropertyValue>{int64_t(10 + i * 10)},
+                                                 static_cast<uint64_t>(i + 1)),
+                  UniqueIndexInsertResult::Applied);
+    }
+    commit();
+
+    auto scan_txn = store_->beginTransaction();
+    auto cursor = store_->createIndexRangeCursor(
+        scan_txn, table, std::optional<PropertyValue>{PropertyValue{int64_t(20)}},
+        std::optional<PropertyValue>{PropertyValue{int64_t(30)}}, /*start_inclusive=*/true, /*end_inclusive=*/true,
+        /*ascending=*/true, /*unique=*/true);
+    ASSERT_NE(cursor, nullptr);
+    std::vector<uint64_t> ids;
+    while (cursor->valid()) {
+        ids.push_back(cursor->entityId());
+        cursor->next();
+    }
+    store_->commitTransaction(scan_txn);
+    EXPECT_EQ(ids, (std::vector<uint64_t>{2, 3}));
+    commit();
+}
+
+TEST_F(IndexStoreTest, UniqueIndexConcurrentInsertIsUniqueConflict) {
+    auto table = vidxTable(1, 0);
+    ASSERT_TRUE(store_->createIndex(table));
+
+    auto writer = store_->beginTransaction();
+    ASSERT_EQ(store_->insertUniqueIndexEntry(writer, table, std::vector<PropertyValue>{int64_t(5)}, 1),
+              UniqueIndexInsertResult::Applied);
+
+    // 另一事务在同一 key 上写入：WT 以 WT_ROLLBACK + WT_WRITE_CONFLICT 表示
+    // 并发写冲突，必须归类为不可重试的唯一冲突（而不是通用 rollback）。
+    auto conflicting = store_->beginTransaction();
+    EXPECT_EQ(store_->insertUniqueIndexEntry(conflicting, table, std::vector<PropertyValue>{int64_t(5)}, 2),
+              UniqueIndexInsertResult::Duplicate);
+    EXPECT_EQ(conflicting.get().error().outcome().effective_error_class(), TxnErrorClass::UniqueConflict);
+    EXPECT_FALSE(store_->commitTransaction(conflicting));
+    EXPECT_TRUE(store_->commitTransaction(writer));
+    commit();
+
+    auto scan_txn = store_->beginTransaction();
+    std::vector<uint64_t> ids;
+    store_->scanIndexEquality(
+        scan_txn, table, int64_t(5),
+        [&](uint64_t id) {
+            ids.push_back(id);
+            return true;
+        },
+        /*ascending=*/true, /*unique=*/true);
+    store_->commitTransaction(scan_txn);
+    EXPECT_EQ(ids, (std::vector<uint64_t>{1}));
+    commit();
+}
+
+TEST_F(IndexStoreTest, UniqueIndexSameEntityUpdatesPayload) {
+    auto table = vidxTable(1, 0);
+    ASSERT_TRUE(store_->createIndex(table));
+    ASSERT_EQ(store_->insertUniqueIndexEntry(txn(), table, std::vector<PropertyValue>{int64_t(5)}, 7, "old"),
+              UniqueIndexInsertResult::Applied);
+    commit();
+
+    auto update_txn = store_->beginTransaction();
+    ASSERT_EQ(store_->insertUniqueIndexEntry(update_txn, table, std::vector<PropertyValue>{int64_t(5)}, 7, "new"),
+              UniqueIndexInsertResult::Applied);
+    ASSERT_TRUE(store_->commitTransaction(update_txn));
+
+    auto scan_txn = store_->beginTransaction();
+    std::vector<std::string> values;
+    store_->scanIndexEqualityWithValue(
+        scan_txn, table, int64_t(5),
+        [&](uint64_t id, std::string_view value) {
+            EXPECT_EQ(id, 7u);
+            values.emplace_back(value);
+            return true;
+        },
+        /*ascending=*/true, /*unique=*/true);
+    store_->commitTransaction(scan_txn);
+    EXPECT_EQ(values, (std::vector<std::string>{"new"}));
+    commit();
+}
+
 TEST_F(IndexStoreTest, DeleteIndexEntry) {
     auto table = vidxTable(1, 0);
     ASSERT_TRUE(store_->createIndex(table));

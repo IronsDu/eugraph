@@ -1,6 +1,7 @@
 #include "program/loader/csv_loader.hpp"
 
 #include "common/types/temporal_value.hpp"
+#include "program/loader/batch_pipeline.hpp"
 #include "program/loader/batch_retry.hpp"
 #include "program/loader/loader_progress.hpp"
 
@@ -1390,49 +1391,15 @@ const std::string& resolveDateFormat(const SchemaConfig& config, const FileSpec&
 
 namespace {
 
-template <typename FileFn>
-void runFilesParallel(const std::vector<shell::EuGraphRpcClient*>& clients, size_t file_count, int concurrency,
-                      FileFn&& fn, BatchRetryGate& retry_gate) {
-    if (file_count == 0 || clients.empty())
-        return;
-    if (concurrency <= 1 || file_count == 1) {
-        for (size_t i = 0; i < file_count; ++i)
-            fn(*clients[0], i);
-        return;
-    }
-    int workers = std::min<int>(concurrency, static_cast<int>(file_count));
-    std::atomic<size_t> next_index{0};
-    std::mutex error_mu;
-    std::exception_ptr error;
-    auto worker = [&](int worker_id) {
-        shell::EuGraphRpcClient& client = *clients[static_cast<size_t>(worker_id) % clients.size()];
-        while (true) {
-            if (retry_gate.aborted())
-                break;
-            size_t index = next_index.fetch_add(1);
-            if (index >= file_count)
-                break;
-            try {
-                fn(client, index);
-            } catch (...) {
-                std::lock_guard<std::mutex> lock(error_mu);
-                if (!error) {
-                    error = std::current_exception();
-                    retry_gate.abort();
-                }
-                break;
-            }
-        }
-    };
-    std::vector<std::thread> threads;
-    threads.reserve(static_cast<size_t>(workers));
-    for (int i = 0; i < workers; ++i)
-        threads.emplace_back(worker, i);
-    for (auto& t : threads)
-        t.join();
-    if (error)
-        std::rethrow_exception(error);
-}
+struct VertexBatch {
+    std::vector<thrift_service::VertexRecord> rows;
+    int end_line = 0;
+};
+
+struct EdgeBatch {
+    std::vector<thrift_service::EdgeRecord> rows;
+    int end_line = 0;
+};
 
 /// 按 (标签, 主键属性名列表) 排序，保证批量写入时同标签的索引条目按声明顺序组织。
 struct PkKey {
@@ -1521,12 +1488,15 @@ void createRowLabels(shell::EuGraphRpcClient& client, const FileSpec& fs, const 
     }
 }
 
-void loadOneVertexFile(shell::EuGraphRpcClient& client, const FileSpec& fs, const SchemaConfig& config, int batch_size,
-                       int64_t& written, int64_t& duplicates, ProgressReporter* progress, BatchRetryGate& retry_gate) {
+void loadOneVertexFile(const std::vector<shell::EuGraphRpcClient*>& clients, const FileSpec& fs,
+                       const SchemaConfig& config, int batch_size, int64_t& written, int64_t& duplicates,
+                       ProgressReporter* progress, BatchRetryGate& retry_gate) {
     const CsvDialect dialect = resolveDialect(config, fs);
     // 进度分母优先用预扫描值（记录数）；未预扫描时流式补算。
     const int64_t file_rows =
-        fs.expected_rows >= 0 ? fs.expected_rows : static_cast<int64_t>(countCsvRecords(fs.path, dialect));
+        fs.expected_rows >= 0
+            ? fs.expected_rows
+            : (fs.expected_rows == kRowsUnknown ? -1 : static_cast<int64_t>(countCsvRecords(fs.path, dialect)));
     if (progress != nullptr)
         progress->beginFile(fs.element, fs.declared_file, file_rows);
 
@@ -1536,130 +1506,155 @@ void loadOneVertexFile(shell::EuGraphRpcClient& client, const FileSpec& fs, cons
     std::vector<int> label_cols;
     std::vector<PropertySpec> pk;
 
-    std::vector<thrift_service::VertexRecord> batch;
-    batch.reserve(static_cast<size_t>(batch_size));
-    int64_t file_written = 0, file_dup = 0;
+    VertexBatch batch;
+    batch.rows.reserve(static_cast<size_t>(batch_size));
+    std::atomic<int64_t> file_written{0};
+    std::atomic<int64_t> file_dup{0};
     int current_line = 0;
     const std::string batch_operation =
         "batchInsertVertices label='" + fs.element + "' file='" + fs.declared_file + "'";
-    auto flush_batch = [&]() {
-        if (batch.empty())
-            return;
-        const auto rows_in_batch = static_cast<int64_t>(batch.size());
+    auto process_batch = [&](shell::EuGraphRpcClient& client, VertexBatch& submitted) {
+        const auto rows_in_batch = static_cast<int64_t>(submitted.rows.size());
         thrift_service::BatchInsertVerticesResult resp;
         try {
-            resp = runBatchRpcWithRetry(retry_gate, batch_operation,
-                                        [&] { return client.batchInsertVertices(fs.element, batch, config.graph); });
+            resp = runBatchRpcWithRetry(
+                retry_gate, batch_operation,
+                [&] { return client.batchInsertVertices(fs.element, submitted.rows, config.graph); }, progress);
         } catch (const std::exception& e) {
             throw std::runtime_error(where + ": batch of " + std::to_string(rows_in_batch) + " rows ending at line " +
-                                     std::to_string(current_line) + " failed: " + e.what());
+                                     std::to_string(submitted.end_line) + " failed: " + e.what());
         }
-        file_written += *resp.inserted();
-        file_dup += *resp.duplicate_pk();
+        file_written.fetch_add(*resp.inserted(), std::memory_order_relaxed);
+        file_dup.fetch_add(*resp.duplicate_pk(), std::memory_order_relaxed);
         if (progress != nullptr)
             progress->addRows(fs.element, fs.declared_file, rows_in_batch);
-        batch.clear();
-        batch.reserve(static_cast<size_t>(batch_size));
     };
+    BatchPipeline<VertexBatch, decltype(process_batch)> pipeline(clients, process_batch, retry_gate);
 
-    streamCsvFile(
-        fs.path, dialect,
-        [&](std::vector<std::string>&& header) {
-            // 解析列号（属性 / 主键 / 行级标签）
-            auto props = fs.columns;
-            for (auto& p : props)
-                p.column = resolveColumn(p, header, where + " (properties)", /*required=*/true);
+    try {
+        streamCsvFile(
+            fs.path, dialect,
+            [&](std::vector<std::string>&& header) {
+                // 解析列号（属性 / 主键 / 行级标签）
+                auto props = fs.columns;
+                for (auto& p : props)
+                    p.column = resolveColumn(p, header, where + " (properties)", /*required=*/true);
 
-            pk = fs.pk;
-            for (auto& p : pk) {
-                // 主键元素的键是列名：属性名缺省 = 列名，类型必须是 columns 里声明的类型
-                const PropertySpec* declared = nullptr;
-                for (const auto& c : fs.columns) {
-                    if (c.name == p.name) {
-                        declared = &c;
-                        break;
+                pk = fs.pk;
+                for (auto& p : pk) {
+                    // 主键元素的键是列名：属性名缺省 = 列名，类型必须是 columns 里声明的类型
+                    const PropertySpec* declared = nullptr;
+                    for (const auto& c : fs.columns) {
+                        if (c.name == p.name) {
+                            declared = &c;
+                            break;
+                        }
+                    }
+                    if (declared == nullptr)
+                        throw std::runtime_error("schema: " + where + ": primary key property '" + p.name +
+                                                 "' is not declared in columns");
+                    if (!declared->type_declared)
+                        throw std::runtime_error(
+                            "schema: " + where + ": primary key property '" + p.name +
+                            "' must declare a type in columns (primary key types are never inferred)");
+                    PropertySpec resolved = *declared;
+                    resolved.column = resolveColumn(resolved, header, where + " (primary key)", /*required=*/true);
+                    p = resolved;
+                }
+
+                // 行级标签：把所有来源解析成列号（derived 来源为 -1），逐行求并集去重
+                label_cols = fs.row_labels.empty() ? std::vector<int>{}
+                                                   : resolveLabelColumns(fs.row_labels, header, where + " (label)");
+
+                // 属性按该标签合并后的顺序排列，保证不同文件的列顺序不影响结果
+                prop_col_for_merged.assign(merged.size(), -1);
+                for (size_t mi = 0; mi < merged.size(); ++mi) {
+                    for (const auto& c : props) {
+                        if (c.name == merged[mi].name) {
+                            prop_col_for_merged[mi] = c.column;
+                            break;
+                        }
                     }
                 }
-                if (declared == nullptr)
-                    throw std::runtime_error("schema: " + where + ": primary key property '" + p.name +
-                                             "' is not declared in columns");
-                if (!declared->type_declared)
-                    throw std::runtime_error("schema: " + where + ": primary key property '" + p.name +
-                                             "' must declare a type in columns (primary key types are never inferred)");
-                PropertySpec resolved = *declared;
-                resolved.column = resolveColumn(resolved, header, where + " (primary key)", /*required=*/true);
-                p = resolved;
-            }
+            },
+            [&](std::vector<std::string>&& fields, int line_number) {
+                current_line = line_number;
+                if (retry_gate.aborted())
+                    throw std::runtime_error(where + ":" + std::to_string(line_number) +
+                                             ": aborted because another worker failed");
+                thrift_service::VertexRecord rec;
 
-            // 行级标签：把所有来源解析成列号（derived 来源为 -1），逐行求并集去重
-            label_cols = fs.row_labels.empty() ? std::vector<int>{}
-                                               : resolveLabelColumns(fs.row_labels, header, where + " (label)");
-
-            // 属性按该标签合并后的顺序排列，保证不同文件的列顺序不影响结果
-            prop_col_for_merged.assign(merged.size(), -1);
-            for (size_t mi = 0; mi < merged.size(); ++mi) {
-                for (const auto& c : props) {
-                    if (c.name == merged[mi].name) {
-                        prop_col_for_merged[mi] = c.column;
-                        break;
-                    }
+                auto& labels = *rec.labels();
+                labels.push_back(fs.element);
+                for (const auto& l : labelsForRow(fs, label_cols, fields)) {
+                    if (std::find(labels.begin(), labels.end(), l) == labels.end())
+                        labels.push_back(l);
                 }
-            }
-        },
-        [&](std::vector<std::string>&& fields, int line_number) {
-            current_line = line_number;
-            if (retry_gate.aborted())
-                throw std::runtime_error(where + ":" + std::to_string(line_number) +
-                                         ": aborted because another worker failed");
-            thrift_service::VertexRecord rec;
 
-            auto& labels = *rec.labels();
-            labels.push_back(fs.element);
-            for (const auto& l : labelsForRow(fs, label_cols, fields)) {
-                if (std::find(labels.begin(), labels.end(), l) == labels.end())
-                    labels.push_back(l);
-            }
+                auto& out_props = *rec.properties();
+                out_props.resize(merged.size());
+                for (size_t mi = 0; mi < merged.size(); ++mi) {
+                    int col = prop_col_for_merged[mi];
+                    if (col < 0 || col >= static_cast<int>(fields.size()))
+                        continue;
+                    PropertySpec spec = merged[mi];
+                    spec.column = col;
+                    out_props[mi] = toThriftValue(fs.declared_file, line_number, spec, fields[static_cast<size_t>(col)],
+                                                  resolveDateFormat(config, fs));
+                }
 
-            auto& out_props = *rec.properties();
-            out_props.resize(merged.size());
-            for (size_t mi = 0; mi < merged.size(); ++mi) {
-                int col = prop_col_for_merged[mi];
-                if (col < 0 || col >= static_cast<int>(fields.size()))
-                    continue;
-                PropertySpec spec = merged[mi];
-                spec.column = col;
-                out_props[mi] = toThriftValue(fs.declared_file, line_number, spec, fields[static_cast<size_t>(col)],
-                                              resolveDateFormat(config, fs));
-            }
+                for (const auto& p : pk) {
+                    thrift_service::PkKey key;
+                    key.name() = p.name;
+                    key.value() = toThriftValue(fs.declared_file, line_number, p, fields[static_cast<size_t>(p.column)],
+                                                config.date_format);
+                    rec.pk()->push_back(std::move(key));
+                }
 
-            for (const auto& p : pk) {
-                thrift_service::PkKey key;
-                key.name() = p.name;
-                key.value() = toThriftValue(fs.declared_file, line_number, p, fields[static_cast<size_t>(p.column)],
-                                            config.date_format);
-                rec.pk()->push_back(std::move(key));
-            }
+                batch.rows.push_back(std::move(rec));
+                if (static_cast<int>(batch.rows.size()) >= batch_size) {
+                    batch.end_line = line_number;
+                    pipeline.submit(std::move(batch));
+                    batch = VertexBatch{};
+                    batch.rows.reserve(static_cast<size_t>(batch_size));
+                }
+            });
+        if (!batch.rows.empty()) {
+            batch.end_line = current_line;
+            pipeline.submit(std::move(batch));
+        }
+        pipeline.finish();
+    } catch (...) {
+        // Capture a worker error that existed *before* this catch; aborting the gate below can
+        // make workers fail with "batch import aborted" and must not mask the original parse/producer error.
+        auto current_error = std::current_exception();
+        auto worker_error = pipeline.error();
+        retry_gate.abort();
+        pipeline.abort();
+        if (worker_error)
+            std::rethrow_exception(worker_error);
+        std::rethrow_exception(current_error);
+    }
 
-            batch.push_back(std::move(rec));
-            if (static_cast<int>(batch.size()) >= batch_size)
-                flush_batch();
-        });
-    flush_batch();
-
+    const int64_t file_written_total = file_written.load(std::memory_order_relaxed);
+    const int64_t file_dup_total = file_dup.load(std::memory_order_relaxed);
     if (progress != nullptr)
-        progress->endFile(fs.element, fs.declared_file, file_written, file_dup);
+        progress->endFile(fs.element, fs.declared_file, file_written_total, file_dup_total);
     else
-        spdlog::info("[loader] Loaded {} vertices for '{}' ({} duplicate pk skipped)", file_written, where, file_dup);
-    written += file_written;
-    duplicates += file_dup;
+        spdlog::info("[loader] Loaded {} vertices for '{}'", file_written_total, where);
+    written += file_written_total;
+    duplicates += file_dup_total;
 }
 
-void loadOneEdgeFile(shell::EuGraphRpcClient& client, const FileSpec& fs, const SchemaConfig& config, int batch_size,
-                     int64_t& written, int64_t& skipped, ProgressReporter* progress, BatchRetryGate& retry_gate) {
+void loadOneEdgeFile(const std::vector<shell::EuGraphRpcClient*>& clients, const FileSpec& fs,
+                     const SchemaConfig& config, int batch_size, int64_t& written, int64_t& skipped,
+                     ProgressReporter* progress, BatchRetryGate& retry_gate) {
     const CsvDialect dialect = resolveDialect(config, fs);
     const std::string where = fs.declared_file;
     const int64_t file_rows =
-        fs.expected_rows >= 0 ? fs.expected_rows : static_cast<int64_t>(countCsvRecords(fs.path, dialect));
+        fs.expected_rows >= 0
+            ? fs.expected_rows
+            : (fs.expected_rows == kRowsUnknown ? -1 : static_cast<int64_t>(countCsvRecords(fs.path, dialect)));
     if (progress != nullptr)
         progress->beginFile(fs.element, fs.declared_file, file_rows);
 
@@ -1710,196 +1705,241 @@ void loadOneEdgeFile(shell::EuGraphRpcClient& client, const FileSpec& fs, const 
     }
     std::unordered_map<std::string, int> file_prop_col;
 
-    std::vector<thrift_service::EdgeRecord> batch;
-    batch.reserve(static_cast<size_t>(batch_size));
+    EdgeBatch batch;
+    batch.rows.reserve(static_cast<size_t>(batch_size));
+    std::atomic<int64_t> file_written{0};
+    std::atomic<int64_t> file_skipped{0};
     int current_line = 0;
     const std::string batch_operation = "batchInsertEdges label='" + fs.element + "' file='" + fs.declared_file + "'";
-    auto flush_batch = [&]() {
-        if (batch.empty())
-            return;
-        const auto rows_in_batch = static_cast<int64_t>(batch.size());
+    auto process_batch = [&](shell::EuGraphRpcClient& client, EdgeBatch& submitted) {
+        const auto rows_in_batch = static_cast<int64_t>(submitted.rows.size());
         thrift_service::BatchInsertEdgesResult resp;
         try {
-            resp = runBatchRpcWithRetry(retry_gate, batch_operation,
-                                        [&] { return client.batchInsertEdges(fs.element, batch, config.graph); });
+            resp = runBatchRpcWithRetry(
+                retry_gate, batch_operation,
+                [&] { return client.batchInsertEdges(fs.element, submitted.rows, config.graph); }, progress);
         } catch (const std::exception& e) {
             throw std::runtime_error(where + ": batch of " + std::to_string(rows_in_batch) + " rows ending at line " +
-                                     std::to_string(current_line) + " failed: " + e.what());
+                                     std::to_string(submitted.end_line) + " failed: " + e.what());
         }
-        written += *resp.inserted();
-        skipped += *resp.skipped_unresolved();
+        file_written.fetch_add(*resp.inserted(), std::memory_order_relaxed);
+        file_skipped.fetch_add(*resp.skipped_unresolved(), std::memory_order_relaxed);
         if (progress != nullptr)
             progress->addRows(fs.element, fs.declared_file, rows_in_batch);
-        batch.clear();
-        batch.reserve(static_cast<size_t>(batch_size));
     };
+    BatchPipeline<EdgeBatch, decltype(process_batch)> pipeline(clients, process_batch, retry_gate);
 
-    streamCsvFile(
-        fs.path, dialect,
-        [&](std::vector<std::string>&& header) {
-            src_cols = fs.src;
-            dst_cols = fs.dst;
-            for (auto& c : src_cols)
-                c.column = resolveColumn(c, header, where + " (src)", /*required=*/true);
-            for (auto& c : dst_cols)
-                c.column = resolveColumn(c, header, where + " (dst)", /*required=*/true);
+    try {
+        streamCsvFile(
+            fs.path, dialect,
+            [&](std::vector<std::string>&& header) {
+                src_cols = fs.src;
+                dst_cols = fs.dst;
+                for (auto& c : src_cols)
+                    c.column = resolveColumn(c, header, where + " (src)", /*required=*/true);
+                for (auto& c : dst_cols)
+                    c.column = resolveColumn(c, header, where + " (dst)", /*required=*/true);
 
-            // 校验：schema 写错不得让两端点落在同一列——自环只能来自数据里真实的 src==dst 行。
-            // （历史缺陷：KNOWS / REPLY_OF / IS_PART_OF / IS_SUBCLASS_OF 的两端列同名，按列名解析时都取到
-            //   第一列，166,640 条边被静默写成自环，计数类核对完全看不出来。）
-            if (src_cols.size() == 1 && dst_cols.size() == 1 && src_cols[0].column == dst_cols[0].column) {
-                const auto col = static_cast<size_t>(src_cols[0].column);
-                throw std::runtime_error(where + ": src and dst both resolve to column #" + std::to_string(col) +
-                                         " ('" + (col < header.size() ? header[col] : std::string("?")) +
-                                         "') -- the two endpoints must be different columns; duplicated column names "
-                                         "need an explicit {\"index\": N}");
-            }
-            // 复合端点同样不得共用列：任一列同时出现在 src 与 dst 中只可能来自 schema 写错。
-            for (const auto& a : src_cols) {
-                for (const auto& b : dst_cols) {
-                    if (a.column != b.column)
-                        continue;
-                    const auto col = static_cast<size_t>(a.column);
-                    throw std::runtime_error(where + ": column #" + std::to_string(col) + " ('" +
-                                             (col < header.size() ? header[col] : std::string("?")) +
-                                             "') is shared by both endpoints (src and dst) -- they must not share a "
-                                             "column");
+                // 校验：schema 写错不得让两端点落在同一列——自环只能来自数据里真实的 src==dst 行。
+                // （历史缺陷：KNOWS / REPLY_OF / IS_PART_OF / IS_SUBCLASS_OF 的两端列同名，按列名解析时都取到
+                //   第一列，166,640 条边被静默写成自环，计数类核对完全看不出来。）
+                if (src_cols.size() == 1 && dst_cols.size() == 1 && src_cols[0].column == dst_cols[0].column) {
+                    const auto col = static_cast<size_t>(src_cols[0].column);
+                    throw std::runtime_error(
+                        where + ": src and dst both resolve to column #" + std::to_string(col) + " ('" +
+                        (col < header.size() ? header[col] : std::string("?")) +
+                        "') -- the two endpoints must be different columns; duplicated column names "
+                        "need an explicit {\"index\": N}");
                 }
-            }
-            // 端点解析结果打一行 INFO：用 {"index": N} 时若指错列，装载开始就能看见。
-            auto describe_endpoint = [&](const std::vector<PropertySpec>& cols) {
-                std::string text;
-                for (const auto& c : cols) {
-                    const auto col = static_cast<size_t>(c.column);
-                    text += (text.empty() ? "" : "+") + ("#" + std::to_string(c.column) + " '" +
+                // 复合端点同样不得共用列：任一列同时出现在 src 与 dst 中只可能来自 schema 写错。
+                for (const auto& a : src_cols) {
+                    for (const auto& b : dst_cols) {
+                        if (a.column != b.column)
+                            continue;
+                        const auto col = static_cast<size_t>(a.column);
+                        throw std::runtime_error(
+                            where + ": column #" + std::to_string(col) + " ('" +
+                            (col < header.size() ? header[col] : std::string("?")) +
+                            "') is shared by both endpoints (src and dst) -- they must not share a "
+                            "column");
+                    }
+                }
+                // 端点解析结果打一行 INFO：用 {"index": N} 时若指错列，装载开始就能看见。
+                auto describe_endpoint = [&](const std::vector<PropertySpec>& cols) {
+                    std::string text;
+                    for (const auto& c : cols) {
+                        const auto col = static_cast<size_t>(c.column);
+                        text +=
+                            (text.empty() ? "" : "+") + ("#" + std::to_string(c.column) + " '" +
                                                          (col < header.size() ? header[col] : std::string("?")) + "'");
+                    }
+                    return text;
+                };
+                const std::string endpoints_line = "[loader] " + fs.declared_file +
+                                                   ": src = " + describe_endpoint(src_cols) +
+                                                   ", dst = " + describe_endpoint(dst_cols);
+                if (progress != nullptr)
+                    progress->info(endpoints_line);
+                else
+                    spdlog::info("{}", endpoints_line);
+
+                for (const auto& c : fs.columns) {
+                    PropertySpec tmp = c;
+                    file_prop_col[c.name] = resolveColumn(tmp, header, where + " (properties)", /*required=*/true);
                 }
-                return text;
-            };
-            const std::string endpoints_line = "[loader] " + fs.declared_file +
-                                               ": src = " + describe_endpoint(src_cols) +
-                                               ", dst = " + describe_endpoint(dst_cols);
-            if (progress != nullptr)
-                progress->info(endpoints_line);
-            else
-                spdlog::info("{}", endpoints_line);
+            },
+            [&](std::vector<std::string>&& fields, int line_number) {
+                current_line = line_number;
+                if (retry_gate.aborted())
+                    throw std::runtime_error(where + ":" + std::to_string(line_number) +
+                                             ": aborted because another worker failed");
+                thrift_service::EdgeRecord rec;
 
-            for (const auto& c : fs.columns) {
-                PropertySpec tmp = c;
-                file_prop_col[c.name] = resolveColumn(tmp, header, where + " (properties)", /*required=*/true);
-            }
-        },
-        [&](std::vector<std::string>&& fields, int line_number) {
-            current_line = line_number;
-            if (retry_gate.aborted())
-                throw std::runtime_error(where + ":" + std::to_string(line_number) +
-                                         ": aborted because another worker failed");
-            thrift_service::EdgeRecord rec;
+                auto fill_endpoint = [&](thrift_service::PkRef& ref, const std::string& label,
+                                         const std::vector<PropertySpec>& pk_specs,
+                                         const std::vector<PropertySpec>& col_specs) {
+                    ref.primary_label() = label;
+                    // 端点的每列对应目标标签的一个主键属性（单列主键即 1:1；复合主键必须逐列列出）
+                    for (size_t k = 0; k < pk_specs.size(); ++k) {
+                        const PropertySpec& col_spec = col_specs[std::min(k, col_specs.size() - 1)];
+                        thrift_service::PkKey key;
+                        key.name() = pk_specs[k].name;
+                        PropertySpec value_spec = pk_specs[k];
+                        value_spec.column = col_spec.column;
+                        key.value() = toThriftValue(where, line_number, value_spec,
+                                                    fields[static_cast<size_t>(col_spec.column)], config.date_format);
+                        ref.keys()->push_back(std::move(key));
+                    }
+                };
+                fill_endpoint(*rec.src(), fs.src_label, src_pk_specs, src_cols);
+                fill_endpoint(*rec.dst(), fs.dst_label, dst_pk_specs, dst_cols);
 
-            auto fill_endpoint = [&](thrift_service::PkRef& ref, const std::string& label,
-                                     const std::vector<PropertySpec>& pk_specs,
-                                     const std::vector<PropertySpec>& col_specs) {
-                ref.primary_label() = label;
-                // 端点的每列对应目标标签的一个主键属性（单列主键即 1:1；复合主键必须逐列列出）
-                for (size_t k = 0; k < pk_specs.size(); ++k) {
-                    const PropertySpec& col_spec = col_specs[std::min(k, col_specs.size() - 1)];
-                    thrift_service::PkKey key;
-                    key.name() = pk_specs[k].name;
-                    PropertySpec value_spec = pk_specs[k];
-                    value_spec.column = col_spec.column;
-                    key.value() = toThriftValue(where, line_number, value_spec,
-                                                fields[static_cast<size_t>(col_spec.column)], config.date_format);
-                    ref.keys()->push_back(std::move(key));
+                auto& out_props = *rec.properties();
+                out_props.resize(merged.size());
+                for (size_t mi = 0; mi < merged.size(); ++mi) {
+                    auto it = file_prop_col.find(merged[mi].name);
+                    if (it == file_prop_col.end())
+                        continue;
+                    PropertySpec spec = merged[mi];
+                    spec.column = it->second;
+                    out_props[mi] = toThriftValue(where, line_number, spec, fields[static_cast<size_t>(it->second)],
+                                                  config.date_format);
                 }
-            };
-            fill_endpoint(*rec.src(), fs.src_label, src_pk_specs, src_cols);
-            fill_endpoint(*rec.dst(), fs.dst_label, dst_pk_specs, dst_cols);
 
-            auto& out_props = *rec.properties();
-            out_props.resize(merged.size());
-            for (size_t mi = 0; mi < merged.size(); ++mi) {
-                auto it = file_prop_col.find(merged[mi].name);
-                if (it == file_prop_col.end())
-                    continue;
-                PropertySpec spec = merged[mi];
-                spec.column = it->second;
-                out_props[mi] = toThriftValue(where, line_number, spec, fields[static_cast<size_t>(it->second)],
-                                              config.date_format);
-            }
-
-            batch.push_back(std::move(rec));
-            if (static_cast<int>(batch.size()) >= batch_size)
-                flush_batch();
-        });
-    flush_batch();
+                batch.rows.push_back(std::move(rec));
+                if (static_cast<int>(batch.rows.size()) >= batch_size) {
+                    batch.end_line = line_number;
+                    pipeline.submit(std::move(batch));
+                    batch = EdgeBatch{};
+                    batch.rows.reserve(static_cast<size_t>(batch_size));
+                }
+            });
+        if (!batch.rows.empty()) {
+            batch.end_line = current_line;
+            pipeline.submit(std::move(batch));
+        }
+        pipeline.finish();
+    } catch (...) {
+        // Capture a worker error that existed *before* this catch; aborting the gate below can
+        // make workers fail with "batch import aborted" and must not mask the original parse/producer error.
+        auto current_error = std::current_exception();
+        auto worker_error = pipeline.error();
+        retry_gate.abort();
+        pipeline.abort();
+        if (worker_error)
+            std::rethrow_exception(worker_error);
+        std::rethrow_exception(current_error);
+    }
+    const int64_t file_written_total = file_written.load(std::memory_order_relaxed);
+    const int64_t file_skipped_total = file_skipped.load(std::memory_order_relaxed);
     if (progress != nullptr)
-        progress->endFile(fs.element, fs.declared_file, written, skipped);
+        progress->endFile(fs.element, fs.declared_file, file_written_total, file_skipped_total);
     else
-        spdlog::info("[loader] Loaded edges for '{}' ({} written, {} skipped: endpoint unresolved)", where, written,
-                     skipped);
+        spdlog::info("[loader] Loaded edges for '{}' ({} written, {} skipped: endpoint unresolved)", where,
+                     file_written_total, file_skipped_total);
+    written += file_written_total;
+    skipped += file_skipped_total;
 }
 
 } // namespace
 
 std::pair<int64_t, int64_t> loadVertices(const std::vector<shell::EuGraphRpcClient*>& clients,
-                                         const SchemaConfig& config, int batch_size, int concurrency,
-                                         ProgressReporter* progress, BatchRetryGate* shared_retry_gate) {
-    // 行级标签必须在并发装载之前建好（并发阶段边建边写会有竞态）
-    if (!clients.empty()) {
-        for (const auto& fs : config.vertex_files)
-            createRowLabels(*clients.front(), fs, config, progress);
-    }
+                                         const SchemaConfig& config, int batch_size, ProgressReporter* progress,
+                                         BatchRetryGate* shared_retry_gate) {
+    if (clients.empty())
+        return {0, 0};
+    for (const auto& fs : config.vertex_files)
+        createRowLabels(*clients.front(), fs, config, progress);
 
-    std::atomic<int64_t> written{0}, duplicates{0};
+    int64_t written = 0;
+    int64_t duplicates = 0;
     BatchRetryGate local_retry_gate;
     BatchRetryGate& retry_gate = shared_retry_gate != nullptr ? *shared_retry_gate : local_retry_gate;
     try {
-        runFilesParallel(
-            clients, config.vertex_files.size(), concurrency,
-            [&](shell::EuGraphRpcClient& client, size_t i) {
-                int64_t w = 0, d = 0;
-                loadOneVertexFile(client, config.vertex_files[i], config, batch_size, w, d, progress, retry_gate);
-                written += w;
-                duplicates += d;
-            },
-            retry_gate);
+        for (const auto& fs : config.vertex_files)
+            loadOneVertexFile(clients, fs, config, batch_size, written, duplicates, progress, retry_gate);
     } catch (...) {
         retry_gate.abort();
         throw;
     }
-    return {written.load(), duplicates.load()};
+    return {written, duplicates};
 }
 
 std::pair<int64_t, int64_t> loadEdges(const std::vector<shell::EuGraphRpcClient*>& clients, const SchemaConfig& config,
-                                      int batch_size, int concurrency, ProgressReporter* progress,
-                                      BatchRetryGate* shared_retry_gate) {
-    std::atomic<int64_t> written{0}, skipped{0};
+                                      int batch_size, ProgressReporter* progress, BatchRetryGate* shared_retry_gate) {
+    if (clients.empty())
+        return {0, 0};
+    int64_t written = 0;
+    int64_t skipped = 0;
     BatchRetryGate local_retry_gate;
     BatchRetryGate& retry_gate = shared_retry_gate != nullptr ? *shared_retry_gate : local_retry_gate;
     try {
-        runFilesParallel(
-            clients, config.edge_files.size(), concurrency,
-            [&](shell::EuGraphRpcClient& client, size_t i) {
-                int64_t w = 0, s = 0;
-                loadOneEdgeFile(client, config.edge_files[i], config, batch_size, w, s, progress, retry_gate);
-                written += w;
-                skipped += s;
-            },
-            retry_gate);
+        for (const auto& fs : config.edge_files)
+            loadOneEdgeFile(clients, fs, config, batch_size, written, skipped, progress, retry_gate);
     } catch (...) {
         retry_gate.abort();
         throw;
     }
-    return {written.load(), skipped.load()};
+    return {written, skipped};
 }
 
 // ==================== 目标图 / 语句 / 统一管线 ====================
 
-void scanRowCounts(SchemaConfig& config) {
+void scanRowCounts(SchemaConfig& config, ProgressReporter* progress) {
+    const size_t total_files = config.vertex_files.size() + config.edge_files.size();
+    if (total_files == 0)
+        return;
+    auto log = [&](const std::string& message) {
+        if (progress != nullptr)
+            progress->info(message);
+        else
+            spdlog::info("{}", message);
+    };
+    log("[loader] Validating CSV files (" + std::to_string(total_files) + " file(s))...");
+    const auto started = std::chrono::steady_clock::now();
+    size_t index = 0;
+    int64_t total_rows = 0;
+    auto scan = [&](FileSpec& fs) {
+        ++index;
+        const auto file_started = std::chrono::steady_clock::now();
+        log("[loader]   [" + std::to_string(index) + "/" + std::to_string(total_files) + "] " + fs.declared_file +
+            ": scanning...");
+        fs.expected_rows = static_cast<int64_t>(countCsvRecords(fs.path, resolveDialect(config, fs)));
+        total_rows += fs.expected_rows;
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - file_started)
+                .count();
+        log("[loader]   [" + std::to_string(index) + "/" + std::to_string(total_files) + "] " + fs.declared_file +
+            ": " + std::to_string(fs.expected_rows) + " rows OK (" + std::to_string(elapsed_ms) + "ms)");
+    };
     for (auto& fs : config.vertex_files)
-        fs.expected_rows = static_cast<int64_t>(countCsvRecords(fs.path, resolveDialect(config, fs)));
+        scan(fs);
     for (auto& fs : config.edge_files)
-        fs.expected_rows = static_cast<int64_t>(countCsvRecords(fs.path, resolveDialect(config, fs)));
+        scan(fs);
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+    log("[loader] CSV validation complete: " + std::to_string(total_files) + " file(s), " + std::to_string(total_rows) +
+        " rows in " + std::to_string(elapsed_ms) + "ms");
 }
 
 bool ensureGraph(shell::EuGraphRpcClient& client, const std::string& graph_name) {
@@ -1963,8 +2003,11 @@ LoadPlan buildPlan(const SchemaConfig& config) {
             it = std::prev(items.end());
         }
         it->files += 1;
-        if (fs.expected_rows > 0)
+        if (fs.expected_rows < 0) {
+            it->rows = -1;
+        } else if (it->rows >= 0) {
             it->rows += fs.expected_rows;
+        }
     };
     for (const auto& fs : config.vertex_files)
         add(plan.nodes, fs.element, /*detail=*/"", fs);
@@ -1982,8 +2025,22 @@ LoadResult loadAll(const std::vector<shell::EuGraphRpcClient*>& clients, SchemaC
     if (options.index_wait_timeout.count() <= 0)
         throw std::runtime_error("loadAll: index_wait_timeout must be positive");
 
-    // 预扫描：进度分母 + 计划表；畸形 CSV 在动 DDL 之前就暴露
-    scanRowCounts(config);
+    // 预校验：进度分母 + 计划表；畸形 CSV 在动 DDL 之前就暴露。
+    if (options.prevalidate_csv) {
+        scanRowCounts(config, options.progress);
+    } else {
+        for (auto& fs : config.vertex_files)
+            fs.expected_rows = kRowsUnknown;
+        for (auto& fs : config.edge_files)
+            fs.expected_rows = kRowsUnknown;
+        const std::string message =
+            "[loader] CSV pre-validation disabled (--prevalidate-csv=off): skipping full-file format checks and "
+            "row counts; malformed rows may fail after DDL/partial writes";
+        if (options.progress != nullptr)
+            options.progress->warn(message);
+        else
+            spdlog::warn("{}", message);
+    }
     const LoadPlan plan = buildPlan(config);
     if (options.progress != nullptr)
         options.progress->printPlan(plan);
@@ -2008,7 +2065,7 @@ LoadResult loadAll(const std::vector<shell::EuGraphRpcClient*>& clients, SchemaC
     if (options.progress != nullptr)
         options.progress->beginPhase("vertices", "labels", plan.nodes);
     auto [vertices_written, vertices_duplicate] =
-        loadVertices(clients, config, options.batch_size, options.parallel_files, options.progress, &retry_gate);
+        loadVertices(clients, config, options.batch_size, options.progress, &retry_gate);
     result.vertices_written = vertices_written;
     result.vertices_duplicate = vertices_duplicate;
     if (options.progress != nullptr)
@@ -2016,8 +2073,7 @@ LoadResult loadAll(const std::vector<shell::EuGraphRpcClient*>& clients, SchemaC
 
     if (options.progress != nullptr)
         options.progress->beginPhase("edges", "types", plan.edges);
-    auto [edges_written, edges_skipped] =
-        loadEdges(clients, config, options.batch_size, options.parallel_files, options.progress, &retry_gate);
+    auto [edges_written, edges_skipped] = loadEdges(clients, config, options.batch_size, options.progress, &retry_gate);
     result.edges_written = edges_written;
     result.edges_skipped = edges_skipped;
     if (options.progress != nullptr)

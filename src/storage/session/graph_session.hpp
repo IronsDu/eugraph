@@ -334,6 +334,10 @@ public:
     [[nodiscard]] CursorHandle acquire_scan_cursor(const std::string& table) {
         return cursors_->acquire_scan(table);
     }
+    /// 唯一索引写入用：WT cursor 必须 overwrite=false，避免重复 key 覆盖已有条目。
+    [[nodiscard]] CursorHandle acquire_no_overwrite_cursor(const std::string& table) {
+        return cursors_->acquire_no_overwrite(table);
+    }
     /// 语句边界（显式事务跨语句/测试）：只清 cursor 缓存，不结束事务 ✓
     void end_statement() noexcept {
         if (cursors_)

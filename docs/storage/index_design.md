@@ -87,15 +87,36 @@ enum class IndexState : uint8_t {
 - `entity_id` 仍追加在 terminator 之后；同一 value 的多个实体按 id 排序；
 - 字符串字典序和范围扫描的排序语义保持不变。
 
-索引 key 格式版本为 `encoding_version = 2`。v1（无 terminator）索引不读取、不迁移；
-planner 只使用 v2 的 PUBLIC 索引，旧索引必须 `DROP INDEX` / `CREATE INDEX` 重建。
+非唯一索引 key 格式版本为 `encoding_version = 2`。v1（无 terminator）索引不读取、不迁移。
+
+### 唯一索引布局（encoding_version = 3）
+
+唯一索引（含主键索引）使用独立布局，不再在 key 末尾追加 entity_id：
+
+```text
+key   = 索引值编码（encodeSortableValues，自定界）
+value = 8 字节大端 entity_id + payload
+```
+
+- 顶点唯一索引 payload 为空；边唯一索引 payload 保留邻接值（src/dst/label），不能只存 edge_id。
+- 唯一写入使用 WT cursor `overwrite=false`：同一 key、不同实体写入返回唯一冲突；
+  同实体重复写入更新 payload（幂等）。
+- 并发写入同一 key 时 WT 返回 `WT_ROLLBACK`，通过 session `get_last_error` 的
+  `WT_WRITE_CONFLICT` 子码识别为唯一冲突；它不是可重试的通用 rollback。
+- 唯一索引写入冲突是不可恢复错误：语句/批次失败，不重试；loader 对已知重复主键的策略由 loader 文档另行规定。
+- 唯一索引等值/范围/前缀扫描从 value 取 entity_id 与 payload；范围上界不再需要
+  entity_id 后缀，`end_inclusive` 直接在 key 上判断。
+
+planner 只使用 PUBLIC 且编码受支持的索引：非唯一 `encoding_version = 2`，唯一 `encoding_version = 3`。
+旧唯一索引（v2）不读取；启动时置 ERROR，必须 `DROP INDEX` / `CREATE INDEX` 重建。
+旧非唯一 v1 索引同样必须重建。
 
 optimizer 的 IndexProbe/IndexScan 候选支持：
 
 - 等值：所有 accessor 都有 `=` 条件；
 - 前缀：leading accessor 序列上的 `STARTS WITH`，可带前面的等值列；
 - 复合索引的 prefix 之后若还有其他条件，保留原 Filter（residual filter），不直接丢掉；
-- `STARTS WITH` 只在字符串 literal、v2 索引上启用。
+- `STARTS WITH` 只在字符串 literal、受支持的索引上启用。
 
 ## 4. DDL 语法
 

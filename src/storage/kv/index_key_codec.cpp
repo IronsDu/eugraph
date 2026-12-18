@@ -141,6 +141,29 @@ std::string IndexKeyCodec::encodeIndexKey(const std::vector<PropertyValue>& valu
     return buf;
 }
 
+std::string IndexKeyCodec::encodeUniqueIndexKey(const std::vector<PropertyValue>& values,
+                                                const IndexAccessorDirections& directions) {
+    return encodeSortableValues(values, directions);
+}
+
+std::string IndexKeyCodec::encodeUniqueIndexValue(uint64_t entity_id, std::string_view payload) {
+    std::string value;
+    value.reserve(8 + payload.size());
+    for (int i = 7; i >= 0; --i)
+        value.push_back(static_cast<char>((entity_id >> (i * 8)) & 0xFF));
+    value.append(payload.data(), payload.size());
+    return value;
+}
+
+std::optional<IndexKeyCodec::UniqueIndexValue> IndexKeyCodec::decodeUniqueIndexValue(std::string_view value) {
+    if (value.size() < 8)
+        return std::nullopt;
+    uint64_t entity_id = 0;
+    for (size_t i = 0; i < 8; ++i)
+        entity_id = (entity_id << 8) | static_cast<uint8_t>(value[i]);
+    return UniqueIndexValue{entity_id, value.substr(8)};
+}
+
 std::string IndexKeyCodec::encodeEqualityPrefix(const PropertyValue& value) {
     return encodeEqualityPrefix(value, true);
 }
@@ -196,9 +219,11 @@ std::string IndexKeyCodec::encodePrefix(const std::vector<PropertyValue>& values
     return buf;
 }
 
-IndexKeyCodec::KeyRange IndexKeyCodec::encodeRangeBounds(
-    const std::vector<PropertyValue>& equality_prefix, const std::optional<PropertyValue>& lower, bool lower_inclusive,
-    const std::optional<PropertyValue>& upper, bool upper_inclusive, const IndexAccessorDirections& directions) {
+IndexKeyCodec::KeyRange
+IndexKeyCodec::encodeRangeBounds(const std::vector<PropertyValue>& equality_prefix,
+                                 const std::optional<PropertyValue>& lower, bool lower_inclusive,
+                                 const std::optional<PropertyValue>& upper, bool upper_inclusive,
+                                 const IndexAccessorDirections& directions, bool entity_id_suffix) {
     KeyRange out;
     const std::string prefix = encodeSortableValues(equality_prefix, directions);
     const bool ascending = isAscending(directions, equality_prefix.size());
@@ -211,14 +236,19 @@ IndexKeyCodec::KeyRange IndexKeyCodec::encodeRangeBounds(
         if (lower.has_value()) {
             out.start = prefix + encodeSortableValue(*lower, true);
             if (!lower_inclusive) {
-                out.start.append(8, '\xFF');
+                if (entity_id_suffix)
+                    out.start.append(8, '\xFF');
                 out.start_exclusive = true;
             }
         }
         if (upper.has_value()) {
             out.end = prefix + encodeSortableValue(*upper, true);
-            if (upper_inclusive)
-                out.end.append(8, '\xFF');
+            if (upper_inclusive) {
+                if (entity_id_suffix)
+                    out.end.append(8, '\xFF');
+                else
+                    out.end_inclusive = true;
+            }
         }
         return out;
     }
@@ -227,14 +257,19 @@ IndexKeyCodec::KeyRange IndexKeyCodec::encodeRangeBounds(
     if (upper.has_value()) {
         out.start = prefix + encodeSortableValue(*upper, false);
         if (!upper_inclusive) {
-            out.start.append(8, '\xFF');
+            if (entity_id_suffix)
+                out.start.append(8, '\xFF');
             out.start_exclusive = true;
         }
     }
     if (lower.has_value()) {
         out.end = prefix + encodeSortableValue(*lower, false);
-        if (lower_inclusive)
-            out.end.append(8, '\xFF');
+        if (lower_inclusive) {
+            if (entity_id_suffix)
+                out.end.append(8, '\xFF');
+            else
+                out.end_inclusive = true;
+        }
     }
     return out;
 }

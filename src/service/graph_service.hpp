@@ -136,7 +136,7 @@ public:
 
     struct BatchInsertVerticesOutcome {
         std::vector<VertexId> vertex_ids; ///< 实际写入的顶点 id（与写入顺序一致）
-        int32_t duplicate_pk = 0;         ///< 因主键已存在/批内重复而跳过的记录数（first-wins）
+        int32_t duplicate_pk = 0;         ///< 兼容字段；严格唯一语义下重复主键会失败，恒为 0
     };
 
     folly::coro::Task<BatchInsertVerticesOutcome> batchInsertVertices(const std::string& label_name,

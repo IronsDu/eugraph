@@ -160,8 +160,8 @@ folly::coro::AsyncGenerator<DataChunk> RemovePhysicalOp::executeChunk() {
                     auto def_it = edge_label_defs_.find(edge.label_id);
                     if (def_it == edge_label_defs_.end())
                         continue;
-                    auto old_index_entries =
-                        co_await collectEdgeIndexEntries(store_, edge_label_defs_, edge.id, edge.label_id);
+                    auto old_index_entries = co_await collectEdgeIndexEntries(store_, edge_label_defs_, edge.id,
+                                                                              edge.label_id, edge.src_id, edge.dst_id);
                     for (const auto& pd : def_it->second.properties) {
                         if (pd.name == item.name) {
                             co_await store_.deleteEdgeProperty(edge.id, edge.label_id, pd.id);
@@ -176,8 +176,8 @@ folly::coro::AsyncGenerator<DataChunk> RemovePhysicalOp::executeChunk() {
                             break;
                         }
                     }
-                    auto new_index_entries =
-                        co_await collectEdgeIndexEntries(store_, edge_label_defs_, edge.id, edge.label_id);
+                    auto new_index_entries = co_await collectEdgeIndexEntries(store_, edge_label_defs_, edge.id,
+                                                                              edge.label_id, edge.src_id, edge.dst_id);
                     co_await deleteEdgeIndexEntries(store_, old_index_entries);
                     co_await insertEdgeIndexEntries(store_, new_index_entries);
                 }

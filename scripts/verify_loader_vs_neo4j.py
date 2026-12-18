@@ -6,7 +6,7 @@
     ./build/debug/eugraph-loader --schema \
         social_network-sf0.1-CsvComposite-LongDateFormatter/loader-schema.json \
         --data-dir social_network-sf0.1-CsvComposite-LongDateFormatter \
-        --host 127.0.0.1 --port 19100 --batch-size 2000 --rpc-connections 2 --parallel-files 2
+        --host 127.0.0.1 --port 19100 --batch-size 2000 --rpc-connections 2
     # 2) 核对（退出码非 0 = 有不一致）
     python3 scripts/verify_loader_vs_neo4j.py
 

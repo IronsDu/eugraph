@@ -6,6 +6,7 @@
 #include "storage/index/index_entry.hpp"
 #include "storage/index/index_maintenance.hpp"
 #include "storage/index/index_write_applier.hpp"
+#include "storage/kv/value_codec.hpp"
 
 #include <folly/coro/Task.h>
 
@@ -22,13 +23,14 @@ using EdgeIndexEntry = ::eugraph::EdgeIndexEntry;
 inline folly::coro::Task<std::vector<EdgeIndexEntry>>
 collectEdgeIndexEntries(IAsyncGraphDataStore& store,
                         const std::unordered_map<EdgeLabelId, EdgeLabelDef>& edge_label_defs, EdgeId eid,
-                        EdgeLabelId elid) {
+                        EdgeLabelId elid, VertexId src_id, VertexId dst_id) {
     std::vector<EdgeIndexEntry> entries;
     auto def_it = edge_label_defs.find(elid);
     if (def_it == edge_label_defs.end())
         co_return entries;
 
     auto props = co_await store.getEdgeProperties(elid, eid);
+    const std::string payload = ValueCodec::encodeEdgeAdjacency(src_id, dst_id, elid);
     for (const auto& idx : def_it->second.indexes) {
         if (idx.state != IndexState::WRITE_ONLY && idx.state != IndexState::PUBLIC)
             continue;
@@ -48,7 +50,7 @@ collectEdgeIndexEntries(IAsyncGraphDataStore& store,
         auto table =
             idx.prop_ids.size() == 1 ? eidxTable(elid, idx.prop_ids[0]) : eidxCompositeTable(elid, idx.prop_ids);
         entries.push_back(EdgeIndexEntry{std::move(table), std::move(values), eid, idx.unique, idx.index_id,
-                                         index_maint_detail::indexDirections(idx)});
+                                         index_maint_detail::indexDirections(idx), payload});
     }
     co_return entries;
 }
@@ -62,6 +64,7 @@ inline IndexWriteItem toIndexWriteItem(const EdgeIndexEntry& entry, bool is_dele
     item.unique = entry.unique;
     item.is_delete = is_delete;
     item.directions = entry.directions;
+    item.payload = entry.payload;
     return item;
 }
 
