@@ -1,6 +1,6 @@
 # LDBC SNB Interactive SF1 对照（最终版）
 
-> 状态：当前。最新后续：2026-12-18（见文末）；主体表最后核验：2026-12-13，main `07c82af9`。
+> 状态：当前。最新后续：2026-12-19（c3/c5/c9 重测见文末）；主体表最后核验：2026-12-13，main `07c82af9`。
 
 > 最新测量：2026-12-12（测量分支 `feature/c9-order-driven-join`，已合并入 main；release 构建：PR #377 的方向感知选路
 > + Phase 3 ordered probe join 与流式早停；两引擎同轮交错重测，5 轮全量预热 +
@@ -11,8 +11,9 @@
 > （8 个 unique id + `City.id`/`Country.id`/`Message(id)` 非 unique + `Message(creationDate)`、
 > `Person.firstName`、`Country.name`、`Post.creationDate`、`Tag.name`、`TagClass.name`）；
 > neo4j-sf1 为 15 个命名索引 + 2 个内部 LOOKUP。**`Message(creationDate DESC, id ASC)`
-> 联合索引不随 benchmark schema 创建**（显式创建可显著提升 c9，见 §2 注）；因此标准表
-> 的 c9 仍是旧计划，其余查询按同数据/同轮对照解读。
+> 联合索引不随 benchmark schema 创建**（显式创建可显著提升 c9，见 §2 注）；因此在
+> 2026-12-12 口径下标准表 c9 为旧计划；2026-12-19 后续的 ordered-prefix TopN 早停
+> 已让 c9 在现有单列索引上走新计划，复测见文末。
 > 本轮 eugraph WT cache 为 **2GB**（本机内存限制；历史 4GB 轮的绝对值不可直接比），
 > neo4j 为 2GB heap / 2GB pagecache。跨轮绝对值不可直接比，只看同轮比值与同二进制 A/B。
 
@@ -20,6 +21,13 @@
 > 当前 main 只接受 v3，启动会把 8 个 unique 索引标 ERROR；已重导到
 > `/home/dodo/eugraph-sf1-opt-data`（3,181,724 vertices / 17,256,038 edges /
 > 17 indexes PUBLIC）。复测 21/21 语义 MATCH；目标 3 与全 21 结果见文末。
+
+> **2026-12-19 后续（c3/c5/c9，移除派生/端点 label 探针）**：同一
+> `/home/dodo/eugraph-sf1-opt-data`、8 compute / 4 storage IO、2 GiB WT cache，
+> 两引擎同轮交错（warmup 5 + 15 轮）重测 complex-3/5/9；c3/c5/c9 语义
+> `verify_ldbc_results.py` 对 Neo4j SF1 **3/3 MATCH**。c9 由 720.77 → 440.28 ms，
+> c5 因去相关计划失去 endpoint label 过滤而由 1732.72 → 2829.39 ms；
+> 更新后的全 21 表与归因见文末。
 
 ## 1. 口径
 
@@ -464,13 +472,13 @@ forwarding-demand 回归修复、CVP 成本 guard 与状态局部化。最终二
 | complex-13 | 1 | 1.50 | 2.17 | 0.69× |
 | complex-14 | 12 | 326.79 | 250.46 | 1.30× |
 | complex-2 | 20 | 28.81 | 14.81 | 1.95× |
-| complex-3 | 1 | 664.62 | 489.79 | 1.36× |
+| complex-3 | 1 | 676.79 | 484.04 | 1.40× |
 | complex-4 | 0 | 34.48 | 16.17 | 2.13× |
-| complex-5 | 20 | 1732.72 | 1028.99 | 1.68× |
+| complex-5 | 20 | 2829.39 | 1029.52 | 2.75× |
 | complex-6 | 10 | 20.05 | 405.70 | 0.05× |
 | complex-7 | 5 | 4.41 | 2.92 | 1.51× |
 | complex-8 | 20 | 2.85 | 2.66 | 1.07× |
-| complex-9 | 20 | 720.77 | 503.56 | 1.43× |
+| complex-9 | 20 | 440.28 | 498.72 | 0.88× |
 | short-1 | 1 | 0.91 | 1.44 | 0.63× |
 | short-2 | 10 | 2.76 | 2.45 | 1.13× |
 | short-3 | 5 | 1.06 | 1.43 | 0.74× |
@@ -479,8 +487,20 @@ forwarding-demand 回归修复、CVP 成本 guard 与状态局部化。最终二
 | short-6 | 1 | 0.96 | 1.13 | 0.85× |
 | short-7 | 0 | 0.98 | 1.09 | 0.90× |
 
-complex 合计 **3823.50 vs 3023.09 ms（eg/neo 1.27×）**；此前 2026-12-12 发布轮为
-4491.75 vs 3165.25（1.42×）。short 合计 8.10 vs 9.84 ms；sub-5ms 查询受
+> **2026-12-19 后续（c3/c5/c9）**：上表 complex-3/5/9 三行为本分支（移除派生/端点
+> label 探针）在同机、同数据、两引擎同轮交错（warmup 5 + 15 轮）下的结果；
+> Neo4j 三列也取本轮值，其余 18 行仍为 2026-12-18 轮次。`verify_ldbc_results.py`
+> 对 Neo4j SF1 的 c3/c5/c9 为 **3/3 MATCH**。c5 相比 2026-12-18 的 1732.72 ms
+> 回退：count-left-join 去相关候选在移除 `CONTAINER_OF` endpoint label 过滤后选择
+> 了更慢的全局 friend-message scan；同一二进制设置
+> `EUGRAPH_DECORRELATE_COUNT_LEFT_JOIN_OFF=1` 后 SF1 c5 为 **1764.10 ms**
+> （eugraph-only，warmup 1 + 2 轮），确认归因。c9 的 440.28 ms 使用标准 SF1
+> 索引集中的单列 `idx_Message_creationDate`（无联合索引），来自
+> ordered-prefix TopN 早停；2026-12-18 的 720.77 ms 为旧计划。
+
+complex 合计 **4651.85 vs 3013.03 ms（eg/neo 1.54×）**；2026-12-18 轮为
+3823.50 vs 3023.09（1.27×），2026-12-12 发布轮为 4491.75 vs 3165.25（1.42×）。
+short 合计 8.10 vs 9.84 ms；sub-5ms 查询受
 JVM 状态影响大，不作逐条结论。
 
 ### 计划与剩余瓶颈
