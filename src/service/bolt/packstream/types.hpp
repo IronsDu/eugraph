@@ -36,8 +36,8 @@ using Value = decltype(PackStreamValueStorage::value);
 // Bolt protocol marker bytes
 namespace marker {
 constexpr uint8_t NULL_VAL = 0xC0;
-constexpr uint8_t FALSE = 0xC2;
-constexpr uint8_t TRUE = 0xC3;
+constexpr uint8_t BOOL_FALSE = 0xC2;
+constexpr uint8_t BOOL_TRUE = 0xC3;
 
 // Integer ranges
 constexpr int64_t TINY_INT_MIN = -16;

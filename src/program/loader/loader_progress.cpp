@@ -2,11 +2,17 @@
 
 #include <spdlog/spdlog.h>
 
+#if defined(_WIN32)
+#include <io.h>
+#include <windows.h>
+#else
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -18,6 +24,14 @@ namespace eugraph {
 namespace loader {
 
 namespace {
+
+bool stderrIsTty() {
+#if defined(_WIN32)
+    return ::_isatty(::_fileno(stderr)) != 0;
+#else
+    return ::isatty(::fileno(stderr)) != 0;
+#endif
+}
 
 constexpr std::size_t kOverallBarWidth = 28; ///< 总进度条宽度（字符数）
 constexpr std::size_t kFileBarWidth = 18;    ///< 单文件进度条宽度（字符数）
@@ -261,8 +275,8 @@ ProgressReporter::ProgressReporter(ProgressMode mode, std::ostream& out, bool fo
                                    std::size_t force_columns, std::size_t force_rows)
     : out_(out), forced_columns_(force_columns), forced_rows_(force_rows) {
     enabled_ = mode != ProgressMode::OFF;
-    interactive_ = enabled_ && mode == ProgressMode::AUTO &&
-                   (force_interactive || (&out == &std::cerr && ::isatty(::fileno(stderr)) != 0));
+    interactive_ =
+        enabled_ && mode == ProgressMode::AUTO && (force_interactive || (&out == &std::cerr && stderrIsTty()));
     use_terminal_metrics_ = interactive_ && !force_interactive && &out == &std::cerr;
     // 测试模式（force_interactive）不启动 ticker：渲染只发生在 begin*/flush/endFile/endPhase，
     // 用例因此与线程调度、机器负载无关（生产路径仍然由 ticker 以 ~10fps 原地刷新）。
@@ -635,6 +649,18 @@ void ProgressReporter::refreshTerminalMetricsLocked() {
         block_line_limit_ = std::min<std::size_t>(kMaxBlockLines, forced_rows_ - 1);
     if (!use_terminal_metrics_)
         return;
+#if defined(_WIN32)
+    HANDLE handle = ::GetStdHandle(STD_ERROR_HANDLE);
+    CONSOLE_SCREEN_BUFFER_INFO info{};
+    if (handle == INVALID_HANDLE_VALUE || handle == nullptr || !::GetConsoleScreenBufferInfo(handle, &info))
+        return;
+    const int columns = static_cast<int>(info.srWindow.Right) - static_cast<int>(info.srWindow.Left) + 1;
+    const int rows = static_cast<int>(info.srWindow.Bottom) - static_cast<int>(info.srWindow.Top) + 1;
+    if (columns > 1)
+        line_columns_ = std::min<std::size_t>(kMaxLineColumns, static_cast<std::size_t>(columns - 1));
+    if (rows > 1)
+        block_line_limit_ = std::min<std::size_t>(kMaxBlockLines, static_cast<std::size_t>(rows - 1));
+#else
     struct winsize ws {};
     if (::ioctl(STDERR_FILENO, TIOCGWINSZ, &ws) != 0)
         return;
@@ -642,6 +668,7 @@ void ProgressReporter::refreshTerminalMetricsLocked() {
         line_columns_ = std::min<std::size_t>(kMaxLineColumns, static_cast<std::size_t>(ws.ws_col - 1));
     if (ws.ws_row > 1)
         block_line_limit_ = std::min<std::size_t>(kMaxBlockLines, static_cast<std::size_t>(ws.ws_row - 1));
+#endif
 }
 
 void ProgressReporter::pruneFinishedLocked() {

@@ -79,6 +79,9 @@ private:
     void processWsFrame();
 
     folly::AsyncSocket::UniquePtr socket_;
+#if defined(_WIN32)
+    folly::EventBase* connection_event_base_ = nullptr;
+#endif
     service::GraphService& service_;
     BoltSession session_;
     /// Set once the socket goes away; shared with the session so a running PULL
@@ -99,6 +102,11 @@ private:
     // one BoltSession coroutine at a time per connection.
     std::deque<std::vector<uint8_t>> pending_messages_;
     bool message_processing_ = false;
+#if defined(_WIN32)
+    /// Shared in-flight message counter owned by BoltServer, used to drain
+    /// message callbacks during graceful shutdown.
+    std::shared_ptr<std::atomic<size_t>> pending_messages_counter_;
+#endif
 };
 
 /// Bolt protocol TCP server.
@@ -155,6 +163,9 @@ private:
 
     std::mutex connections_mu_;
     std::unordered_set<std::shared_ptr<BoltConnection>> active_connections_;
+#if defined(_WIN32)
+    std::shared_ptr<std::atomic<size_t>> pending_messages_counter_;
+#endif
 };
 
 class ListenerAcceptCallback : public folly::AsyncServerSocket::AcceptCallback {

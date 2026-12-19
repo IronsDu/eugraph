@@ -837,7 +837,8 @@ private:
         if (ctx->boolLit()) {
             auto text = ctx->boolLit()->getText();
             // Grammar is case-insensitive, so getText() may be "true"/"True"/"TRUE" etc.
-            std::transform(text.begin(), text.end(), text.begin(), ::toupper);
+            std::transform(text.begin(), text.end(), text.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
             return makeLiteral(text == "TRUE");
         }
         if (ctx->NULL_W())

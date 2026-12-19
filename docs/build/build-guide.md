@@ -135,6 +135,84 @@ ctest --preset=macos-debug --output-on-failure
 - 测试启动脚本在缺少 util-linux `setsid` 时回退普通后台启动；TCK 链接用 `-force_load`
   代替 GNU ld 的 `--start-group`；构建补丁脚本用 CMake 而非 GNU/BSD 方言不同的 `sed`。
 
+### 3.7 Windows（x64 MSVC）
+
+Windows 支持是**增量路径**：Linux 继续使用原有 `ports/` overlay 与默认 triplet，macOS 继续使用
+`ports/macos/`；Windows 使用 `windows-debug` / `windows-release` preset，叠加 `ports/windows/`
+overlay 与静态 triplet：
+
+- `windows-debug`：`x64-windows-static`（静态库 + 静态 CRT `/MT`、Debug 为 `/MTd`），用于本地调试；
+- `windows-release`：`x64-windows-static-release`（仓库 `triplets/` 提供的 release-only overlay triplet），
+  CI 使用它，依赖只编 Release 一套，冷启动构建约省一半时间。
+
+前置条件：
+
+- Windows 10/11 x64；
+- Visual Studio 2022 Build Tools 或 IDE，勾选“使用 C++ 的桌面开发”（MSVC v143 + Windows SDK）；
+  需要支持 C++20 `std::chrono` 时区数据库的 MSVC（本机验证 19.44 / VS 2022 17.14）；
+- CMake 3.25+、Ninja、CMake 可找到的 Python 3（用于生成内嵌 Web 资源）；
+- 从 **Developer Command Prompt for VS 2022**（或先执行 `vcvars64.bat`）运行构建命令。
+
+首次引导与构建（PowerShell / cmd；Git Bash 下可直接用 `./vcpkg/vcpkg.exe`）：
+
+```bat
+vcpkg\bootstrap-vcpkg.bat -disableMetrics
+cmake --preset=windows-debug -G Ninja
+cmake --build --preset=windows-debug --parallel 2
+ctest --preset=windows-debug --output-on-failure --parallel 2
+```
+
+CI 使用 `windows-release`（命令相同，替换 preset 名即可）；`windows-release` 已配置
+`VCPKG_OVERLAY_TRIPLETS=${sourceDir}/triplets` 与 release-only 静态 triplet。
+
+`ports/windows/` 只包含 Windows 需要的端口差异（vcpkg 同名 overlay 取先列出的目录，因此 preset 里
+`ports/windows` 排在 `ports` 之前）：
+
+- `folly` / `fbthrift` / `fizz` / `wangle` / `mvfst`：显式 `-DCMAKE_CXX_STANDARD=20`（`folly`
+  另加 `-DMSVC_LANGUAGE_VERSION=c++20`，因为其 MSVC 模块会追加 `/std:c++17` 覆盖标准选项）。
+  vcpkg 端口默认 C++17 会把 folly/fbthrift 的协程实现编掉（`FOLLY_HAS_COROUTINES=0`），而
+  eugraph 以 C++20 使用 `folly::coro`。
+- `mvfst`：同时带上根 `ports/mvfst` 的 `<cstdlib>` 修复；Windows 必须使用静态链接 triplet。
+- `trantor`：把 trantor 内嵌 wepoll 的 `epoll_*` 符号重命名为 `trantor_epoll_*`，保留其
+  `EPOLLEVENT`/`epoll_post_signal` 扩展，同时避免与 Folly 依赖的 libevent 自带 wepoll 静态库
+  产生 `epoll_*` 多重定义（仅影响 Windows 目标）。
+
+平台差异（只在 Windows 生效，Linux/macOS 路径保留）：
+
+- CMake：`dl` 改为 `${CMAKE_DL_LIBS}`（Windows 为空），`pthread` 改为 `Threads::Threads`，
+  `-latomic` / `-w` / `-Wno-error` 等 GCC/Clang 选项按编译器分支处理；WiredTiger 静态库改为
+  `wiredtiger.lib`；`scripts/patch-wiredtiger.cmake` 的 Windows 补丁是配置无关且幂等的：
+  Python 探测条件只包一次，CRT 选项改写为 `add_compile_options("/MT$<$<CONFIG:Debug>:d>")`
+  / `"/MD$<$<CONFIG:Debug>:d>"` 并迁移旧的 `/MTd`、`/MDd` 写法，Debug 与 Release 可共享同一
+  子模块 checkout；tcmalloc 在 Windows 上禁用。
+- 源码：`__int128` 在 MSVC 上由 `src/common/types/int128.hpp` 的两 limb 实现兼容；
+  `__builtin_bswap32/64` 改为可移植移位；spill 文件在 Windows 使用 `_O_BINARY | _O_APPEND` +
+  `_wopen`，文件锁在同步 IO callable 内覆盖完整的 seek/读写循环（不跨 `co_await` 持有），
+  避免异线程解锁与读后追加覆盖；Web 控制台探测改用 Winsock（`SO_EXCLUSIVEADDRUSE`）；
+  服务端/线程/NUMA 的 POSIX 专属代码按平台隔离。
+- 网络监听：Windows 上 Bolt 使用一个关闭 `SO_REUSEADDR` 的监听器，显式绑定 `0.0.0.0` 与 `::`
+  两个通配地址（Folly 的 `bind(uint16_t)` 在 Windows 上会解析到具体网卡地址而非通配），
+  通过 Folly 的多个 `AcceptCallback` 将连接轮询分发到 `--bolt-io-threads` 个 EventBase worker；
+  停机在所属 EventBase 上停止接收、关闭活动连接并排空在途回调。Windows 的 Thrift 同样显式绑定
+  `0.0.0.0` 与 `::`，保证 IPv4/IPv6 回环都可达。
+- Shell：Windows 编译 `third_party/linenoise/linenoise_win32.c`（基础 `fgets` 行输入 +
+  历史/补全 API 兼容），Linux/macOS 继续使用原 `linenoise.c`。
+- 测试：所有 C++ 单测与集成测试目标都会构建并注册到 CTest；依赖 bash/POSIX 进程组的
+  TCK、Bolt 外部驱动与 Web 集成脚本在 Windows 上不注册（Linux/macOS 不受影响）。
+  测试临时目录统一使用 `std::filesystem::temp_directory_path()` / `test_platform.hpp`，
+  不再写死 `/tmp`。
+- 栈与测试 teardown：MSVC 可执行文件以 `/STACK:33554432` 预留 32 MiB 线程栈（Windows 默认
+  1 MiB），避免深层递归计划（如 200 节点 `CREATE` 列表）溢出；RPC/Loader 集成测试与 Windows
+  生产服务器使用普通 SIMPLE thread manager，并在 `TearDown` 中 `reset()` `ThriftServer`，避免
+  fbthrift `ThreadManagerExecutorAdapter` 自持有服务器 IO 池时的析构死锁，以及泄漏线程与进程退出竞争。
+  Windows 生产服务器注册控制台 Ctrl+C / Ctrl+Break / 关闭事件处理，触发 Thrift stop 并完成
+  Bolt 停机、GraphManager shutdown 后以 0 退出（日志输出 `Shutting down...` / `Bye.`）；
+  `rpc_integration_tests` 会启动真实 `eugraph-server.exe` 进程验证该优雅停机路径。
+- `DynamicIndexJoin` spill 转换在 `std::move(key_row)` 前先计算分区，避免参数求值顺序导致的
+  空行下标越界（MSVC 从右向左求值，原写法在 Debug/Release 都可能触发）。
+- Aggregate 全局聚合在消费子算子前向共享 spill 内存管理器发布 `group_fixed_bytes` 最小预留，
+  避免 `HashJoin + count(*)` 在紧凑预算下因哈希分片分布差异被 HashJoin 占满预算。
+
 ## 4. Sanitizer 构建
 
 ### 4.1 AddressSanitizer (ASan)
@@ -287,8 +365,15 @@ grep "^// Generated from" src/query/parser/generated/grammar/Cypher*.{h,cpp}
 
 项目使用 GitHub Actions，配置在 `.github/workflows/`：
 
-- **ci.yml** — 唯一的工作流，7 个作业：`build-gcc`（Release 构建）、`coverage`、`build-clang`、
-  `format-check`、`asan`（跑测试）、`ubsan`（跑测试）、`static-analysis`（clang-tidy）
+- **ci.yml** — Linux 工作流（未改动），7 个作业：`build-gcc`（Release 构建）、`coverage`、`build-clang`、
+  `format-check`、`asan`（跑测试）、`ubsan`（跑测试）、`static-analysis`（clang-tidy）。
+- **macos-ci.yml** — macOS arm64（`macos-debug` preset），使用 `ports/macos` overlay 与 macOS vcpkg 缓存。
+- **windows-ci.yml** — Windows x64 MSVC（`windows-release` preset），使用 `ports/windows` overlay、
+  release-only `x64-windows-static-release` triplet 与 Windows vcpkg 缓存（`~/AppData/Local/vcpkg/archives`），
+  单 job `build-windows`（timeout 360 分钟）。
+
+三个工作流都在 `push` / `pull_request` 到 `main`、`develop` 时触发；`ci.yml` 保持原有触发配置
+不变，`macos-ci.yml` 与 `windows-ci.yml` 另支持 `workflow_dispatch`。
 
 ### 10.1 vcpkg 依赖缓存
 

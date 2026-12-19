@@ -3,6 +3,7 @@
 #include "common/types/graph_types.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <map>
 #include <set>
 #include <string>

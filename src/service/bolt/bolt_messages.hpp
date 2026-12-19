@@ -2,6 +2,8 @@
 
 #include "service/bolt/packstream/types.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -129,14 +131,56 @@ inline constexpr uint32_t BOLT_VERSION_5_1 = 0x00000501;
 inline constexpr uint32_t BOLT_VERSION_5_0 = 0x00000500;
 inline constexpr uint32_t BOLT_VERSION_4_4 = 0x00000404;
 
-// Version sent to client after negotiation.
-// Each version proposal is 4 bytes (uint32), followed by 4 bytes of padding (0).
-// We propose 3 versions → 12 bytes → fits in one chunk.
+// Supported versions in the internal encoding (major << 8 | minor). On the
+// wire each 4-byte proposal is big-endian:
+//   byte 0: reserved (0)
+//   byte 1: range (number of preceding minor versions covered)
+//   byte 2: minor
+//   byte 3: major
+// For example 5.1 is sent as 00 00 01 05 and 4.4 as 00 00 04 04.
 inline constexpr uint32_t BOLT_PROPOSED_VERSIONS[] = {
     BOLT_VERSION_5_1,
     BOLT_VERSION_5_0,
     BOLT_VERSION_4_4,
 };
+
+/// Select the first supported version from a Bolt handshake preamble (4-byte
+/// magic followed by up to four 4-byte version proposals). Returns 0 when no
+/// proposal matches.
+inline uint32_t selectBoltHandshakeVersion(const uint8_t* data, size_t len) {
+    if (data == nullptr || len < 8)
+        return 0;
+    const uint32_t magic = (static_cast<uint32_t>(data[0]) << 24) | (static_cast<uint32_t>(data[1]) << 16) |
+                           (static_cast<uint32_t>(data[2]) << 8) | static_cast<uint32_t>(data[3]);
+    if (magic != BOLT_MAGIC)
+        return 0;
+
+    const size_t num_versions = std::min<size_t>((len - 4) / 4, 4);
+    for (size_t i = 0; i < num_versions; ++i) {
+        const size_t off = 4 + i * 4;
+        const uint32_t wire = (static_cast<uint32_t>(data[off]) << 24) | (static_cast<uint32_t>(data[off + 1]) << 16) |
+                              (static_cast<uint32_t>(data[off + 2]) << 8) | static_cast<uint32_t>(data[off + 3]);
+        const uint8_t range = static_cast<uint8_t>((wire >> 16) & 0xFF);
+        const uint8_t minor = static_cast<uint8_t>((wire >> 8) & 0xFF);
+        const uint8_t major = static_cast<uint8_t>(wire & 0xFF);
+        if (major == 0 && minor == 0 && range == 0)
+            continue; // remaining padding slot
+        for (const uint32_t supported : BOLT_PROPOSED_VERSIONS) {
+            const uint8_t sup_major = static_cast<uint8_t>((supported >> 8) & 0xFF);
+            const uint8_t sup_minor = static_cast<uint8_t>(supported & 0xFF);
+            if (sup_major != major)
+                continue;
+            if (range == 0) {
+                if (sup_minor == minor)
+                    return supported;
+            } else if (sup_minor <= minor && sup_minor + range >= minor) {
+                // Proposal covers [minor - range, minor].
+                return supported;
+            }
+        }
+    }
+    return 0;
+}
 
 // Bolt v5.x maximum chunk payload size (top 2 bits of uint16 header reserved).
 inline constexpr uint16_t BOLT_MAX_CHUNK_SIZE = 0x3FFF; // 16383

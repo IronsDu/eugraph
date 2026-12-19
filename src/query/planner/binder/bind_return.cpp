@@ -1438,8 +1438,10 @@ bool Binder::lowerPatternComprehensionOverList(const cypher::ReduceExpr& reduce,
 // 内联进 std::vector 的 _M_realloc_insert，然后误判成 "writing 1 byte into a region of
 // size 0"（目标对象其实是 vector 刚分配的缓冲区）。实测与我们的写法无关：显式 move 构造、
 // reserve(2)、就地 emplace 都拦不住；升级 GCC 之后应重新检查并删掉这两行。
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wstringop-overflow"
+#endif
 bool Binder::lowerListComprehensionWithPatternComprehension(const cypher::ListComprehension& lc,
                                                             BoundLogicalOperator& child, SlotId& out_slot,
                                                             std::string& out_name, BoundType& out_elem_type,
@@ -1667,7 +1669,9 @@ bool Binder::lowerListComprehensionWithPatternComprehension(const cypher::ListCo
     return true;
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
+#endif
 
 // Collect variables from expressions OUTSIDE aggregate function calls.
 // Variables inside aggregate calls (e.g. `n` in `collect(n)`) are skipped

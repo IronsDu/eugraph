@@ -34,9 +34,9 @@ Value Decoder::decode() {
         return std::monostate{};
 
     // Boolean
-    if (marker == marker::FALSE)
+    if (marker == marker::BOOL_FALSE)
         return false;
-    if (marker == marker::TRUE)
+    if (marker == marker::BOOL_TRUE)
         return true;
 
     // Positive tiny int: 0x00-0x7F

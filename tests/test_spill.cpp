@@ -20,7 +20,7 @@
 #include <string_view>
 #include <vector>
 
-#include <unistd.h>
+#include "test_platform.hpp"
 
 using namespace eugraph;
 using namespace eugraph::compute;
@@ -29,8 +29,8 @@ using folly::coro::blockingWait;
 namespace {
 
 std::filesystem::path makeTempDir(const char* name) {
-    const auto dir =
-        std::filesystem::temp_directory_path() / ("eugraph_spill_test_" + std::to_string(::getpid()) + "_" + name);
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("eugraph_spill_test_" + std::to_string(eugraph::test::processId()) + "_" + name);
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
     return dir;
@@ -186,6 +186,52 @@ TEST(SpillContextTest, AppendReadQuotaAndCleanup) {
         EXPECT_FALSE(std::filesystem::exists(path));
     }
     EXPECT_TRUE(std::filesystem::is_empty(dir)) << "query spill directory must be removed";
+    std::filesystem::remove_all(dir);
+}
+
+TEST(SpillContextTest, AppendAfterPartialReadPreservesExistingBytes) {
+    const auto dir = makeTempDir("read-append");
+    {
+        IoScheduler io(1);
+        auto context = std::make_shared<SpillContext>(dir.string(), 1024, &io);
+        auto file = context->createFile("read-append-test");
+        folly::coro::blockingWait(context->append(*file, std::string("abc")));
+        EXPECT_EQ(folly::coro::blockingWait(context->readAt(*file, 0, 1)), "a");
+        folly::coro::blockingWait(context->append(*file, std::string("d")));
+        EXPECT_EQ(folly::coro::blockingWait(context->readAt(*file, 0, 4)), "abcd");
+        EXPECT_EQ(file->size(), 4u);
+        EXPECT_EQ(context->currentBytes(), 4u);
+        EXPECT_EQ(context->totalWrittenBytes(), 4u);
+        EXPECT_EQ(context->totalReadBytes(), 5u);
+        EXPECT_EQ(std::filesystem::file_size(file->path()), file->size());
+    }
+    EXPECT_TRUE(std::filesystem::is_empty(dir));
+    std::filesystem::remove_all(dir);
+}
+
+TEST(SpillContextTest, AppendAfterPartialReadAcrossChunkBoundary) {
+    const auto dir = makeTempDir("read-append-large");
+    {
+        IoScheduler io(1);
+        auto context = std::make_shared<SpillContext>(dir.string(), 256 * 1024, &io);
+        auto file = context->createFile("read-append-large-test");
+        const std::string prefix(70000, 'a');
+        blockingWait(context->append(*file, prefix));
+        // Read across the 64 KiB boundary and stop mid-file.
+        EXPECT_EQ(blockingWait(context->readAt(*file, 65530, 100)), std::string(100, 'a'));
+        const std::string suffix = "tail-after-partial-read";
+        blockingWait(context->append(*file, suffix));
+        const std::string full = blockingWait(context->readAt(*file, 0, static_cast<size_t>(file->size())));
+        ASSERT_EQ(full.size(), prefix.size() + suffix.size());
+        EXPECT_EQ(full.compare(0, prefix.size(), prefix), 0);
+        EXPECT_EQ(full.substr(prefix.size()), suffix);
+        EXPECT_EQ(file->size(), prefix.size() + suffix.size());
+        EXPECT_EQ(context->currentBytes(), file->size());
+        EXPECT_EQ(context->totalWrittenBytes(), file->size());
+        EXPECT_EQ(context->totalReadBytes(), 100 + file->size());
+        EXPECT_EQ(std::filesystem::file_size(file->path()), file->size());
+    }
+    EXPECT_TRUE(std::filesystem::is_empty(dir));
     std::filesystem::remove_all(dir);
 }
 

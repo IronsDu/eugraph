@@ -7,6 +7,7 @@
 #include "storage/catalog/catalog_store.hpp"
 #include "storage/index/index_test_hooks.hpp"
 #include "test_chunk_helpers.hpp"
+#include "test_platform.hpp"
 
 #include <folly/coro/BlockingWait.h>
 
@@ -21,7 +22,7 @@ using folly::coro::blockingWait;
 namespace {
 
 std::string getTestDbPath() {
-    return "/tmp/eugraph_catalog_test_" + std::to_string(getpid());
+    return eugraph::test::tempPath("eugraph_catalog_test_");
 }
 
 class CatalogStoreTest : public ::testing::Test {
@@ -371,7 +372,7 @@ TEST_F(GraphManagerTest, DropGraphDuringIndexBuildDoesNotHang) {
     for (int i = 0; i < 500; ++i)
         run("CREATE (:Person {id:" + std::to_string(i) + ", email:'e" + std::to_string(i) + "'})");
 
-    setenv("EUGRAPH_INDEX_BACKFILL_BATCH", "64", 1); // 让构建有多批，dropGraph 时有活可取消
+    eugraph::test::setEnv("EUGRAPH_INDEX_BACKFILL_BATCH", "64", 1); // 让构建有多批，dropGraph 时有活可取消
     std::promise<void> first_batch;
     auto first_batch_future = first_batch.get_future();
     std::promise<void> release_scan;
@@ -392,7 +393,7 @@ TEST_F(GraphManagerTest, DropGraphDuringIndexBuildDoesNotHang) {
     EXPECT_TRUE(gm.dropGraph("social")); // 内部 shutdown ⇒ 取消在飞构建 + join
 
     index_hooks::clear();
-    unsetenv("EUGRAPH_INDEX_BACKFILL_BATCH");
+    eugraph::test::unsetEnv("EUGRAPH_INDEX_BACKFILL_BATCH");
     gm.shutdown();
 }
 

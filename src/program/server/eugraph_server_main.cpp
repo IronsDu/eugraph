@@ -13,19 +13,26 @@
 
 #include <thrift/lib/cpp2/server/ThriftServer.h>
 
+#include <folly/SocketAddress.h>
 #include <folly/init/Init.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
-#include <sys/resource.h>
-
+#if defined(_WIN32)
+#include <windows.h>
+#else
 #include <pthread.h>
+#include <sys/resource.h>
+#endif
 #include <thread>
 #include <vector>
 
@@ -40,6 +47,9 @@ namespace {
 /// process dies with a SEGV far from the real cause. Raise the soft stack limit
 /// before any worker thread is created; the main thread stack is unaffected.
 void raiseThreadStackLimit(size_t desired_mb = 32) {
+#if defined(_WIN32)
+    (void)desired_mb;
+#else
     rlimit rl{};
     if (getrlimit(RLIMIT_STACK, &rl) != 0)
         return;
@@ -67,7 +77,40 @@ void raiseThreadStackLimit(size_t desired_mb = 32) {
         pthread_attr_destroy(&attr);
     }
 #endif
+#endif
 }
+
+#if defined(_WIN32)
+std::mutex g_console_shutdown_mutex;
+std::condition_variable g_console_shutdown_cv;
+std::shared_ptr<apache::thrift::ThriftServer> g_console_shutdown_server;
+bool g_console_shutdown_complete = false;
+
+BOOL WINAPI consoleCtrlHandler(DWORD ctrl_type) {
+    if (ctrl_type != CTRL_C_EVENT && ctrl_type != CTRL_BREAK_EVENT && ctrl_type != CTRL_CLOSE_EVENT &&
+        ctrl_type != CTRL_LOGOFF_EVENT && ctrl_type != CTRL_SHUTDOWN_EVENT)
+        return FALSE;
+
+    std::shared_ptr<apache::thrift::ThriftServer> server;
+    {
+        std::lock_guard<std::mutex> lock(g_console_shutdown_mutex);
+        server = g_console_shutdown_server;
+    }
+    if (!server)
+        return FALSE;
+
+    spdlog::info("[server] shutdown requested (console event {})", ctrl_type);
+    server->stop();
+    if (ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_LOGOFF_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
+        // Console close/logoff events terminate the process once the handler
+        // returns; give main() time to finish cleanup and log the final line.
+        std::unique_lock<std::mutex> lock(g_console_shutdown_mutex);
+        g_console_shutdown_cv.wait_for(lock, std::chrono::milliseconds(4500),
+                                       []() { return g_console_shutdown_complete; });
+    }
+    return TRUE;
+}
+#endif
 
 } // namespace
 
@@ -128,7 +171,14 @@ int main(int argc, char* argv[]) {
             *graph_service, static_cast<uint16_t>(config.bolt_port), static_cast<size_t>(config.bolt_io_threads));
         bolt_server->setOriginValidator(
             [origin_policy](std::string_view origin) { return origin_policy->allows(origin); });
-        bolt_server->start();
+        try {
+            bolt_server->start();
+        } catch (const std::exception& ex) {
+            spdlog::error("Failed to start Bolt server on port {}: {}", config.bolt_port, ex.what());
+            bolt_server.reset();
+            graph_manager->shutdown();
+            return 1;
+        }
         spdlog::info("Bolt server listening on port {}...", config.bolt_port);
     }
 
@@ -157,11 +207,26 @@ int main(int argc, char* argv[]) {
 
     auto handler = std::make_shared<service::thrift::EuGraphHandler>(*graph_service);
     auto server = std::make_shared<apache::thrift::ThriftServer>();
+#if defined(_WIN32)
+    // On Windows, setFromLocalPort()/AI_ADDRCONFIG can resolve only the IPv6
+    // wildcard, leaving IPv4 loopback unreachable. Bind both wildcard families
+    // explicitly (the IPv6 socket is v6-only by default on Windows).
+    const auto thrift_port = static_cast<uint16_t>(config.thrift_port);
+    server->setAddresses({folly::SocketAddress("0.0.0.0", thrift_port), folly::SocketAddress("::", thrift_port)});
+#else
     server->setPort(config.thrift_port);
+#endif
     server->setAllowPlaintextOnLoopback(true);
     server->setInterface(handler);
 
     server->setThreadManagerType(apache::thrift::ThriftServer::ThreadManagerType::SIMPLE);
+#if defined(_WIN32)
+    // Do not share the server IO pool with ThreadManagerExecutorAdapter on
+    // Windows: the self-owning adapter deadlocks during ThriftServer teardown.
+    // A SIMPLE manager tears down cleanly; async_tm handlers still execute
+    // queries on the shared compute pool and complete on the connection EB.
+    server->setNumCPUWorkerThreads(static_cast<size_t>(std::max(1, config.thrift_io_threads)));
+#endif
     server->setMaxFinishedDebugPayloadsPerWorker(0);
 
 #if defined(__APPLE__)
@@ -173,14 +238,38 @@ int main(int argc, char* argv[]) {
         config.thrift_io_threads, std::make_shared<folly::NamedThreadFactory>("ThriftIO"));
 #endif
     server->setIOThreadPool(ioPool);
+#if !defined(_WIN32)
     server->setThreadManagerFromExecutor(ioPool.get());
     spdlog::info("  Thrift handler/stream on IO pool ({} threads); query execution on compute pool ({} threads)",
                  config.thrift_io_threads, config.compute_threads);
+#else
+    spdlog::info("  Thrift IO pool ({} threads), handler dispatch on SIMPLE thread manager ({} threads); "
+                 "query execution on compute pool ({} threads)",
+                 config.thrift_io_threads, std::max(1, config.thrift_io_threads), config.compute_threads);
+#endif
 
     spdlog::info("EuGraph server initialized successfully");
     spdlog::info("Listening on Thrift RPC port {}...", config.thrift_port);
 
+#if defined(_WIN32)
+    {
+        std::lock_guard<std::mutex> lock(g_console_shutdown_mutex);
+        g_console_shutdown_server = server;
+        g_console_shutdown_complete = false;
+    }
+    if (!SetConsoleCtrlHandler(consoleCtrlHandler, TRUE))
+        spdlog::error("Failed to install console control handler (error {})", GetLastError());
+#endif
+
     server->serve();
+
+#if defined(_WIN32)
+    SetConsoleCtrlHandler(consoleCtrlHandler, FALSE);
+    {
+        std::lock_guard<std::mutex> lock(g_console_shutdown_mutex);
+        g_console_shutdown_server.reset();
+    }
+#endif
 
     spdlog::info("Shutting down...");
 #ifdef EUGRAPH_ENABLE_WEB_CONSOLE
@@ -193,6 +282,14 @@ int main(int argc, char* argv[]) {
     }
     graph_manager->shutdown();
     spdlog::info("Bye.");
+
+#if defined(_WIN32)
+    {
+        std::lock_guard<std::mutex> lock(g_console_shutdown_mutex);
+        g_console_shutdown_complete = true;
+    }
+    g_console_shutdown_cv.notify_all();
+#endif
 
     return 0;
 }

@@ -199,14 +199,14 @@ PackMap profileSummaryEugraph(const compute::QueryProfile& profile) {
 // ==================== Handshake ====================
 
 std::vector<uint8_t> BoltSession::negotiateHandshake(const uint8_t* data, size_t len) {
-    // Client sends: 4 bytes magic + 4*N bytes version proposals (4 bytes each).
-    // We need at least 4 + 4 = 8 bytes.
-    if (len < 8) {
+    // Standard Bolt handshake preamble: 4-byte magic + four 4-byte version
+    // proposal slots (zero-padded when unused). Negotiate only on a complete
+    // 20-byte preamble.
+    if (len < 20) {
         spdlog::error("[bolt] handshake too short: {} bytes", len);
         return {};
     }
 
-    // Verify magic
     uint32_t magic = (static_cast<uint32_t>(data[0]) << 24) | (static_cast<uint32_t>(data[1]) << 16) |
                      (static_cast<uint32_t>(data[2]) << 8) | static_cast<uint32_t>(data[3]);
     if (magic != BOLT_MAGIC) {
@@ -214,68 +214,22 @@ std::vector<uint8_t> BoltSession::negotiateHandshake(const uint8_t* data, size_t
         return {};
     }
 
-    // Parse version proposals. Bolt v5.0+ drivers use a range-based encoding:
-    //   uint16 minor_lower | uint8 major | uint8 minor_range
-    // Older drivers send simple uint32 version numbers (major << 16 | minor).
-    // We check both formats and also handle the catch-all range (0xFF).
-    size_t num_versions = (len - 4) / 4;
-    uint32_t selected = 0;
-
-    for (size_t i = 0; i < num_versions; i++) {
-        size_t off = 4 + i * 4;
-        if (off + 4 > len)
-            break;
-        uint32_t ver = (static_cast<uint32_t>(data[off]) << 24) | (static_cast<uint32_t>(data[off + 1]) << 16) |
-                       (static_cast<uint32_t>(data[off + 2]) << 8) | static_cast<uint32_t>(data[off + 3]);
-        spdlog::debug("[bolt] client proposes version: 0x{:08x}", ver);
-
-        // Try simple format: major << 16 | minor
-        for (auto supported : BOLT_PROPOSED_VERSIONS) {
-            if (ver == supported && ver > selected) {
-                selected = ver;
-            }
-        }
-
-        // Try range format: uint16 minor | uint8 major | uint8 range
-        if (selected == 0) {
-            uint16_t minor_lower = static_cast<uint16_t>((ver >> 16) & 0xFFFF);
-            uint8_t major = static_cast<uint8_t>((ver >> 8) & 0xFF);
-            uint8_t range = static_cast<uint8_t>(ver & 0xFF);
-
-            for (auto supported : BOLT_PROPOSED_VERSIONS) {
-                uint8_t sup_major = static_cast<uint8_t>((supported >> 8) & 0xFF);
-                uint8_t sup_minor = static_cast<uint8_t>(supported & 0xFF);
-                if (sup_major == major && sup_minor >= minor_lower && sup_minor < minor_lower + range + 1) {
-                    if (supported > selected)
-                        selected = supported;
-                }
-            }
-        }
-
-        // If we see a catch-all (range == 0xFF for major=1 in new format, or
-        // proposal 0x000001FF from neo4j 5.x), accept our best version.
-        if (selected == 0 && ver == 0x000001FF) {
-            selected = BOLT_VERSION_5_1;
-        }
-    }
-
-    // If no match: accept the best version anyway (neo4j 5.x drivers use
-    // non-obvious range encoding that may not match our simple parsing).
+    const uint32_t selected = selectBoltHandshakeVersion(data, len);
     if (selected == 0) {
-        spdlog::info("[bolt] no exact version match, defaulting to 5.1");
-        selected = BOLT_VERSION_5_1;
+        spdlog::info("[bolt] no mutually supported Bolt version; replying with 0.0");
+        negotiated_version_ = 0;
+        state_ = SessionState::CLOSED;
+        return std::vector<uint8_t>(4, 0);
     }
 
     negotiated_version_ = selected;
     state_ = SessionState::CONNECTING;
     spdlog::info("[bolt] negotiated version: {}.{}", (selected >> 8) & 0xFF, selected & 0xFF);
 
-    // v1 handshake response: 4 bytes total.
-    // neo4j driver parses: agreed_version = (response[-1], response[-2]) = (major, minor)
-    // Version encoding: major in bits 8-15, minor in bits 0-7 (e.g. 5.1 = 0x0501)
-    // So for version 5.1 we send: [0, 0, 1, 5] (minor=1 at index 2, major=5 at index 3)
-    uint8_t major = static_cast<uint8_t>((selected >> 8) & 0xFF);
-    uint8_t minor = static_cast<uint8_t>(selected & 0xFF);
+    // Handshake response: 4 bytes in the same wire encoding as proposals:
+    // [0, 0, minor, major], e.g. 5.1 -> 00 00 01 05.
+    const uint8_t major = static_cast<uint8_t>((selected >> 8) & 0xFF);
+    const uint8_t minor = static_cast<uint8_t>(selected & 0xFF);
     std::vector<uint8_t> response(4, 0);
     response[2] = minor;
     response[3] = major;

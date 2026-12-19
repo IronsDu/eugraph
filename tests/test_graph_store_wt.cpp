@@ -2,6 +2,7 @@
 
 #include "common/config/env_vars.hpp"
 #include "storage/data/sync_graph_data_store.hpp"
+#include "test_platform.hpp"
 #include "test_sync_store.hpp"
 
 #include <algorithm>
@@ -45,7 +46,7 @@ protected:
     std::unique_ptr<test::TestSyncGraphDataStore> store_;
 
     void SetUp() override {
-        db_path_ = "/tmp/eugraph_wt_graph_test_" + std::to_string(::getpid()) + "_" +
+        db_path_ = eugraph::test::tempPath("eugraph_wt_graph_test_") + "_" +
                    ::testing::UnitTest::GetInstance()->current_test_info()->name();
         store_ = makeStore();
         ASSERT_TRUE(store_->open(db_path_));

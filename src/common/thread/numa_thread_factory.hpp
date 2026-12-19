@@ -18,9 +18,12 @@
 #include "common/config/env_vars.hpp"
 #include <atomic>
 #include <cstdlib>
+#if defined(__APPLE__)
 #include <pthread.h>
+#endif
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <thread>
