@@ -118,6 +118,14 @@ public:
         return *schemaPtr();
     }
 
+    /// Apply optional import-time property bounds loaded from the graph's
+    /// loader-schema sidecar. This is in-memory only (never written to the
+    /// metadata codec); it publishes a new schema version so already-open
+    /// readers see the bounds. Called once at graph open before any query runs.
+    void applySchemaRelations(
+        std::unordered_map<LabelId, std::unordered_map<std::string, PropertyRangeStats>> vertex_property_ranges,
+        std::unordered_map<EdgeLabelId, std::unordered_map<std::string, PropertyRangeStats>> edge_property_ranges);
+
     SchemaVersion schemaVersion() const override {
         std::lock_guard<std::mutex> lock(published_mu_);
         SchemaVersion version;

@@ -2,6 +2,8 @@
 
 #include "query/physical_plan/planner/plan_internal.hpp"
 
+#include <spdlog/spdlog.h>
+
 namespace eugraph {
 namespace compute {
 
@@ -588,7 +590,7 @@ std::variant<PlanOperatorResult, std::string> planHonoredHashJoin(const binder::
 
     // Build side and budget feasibility came with the CBO descriptor; lowering
     // only forwards them (the operator still enforces the row budget at runtime).
-    const size_t max_build_rows = optimizer::joinBuildRowBudget();
+    const size_t max_build_rows = join.allow_build_spill ? 0 : optimizer::joinBuildRowBudget();
 
     Schema output_schema = lr.output_schema;
     output_schema.insert(output_schema.end(), rr.output_schema.begin(), rr.output_schema.end());

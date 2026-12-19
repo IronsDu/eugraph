@@ -4,11 +4,13 @@
 #include "storage/io_scheduler.hpp"
 #include "storage/meta/async_graph_meta_store.hpp"
 #include "storage/meta/meta_codec.hpp"
+#include "storage/meta/schema_relations.hpp"
 #include "storage/meta/sync_graph_meta_store.hpp"
 #include "test_sync_store.hpp"
 
 #include <filesystem>
 #include <folly/coro/BlockingWait.h>
+#include <fstream>
 
 using namespace eugraph;
 using namespace folly::coro;
@@ -454,4 +456,83 @@ TEST(MetadataPersistenceTest, CreateLabelFailsWhenMetadataWriteFails) {
     EXPECT_FALSE(blockingWait(meta.getLabelId("Person")).has_value()) << "持久化失败后不得把 label 留在内存 schema 中";
 
     blockingWait(meta.close());
+}
+
+// ==================== Optional schema-relations sidecar ====================
+
+namespace {
+
+std::shared_ptr<GraphSchema> makeRelationsTestSchema() {
+    auto schema = std::make_shared<GraphSchema>();
+    for (auto [id, name] : std::vector<std::pair<LabelId, std::string>>{
+             {LabelId{2}, "Post"}, {LabelId{7}, "Comment"}, {LabelId{10}, "Message"}, {LabelId{5}, "Person"}}) {
+        LabelDef def;
+        def.id = id;
+        def.name = name;
+        schema->labels[id] = def;
+        schema->label_name_to_id[name] = id;
+    }
+    EdgeLabelDef edge;
+    edge.id = EdgeLabelId{2};
+    edge.name = "HAS_CREATOR";
+    schema->edge_labels[EdgeLabelId{2}] = edge;
+    schema->edge_label_name_to_id["HAS_CREATOR"] = EdgeLabelId{2};
+    return schema;
+}
+
+std::string writeRelationsFile(const std::string& body) {
+    const auto path = "/tmp/eugraph_schema_relations_" + std::to_string(getpid()) + ".json";
+    std::ofstream out(path);
+    out << body;
+    return path;
+}
+
+} // namespace
+
+TEST(SchemaRelationsTest, WrongVersionIsRejected) {
+    auto schema = makeRelationsTestSchema();
+    const auto path = writeRelationsFile(R"({"version": 2})");
+    auto result = loadSchemaRelationsFile(path, *schema);
+    std::filesystem::remove(path);
+    EXPECT_FALSE(result.loaded);
+}
+
+TEST(SchemaRelationsTest, LoadsPropertyRangeStatistics) {
+    auto schema = makeRelationsTestSchema();
+    const auto path = writeRelationsFile(R"({
+      "version": 1,
+      "property_stats": [
+        {"label": "Post", "property": "creationDate", "min": 100, "max": 200},
+        {"label": "Post", "property": "creationDate", "min": 50, "max": 150}
+      ],
+      "edge_property_stats": [
+        {"label": "HAS_CREATOR", "property": "weight", "min": 1.5, "max": 2.5}
+      ]
+    })");
+    auto result = loadSchemaRelationsFile(path, *schema);
+    std::filesystem::remove(path);
+    ASSERT_TRUE(result.loaded) << result.error;
+    EXPECT_EQ(result.property_relations, 2u);
+    const auto& vertex_ranges = schema->vertex_property_ranges[LabelId{2}];
+    auto range = vertex_ranges.find("creationDate");
+    ASSERT_NE(range, vertex_ranges.end());
+    EXPECT_TRUE(range->second.valid);
+    EXPECT_DOUBLE_EQ(range->second.min_value, 50.0);
+    EXPECT_DOUBLE_EQ(range->second.max_value, 200.0);
+    const auto& edge_ranges = schema->edge_property_ranges[EdgeLabelId{2}];
+    auto edge_range = edge_ranges.find("weight");
+    ASSERT_NE(edge_range, edge_ranges.end());
+    EXPECT_DOUBLE_EQ(edge_range->second.min_value, 1.5);
+}
+
+TEST(SchemaRelationsTest, InvalidPropertyRangeRejectsFile) {
+    auto schema = makeRelationsTestSchema();
+    const auto path = writeRelationsFile(R"({
+      "version": 1,
+      "property_stats": [{"label": "Post", "property": "creationDate", "min": 10, "max": 1}]
+    })");
+    auto result = loadSchemaRelationsFile(path, *schema);
+    std::filesystem::remove(path);
+    EXPECT_FALSE(result.loaded);
+    EXPECT_TRUE(schema->vertex_property_ranges.empty());
 }

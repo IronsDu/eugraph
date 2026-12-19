@@ -32,6 +32,12 @@ struct BoundIndexProbeOp {
     std::optional<PropertyValue> upper;
     bool lower_inclusive = false;
     bool upper_inclusive = false;
+    /// Ordered-probe candidate: scan the ASC index backwards so the probe
+    /// stream provides the requested descending order.
+    bool reverse_scan = false;
+    /// Ordered-probe candidate: the join must stream the probe side (build the
+    /// anchor) so its index order is preserved for a prefix-streaming TopN.
+    bool require_probe_stream = false;
 };
 
 } // namespace binder

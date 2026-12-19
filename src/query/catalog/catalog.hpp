@@ -107,6 +107,30 @@ public:
     bool hasIndexOnProperty(LabelId lid, const std::string& property_name) const;
     bool hasUniqueIndexOnProperty(LabelId lid, const std::string& property_name) const;
 
+    // ── Import-time property bounds (optional) ──
+    // Populated from the graph's loader-schema sidecar; empty when absent.
+
+    /// Import-time numeric property bounds from the optional loader sidecar.
+    /// nullptr when the sidecar has no stats for that (label, property) pair.
+    const PropertyRangeStats* vertexPropertyRange(LabelId lid, const std::string& property_name) const {
+        if (!schema_)
+            return nullptr;
+        auto label_it = schema_->vertex_property_ranges.find(lid);
+        if (label_it == schema_->vertex_property_ranges.end())
+            return nullptr;
+        auto prop_it = label_it->second.find(property_name);
+        return prop_it != label_it->second.end() ? &prop_it->second : nullptr;
+    }
+    const PropertyRangeStats* edgePropertyRange(EdgeLabelId elid, const std::string& property_name) const {
+        if (!schema_)
+            return nullptr;
+        auto label_it = schema_->edge_property_ranges.find(elid);
+        if (label_it == schema_->edge_property_ranges.end())
+            return nullptr;
+        auto prop_it = label_it->second.find(property_name);
+        return prop_it != label_it->second.end() ? &prop_it->second : nullptr;
+    }
+
     // ── Name-id mappings ──
 
     LabelId labelNameToId(const std::string& name) const;

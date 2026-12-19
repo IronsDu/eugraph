@@ -31,16 +31,20 @@ std::string TopNPhysicalOp::toString() const {
         text += ", skip=" + std::to_string(offset_);
     if (topn_boundary_)
         text += ", dynamicBoundary=" + topn_boundary_->label();
+    if (ordered_prefix_)
+        text += ", orderedPrefix=1";
     return text + ")";
 }
 
 std::string TopNPhysicalOp::profileDetails() const {
     std::string details = toString();
-    if (!topn_boundary_)
-        return details;
-    details += ", dynamicBoundaryUpdates=" + std::to_string(topn_boundary_->updates());
-    details += ", dynamicBoundaryRejected=" + std::to_string(topn_boundary_->rejectedRows());
-    details += std::string(", dynamicBoundaryDisabled=") + (topn_boundary_->guardDisabled() ? "1" : "0");
+    if (topn_boundary_) {
+        details += ", dynamicBoundaryUpdates=" + std::to_string(topn_boundary_->updates());
+        details += ", dynamicBoundaryRejected=" + std::to_string(topn_boundary_->rejectedRows());
+        details += std::string(", dynamicBoundaryDisabled=") + (topn_boundary_->guardDisabled() ? "1" : "0");
+    }
+    if (ordered_prefix_)
+        details += std::string(", orderedPrefixStopped=") + (ordered_prefix_stopped_ ? "1" : "0");
     return details;
 }
 
@@ -59,6 +63,8 @@ void TopNPhysicalOp::explain(ExplainNode& node, const ExplainContext& ctx) const
         node.details.push_back("skip=" + std::to_string(offset_));
     if (topn_boundary_)
         node.details.push_back("dynamicBoundary=" + topn_boundary_->label());
+    if (ordered_prefix_)
+        node.details.push_back("orderedPrefix=1");
 }
 
 folly::coro::AsyncGenerator<DataChunk> TopNPhysicalOp::executeChunk() {
@@ -114,7 +120,16 @@ folly::coro::AsyncGenerator<DataChunk> TopNPhysicalOp::executeChunk() {
             evaluator.evaluate(sort_items_[k].expr, *shared_chunk, key_cols[k]);
         }
 
+        bool stopped = false;
         for (size_t r = 0; r < n; ++r) {
+            if (ordered_prefix_ && heap.size() == capacity && !heap.front().keys.empty()) {
+                const int cmp = cypherCompareValues(key_cols[0].getValue(r), heap.front().keys[0]);
+                const bool worse = sort_items_[0].ascending ? (cmp > 0) : (cmp < 0);
+                if (worse) {
+                    stopped = true;
+                    break;
+                }
+            }
             bool accept = heap.size() < capacity;
             if (!accept) {
                 const Candidate& worst = heap.front();
@@ -141,6 +156,10 @@ folly::coro::AsyncGenerator<DataChunk> TopNPhysicalOp::executeChunk() {
             }
             heap.push_back(std::move(candidate));
             std::push_heap(heap.begin(), heap.end(), better);
+        }
+        if (stopped) {
+            ordered_prefix_stopped_ = true;
+            break;
         }
         // P9a: publish the current k-th best first key for the producer's next
         // chunk. The child is suspended while this chunk is processed, so the

@@ -92,7 +92,7 @@ FamilyResult PhysicalPlanner::planScanOperator(binder::BoundLogicalOperator& op,
                     result = std::make_unique<IndexScanPhysicalOp>(
                         val.variable, val.index_id, val.index_prop_ids, mode, val.index_eq_values, lower, upper,
                         std::vector<binder::BoundType>(output_types), store, ctx.schema, prefix_col,
-                        val.index_lower_inclusive, val.index_upper_inclusive);
+                        val.index_lower_inclusive, val.index_upper_inclusive, val.reverse_scan);
                 } else if (val.index_scan_values && val.index_id != 0) {
                     result = std::make_unique<IndexScanValuesPhysicalOp>(val.variable, val.index_id, store,
                                                                          output_types, output_schema, ctx.schema);

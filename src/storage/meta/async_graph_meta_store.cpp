@@ -11,6 +11,18 @@ namespace eugraph {
 
 // ==================== Lifecycle ====================
 
+void AsyncGraphMetaStore::applySchemaRelations(
+    std::unordered_map<LabelId, std::unordered_map<std::string, PropertyRangeStats>> vertex_property_ranges,
+    std::unordered_map<EdgeLabelId, std::unordered_map<std::string, PropertyRangeStats>> edge_property_ranges) {
+    {
+        std::unique_lock<std::shared_mutex> lock(schema_mu_);
+        schema_.vertex_property_ranges = std::move(vertex_property_ranges);
+        schema_.edge_property_ranges = std::move(edge_property_ranges);
+    }
+    bumpSchemaGeneration();
+    publishSchemaVersion();
+}
+
 void AsyncGraphMetaStore::publishSchemaVersion() {
     auto next = std::make_shared<GraphSchema>(schema_);
     std::lock_guard<std::mutex> lock(published_mu_);

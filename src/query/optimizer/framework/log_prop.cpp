@@ -3,7 +3,9 @@
 #include "query/planner/logical_plan/operator/bound_index_probe_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_index_probe_op.hpp"
 
+#include "query/planner/bound_expression/bound_column_ref.hpp"
 #include "query/planner/bound_expression/bound_expression.hpp"
+#include "query/planner/bound_expression/bound_variable_ref.hpp"
 #include "query/planner/logical_plan/operator/bound_aggregate_op.hpp"
 #include "query/planner/logical_plan/operator/bound_binary_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_correlated_source_op.hpp"
@@ -38,6 +40,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 
 namespace eugraph {
 namespace optimizer {
@@ -54,6 +57,16 @@ bool cboStatsFixesEnabled() {
     return !(std::strcmp(value, "1") == 0 || std::strcmp(value, "true") == 0 || std::strcmp(value, "TRUE") == 0);
 }
 
+/// Second-round estimate fixes: endpoint-aware degrees, loader property bounds
+/// and probe-join join-key selectivity. Kept behind a separate A/B switch so
+/// the older CBO_STATS_FIX baseline stays reproducible with the same binary.
+bool cboV2Enabled() {
+    const char* value = std::getenv(config::kEnvCboV2Off);
+    if (value == nullptr || *value == '\0')
+        return true;
+    return !(std::strcmp(value, "1") == 0 || std::strcmp(value, "true") == 0 || std::strcmp(value, "TRUE") == 0);
+}
+
 std::string expressionVariableName(const binder::BoundExpression& expr) {
     if (const auto* col = std::get_if<binder::BoundColumnRef>(&expr))
         return col->name;
@@ -62,6 +75,37 @@ std::string expressionVariableName(const binder::BoundExpression& expr) {
     if (const auto* cast = std::get_if<std::unique_ptr<binder::BoundLabelCast>>(&expr); cast && *cast)
         return expressionVariableName((*cast)->object);
     return {};
+}
+
+int equalityJoinKeyCount(const binder::BoundBinaryJoinOp& op) {
+    int keys = 0;
+    auto bareRef = [](const binder::BoundExpression& expr) {
+        return std::holds_alternative<binder::BoundColumnRef>(expr) ||
+               std::holds_alternative<binder::BoundVariableRef>(expr);
+    };
+    for (const auto& condition : op.join_conditions) {
+        const auto* bin = std::get_if<std::unique_ptr<binder::BoundBinaryOp>>(&condition);
+        if (bin == nullptr || !*bin || (*bin)->op != cypher::BinaryOperator::EQ)
+            continue;
+        if (bareRef((*bin)->left) && bareRef((*bin)->right))
+            ++keys;
+    }
+    return keys;
+}
+
+/// Multi-key equality joins must not fall back to a flat 10% selectivity: a
+/// composite key over a small vertex set (e.g. (friend, forum) memberships
+/// joined to posts) otherwise multiplies two large inputs and dominates the
+/// CBO with a cross-product-sized estimate. Bound each key's NDV by the
+/// smaller input and apply the textbook independence estimate.
+double multiKeyEquiJoinRows(double left_card, double right_card, int keys) {
+    if (left_card <= 0.0 || right_card <= 0.0)
+        return 0.0;
+    const double denom = std::max(1.0, std::min(left_card, right_card));
+    double selectivity = 1.0;
+    for (int i = 0; i < keys; ++i)
+        selectivity /= denom;
+    return std::max(1.0, left_card * right_card * selectivity);
 }
 
 bool hasEdgeStatistics(const catalog::Catalog* catalog, const std::vector<EdgeLabelId>& edge_labels) {
@@ -97,6 +141,14 @@ bool isUniqueEqualityIndex(const catalog::Catalog* catalog, uint32_t index_id, s
            indexEncodingSupported(*index);
 }
 
+std::optional<double> numericPropertyValue(const PropertyValue& value) {
+    if (const auto* i = std::get_if<int64_t>(&value))
+        return static_cast<double>(*i);
+    if (const auto* d = std::get_if<double>(&value))
+        return *d;
+    return std::nullopt;
+}
+
 } // namespace
 
 // ============================================================
@@ -123,7 +175,7 @@ LogProp LogPropDeriver::derive(const binder::BoundLogicalOperator& op, const std
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundIndexProbeJoinOp>>) {
                 if (!val || input_lps.size() < 2)
                     return LogProp{};
-                return deriveIndexProbeJoin(input_lps[0], input_lps[1]);
+                return deriveIndexProbeJoin(*val, input_lps[0], input_lps[1]);
             }
             // Unary operators (held by unique_ptr)
             else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundExpandOp>>) {
@@ -484,7 +536,8 @@ double LogPropDeriver::estimateAnchoredVarLenRows(const binder::BoundVarLenExpan
     // Forward estimation is untouched; the reverse traversal needs no in-degree
     // statistic because it shares this total.
     double pattern_src_vertices = 0.0;
-    for (LabelId lid : op.dst_label_ids) {
+    const std::vector<LabelId>& pattern_src_labels = op.dst_label_ids;
+    for (LabelId lid : pattern_src_labels) {
         uint64_t cnt = catalog_ ? catalog_->getVertexCount(lid) : 0;
         pattern_src_vertices += (cnt > 0) ? static_cast<double>(cnt) : kDefaultVertexCount;
     }
@@ -557,6 +610,10 @@ LogProp LogPropDeriver::deriveProject(const binder::BoundProjectOp& op, const Lo
                 for (const auto& column : input.columns) {
                     if (column.variable == source_var) {
                         ci.label_ids = column.label_ids;
+                        if (cboV2Enabled()) {
+                            ci.list_length = column.list_length;
+                            ci.ndv = column.ndv;
+                        }
                         break;
                     }
                 }
@@ -570,15 +627,117 @@ LogProp LogPropDeriver::deriveProject(const binder::BoundProjectOp& op, const Lo
 
 LogProp LogPropDeriver::deriveAggregate(const binder::BoundAggregateOp& op, const LogProp& input) const {
     LogProp lp;
+    const bool cbo_fixes = cboStatsFixesEnabled() && cboV2Enabled();
     if (op.group_keys.empty()) {
         lp.cardinality = 1.0;
+    } else if (cbo_fixes) {
+        // Group keys are frequently label vertices. Use their NDV/label
+        // cardinality instead of a fixed 10% of the input, otherwise a
+        // per-forum/person aggregate is under-estimated by an order of
+        // magnitude and downstream correlated-join pricing collapses.
+        double combinations = 1.0;
+        bool all_known = true;
+        for (const auto& key : op.group_keys) {
+            const std::string source = expressionVariableName(key);
+            if (source.empty()) {
+                all_known = false;
+                break;
+            }
+            const ColumnInfo* found = nullptr;
+            for (const auto& column : input.columns) {
+                if (column.variable == source) {
+                    found = &column;
+                    break;
+                }
+            }
+            if (found == nullptr) {
+                all_known = false;
+                break;
+            }
+            double ndv = found->ndv;
+            if (ndv <= 0.0) {
+                for (LabelId lid : found->label_ids)
+                    ndv += catalog_ ? static_cast<double>(catalog_->getVertexCount(lid)) : 0.0;
+            }
+            if (ndv <= 0.0) {
+                all_known = false;
+                break;
+            }
+            if (input.cardinality <= 0.0 || ndv >= input.cardinality || combinations >= input.cardinality / ndv) {
+                combinations = input.cardinality;
+                break;
+            }
+            combinations *= ndv;
+        }
+        lp.cardinality = all_known ? std::max(1.0, combinations) : std::max(1.0, input.cardinality * 0.1);
     } else {
         // Estimate distinct groups as fraction of input
         lp.cardinality = std::max(1.0, input.cardinality * 0.1);
     }
-    for (const auto& name : op.output_names) {
+    for (size_t i = 0; i < op.output_names.size(); ++i) {
+        const auto& name = op.output_names[i];
         ColumnInfo ci;
         ci.variable = name;
+        if (cbo_fixes && i < op.group_keys.size()) {
+            // Group-key columns keep the identity of their source variable so
+            // downstream VLE/Expand estimates still know the label cardinality.
+            // Losing it makes the average-degree fallback divide the edge table
+            // by the (tiny) group count instead of the source label count.
+            const std::string source = expressionVariableName(op.group_keys[i]);
+            if (!source.empty()) {
+                for (const auto& column : input.columns) {
+                    if (column.variable == source) {
+                        ci.label_ids = column.label_ids;
+                        ci.type_kind = column.type_kind;
+                        if (column.ndv > 0.0)
+                            ci.ndv = column.ndv;
+                        else if (!column.label_ids.empty()) {
+                            double ndv = 0.0;
+                            for (LabelId lid : column.label_ids)
+                                ndv += catalog_ ? static_cast<double>(catalog_->getVertexCount(lid)) : 0.0;
+                            if (ndv > 0.0)
+                                ci.ndv = ndv;
+                        }
+                        if (ci.ndv > 0.0)
+                            ci.ndv = std::min(ci.ndv, lp.cardinality);
+                        else if (op.group_keys.size() == 1)
+                            ci.ndv = lp.cardinality;
+                        break;
+                    }
+                }
+            }
+        }
+        if (cbo_fixes && i >= op.group_keys.size()) {
+            const size_t agg_index = i - op.group_keys.size();
+            if (agg_index < op.aggregates.size() && op.aggregates[agg_index].function_name == "collect") {
+                const auto& agg = op.aggregates[agg_index];
+                if (!agg.arguments.empty()) {
+                    const std::string arg = expressionVariableName(agg.arguments.front());
+                    for (const auto& column : input.columns) {
+                        if (column.variable == arg) {
+                            ci.ndv = column.ndv;
+                            break;
+                        }
+                    }
+                }
+                const double groups = lp.cardinality;
+                double length = groups > 0.0 ? input.cardinality / groups : input.cardinality;
+                if (agg.distinct && !agg.arguments.empty()) {
+                    const std::string arg = expressionVariableName(agg.arguments.front());
+                    for (const auto& column : input.columns) {
+                        if (column.variable != arg || column.label_ids.empty())
+                            continue;
+                        double ndv = 0.0;
+                        for (LabelId lid : column.label_ids)
+                            ndv += catalog_ ? static_cast<double>(catalog_->getVertexCount(lid)) : 0.0;
+                        if (ndv > 0.0)
+                            length = std::min(length, ndv);
+                        break;
+                    }
+                }
+                ci.list_length = std::max(0.0, length);
+            }
+        }
         lp.columns.push_back(std::move(ci));
     }
     lp.valid = true;
@@ -616,8 +775,52 @@ LogProp LogPropDeriver::deriveSkip(const binder::BoundSkipOp& op, const LogProp&
 
 LogProp LogPropDeriver::deriveDistinct(const LogProp& input) const {
     LogProp lp;
-    lp.cardinality = input.cardinality * 0.5; // estimate
+    lp.cardinality = input.cardinality;
+    bool estimated = false;
+    if (cboStatsFixesEnabled() && cboV2Enabled()) {
+        // Prefer an NDV-based upper bound over the old fixed 50% reduction.
+        // A key column whose label cardinality already exceeds the input can
+        // keep every input row distinct; a product below the input is the
+        // expected number of distinct tuples.
+        double combinations = 1.0;
+        bool any = false;
+        for (const auto& column : input.columns) {
+            double ndv = column.ndv;
+            if (ndv <= 0.0) {
+                if (column.label_ids.empty())
+                    continue;
+                for (LabelId lid : column.label_ids)
+                    ndv += catalog_ ? static_cast<double>(catalog_->getVertexCount(lid)) : 0.0;
+            }
+            if (ndv <= 0.0)
+                continue;
+            any = true;
+            if (input.cardinality <= 0.0)
+                break;
+            if (ndv >= input.cardinality || combinations >= input.cardinality / ndv) {
+                combinations = input.cardinality;
+                break;
+            }
+            combinations *= ndv;
+        }
+        if (any) {
+            lp.cardinality = combinations;
+            estimated = true;
+        }
+    }
+    if (!estimated)
+        lp.cardinality = input.cardinality * 0.5; // legacy estimate
     lp.columns = input.columns;
+    if (cboStatsFixesEnabled() && cboV2Enabled()) {
+        for (auto& column : lp.columns) {
+            if (lp.cardinality <= 0.0)
+                break;
+            if (column.ndv > 0.0)
+                column.ndv = std::min(column.ndv, lp.cardinality);
+            else if (input.columns.size() == 1)
+                column.ndv = lp.cardinality;
+        }
+    }
     lp.valid = true;
     return lp;
 }
@@ -639,13 +842,29 @@ LogProp LogPropDeriver::derivePathBuild(const binder::BoundPathBuildOp& op, cons
 
 LogProp LogPropDeriver::deriveUnwind(const binder::BoundUnwindOp& op, const LogProp& input) const {
     LogProp lp;
-    // Estimate: each row produces ~3 rows (average list length)
-    lp.cardinality = input.cardinality * 3.0;
+    double list_length = 0.0;
+    double list_ndv = 0.0;
+    if (cboStatsFixesEnabled() && cboV2Enabled()) {
+        const std::string list_var = expressionVariableName(op.list_expr);
+        if (!list_var.empty()) {
+            for (const auto& column : input.columns) {
+                if (column.variable == list_var) {
+                    if (column.list_length > 0.0)
+                        list_length = column.list_length;
+                    list_ndv = column.ndv;
+                    break;
+                }
+            }
+        }
+    }
+    // Fallback: each row produces ~3 rows (average list length).
+    lp.cardinality = input.cardinality * (list_length > 0.0 ? list_length : 3.0);
     lp.columns = input.columns;
 
     ColumnInfo ci;
     ci.variable = op.variable;
     ci.column_index = op.variable_column_index;
+    ci.ndv = list_ndv;
     lp.columns.push_back(std::move(ci));
 
     lp.valid = true;
@@ -661,6 +880,8 @@ LogProp LogPropDeriver::deriveBinaryJoin(const binder::BoundBinaryJoinOp& op, co
     LogProp lp;
     if (op.join_type == binder::JoinType::Cross) {
         lp.cardinality = left.cardinality * right.cardinality;
+    } else if (cboStatsFixesEnabled() && cboV2Enabled() && equalityJoinKeyCount(op) >= 2) {
+        lp.cardinality = multiKeyEquiJoinRows(left.cardinality, right.cardinality, equalityJoinKeyCount(op));
     } else {
         // Inner join: left × right × selectivity
         lp.cardinality = left.cardinality * right.cardinality * kDefaultSelectivity;
@@ -734,6 +955,7 @@ LogProp LogPropDeriver::deriveIndexProbe(const binder::BoundIndexProbeOp& op) co
     // one edge step from the target to the source variable (the join key).
     // The scan is over the *target* label; the edge degree multiplies rows.
     LogProp lp;
+    const bool cbo_fixes = cboStatsFixesEnabled();
     double target_label_rows = 0.0;
     for (LabelId lid : op.target_label_ids) {
         uint64_t cnt = catalog_ ? catalog_->getVertexCount(lid) : 0;
@@ -742,7 +964,6 @@ LogProp LogPropDeriver::deriveIndexProbe(const binder::BoundIndexProbeOp& op) co
     if (op.target_label_ids.empty())
         target_label_rows = kDefaultVertexCount; // label not resolved yet
 
-    const bool cbo_fixes = cboStatsFixesEnabled();
     double selected_target_rows = target_label_rows * kDefaultSelectivity;
     if (op.equality) {
         selected_target_rows = target_label_rows * kIndexedSelectivity;
@@ -752,7 +973,7 @@ LogProp LogPropDeriver::deriveIndexProbe(const binder::BoundIndexProbeOp& op) co
             selected_target_rows = 1.0;
         }
     } else if (op.lower || op.upper) {
-        selected_target_rows = target_label_rows * kIndexRangeSelectivity;
+        selected_target_rows = target_label_rows * indexRangeSelectivity(op);
     }
 
     double avg_deg = 1.0; // one edge per probe row is the common case
@@ -809,7 +1030,76 @@ LogProp LogPropDeriver::deriveIndexProbe(const binder::BoundIndexProbeOp& op) co
     return lp;
 }
 
-LogProp LogPropDeriver::deriveIndexProbeJoin(const LogProp& anchor, const LogProp& probe_input) const {
+double LogPropDeriver::indexRangeSelectivity(const binder::BoundIndexProbeOp& op) const {
+    if (!cboStatsFixesEnabled() || !cboV2Enabled() || catalog_ == nullptr || op.equality.has_value() ||
+        op.index_property_name.empty() || op.target_label_ids.empty()) {
+        return kIndexRangeSelectivity;
+    }
+
+    auto selectivity_for = [&](const PropertyRangeStats& stats) -> std::optional<double> {
+        if (!stats.valid || !(stats.max_value > stats.min_value))
+            return std::nullopt;
+        double lo = stats.min_value;
+        double hi = stats.max_value;
+        if (op.lower) {
+            auto value = numericPropertyValue(*op.lower);
+            if (!value)
+                return std::nullopt;
+            lo = std::max(lo, *value);
+        }
+        if (op.upper) {
+            auto value = numericPropertyValue(*op.upper);
+            if (!value)
+                return std::nullopt;
+            hi = std::min(hi, *value);
+        }
+        if (!op.lower && !op.upper)
+            return 1.0;
+        if (hi < lo)
+            return 0.0;
+        return (hi - lo) / (stats.max_value - stats.min_value);
+    };
+
+    double weighted = 0.0;
+    double total_rows = 0.0;
+    for (LabelId lid : op.target_label_ids) {
+        const uint64_t rows = catalog_->getVertexCount(lid);
+        const PropertyRangeStats* stats = catalog_->vertexPropertyRange(lid, op.index_property_name);
+        if (rows == 0 || stats == nullptr) {
+            return kIndexRangeSelectivity;
+        }
+        auto sel = selectivity_for(*stats);
+        if (!sel)
+            return kIndexRangeSelectivity;
+        weighted += static_cast<double>(rows) * *sel;
+        total_rows += static_cast<double>(rows);
+    }
+    if (total_rows <= 0.0)
+        return kIndexRangeSelectivity;
+    const double floor = 1.0 / total_rows;
+    return std::clamp(weighted / total_rows, floor, 1.0);
+}
+
+double LogPropDeriver::estimateIndexProbeJoinRows(const binder::BoundIndexProbeJoinOp& op, const LogProp& columns_lp,
+                                                  double anchor_card, double probe_card) const {
+    if (!cboStatsFixesEnabled() || !cboV2Enabled() || catalog_ == nullptr || op.probe.source_variable.empty() ||
+        anchor_card <= 0.0 || probe_card <= 0.0)
+        return probe_card;
+    double ndv = 0.0;
+    for (const auto& column : columns_lp.columns) {
+        if (column.variable != op.probe.source_variable)
+            continue;
+        ndv = knownLabelRows(catalog_, column.label_ids);
+        break;
+    }
+    if (ndv <= 0.0)
+        return probe_card;
+    const double match_fraction = std::min(1.0, anchor_card / ndv);
+    return probe_card * match_fraction;
+}
+
+LogProp LogPropDeriver::deriveIndexProbeJoin(const binder::BoundIndexProbeJoinOp& op, const LogProp& anchor,
+                                             const LogProp& probe_input) const {
     LogProp lp;
     lp.columns = anchor.columns;
     auto append_missing = [&lp](const ColumnInfo& col) {
@@ -822,9 +1112,10 @@ LogProp LogPropDeriver::deriveIndexProbeJoin(const LogProp& anchor, const LogPro
         append_missing(col);
 
     // Hash join on a vertex key: every probe row matches at most one anchor row,
-    // so the output cannot exceed the probe side. Both sides are estimated by
-    // their own access paths; no re-derivation of the anchor happens here.
-    lp.cardinality = probe_input.cardinality;
+    // so the output cannot exceed the probe side. The anchor is a vertex set;
+    // its cardinality over the source label domain is the match probability.
+    // Without label statistics this falls back to the probe cardinality bound.
+    lp.cardinality = estimateIndexProbeJoinRows(op, lp, anchor.cardinality, probe_input.cardinality);
     lp.valid = true;
     return lp;
 }
@@ -919,11 +1210,31 @@ double LogPropDeriver::deriveCandidateCardinality(const binder::BoundLogicalOper
                 if (val && val->constant)
                     return std::max<double>(0.0, in0 - static_cast<double>(std::max<int64_t>(0, *val->constant)));
                 return in0;
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundUnwindOp>>) {
+                if (!val || in0 < 0.0)
+                    return fallback;
+                double length = 0.0;
+                if (cboStatsFixesEnabled() && cboV2Enabled()) {
+                    const std::string list_var = expressionVariableName(val->list_expr);
+                    if (!list_var.empty()) {
+                        for (const auto& column : group_lp.columns) {
+                            if (column.variable == list_var && column.list_length > 0.0) {
+                                length = column.list_length;
+                                break;
+                            }
+                        }
+                    }
+                }
+                return in0 * (length > 0.0 ? length : 3.0);
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundDistinctOp>>) {
+                if (in0 < 0.0)
+                    return fallback;
+                if (group_lp.cardinality > 0.0)
+                    return std::min(in0, group_lp.cardinality);
+                return in0;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundProjectOp>> ||
                                  std::is_same_v<T, std::unique_ptr<binder::BoundSortOp>> ||
-                                 std::is_same_v<T, std::unique_ptr<binder::BoundDistinctOp>> ||
                                  std::is_same_v<T, std::unique_ptr<binder::BoundPathBuildOp>> ||
-                                 std::is_same_v<T, std::unique_ptr<binder::BoundUnwindOp>> ||
                                  std::is_same_v<T, std::unique_ptr<binder::BoundSetOp>> ||
                                  std::is_same_v<T, std::unique_ptr<binder::BoundRemoveOp>> ||
                                  std::is_same_v<T, std::unique_ptr<binder::BoundDeleteOp>> ||
@@ -939,10 +1250,13 @@ double LogPropDeriver::deriveCandidateCardinality(const binder::BoundLogicalOper
                     return fallback;
                 if (val->join_type == binder::JoinType::Cross)
                     return in0 * in1;
+                if (cboStatsFixesEnabled() && cboV2Enabled() && equalityJoinKeyCount(*val) >= 2)
+                    return multiKeyEquiJoinRows(in0, in1, equalityJoinKeyCount(*val));
                 return in0 * in1 * kDefaultSelectivity;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundIndexProbeJoinOp>>) {
-                // Hash join on a vertex key: bounded by the probe side.
-                return in1 >= 0.0 ? in1 : fallback;
+                if (!val || in0 < 0.0 || in1 < 0.0)
+                    return fallback;
+                return estimateIndexProbeJoinRows(*val, group_lp, in0, in1);
             } else {
                 // Aggregate / semi / left / union / PC apply / PC fork / path
                 // count / call: group-key or multi-input dependent; keep the
@@ -993,18 +1307,85 @@ double LogPropDeriver::estimateSelectivity(const binder::BoundExpression& pred, 
                         if (pref)
                             return estimatePropertyRefSelectivity(*pref, input, val->op == BinaryOperator::EQ);
                     }
+                    if (cboStatsFixesEnabled() && cboV2Enabled()) {
+                        // Vertex identity equality: two distinct graph entities
+                        // collide with probability 1/NDV of their labels, so
+                        // `NOT (a = b)` is almost always true. Treating it as
+                        // the generic 10%/50% predicate badly under-counts
+                        // joins/filters on friend variables.
+                        auto vertexRef = [](const binder::BoundExpression& expr, std::string& name,
+                                            binder::SlotId& slot) {
+                            if (const auto* col = std::get_if<binder::BoundColumnRef>(&expr)) {
+                                if (col->type.kind != binder::BoundTypeKind::VERTEX &&
+                                    col->type.kind != binder::BoundTypeKind::VERTEX_REF)
+                                    return false;
+                                name = col->name;
+                                slot = col->slot_id;
+                                return true;
+                            }
+                            if (const auto* var = std::get_if<binder::BoundVariableRef>(&expr)) {
+                                if (var->type.kind != binder::BoundTypeKind::VERTEX &&
+                                    var->type.kind != binder::BoundTypeKind::VERTEX_REF)
+                                    return false;
+                                name = var->name;
+                                return true;
+                            }
+                            return false;
+                        };
+                        std::string left_name, right_name;
+                        binder::SlotId left_slot = binder::INVALID_SLOT_ID;
+                        binder::SlotId right_slot = binder::INVALID_SLOT_ID;
+                        if (vertexRef(val->left, left_name, left_slot) &&
+                            vertexRef(val->right, right_name, right_slot) && catalog_ != nullptr) {
+                            const bool same_identity = left_slot != binder::INVALID_SLOT_ID
+                                                           ? left_slot == right_slot
+                                                           : (!left_name.empty() && left_name == right_name);
+                            std::vector<LabelId> labels;
+                            auto append = [&labels](const std::vector<LabelId>& src) {
+                                for (LabelId lid : src)
+                                    if (std::find(labels.begin(), labels.end(), lid) == labels.end())
+                                        labels.push_back(lid);
+                            };
+                            for (const auto& column : input.columns) {
+                                if (column.variable == left_name || column.variable == right_name)
+                                    append(column.label_ids);
+                            }
+                            if (same_identity)
+                                return val->op == BinaryOperator::EQ ? 1.0 : 0.0;
+                            if (!labels.empty()) {
+                                double ndv = 0.0;
+                                for (LabelId lid : labels)
+                                    ndv += static_cast<double>(catalog_->getVertexCount(lid));
+                                if (ndv > 0.0) {
+                                    const double eq_sel = std::min(1.0, 1.0 / ndv);
+                                    return val->op == BinaryOperator::EQ ? eq_sel : 1.0 - eq_sel;
+                                }
+                            }
+                        }
+                    }
                     return kDefaultSelectivity;
                 case BinaryOperator::LT:
                 case BinaryOperator::LTE:
                 case BinaryOperator::GT:
                 case BinaryOperator::GTE:
                     return kRangeSelectivity;
+                case BinaryOperator::IN:
+                    return kUnknownSelectivity;
                 default:
                     return kUnknownSelectivity;
                 }
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundUnaryOp>>) {
                 // NOT: 1 - child selectivity
                 if (val->op == cypher::UnaryOperator::NOT) {
+                    if (cboStatsFixesEnabled() && cboV2Enabled()) {
+                        // Negated list membership: an unknown list is assumed
+                        // selective (10%), so the negation is ~90% true. The
+                        // positive form keeps the legacy 50% default because
+                        // its list size is genuinely unknown.
+                        if (const auto* inner = std::get_if<std::unique_ptr<binder::BoundBinaryOp>>(&val->operand);
+                            inner != nullptr && *inner && (*inner)->op == cypher::BinaryOperator::IN)
+                            return 1.0 - kDefaultSelectivity;
+                    }
                     return 1.0 - estimateSelectivity(val->operand, input);
                 }
                 return kUnknownSelectivity;

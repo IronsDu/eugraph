@@ -13,6 +13,7 @@
 #include "query/planner/bound_expression/bound_property_ref.hpp"
 #include "query/planner/logical_plan/operator/bound_binary_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_correlated_source_op.hpp"
+#include "query/planner/logical_plan/operator/bound_index_probe_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_index_probe_op.hpp"
 #include "query/planner/logical_plan/operator/bound_label_scan_op.hpp"
 #include "query/planner/logical_plan/operator/bound_pattern_comprehension_fork_op.hpp"
@@ -36,12 +37,14 @@ namespace optimizer {
 static std::vector<std::unique_ptr<GroupExpr>>
 makePhysicalExpr(GroupExpr& expr, Memo& memo, PhysicalOpTag tag, bool build_left = false,
                  bool batch_shortest_path = false, std::optional<ExistsProbeDesc> exists_probe = std::nullopt,
-                 bool sort_streaming = false) {
+                 bool sort_streaming = false, bool sort_prefix_streaming = false, bool sort_prefix_unchecked = false) {
     auto phys = std::make_unique<PhysicalExpr>();
     phys->tag = tag;
     phys->build_left = build_left;
     phys->batch_shortest_path = batch_shortest_path;
     phys->sort_streaming = sort_streaming;
+    phys->sort_prefix_streaming = sort_prefix_streaming;
+    phys->sort_prefix_unchecked = sort_prefix_unchecked;
     phys->exists_probe = std::move(exists_probe);
     phys->source = cloneBoundLogicalOperator(expr.op);
 
@@ -164,7 +167,12 @@ std::vector<std::unique_ptr<GroupExpr>> ImplIndexProbeJoinRule::substitute(Group
     };
     std::vector<std::unique_ptr<GroupExpr>> result;
     result.push_back(make_candidate(/*build_left=*/true));
-    result.push_back(make_candidate(/*build_left=*/false));
+    bool require_stream = false;
+    if (const auto* probe_join = std::get_if<std::unique_ptr<binder::BoundIndexProbeJoinOp>>(&expr.op);
+        probe_join != nullptr && *probe_join)
+        require_stream = (*probe_join)->probe.require_probe_stream;
+    if (!require_stream)
+        result.push_back(make_candidate(/*build_left=*/false));
     return result;
 }
 
@@ -237,6 +245,17 @@ std::vector<std::unique_ptr<GroupExpr>> ImplSortRule::substitute(GroupExpr& expr
                                           /*batch_shortest_path=*/false, std::nullopt, /*sort_streaming=*/true);
         for (auto& candidate : streaming)
             result.push_back(std::move(candidate));
+        // A TopN over a child that provides only the leading key can stop the
+        // ordered child at the heap boundary while still sorting fully inside
+        // the boundary. This is the reverse-scan c9 shape: the index supplies
+        // creationDate DESC, the heap resolves the id tie-break.
+        if (sort != nullptr && *sort && (*sort)->top_n.has_value() && keys.size() > 1) {
+            auto prefix = makePhysicalExpr(expr, memo, PhysicalOpTag::Sort, /*build_left=*/false,
+                                           /*batch_shortest_path=*/false, std::nullopt, /*sort_streaming=*/false,
+                                           /*sort_prefix_streaming=*/true, (*sort)->ordered_probe_verified);
+            for (auto& candidate : prefix)
+                result.push_back(std::move(candidate));
+        }
     }
     return result;
 }

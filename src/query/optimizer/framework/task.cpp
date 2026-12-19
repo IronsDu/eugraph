@@ -7,6 +7,7 @@
 #include "query/optimizer/analysis/physical_properties.hpp"
 #include "query/planner/bound_expression/bound_column_ref.hpp"
 #include "query/planner/bound_expression/bound_property_ref.hpp"
+#include "query/planner/logical_plan/operator/bound_correlated_source_op.hpp"
 #include "query/planner/logical_plan/operator/bound_label_scan_op.hpp"
 #include "query/planner/logical_plan/operator/bound_sort_op.hpp"
 
@@ -42,6 +43,25 @@ bool isEnricherPhysicalTag(PhysicalOpTag tag) {
     default:
         return false;
     }
+}
+
+/// A LeftJoin's right child is re-executed once per left row when the right
+/// subtree consumes outer values through a CorrelatedSource. The child cost is
+/// the per-execution cost; CBO must pay it once per left row, not once total.
+bool groupSubtreeHasCorrelatedSource(Memo& memo, GroupId gid, std::unordered_set<GroupId>& seen) {
+    if (!seen.insert(gid).second)
+        return false;
+    Group& group = memo.getGroup(gid);
+    for (ExprId eid : group.logical_exprs) {
+        GroupExpr& candidate = memo.getExpr(eid);
+        if (std::holds_alternative<binder::BoundCorrelatedSourceOp>(candidate.op))
+            return true;
+        for (GroupId child : candidate.child_groups) {
+            if (groupSubtreeHasCorrelatedSource(memo, child, seen))
+                return true;
+        }
+    }
+    return false;
 }
 
 bool isOrderPreservingTag(PhysicalOpTag tag) {
@@ -511,6 +531,11 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
     for (int i = 0; i < arity; i++)
         input_lps.push_back(memo.getGroup(expr.child_groups[i]).getLogProp(memo, memo.getCatalog()));
     Cost localCost = findLocalCost(expr.physOp().tag, group_lp, input_lps, &expr.physOp());
+    bool correlated_left_join = false;
+    if (expr.physOp().tag == PhysicalOpTag::LeftJoin && arity == 2) {
+        std::unordered_set<GroupId> seen;
+        correlated_left_join = groupSubtreeHasCorrelatedSource(memo, expr.child_groups[1], seen);
+    }
 
     // Build per-input required properties: the materialisation subset this
     // operator declares plus the parent demand, and the order requirement
@@ -554,6 +579,40 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
     std::vector<double> input_cards(static_cast<size_t>(arity), -1.0);
     std::vector<Winner*> input_winners(static_cast<size_t>(arity), nullptr);
     std::vector<PhysProp> input_props(static_cast<size_t>(arity));
+    // Prefix-streaming TopN: the ordered child only has to produce enough rows
+    // to fill the heap capacity; model that as a proportional cost reduction
+    // instead of paying for the child's full estimated output. The Sort
+    // descriptor is produced by the optimizer (ImplSortRule) and the ordering
+    // contract is checked by inputReqdProp, so lowering still only forwards it.
+    const bool prefix_topn = expr.physOp().tag == PhysicalOpTag::Sort && expr.physOp().sort_prefix_streaming;
+    double prefix_capacity = 0.0;
+    if (prefix_topn) {
+        if (const auto* sort = std::get_if<std::unique_ptr<binder::BoundSortOp>>(&expr.physOp().source);
+            sort != nullptr && *sort && (*sort)->top_n.has_value())
+            prefix_capacity = static_cast<double>((*sort)->top_n->capacity);
+    }
+    auto multiplyCorrelatedChild = [&](Cost cost, int child_index) {
+        if (correlated_left_join && child_index == 1 && !cost.isInfinity()) {
+            double left_rows = (!input_cards.empty() && input_cards[0] > 0.0)
+                                   ? input_cards[0]
+                                   : (input_lps.empty() ? 0.0 : input_lps[0].cardinality);
+            if (left_rows > 1.0) {
+                if (cboTrace())
+                    spdlog::info("[CBO] correlated LeftJoin re-executes right child: cost={:.1f} x left_rows={:.0f}",
+                                 cost.value(), left_rows);
+                cost = Cost(cost.value() * left_rows);
+            }
+        }
+        return cost;
+    };
+    auto addChildCost = [&](Cost cost, double output_card, int child_index) {
+        cost = multiplyCorrelatedChild(cost, child_index);
+        if (prefix_topn && prefix_capacity > 0.0 && output_card > 0.0 && !cost.isInfinity()) {
+            const double fraction = std::min(1.0, prefix_capacity / output_card);
+            cost = Cost(cost.value() * fraction);
+        }
+        totalCost = totalCost + cost;
+    };
 
     auto pushInputContext = [&](int i, const PhysProp& prop) {
         queue.push(std::make_unique<OInputsTask>(expr_id_, context_id_, last_, i, next_physical_));
@@ -583,7 +642,7 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
             // winner. It must never request a new context for its self edge.
             Winner* topo = group.getWinner(PhysProp{});
             if (topo && topo->plan() != INVALID_EXPR_ID) {
-                totalCost = totalCost + topo->cost();
+                addChildCost(topo->cost(), topo->outputCardinality(), i);
                 input_cards[static_cast<size_t>(i)] = topo->outputCardinality();
                 input_winners[static_cast<size_t>(i)] = topo;
                 input_props[static_cast<size_t>(i)] = topo->physProp();
@@ -598,7 +657,7 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
 
         Winner* w = ig.getWinner(inputProp);
         if (w && w->done() && w->plan() != INVALID_EXPR_ID) {
-            totalCost = totalCost + w->cost();
+            addChildCost(w->cost(), w->outputCardinality(), i);
             input_cards[static_cast<size_t>(i)] = w->outputCardinality();
             input_winners[static_cast<size_t>(i)] = w;
             input_props[static_cast<size_t>(i)] = w->physProp();
@@ -628,7 +687,7 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
                                                          ? any_w->outputCardinality()
                                                          : -1.0;
                         ig.newWinner(inputProp, enforcer_id, enforcer_total, /*done=*/true, enforcer_card);
-                        totalCost = totalCost + enforcer_total;
+                        totalCost = totalCost + multiplyCorrelatedChild(enforcer_total, i);
                         input_cards[static_cast<size_t>(i)] = enforcer_card;
                         input_props[static_cast<size_t>(i)] = inputProp;
                         continue;

@@ -3,18 +3,27 @@
 #include "common/config/env_vars.hpp"
 #include "query/optimizer/analysis/index_condition.hpp"
 #include "query/optimizer/analysis/order_analysis.hpp"
+#include "query/optimizer/analysis/slot_refs.hpp"
 #include "query/optimizer/framework/memo.hpp"
 #include "query/optimizer/framework/order_key.hpp"
+#include "query/planner/bound_expression/bound_column_ref.hpp"
 #include "query/planner/bound_logical_plan.hpp"
+#include "query/planner/logical_plan/operator/bound_aggregate_op.hpp"
 #include "query/planner/logical_plan/operator/bound_expand_op.hpp"
 #include "query/planner/logical_plan/operator/bound_filter_op.hpp"
 #include "query/planner/logical_plan/operator/bound_index_probe_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_index_probe_op.hpp"
+#include "query/planner/logical_plan/operator/bound_project_op.hpp"
 #include "query/planner/logical_plan/operator/bound_sort_op.hpp"
+#include "query/planner/logical_plan/operator/bound_unwind_op.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdlib>
 #include <optional>
+#include <spdlog/spdlog.h>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace eugraph {
@@ -48,6 +57,80 @@ const std::vector<GroupId>* singleChildGroups(Memo& memo, GroupId gid) {
     return &memo.getExpr(group.logical_exprs[0]).child_groups;
 }
 
+/// Drop the Aggregate -> Unwind list column from the join's build side when no
+/// ancestor or Sort expression observes it. The anchor's list is a pass-through
+/// value shared by every unwound row; a hash join build retains every build
+/// column for every row, so carrying the list would copy the shared handle and
+/// (in memory accounting) its payload for each friend row. The Unwind variable
+/// is the join key and is always retained. We only prune when the Sort has
+/// Project parents we can read and the anchor is exactly one Aggregate column
+/// unfolded by one Unwind, so the remaining columns are known.
+std::optional<GroupId> prunedAnchorInput(Memo& memo, GroupId anchor_gid, GroupId sort_gid,
+                                         const binder::BoundSortOp& sort_op, const binder::BoundExpandOp& expand_op) {
+    Group& anchor_group = memo.getGroup(anchor_gid);
+    if (anchor_group.logical_exprs.size() != 1)
+        return std::nullopt;
+    GroupExpr& anchor_expr = memo.getExpr(anchor_group.logical_exprs[0]);
+    const auto* unwind_ptr = std::get_if<std::unique_ptr<binder::BoundUnwindOp>>(&anchor_expr.op);
+    if (!unwind_ptr || !*unwind_ptr || anchor_expr.child_groups.size() != 1)
+        return std::nullopt;
+    const binder::BoundUnwindOp& unwind = **unwind_ptr;
+    if (unwind.variable_column_index != 1 || unwind.variable != expand_op.src_variable ||
+        unwind.variable_slot_id == binder::INVALID_SLOT_ID || unwind.variable_slot_id != expand_op.src_slot_id)
+        return std::nullopt;
+    const auto* list_ref = std::get_if<binder::BoundColumnRef>(&unwind.list_expr);
+    if (!list_ref || list_ref->column_index != 0 || list_ref->slot_id == binder::INVALID_SLOT_ID ||
+        list_ref->type.kind != binder::BoundTypeKind::LIST || !list_ref->type.element_type)
+        return std::nullopt;
+
+    Group& aggregate_group = memo.getGroup(anchor_expr.child_groups[0]);
+    if (aggregate_group.logical_exprs.size() != 1)
+        return std::nullopt;
+    GroupExpr& aggregate_expr = memo.getExpr(aggregate_group.logical_exprs[0]);
+    const auto* aggregate_ptr = std::get_if<std::unique_ptr<binder::BoundAggregateOp>>(&aggregate_expr.op);
+    if (!aggregate_ptr || !*aggregate_ptr || !(*aggregate_ptr)->group_keys.empty() ||
+        (*aggregate_ptr)->aggregates.size() != 1)
+        return std::nullopt;
+
+    std::unordered_set<binder::SlotId> used;
+    bool has_parent = false;
+    for (size_t gid = 0; gid < memo.groupCount(); ++gid) {
+        if (gid == static_cast<size_t>(sort_gid))
+            continue;
+        Group& group = memo.getGroup(static_cast<GroupId>(gid));
+        for (ExprId eid : group.logical_exprs) {
+            GroupExpr& candidate = memo.getExpr(eid);
+            if (std::find(candidate.child_groups.begin(), candidate.child_groups.end(), sort_gid) ==
+                candidate.child_groups.end())
+                continue;
+            has_parent = true;
+            const auto* project_ptr = std::get_if<std::unique_ptr<binder::BoundProjectOp>>(&candidate.op);
+            if (!project_ptr || !*project_ptr)
+                return std::nullopt;
+            for (const auto& item : (*project_ptr)->items)
+                collectExprSlots(item.expr, used);
+        }
+    }
+    if (!has_parent)
+        return std::nullopt;
+    for (const auto& item : sort_op.items)
+        collectExprSlots(item.expr, used);
+    if (used.count(list_ref->slot_id) != 0)
+        return std::nullopt;
+
+    binder::BoundProjectOp project;
+    binder::BoundProjectOp::ProjectItem friend_item;
+    friend_item.expr = binder::BoundExpression(binder::BoundColumnRef(
+        unwind.variable_column_index, *list_ref->type.element_type, unwind.variable, unwind.variable_slot_id));
+    friend_item.alias = unwind.variable;
+    friend_item.result_type = *list_ref->type.element_type;
+    friend_item.slot = unwind.variable_slot_id;
+    project.items.push_back(std::move(friend_item));
+    GroupExpr* project_expr = memo.createGroupWithExpr(
+        binder::BoundLogicalOperator(std::make_unique<binder::BoundProjectOp>(std::move(project))), {anchor_gid});
+    return project_expr ? std::optional<GroupId>(project_expr->group_id) : std::nullopt;
+}
+
 } // namespace
 
 PatternNode GenerateOrderedProbeJoinRule::pattern() const {
@@ -55,6 +138,7 @@ PatternNode GenerateOrderedProbeJoinRule::pattern() const {
 }
 
 std::vector<std::unique_ptr<GroupExpr>> GenerateOrderedProbeJoinRule::substitute(GroupExpr& expr, Memo& memo) const {
+    static const bool debug = std::getenv(config::kEnvPlanDebug) != nullptr;
     if (std::getenv(config::kEnvOrderedProbeOff) != nullptr || !memo.commuteSafe() || memo.getCatalog() == nullptr)
         return {};
     if (expr.child_groups.size() != 1)
@@ -64,43 +148,64 @@ std::vector<std::unique_ptr<GroupExpr>> GenerateOrderedProbeJoinRule::substitute
     if (sort == nullptr || !*sort)
         return {};
     // This candidate exists to turn the fused LIMIT into an early stop.
-    if (!(*sort)->top_n.has_value())
+    if (!(*sort)->top_n.has_value()) {
+        if (debug)
+            spdlog::info("[ORDERED] no top_n");
         return {};
+    }
     const std::vector<OrderKey> required = sortKeysOf(**sort, nullptr, memo.getSlotSemantics());
-    if (required.empty())
+    if (required.empty()) {
+        if (debug)
+            spdlog::info("[ORDERED] no required order keys");
         return {};
+    }
 
-    // Shape: Sort <- Filter <- Expand. Anything else (projections, several
-    // alternatives, write plans) is left to the generic plan.
+    // Shape: Sort <- Filter <- Expand. The Filter group may already carry the
+    // R1 IndexProbeJoin alternative, so find the Filter expression rather than
+    // demanding it be the group's only logical alternative.
     const GroupId filter_gid = expr.child_groups[0];
-    const auto* filter_op = singleLogicalOp(memo, filter_gid);
-    if (filter_op == nullptr)
+    const binder::BoundFilterOp* filter = nullptr;
+    GroupId expand_gid = INVALID_GROUP_ID;
+    for (ExprId eid : memo.getGroup(filter_gid).logical_exprs) {
+        GroupExpr& candidate = memo.getExpr(eid);
+        if (candidate.child_groups.size() != 1)
+            continue;
+        if (const auto* fp = std::get_if<std::unique_ptr<binder::BoundFilterOp>>(&candidate.op); fp != nullptr && *fp) {
+            filter = fp->get();
+            expand_gid = candidate.child_groups[0];
+            break;
+        }
+    }
+    if (filter == nullptr) {
+        if (debug)
+            spdlog::info("[ORDERED] no Filter alternative in sort child group");
         return {};
-    const auto* filter = std::get_if<std::unique_ptr<binder::BoundFilterOp>>(filter_op);
-    if (filter == nullptr || !*filter)
+    }
+    const binder::BoundExpandOp* expand = nullptr;
+    GroupId anchor_gid = INVALID_GROUP_ID;
+    for (ExprId eid : memo.getGroup(expand_gid).logical_exprs) {
+        GroupExpr& candidate = memo.getExpr(eid);
+        if (candidate.child_groups.size() != 1)
+            continue;
+        if (const auto* ep = std::get_if<std::unique_ptr<binder::BoundExpandOp>>(&candidate.op); ep != nullptr && *ep) {
+            expand = ep->get();
+            anchor_gid = candidate.child_groups[0];
+            break;
+        }
+    }
+    if (expand == nullptr || anchor_gid == INVALID_GROUP_ID) {
+        if (debug)
+            spdlog::info("[ORDERED] no Expand under Filter");
         return {};
-    const auto* filter_children = singleChildGroups(memo, filter_gid);
-    if (filter_children == nullptr || filter_children->size() != 1)
-        return {};
-    const GroupId expand_gid = (*filter_children)[0];
-    const auto* expand_op = singleLogicalOp(memo, expand_gid);
-    if (expand_op == nullptr)
-        return {};
-    const auto* expand = std::get_if<std::unique_ptr<binder::BoundExpandOp>>(expand_op);
-    if (expand == nullptr || !*expand)
-        return {};
-    const auto* expand_children = singleChildGroups(memo, expand_gid);
-    if (expand_children == nullptr || expand_children->size() != 1)
-        return {};
-    const GroupId anchor_gid = (*expand_children)[0];
-    const auto& ex = **expand;
+    }
+    const auto& ex = *expand;
     if (ex.dst_slot_id == binder::INVALID_SLOT_ID || ex.dst_label_ids.size() != 1 || ex.edge_label_ids.size() != 1)
         return {};
 
     // Predicate: every conjunct is a weak comparison on the same property of
     // the Expand destination; equality and ranges cannot be mixed in one probe.
     std::vector<const binder::BoundExpression*> conjuncts;
-    splitConjuncts((*filter)->predicate, conjuncts);
+    splitConjuncts(filter->predicate, conjuncts);
     if (conjuncts.empty())
         return {};
     auto resolver = slotSemanticColumnResolver(memo.getSlotSemantics());
@@ -158,9 +263,23 @@ std::vector<std::unique_ptr<GroupExpr>> GenerateOrderedProbeJoinRule::substitute
     const LabelDef& label = label_it->second;
 
     // Pick an index whose provided order (after the pinned leading component)
-    // covers the required Sort keys. This is the direction-aware decision: it
-    // accepts mixed composite indexes like (creationDate DESC, id ASC).
+    // covers at least the leading required Sort key. A full coverage lets the
+    // Sort stream; a leading prefix is handed to the prefix-streaming TopN
+    // candidate, which stops the ordered child at the heap boundary. Reverse
+    // traversal is offered only for an ASC leading accessor and an upper range
+    // bound (the cursor starts at the last key below that bound).
     const LabelDef::IndexDef* chosen = nullptr;
+    bool chosen_reverse = false;
+    size_t best_prefix = 0;
+    auto covered_prefix = [&](const std::vector<OrderKey>& provided) -> size_t {
+        const size_t n = std::min(provided.size(), required.size());
+        for (size_t k = n; k > 0; --k) {
+            std::vector<OrderKey> prefix(required.begin(), required.begin() + static_cast<std::ptrdiff_t>(k));
+            if (orderCoversResolved(provided, prefix, memo.getSlotSemantics()))
+                return k;
+        }
+        return 0;
+    };
     const size_t start = equality.has_value() ? 1 : 0;
     for (const auto& index : label.indexes) {
         if (index.index_id == 0 || index.state != IndexState::PUBLIC || !indexEncodingSupported(index) ||
@@ -170,13 +289,37 @@ std::vector<std::unique_ptr<GroupExpr>> GenerateOrderedProbeJoinRule::substitute
         if (first.is_strong || first.property_name != property_name)
             continue;
         auto provided = indexAccessorOrder(label, index, ex.dst_slot_id, start);
-        if (provided.empty() || !orderCovers(provided, required))
+        if (provided.empty())
             continue;
-        chosen = &index;
-        break;
+        const size_t forward_prefix = covered_prefix(provided);
+        if (forward_prefix > best_prefix || (forward_prefix == required.size() && chosen == nullptr)) {
+            chosen = &index;
+            chosen_reverse = false;
+            best_prefix = forward_prefix;
+        }
+        // Reverse traversal of an ASC leading accessor turns its ASC order into
+        // DESC. It needs a value upper bound to become the cursor's key-space
+        // start, and an equality-pinned leading component is not supported.
+        if (!equality.has_value() && range.upper.has_value() && first.ascending) {
+            auto reversed = provided;
+            for (auto& key : reversed)
+                key.ascending = !key.ascending;
+            const size_t reverse_prefix = covered_prefix(reversed);
+            if (reverse_prefix > best_prefix) {
+                chosen = &index;
+                chosen_reverse = true;
+                best_prefix = reverse_prefix;
+            }
+        }
     }
-    if (chosen == nullptr)
+    if (chosen == nullptr || best_prefix == 0) {
+        if (debug)
+            spdlog::info("[ORDERED] no index covers a required prefix (required={})", required.size());
         return {};
+    }
+    if (debug)
+        spdlog::info("[ORDERED] index={} reverse={} prefix={}/{}", chosen->index_id, chosen_reverse, best_prefix,
+                     required.size());
 
     binder::BoundIndexProbeOp probe;
     probe.source_variable = ex.src_variable;
@@ -195,6 +338,8 @@ std::vector<std::unique_ptr<GroupExpr>> GenerateOrderedProbeJoinRule::substitute
         }
     }
     probe.equality = equality;
+    probe.reverse_scan = chosen_reverse;
+    probe.require_probe_stream = true;
     if (range.lower) {
         probe.lower = range.lower->value;
         probe.lower_inclusive = range.lower->inclusive;
@@ -207,14 +352,23 @@ std::vector<std::unique_ptr<GroupExpr>> GenerateOrderedProbeJoinRule::substitute
     // The probe join carries the anchor subtree as transport and the probe
     // descriptor as an inline mirror; copyIn puts each into its own group.
     binder::BoundIndexProbeJoinOp probe_join;
-    probe_join.anchor = memo.copyOut(anchor_gid);
+    GroupId anchor_input = anchor_gid;
+    if (auto pruned = prunedAnchorInput(memo, anchor_gid, expr.group_id, **sort, ex); pruned.has_value()) {
+        anchor_input = *pruned;
+        if (debug)
+            spdlog::info("[ORDERED] pruned unused anchor columns: anchor_group={} -> {}", anchor_gid, anchor_input);
+    }
+    probe_join.anchor = memo.copyOut(anchor_input);
     probe_join.probe = probe;
     binder::BoundLogicalOperator probe_join_tree =
         std::make_unique<binder::BoundIndexProbeJoinOp>(std::move(probe_join));
     GroupId join_group = memo.copyIn(probe_join_tree);
 
+    binder::BoundLogicalOperator sort_candidate = cloneBoundLogicalOperator(expr.op);
+    if (auto* sort_op = std::get_if<std::unique_ptr<binder::BoundSortOp>>(&sort_candidate); sort_op && *sort_op)
+        (*sort_op)->ordered_probe_verified = true;
     std::vector<std::unique_ptr<GroupExpr>> result;
-    result.push_back(std::make_unique<GroupExpr>(INVALID_EXPR_ID, expr.group_id, cloneBoundLogicalOperator(expr.op),
+    result.push_back(std::make_unique<GroupExpr>(INVALID_EXPR_ID, expr.group_id, std::move(sort_candidate),
                                                  std::vector<GroupId>{join_group}));
     return result;
 }

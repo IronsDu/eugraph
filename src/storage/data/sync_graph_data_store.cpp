@@ -3149,6 +3149,84 @@ void IndexScanCursorImpl::fail(int wt_error, const char* what) {
 void IndexScanCursorImpl::position() {
     auto* c = cursor_.get();
     int ret = 0;
+    if (spec_.reverse) {
+        if (!spec_.end_key.empty()) {
+            setItem(c, spec_.end_key);
+            int cmp = 0;
+            ret = c->search_near(c, &cmp);
+            if (ret == WT_NOTFOUND)
+                return;
+            if (ret != 0) {
+                fail(ret, "search_near failed");
+                return;
+            }
+            // Non-unique range bounds encode inclusive uppers with an 8×0xFF
+            // entity-id suffix, so the valid key space is always key < end_key.
+            // Unique bounds may include end_key itself.
+            const bool move_prev = (spec_.unique_layout && spec_.end_inclusive) ? (cmp > 0) : (cmp >= 0);
+            if (move_prev) {
+                ret = c->prev(c);
+                if (ret == WT_NOTFOUND)
+                    return;
+                if (ret != 0) {
+                    fail(ret, "prev failed");
+                    return;
+                }
+            }
+            readCurrent();
+            return;
+        }
+        // No upper bound: position at the last record. Reverse candidates are
+        // created with an upper range bound; this slower path only keeps the
+        // cursor contract valid if one is ever built without it.
+        ret = c->reset(c);
+        if (ret != 0) {
+            fail(ret, "reset failed");
+            return;
+        }
+        std::string last_key;
+        bool have = false;
+        while (true) {
+            ret = c->next(c);
+            if (ret == WT_NOTFOUND)
+                break;
+            if (ret != 0) {
+                fail(ret, "next failed");
+                return;
+            }
+            std::string key;
+            if (getKeyChecked(c, key) != 0) {
+                fail(EINVAL, "get_key failed");
+                return;
+            }
+            last_key = std::move(key);
+            have = true;
+        }
+        if (!have)
+            return;
+        setItem(c, last_key);
+        int cmp = 0;
+        ret = c->search_near(c, &cmp);
+        if (ret == WT_NOTFOUND)
+            return;
+        if (ret != 0) {
+            fail(ret, "search_near failed");
+            return;
+        }
+        if (cmp > 0) {
+            ret = c->prev(c);
+        } else if (cmp < 0) {
+            ret = c->next(c);
+        }
+        if (ret == WT_NOTFOUND)
+            return;
+        if (ret != 0) {
+            fail(ret, "position at last key failed");
+            return;
+        }
+        readCurrent();
+        return;
+    }
     if (!spec_.start_key.empty()) {
         setItem(c, spec_.start_key);
         int cmp = 0;
@@ -3198,6 +3276,16 @@ void IndexScanCursorImpl::readCurrent() {
         if (!key.starts_with(spec_.start_key))
             return; // 前缀结束（正常）
     }
+    if (spec_.reverse && !spec_.start_key.empty()) {
+        // Reverse traversal reaches the lower bound from the high end. For a
+        // non-unique index, actual keys carry an 8B entity suffix, so even an
+        // inclusive value bound is strictly below every key of that value.
+        const bool below = spec_.unique_layout
+                               ? (spec_.exclusive_start ? key <= spec_.start_key : key < spec_.start_key)
+                               : (key <= spec_.start_key);
+        if (below)
+            return;
+    }
     if (!spec_.unique_layout && !spec_.end_key.empty()) {
         const std::string_view sortable =
             key.size() >= 8 ? std::string_view(key).substr(0, key.size() - 8) : std::string_view(key);
@@ -3234,7 +3322,7 @@ void IndexScanCursorImpl::next() {
         return;
     valid_ = false;
     auto* c = cursor_.get();
-    const int ret = c->next(c);
+    const int ret = spec_.reverse ? c->prev(c) : c->next(c);
     if (ret == WT_NOTFOUND)
         return;
     if (ret != 0) {
@@ -3319,11 +3407,10 @@ std::unique_ptr<ISyncGraphDataStore::IIndexScanCursor> SyncGraphDataStore::creat
                                   unique && bounds.end_inclusive, unique});
 }
 
-std::unique_ptr<ISyncGraphDataStore::IIndexScanCursor>
-SyncGraphDataStore::createIndexRangeCursor(GraphSession& gs, const std::string& table,
-                                           const std::optional<std::vector<PropertyValue>>& start,
-                                           const std::optional<std::vector<PropertyValue>>& end, bool start_inclusive,
-                                           bool end_inclusive, const IndexAccessorDirections& directions, bool unique) {
+std::unique_ptr<ISyncGraphDataStore::IIndexScanCursor> SyncGraphDataStore::createIndexRangeCursor(
+    GraphSession& gs, const std::string& table, const std::optional<std::vector<PropertyValue>>& start,
+    const std::optional<std::vector<PropertyValue>>& end, bool start_inclusive, bool end_inclusive,
+    const IndexAccessorDirections& directions, bool unique, bool reverse) {
     // 复合向量：最后一个是 range 分量，前面是等值前缀（方向按 accessor 顺序）。
     const std::vector<PropertyValue>* shape = start.has_value() ? &*start : (end.has_value() ? &*end : nullptr);
     std::vector<PropertyValue> eq_prefix;
@@ -3347,7 +3434,7 @@ SyncGraphDataStore::createIndexRangeCursor(GraphSession& gs, const std::string& 
     return std::make_unique<IndexScanCursorImpl>(
         gs, std::move(cursor),
         IndexScanCursorImpl::Spec{bounds.start, bounds.end, bounds.start_exclusive, /*prefix_mode=*/false,
-                                  unique && bounds.end_inclusive, unique});
+                                  unique && bounds.end_inclusive, unique, reverse});
 }
 
 } // namespace eugraph

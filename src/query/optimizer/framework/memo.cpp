@@ -589,6 +589,7 @@ std::unique_ptr<ChosenPlan> Memo::extractChosen(GroupId root_gid, const PhysProp
     plan->batch_shortest_path = expr.physOp().batch_shortest_path;
     plan->exists_probe = expr.physOp().exists_probe;
     plan->input_ordered = expr.physOp().sort_streaming;
+    plan->input_ordered_prefix = expr.physOp().sort_prefix_streaming;
     plan->op = cloneBoundLogicalOperator(expr.physOp().source);
     plan->enrich_variable = expr.physOp().enrich_variable;
     plan->enrich_output = expr.physOp().output_mat;
@@ -683,6 +684,11 @@ std::unique_ptr<ChosenPlan> Memo::extractChosen(GroupId root_gid, const PhysProp
         if (sort != nullptr && *sort) {
             auto required = sortKeysOf(**sort, &plan->children[0]->provided_order, getSlotSemantics());
             plan->input_ordered = orderCoversResolved(plan->children[0]->provided_order, required, getSlotSemantics());
+            if (!plan->input_ordered && (*sort)->top_n.has_value() && !required.empty() &&
+                orderCoversResolved(plan->children[0]->provided_order, std::vector<OrderKey>{required.front()},
+                                    getSlotSemantics())) {
+                plan->input_ordered_prefix = true;
+            }
         }
     }
 
@@ -1149,6 +1155,7 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
                 auto c = std::make_unique<binder::BoundBinaryJoinOp>();
                 c->join_type = val->join_type;
                 c->endpoint_probe_edge_var = val->endpoint_probe_edge_var;
+                c->allow_build_spill = val->allow_build_spill;
                 c->join_conditions.reserve(val->join_conditions.size());
                 for (const auto& cond : val->join_conditions)
                     c->join_conditions.push_back(cloneBoundExpression(cond));
@@ -1200,6 +1207,8 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
                 // would silently turn the bounded operator back into a full Sort.
                 c->top_n = val->top_n;
                 c->input_ordered = val->input_ordered;
+                c->input_ordered_prefix = val->input_ordered_prefix;
+                c->ordered_probe_verified = val->ordered_probe_verified;
                 return c;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundProjectOp>>) {
                 auto c = std::make_unique<binder::BoundProjectOp>();
@@ -1357,6 +1366,8 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
                 c->upper = val->upper;
                 c->lower_inclusive = val->lower_inclusive;
                 c->upper_inclusive = val->upper_inclusive;
+                c->reverse_scan = val->reverse_scan;
+                c->require_probe_stream = val->require_probe_stream;
                 return c;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundForeachOp>>) {
                 auto c = std::make_unique<binder::BoundForeachOp>();
@@ -1784,16 +1795,18 @@ std::string PhysProp::dump() const {
 bool PhysProp::satisfies(const PhysProp& required) const {
     // Ordered-key dimension: provider must cover the required prefix.
     if (!required.order_keys_.empty()) {
-        if (!orderCovers(order_keys_, required.order_keys_))
+        if (!orderCovers(order_keys_, required.order_keys_)) {
             return false;
+        }
     } else if (required.order_ != SortOrder::any) {
         // Legacy single-key dimension: exact match.
         if (order_ != required.order_ || prop_id_ != required.prop_id_)
             return false;
     }
     // Materialization dimension: provider must satisfy each required variable.
-    if (!satisfiesVarRequirements(materializations_, required.materializations_))
+    if (!satisfiesVarRequirements(materializations_, required.materializations_)) {
         return false;
+    }
     return true;
 }
 

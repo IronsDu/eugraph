@@ -14,6 +14,8 @@ uint64_t hashPhysicalExpr(const PhysicalExpr& phys) {
     h ^= phys.build_left ? 1u : 0u;
     h ^= phys.batch_shortest_path ? 2u : 0u;
     h ^= phys.sort_streaming ? 4u : 0u;
+    h ^= phys.sort_prefix_streaming ? 8u : 0u;
+    h ^= phys.sort_prefix_unchecked ? 16u : 0u;
     if (phys.exists_probe) {
         h ^= static_cast<uint64_t>(phys.exists_probe->edge_label) + 0x9e3779b97f4a7c15ULL;
         h ^= static_cast<uint64_t>(phys.exists_probe->direction);
@@ -58,6 +60,10 @@ bool equalPhysicalExpr(const PhysicalExpr& a, const PhysicalExpr& b) {
         return false;
     if (a.sort_streaming != b.sort_streaming)
         return false;
+    if (a.sort_prefix_streaming != b.sort_prefix_streaming)
+        return false;
+    if (a.sort_prefix_unchecked != b.sort_prefix_unchecked)
+        return false;
     if (a.exists_probe.has_value() != b.exists_probe.has_value())
         return false;
     if (a.exists_probe) {
@@ -85,6 +91,8 @@ PhysicalExpr clonePhysicalExpr(const PhysicalExpr& src) {
     result.build_left = src.build_left;
     result.batch_shortest_path = src.batch_shortest_path;
     result.sort_streaming = src.sort_streaming;
+    result.sort_prefix_streaming = src.sort_prefix_streaming;
+    result.sort_prefix_unchecked = src.sort_prefix_unchecked;
     result.exists_probe = src.exists_probe;
     result.source = cloneBoundLogicalOperator(src.source);
     result.enrich_variable = src.enrich_variable;
