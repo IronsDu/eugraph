@@ -25,8 +25,9 @@
 
 > **2026-12-19 后续（c3/c5/c9，移除派生/端点 label 探针）**：§8 的
 > complex-3/5/9 三行已在本分支重测（eugraph-only，warmup 1 + 2 轮）；
-> c3/c5/c9 分别为 66,830.40 / 256,866.70 / 941.80 ms。c5 的 SF1 回退归因与
-> 同轮两引擎数据见 [SF1 报告](ldbc-snb-sf1-comparison.md)。
+> c3/c5/c9 分别为 66,830.40 / 256,866.70 / 941.80 ms。小数据上的 c5/c9 回退
+> 由通用 scale guard 回退到旧计划，SF30 仍保留有序 probe 与 c5 去相关；最终
+> 两引擎数据见 [SF1 报告](ldbc-snb-sf1-comparison.md)。
 
 ## 1. 数据与环境
 
@@ -547,7 +548,8 @@ Neo4j/eugraph ratio）。p50 与完整数据在 JSON 中。
 > 256,866.70 / 941.80 ms**，rows 为 16/20/20；Neo4j 列沿用上方参考值，因此
 > `eg/neo` 为跨轮参考，不等于新的同轮交错结果。complex-3 不再走 inferred-label
 > IndexProbe，计划回退到 forward Expand；complex-5 仍走 count-left-join 去相关
-> Union，但不再带 `CONTAINER_OF` endpoint label 过滤（SF1 c5 因此回退，见
+> Union，但不再带 `CONTAINER_OF` endpoint label 过滤；小输入（SF1/SF0.1）由
+> scale guard 回退到原计划，SF30 保留该 Union（见
 > [SF1 报告](ldbc-snb-sf1-comparison.md)）；complex-9 走单列
 > `Message(creationDate)` 索引的 `orderedPrefix=1` TopN 早停。
 

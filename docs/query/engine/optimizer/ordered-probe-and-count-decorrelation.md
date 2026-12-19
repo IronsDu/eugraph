@@ -1,6 +1,6 @@
 # Ordered-probe join 与 count-left-join 去相关
 
-> 状态：当前实现记录（2026-12-19）。
+> 状态：当前实现记录（2026-12-20，含小输入 scale guard）。
 > 目标：为 LDBC complex-9 的有序消息流与 complex-5 的
 > `OPTIONAL MATCH ... count(post)` 提供通用计划候选；不引入派生 label 或边端点
 > label 推断，也不按 query id / query text 特判。
@@ -113,7 +113,23 @@ payload 过大。`GenerateOrderedProbeJoinRule` 在祖先 Project/Sort 不使用
 “friend 行 × 大 list”降为“friend 行”。这是纯粹的形状/投影优化，不依赖
 label 推断。
 
-## 4. CBO 支持
+## 4. 小输入 scale guard
+
+两个候选都依赖一次全局扫描/索引 setup；在输入很小时，原计划（动态边界 TopN 或
+原 LeftJoin）更快。规则在生成候选前检查是否达到
+`optimizer::kMinLargeInputRows`（`optimizer/framework/log_prop.hpp`，默认
+**131,072** 行，约为执行器默认算子输出 chunk）：
+
+- count-left-join 去相关：左输入 `L`（按 forum 分组的 Aggregate）的 LogProp 基数
+  必须达到门槛；
+- ordered-probe：Sort 输入（Filter-over-Expand）的 LogProp 基数必须达到门槛。
+
+低于门槛时不生成候选，保留原计划；不做 query id / 数据集特判。该 guard 与
+`EUGRAPH_ORDERED_PROBE_OFF` / `EUGRAPH_DECORRELATE_COUNT_LEFT_JOIN_OFF` 独立：
+关闭相应开关仍会完全禁用候选。2026-12-20 验证中，SF0.1 c9/c5 与 SF1 c5 回退到原
+计划；SF1 c9 与 SF30 c5/c9 仍使用新计划。
+
+## 5. CBO 支持
 
 保留的通用估计改进：
 
@@ -128,24 +144,27 @@ label 推断。
 第二组估计开关 `EUGRAPH_CBO_V2_OFF=1` 可关闭这些第二轮修正；更早的估计基线由
 `EUGRAPH_CBO_STATS_FIX_OFF=1` 控制。只影响计划/基数，结果不变。
 
-## 5. 验证与性能
+## 6. 验证与性能
 
-- 单测：`optimizer_tests` 261/261；`query_executor_tests` 819/819；
-  `metadata_tests` 23/23（2026-12-19，移除 label 探针后）。
-- 语义：SF1 `verify_ldbc_results.py --only complex-3,complex-5,complex-9` 对
-  Neo4j **3/3 MATCH**。
-- SF30（eugraph-only，warmup 1 + 2 轮，移除 label 探针后）：c3
-  **66,830.40 ms**、c5 **256,866.70 ms**、c9 **941.80 ms**；见
+- 单测：`optimizer_tests` **263/263**（含 scale guard 正/反向用例）；
+  `query_executor_tests` **819/819**；`metadata_tests` **23/23**（2026-12-20）。
+- 语义：SF1 与 SF0.1 全 21 条对 Neo4j **21/21 MATCH**；SF30 全 21 条 rows
+  与 baseline 一致（c9 逐行一致）。
+- SF30（eugraph-only，warmup 1 + 2 轮）：c3 **66,830.40 ms**、c5
+  **256,866.70 ms**、c9 **941.80 ms**；scale guard 后 c5/c9 计划不变，见
   [SF30 报告](../../../benchmark/ldbc-snb-sf30-comparison.md) §8。
-- SF1（两引擎同轮，warmup 5 + 15 轮）：c3 676.79 / 484.04 ms、c5
-  2829.39 / 1029.52 ms、c9 440.28 / 498.72 ms（eugraph / Neo4j）；见
+- SF1（两引擎同轮，warmup 5 + 15 轮，scale guard 后）：c3 674.35 / 485.08 ms、
+  c5 **1736.74 / 1038.48 ms**、c9 **412.35 / 505.46 ms**（eugraph / Neo4j）；
+  c5 回到 2026-12-18 的 1732.72 ms 水平，c9 由 720.77 降至 412.35 ms；见
   [SF1 报告](../../../benchmark/ldbc-snb-sf1-comparison.md)。
-- **已知回退**：移除 endpoint label 过滤后，count-left-join 去相关候选在 SF1
-  c5 上选择了较慢的全局 friend-message scan（2829.39 ms；同一二进制关闭规则为
-  1764.10 ms，2026-12-18 基线 1732.72 ms）。该候选在 SF30 c5 仍把 359.9s
-  降到 256.9s；是否需要加成本 gate/默认关闭保留给 review 决定。
-
-## 6. 开关与回退
+- SF0.1（两引擎同轮，warmup 5 + 15 轮，scale guard 后；v3 重导数据）：c5
+  **146.68 ms**、c9 **45.51 ms**，回到 151.13 / 47.14 ms 基线；语义
+  21/21 MATCH。
+- **排查记录**：未加 guard 时 SF1 c5 曾回退到 2829.39 ms、SF0.1 c9 曾回退到
+  82.92 ms。分别关闭相关 LeftJoin 成本修正或 prefix TopN 成本缩放并不能改变
+  计划选择（只改变代价数值），因此需要规则级小输入门槛；guard 已验证不会关闭
+  SF30 c5/c9 与 SF1 c9。
+## 7. 开关与回退
 
 | 开关 | 作用 |
 |---|---|
