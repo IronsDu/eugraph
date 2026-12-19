@@ -78,6 +78,24 @@ public:
     }
     virtual folly::coro::Task<LabelIdSet> getVertexLabels(VertexId vid) = 0;
     virtual folly::coro::Task<std::vector<LabelIdSet>> getVertexLabelsBatch(const std::vector<VertexId>& vids) = 0;
+    /// Membership-only batch label check. The default delegates to the full
+    /// label fetch; the WT implementation probes the per-label forward index.
+    virtual folly::coro::Task<std::vector<uint8_t>>
+    matchVertexLabelsBatch(const std::vector<VertexId>& vids, const std::vector<LabelId>& required_labels) {
+        auto labels = co_await getVertexLabelsBatch(vids);
+        std::vector<uint8_t> out(vids.size(), 0);
+        for (size_t i = 0; i < vids.size() && i < labels.size(); ++i) {
+            bool matches = true;
+            for (LabelId need : required_labels) {
+                if (labels[i].find(need) == labels[i].end()) {
+                    matches = false;
+                    break;
+                }
+            }
+            out[i] = matches ? 1 : 0;
+        }
+        co_return out;
+    }
     /// Labels + all properties for each vid, one IO dispatch / one prefix scan per vertex.
     virtual folly::coro::Task<std::vector<ISyncGraphDataStore::VertexDataBatchEntry>>
     batchGetVertexData(const std::vector<VertexId>& vids) = 0;

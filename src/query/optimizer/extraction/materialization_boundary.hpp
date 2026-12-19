@@ -5,6 +5,9 @@
 #include "query/planner/bound_logical_plan_fwd.hpp"
 
 namespace eugraph {
+namespace catalog {
+class Catalog;
+}
 namespace optimizer {
 
 struct PropertyDemand;
@@ -27,8 +30,22 @@ SplitPEPlans splitPEPlans(const PEPlans& plans, const PropertyDemand& demand, co
 /// (the alias would read NULL); statements containing a
 /// PatternComprehensionApply disable filter-boundary deferral entirely (its
 /// right sub-plan carries representation demands not visible as slot refs).
-void computeMaterializationBoundaries(const binder::BoundLogicalOperator& root, const PEPlans& plans,
-                                      const SlotResolver& resolver, SplitPEPlans& split);
+///
+/// The tree is mutated in place only for internal flat vertex-property
+/// forwarding items (`__fwd_*`): they are temporarily lifted so they do not
+/// look like consumers below a boundary, then restored unless the property is
+/// deferred above their Project. Representation and edge-property forwarding
+/// stays intact. This is an optimizer/extraction decision; the physical
+/// planner only consumes the resulting maps.
+///
+/// `catalog` supplies label cardinalities for the CVP anchor cost guard: anchor
+/// property loads are deferred only for a plain single-label scan whose label
+/// exceeds the CVP cache budget. Small cache-fit anchors keep their property
+/// loads on the right side, avoiding per-match multiplication on high-fanout
+/// probes. With `catalog == nullptr`, the guard stays off (no endpoint deferral).
+void computeMaterializationBoundaries(binder::BoundLogicalOperator& root, const PEPlans& plans,
+                                      const SlotResolver& resolver, SplitPEPlans& split,
+                                      const catalog::Catalog* catalog = nullptr);
 
 } // namespace optimizer
 } // namespace eugraph

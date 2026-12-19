@@ -90,7 +90,8 @@
 （默认 8,000,000 行，见 [pattern_comprehension_fork_physical_op.hpp:79](../../../../src/query/physical_plan/operator/pattern_comprehension_fork_physical_op.hpp#L79)）、
 `Materialize` / `CorrelatedVertexProbe` 的 64K 行缓存上限
 （[materialize_physical_op.hpp:41](../../../../src/query/physical_plan/operator/materialize_physical_op.hpp#L41)、
-[correlated_vertex_probe_physical_op.hpp:43](../../../../src/query/physical_plan/operator/correlated_vertex_probe_physical_op.hpp#L43)）、
+[correlated_vertex_probe_physical_op.hpp](../../../../src/query/physical_plan/operator/correlated_vertex_probe_physical_op.hpp)；
+`CorrelatedVertexProbe` 超限后的执行回退见 §1.4）、
 ShortestPath 的 1M 边缓存 / 100k 路径上限
 （[shortest_path_physical_op.cpp:62](../../../../src/query/physical_plan/operator/shortest_path_physical_op.cpp#L62)、
 [shortest_path_physical_op.cpp:556](../../../../src/query/physical_plan/operator/shortest_path_physical_op.cpp#L556)）、
@@ -117,6 +118,27 @@ PathCount 的 1M entry 缓存（[path_count_physical_op.cpp:21](../../../../src/
   上限；`PULL {n:-1}` 不会因为算子 spill 而自动变小。
 - **缓存类状态**：VLE 邻接缓存、Materialize 缓存等可以直接停止缓存并回退到
   重扫描，不需要落盘；它们需要的是预算和退路。
+
+### 1.4 CorrelatedVertexProbe 溢出回退（2026-12）
+
+`CorrelatedVertexProbe` 仍先把 correlation-invariant 的右子计划物化到
+`VertexId -> rows` 缓存，缓存上限默认 65536 行（`EUGRAPH_CVP_CACHE_MAX_ROWS`）。
+右子计划超过上限时：
+
+- 旧行为是清空缓存，然后对每个 left row 重扫一次右子计划；SF30 c14 的
+  Person 锚点（165,430 行）因此被反复扫描，两个 left row 就造成
+  ~2×165k 行 + 一次 doomed cache 预扫描；
+- 新行为按 **left chunk** 处理：为 chunk 内 left rows 建 `vid -> left rows`
+  索引，整块只执行一次右子计划；只缓冲真正匹配的 right rows，按 legacy 的
+  “left row 顺序 + 右流顺序”输出；
+- 匹配缓冲也有上限（`EUGRAPH_CVP_MAX_BUFFERED_MATCHES`，默认 65536 行）；
+  超限时丢弃缓冲并回退到旧的逐 left-row 重扫路径。这样最坏情况仍有界；
+- `EUGRAPH_CVP_LEGACY_FALLBACK=1` 可恢复旧行为，用于同二进制 A/B。
+
+该回退不改变 CVP 输入/输出语义和行顺序；它只是把“右子计划溢出后重扫多少次”
+从 O(left rows) 降到 O(left chunks)，并在内存上限处保留确定性的旧路径。
+SF30 的对照、剩余计划差异和 Neo4j 计划比较见
+[ldbc-snb-sf30-comparison.md](../../../benchmark/ldbc-snb-sf30-comparison.md)。
 
 ## 2. 目标与非目标
 
@@ -661,7 +683,8 @@ Spill 不是 OS 换页/swap，也不是把整条查询 dump 到磁盘：算子�
 - **VLE 邻接/标签缓存**：预算上限 + 超限停止缓存并回退逐次扫描；不需要 spill。
 - **LeftJoin/SemiJoin 批处理右表物化**：加字节预算，必要时回退逐行相关执行或
   改为分区 spill；不能把右侧无界物化放着不管。
-- **PatternComprehensionFork spool、Materialize/CorrelatedVertexProbe 缓存、
+- **PatternComprehensionFork spool、Materialize/CorrelatedVertexProbe 缓存
+  （CVP 已有 §1.4 的 left-batch 回退，缓存/匹配缓冲上限仍待统一 tracker）、
   ShortestPath BFS/路径、PathCount 缓存**：现有 row/entry 上限保留；后续把关键
   缓存迁移到统一 tracker，并保留“超限禁用缓存/回退执行”的行为。
 - **单行列表/路径/collect 输出膨胀**：需要明确上限或流式协议设计；不是 spill

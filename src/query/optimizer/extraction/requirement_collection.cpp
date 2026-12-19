@@ -3,6 +3,7 @@
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
 #include "query/optimizer/analysis/plan_refs.hpp"
 #include "query/optimizer/extraction/plan_walk.hpp"
+#include "query/planner/bound_expression/bound_binary_op.hpp"
 #include "query/planner/bound_expression/bound_expression_walk.hpp"
 #include <algorithm>
 #include <cstdlib>
@@ -138,6 +139,12 @@ void collectExprReqs(const binder::BoundExpression& expr, PlanRequirements& reqs
     // Sub-expression whose demand is recorded by the enclosing arm (the object
     // of labels()/n:Label needs the label set only, not the whole vertex).
     const binder::BoundExpression* deferred_child = nullptr;
+    // Equality / inequality of two graph entities is identity equality, not an
+    // object-consuming operation. The expression's runtime equality already
+    // folds VertexRef/VertexValue (and EdgeKey/EdgeValue) to their ids; walking
+    // the bare operands through the generic leaf rule would instead demand a
+    // whole VertexValue for every row (SF30 c11's `NOT (person = friend)`).
+    bool identity_comparison_handled = false;
     // A weak access to a key that exists in the weak-space registry may see an
     // __anon__ value on the row; the flat/coalesced column paths cannot count
     // homes, so force whole-vertex evaluation (home resolution) for those keys.
@@ -185,6 +192,20 @@ void collectExprReqs(const binder::BoundExpression& expr, PlanRequirements& reqs
     std::visit(
         [&](const auto& ptr) {
             using T = std::decay_t<decltype(ptr)>;
+            if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundBinaryOp>>) {
+                if (ptr && (ptr->op == cypher::BinaryOperator::EQ || ptr->op == cypher::BinaryOperator::NEQ)) {
+                    auto collect_operand = [&](const binder::BoundExpression& operand) {
+                        binder::BoundTypeKind kind = binder::BoundTypeKind::ANY;
+                        if (isDirectEntityRef(operand, kind))
+                            return;
+                        collectExprReqs(operand, reqs, resolver, current_skip, label_defs);
+                    };
+                    collect_operand(ptr->left);
+                    collect_operand(ptr->right);
+                    identity_comparison_handled = true;
+                }
+                return;
+            }
             if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPropertyRef>>) {
                 if (!ptr)
                     return;
@@ -465,6 +486,8 @@ void collectExprReqs(const binder::BoundExpression& expr, PlanRequirements& reqs
             }
         },
         expr);
+    if (identity_comparison_handled)
+        return;
     forEachSubExpr(expr, [&](const binder::BoundExpression& child) {
         if (deferred_child == &child)
             return;

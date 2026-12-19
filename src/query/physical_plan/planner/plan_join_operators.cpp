@@ -22,6 +22,32 @@ FamilyResult PhysicalPlanner::planJoinOperator(binder::BoundLogicalOperator& op,
                     return std::get<std::string>(left_result);
                 auto lr = extractChildResult(std::move(left_result));
 
+                // The optimizer chooses the join algorithm (Impl candidates +
+                // cost); lowering only instantiates the chosen tag. The
+                // correlated-vertex-probe candidate is offered only for
+                // CrossProduct(CorrelatedSource(edge), LabelScan(v)), so the
+                // column resolution below is a descriptor invariant.
+                auto attr_it = ctx.chosen_join_attrs.find(&v);
+                const auto chosen_tag = attr_it == ctx.chosen_join_attrs.end() ? optimizer::PhysicalOpTag::CrossProduct
+                                                                               : attr_it->second.tag;
+                // CVP boundary: the probe matches its right LabelScan by
+                // vertex id. Properties of that anchor demanded by a Filter
+                // above can be materialised above the probe; extraction has
+                // already decided which flat/coalesced PE columns those are.
+                DeferredSlotSet cvp_deferred_specific;
+                DeferredSlotSet right_deferred_storage;
+                const DeferredSlotSet* right_deferred = deferred;
+                if (chosen_tag == optimizer::PhysicalOpTag::CorrelatedVertexProbe) {
+                    auto defer_it = ctx.split_pe_plans.endpoint_probe_deferrals.find(&v);
+                    if (defer_it != ctx.split_pe_plans.endpoint_probe_deferrals.end() && !defer_it->second.empty()) {
+                        cvp_deferred_specific = defer_it->second;
+                        right_deferred_storage = cvp_deferred_specific;
+                        if (deferred != nullptr)
+                            right_deferred_storage.insert(deferred->begin(), deferred->end());
+                        right_deferred = &right_deferred_storage;
+                    }
+                }
+
                 // Remap right child's column indices: the binder assigns
                 // global indices (0 for left, N for right), but the right
                 // child produces columns starting from 0 locally.
@@ -31,7 +57,7 @@ FamilyResult PhysicalPlanner::planJoinOperator(binder::BoundLogicalOperator& op,
                 Schema right_input_schema;
                 std::vector<binder::BoundType> right_input_types;
                 auto right_result =
-                    planBoundOperator(v.right, store, meta, ctx, right_input_schema, right_input_types, deferred);
+                    planBoundOperator(v.right, store, meta, ctx, right_input_schema, right_input_types, right_deferred);
                 if (std::holds_alternative<std::string>(right_result))
                     return std::get<std::string>(right_result);
                 auto rr = extractChildResult(std::move(right_result));
@@ -51,14 +77,6 @@ FamilyResult PhysicalPlanner::planJoinOperator(binder::BoundLogicalOperator& op,
                 xprod_layout.merge(lr.slot_layout);
                 xprod_layout.merge(rr.slot_layout);
 
-                // The optimizer chooses the join algorithm (Impl candidates +
-                // cost); lowering only instantiates the chosen tag. The
-                // correlated-vertex-probe candidate is offered only for
-                // CrossProduct(CorrelatedSource(edge), LabelScan(v)), so the
-                // column resolution below is a descriptor invariant.
-                auto attr_it = ctx.chosen_join_attrs.find(&v);
-                const auto chosen_tag = attr_it == ctx.chosen_join_attrs.end() ? optimizer::PhysicalOpTag::CrossProduct
-                                                                               : attr_it->second.tag;
                 if (chosen_tag == optimizer::PhysicalOpTag::HashJoin) {
                     auto hash_join = planHonoredHashJoin(v, lr, rr, ctx, attr_it->second.build_left);
                     if (std::holds_alternative<std::string>(hash_join))
@@ -100,8 +118,12 @@ FamilyResult PhysicalPlanner::planJoinOperator(binder::BoundLogicalOperator& op,
                 }
                 auto result = std::move(result_op);
                 result->setEvalContext(ctx.eval_ctx);
-                return PlanOperatorResult{std::move(result), std::move(output_schema), std::move(output_types),
-                                          std::move(xprod_layout)};
+                PlanOperatorResult plan_result{std::move(result), std::move(output_schema), std::move(output_types),
+                                               std::move(xprod_layout)};
+                if (!cvp_deferred_specific.empty())
+                    plan_result = materializeDeferred(std::move(plan_result), ctx, cvp_deferred_specific, store,
+                                                      /*as_late_materialize=*/false);
+                return plan_result;
 
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundLeftJoinOp>>) {
                 if (!val)

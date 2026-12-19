@@ -11,6 +11,7 @@
 #include "query/executor/query_executor.hpp"
 #include "query/physical_plan/explain/explain.hpp"
 #include "query/physical_plan/operator/correlated_source_physical_op.hpp"
+#include "query/physical_plan/operator/correlated_vertex_probe_physical_op.hpp"
 #include "query/physical_plan/operator/expand_physical_op.hpp"
 #include "query/physical_plan/operator/pattern_comprehension_fork_physical_op.hpp"
 #include "query/physical_plan/operator/projection_extract_physical_op.hpp"
@@ -16179,4 +16180,137 @@ TEST_F(QueryExecutorTest, DistinctSpillEarlyLimitCleansFiles) {
     ctx.reset();
     if (std::filesystem::exists(spill_root))
         EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "early LIMIT left Distinct spill files behind";
+}
+
+// ============================================================
+// CorrelatedVertexProbe overflow fallback
+// ============================================================
+
+namespace {
+
+class CvpTestLeftOp : public PhysicalOperator {
+public:
+    explicit CvpTestLeftOp(std::vector<std::pair<VertexId, VertexId>> edges) : edges_(std::move(edges)) {}
+    folly::coro::AsyncGenerator<DataChunk> executeChunk() override {
+        DataChunk chunk;
+        chunk.columns.push_back(Column::flat(binder::BoundTypeKind::INT64, edges_.size()));
+        chunk.columns.push_back(Column::flat(binder::BoundTypeKind::EDGE_KEY, edges_.size()));
+        for (size_t i = 0; i < edges_.size(); ++i) {
+            chunk.columns[0].setValue(i, static_cast<int64_t>(i));
+            chunk.columns[1].setValue(
+                i, Value(EdgeKey{static_cast<EdgeId>(i + 1), edges_[i].first, edges_[i].second, EdgeLabelId{1}}));
+        }
+        chunk.count = edges_.size();
+        chunk.sel = SelectionVector::identity(edges_.size());
+        co_yield std::move(chunk);
+    }
+    std::string toString() const override {
+        return "CvpTestLeft";
+    }
+
+private:
+    std::vector<std::pair<VertexId, VertexId>> edges_;
+};
+
+class CvpTestRightOp : public PhysicalOperator {
+public:
+    CvpTestRightOp(std::vector<VertexId> vids, int* executions) : vids_(std::move(vids)), executions_(executions) {}
+    folly::coro::AsyncGenerator<DataChunk> executeChunk() override {
+        ++*executions_;
+        DataChunk chunk;
+        chunk.columns.push_back(Column::flat(binder::BoundTypeKind::VERTEX_REF, vids_.size()));
+        for (size_t i = 0; i < vids_.size(); ++i)
+            chunk.columns[0].setValue(i, Value(VertexRef{vids_[i]}));
+        chunk.count = vids_.size();
+        chunk.sel = SelectionVector::identity(vids_.size());
+        co_yield std::move(chunk);
+    }
+    std::string toString() const override {
+        return "CvpTestRight";
+    }
+
+private:
+    std::vector<VertexId> vids_;
+    int* executions_;
+};
+
+struct CvpRun {
+    std::vector<std::pair<int64_t, VertexId>> rows;
+    int right_executions = 0;
+};
+
+CvpRun runCvpProbe(const std::vector<std::pair<VertexId, VertexId>>& edges, const std::vector<VertexId>& right_vids) {
+    int executions = 0;
+    auto left = std::make_unique<CvpTestLeftOp>(edges);
+    auto right = std::make_unique<CvpTestRightOp>(right_vids, &executions);
+    Schema left_schema{"rid", "edge"};
+    Schema right_schema{"rv"};
+    std::vector<binder::BoundType> output_types;
+    output_types.push_back(binder::BoundType::Int64());
+    output_types.push_back(binder::BoundType::EdgeKey());
+    output_types.push_back(binder::BoundType::VertexRef());
+    CorrelatedVertexProbePhysicalOp op(std::move(left), std::move(right), /*left_edge_col=*/1,
+                                       /*right_vertex_col=*/0, std::move(left_schema), std::move(right_schema),
+                                       std::move(output_types));
+    CvpRun out;
+    auto gen = op.executeChunk();
+    while (auto chunk = blockingWait(gen.next())) {
+        for (size_t i = 0; i < chunk->count; ++i) {
+            out.rows.emplace_back(std::get<int64_t>(chunk->getValue(0, i)),
+                                  std::get<VertexRef>(chunk->getValue(2, i)).id);
+        }
+    }
+    out.right_executions = executions;
+    return out;
+}
+
+const std::vector<std::pair<VertexId, VertexId>> kCvpLeftEdges{{88001, 88002}, {88003, 88005}};
+const std::vector<VertexId> kCvpRightVids{88001, 88002, 88003, 88004, 88005, 88006, 88007, 88008};
+const std::vector<std::pair<int64_t, VertexId>> kCvpExpected{{0, 88001}, {0, 88002}, {1, 88003}, {1, 88005}};
+
+} // namespace
+
+TEST(CorrelatedVertexProbeFallbackTest, CacheFitsExecutesRightOnce) {
+    ScopedEnvVar cache_cap("EUGRAPH_CVP_CACHE_MAX_ROWS", "64");
+    ScopedEnvVar legacy("EUGRAPH_CVP_LEGACY_FALLBACK", "0");
+    auto run = runCvpProbe(kCvpLeftEdges, kCvpRightVids);
+    EXPECT_EQ(run.right_executions, 1);
+    ASSERT_EQ(run.rows.size(), 4u);
+    // The cache path emits all src matches then all dst matches for each left
+    // row. Each right vertex appears once, so the order is source then dest.
+    EXPECT_EQ(run.rows[0], kCvpExpected[0]);
+    EXPECT_EQ(run.rows[1], kCvpExpected[1]);
+    EXPECT_EQ(run.rows[2], kCvpExpected[2]);
+    EXPECT_EQ(run.rows[3], kCvpExpected[3]);
+}
+
+TEST(CorrelatedVertexProbeFallbackTest, OverflowBatchFallbackExecutesRightOncePerLeftChunk) {
+    ScopedEnvVar cache_cap("EUGRAPH_CVP_CACHE_MAX_ROWS", "4");
+    ScopedEnvVar legacy("EUGRAPH_CVP_LEGACY_FALLBACK", "0");
+    auto run = runCvpProbe(kCvpLeftEdges, kCvpRightVids);
+    // One execution is the doomed cache build (it already sees an 8-row chunk
+    // over the 4-row cap); the batch fallback then scans the right side once for
+    // the whole left chunk instead of once per left row.
+    EXPECT_EQ(run.right_executions, 2);
+    EXPECT_EQ(run.rows, kCvpExpected);
+}
+
+TEST(CorrelatedVertexProbeFallbackTest, LegacyFallbackStillExecutesPerLeftRow) {
+    ScopedEnvVar cache_cap("EUGRAPH_CVP_CACHE_MAX_ROWS", "4");
+    ScopedEnvVar legacy("EUGRAPH_CVP_LEGACY_FALLBACK", "1");
+    auto run = runCvpProbe(kCvpLeftEdges, kCvpRightVids);
+    EXPECT_EQ(run.right_executions, 3);
+    EXPECT_EQ(run.rows, kCvpExpected);
+}
+
+TEST(CorrelatedVertexProbeFallbackTest, MatchBufferOverflowFallsBackToBoundedLegacyPath) {
+    ScopedEnvVar cache_cap("EUGRAPH_CVP_CACHE_MAX_ROWS", "4");
+    ScopedEnvVar max_matches("EUGRAPH_CVP_MAX_BUFFERED_MATCHES", "1");
+    ScopedEnvVar legacy("EUGRAPH_CVP_LEGACY_FALLBACK", "0");
+    auto run = runCvpProbe(kCvpLeftEdges, kCvpRightVids);
+    // The bounded buffer refuses the second match; the chunk falls back to the
+    // per-left-row path, which is also bounded, and results stay identical.
+    // 1 doomed cache build + 1 partial batch scan + 2 per-left-row scans.
+    EXPECT_EQ(run.right_executions, 4);
+    EXPECT_EQ(run.rows, kCvpExpected);
 }

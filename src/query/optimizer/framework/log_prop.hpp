@@ -124,8 +124,9 @@ private:
     LogProp derivePassthrough(const LogProp& input) const;
 
     // Selectivity estimation for filter predicates
-    double estimateSelectivity(const binder::BoundExpression& pred) const;
-    double estimatePropertyRefSelectivity(const binder::BoundPropertyRef& pref) const;
+    double estimateSelectivity(const binder::BoundExpression& pred, const LogProp& input) const;
+    double estimatePropertyRefSelectivity(const binder::BoundPropertyRef& pref, const LogProp& input,
+                                          bool equality) const;
 };
 
 } // namespace optimizer

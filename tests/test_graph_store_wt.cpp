@@ -1,14 +1,43 @@
 #include <gtest/gtest.h>
 
+#include "common/config/env_vars.hpp"
 #include "storage/data/sync_graph_data_store.hpp"
 #include "test_sync_store.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <vector>
 
 using namespace eugraph;
+
+namespace {
+class ScopedEnv {
+public:
+    ScopedEnv(const char* name, const char* value) : name_(name) {
+        const char* old = std::getenv(name);
+        if (old != nullptr) {
+            had_old_ = true;
+            old_ = old;
+        }
+        setenv(name, value, 1);
+    }
+    ~ScopedEnv() {
+        if (had_old_)
+            setenv(name_.c_str(), old_.c_str(), 1);
+        else
+            unsetenv(name_.c_str());
+    }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+private:
+    std::string name_;
+    std::string old_;
+    bool had_old_ = false;
+};
+} // namespace
 
 class WTGraphStoreTest : public ::testing::Test {
 protected:
@@ -886,6 +915,67 @@ TEST_F(WTGraphStoreTest, BatchVertexLabelsStopsCleanlyAtNextVertex) {
     ASSERT_EQ(labels.size(), 2u);
     EXPECT_EQ(labels[0].size(), 2u) << "跨 vid 边界不得误判失败";
     EXPECT_EQ(labels[1].size(), 1u);
+}
+
+TEST_F(WTGraphStoreTest, MatchVertexLabelsBatchMatchesFullFetch) {
+    auto txn = writeTxn();
+    ASSERT_TRUE(store_->insertVertex(
+        txn, 820, std::vector<std::pair<LabelId, Properties>>{{1, Properties{}}, {2, Properties{}}}));
+    ASSERT_TRUE(store_->insertVertex(txn, 821, std::vector<std::pair<LabelId, Properties>>{{1, Properties{}}}));
+    ASSERT_TRUE(store_->insertVertex(txn, 822, {}));
+    commit(txn);
+
+    GraphSession& session = store_->autoSession().get();
+    std::vector<VertexId> vids{820, 821, 822, 999, 821};
+    auto labels = store_->getVertexLabelsBatch(session, vids);
+    auto expect_matches = [&](const std::vector<LabelId>& required, const std::vector<uint8_t>& got) {
+        ASSERT_EQ(got.size(), vids.size());
+        for (size_t i = 0; i < vids.size(); ++i) {
+            bool all = true;
+            for (LabelId need : required)
+                if (labels[i].find(need) == labels[i].end())
+                    all = false;
+            EXPECT_EQ(got[i] != 0, all) << "vid=" << vids[i] << " index=" << i;
+        }
+    };
+
+    {
+        ScopedEnv path(config::kEnvLabelMembershipPath, "label_fwd");
+        expect_matches({1}, store_->matchVertexLabelsBatch(session, vids, {1}));
+        expect_matches({2}, store_->matchVertexLabelsBatch(session, vids, {2}));
+        expect_matches({1, 2}, store_->matchVertexLabelsBatch(session, vids, {1, 2}));
+        expect_matches({10}, store_->matchVertexLabelsBatch(session, vids, {10}));
+        auto all = store_->matchVertexLabelsBatch(session, vids, {});
+        ASSERT_EQ(all.size(), vids.size());
+        for (uint8_t match : all)
+            EXPECT_EQ(match, 1);
+    }
+    {
+        ScopedEnv path(config::kEnvLabelMembershipPath, "summary");
+        expect_matches({1}, store_->matchVertexLabelsBatch(session, vids, {1}));
+        expect_matches({2}, store_->matchVertexLabelsBatch(session, vids, {2}));
+        expect_matches({1, 2}, store_->matchVertexLabelsBatch(session, vids, {1, 2}));
+        expect_matches({10}, store_->matchVertexLabelsBatch(session, vids, {10}));
+    }
+
+    // Label changes are visible to the membership probe via label_fwd, exactly
+    // like the full fetch. Recompute the ground truth after each commit.
+    auto add = writeTxn();
+    ASSERT_TRUE(store_->addVertexLabel(add, 821, 10));
+    commit(add);
+    labels = store_->getVertexLabelsBatch(session, vids);
+    {
+        ScopedEnv path(config::kEnvLabelMembershipPath, "label_fwd");
+        expect_matches({1, 10}, store_->matchVertexLabelsBatch(session, vids, {1, 10}));
+    }
+    auto remove = writeTxn();
+    ASSERT_TRUE(store_->removeVertexLabel(remove, 821, 10));
+    commit(remove);
+    labels = store_->getVertexLabelsBatch(session, vids);
+    {
+        ScopedEnv path(config::kEnvLabelMembershipPath, "label_fwd");
+        expect_matches({1, 10}, store_->matchVertexLabelsBatch(session, vids, {1, 10}));
+    }
 }
 
 // ★ 回归：批量属性前缀扫描同上 ✓

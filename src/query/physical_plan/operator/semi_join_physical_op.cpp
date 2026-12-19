@@ -108,17 +108,8 @@ folly::coro::Task<bool> SemiJoinPhysicalOp::probeExists(VertexId src) {
             for (const auto& entry : *batch) {
                 if (exists_probe_->dst_labels.empty())
                     co_return true;
-                auto labels = co_await store_->getVertexLabelsBatch({entry.neighbor_id});
-                if (labels.empty())
-                    continue;
-                bool all = true;
-                for (LabelId need : exists_probe_->dst_labels) {
-                    if (labels.front().find(need) == labels.front().end()) {
-                        all = false;
-                        break;
-                    }
-                }
-                if (all)
+                auto matches = co_await store_->matchVertexLabelsBatch({entry.neighbor_id}, exists_probe_->dst_labels);
+                if (!matches.empty() && matches.front() != 0)
                     co_return true;
             }
         }

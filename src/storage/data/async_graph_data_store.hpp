@@ -199,6 +199,16 @@ public:
         co_return std::move(result);
     }
 
+    folly::coro::Task<std::vector<uint8_t>>
+    matchVertexLabelsBatch(const std::vector<VertexId>& vids, const std::vector<LabelId>& required_labels) override {
+        auto ids = vids;
+        auto required = required_labels;
+        auto result = co_await dispatch([this, ids = std::move(ids), required = std::move(required)]() {
+            return store_.matchVertexLabelsBatch(session_, ids, required);
+        });
+        co_return std::move(result);
+    }
+
     folly::coro::Task<std::vector<ISyncGraphDataStore::VertexDataBatchEntry>>
     batchGetVertexData(const std::vector<VertexId>& vids) override {
         auto ids = vids;

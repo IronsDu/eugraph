@@ -196,22 +196,14 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
         co_return out;
     };
 
-    auto labelsAllowed = [&](const LabelIdSet& labels) {
-        for (LabelId need : dst_label_ids_) {
-            if (labels.find(need) == labels.end())
-                return false;
-        }
-        return true;
-    };
-
     auto hasDstLabels = [&](VertexId vid) -> folly::coro::Task<bool> {
         if (dst_label_ids_.empty())
             co_return true;
         auto it = dst_label_cache.find(vid);
         if (it != dst_label_cache.end())
             co_return it->second;
-        auto labels = co_await store_.getVertexLabels(vid);
-        const bool ok = labelsAllowed(labels);
+        auto matches = co_await store_.matchVertexLabelsBatch({vid}, dst_label_ids_);
+        const bool ok = !matches.empty() && matches.front() != 0;
         dst_label_cache.emplace(vid, ok);
         co_return ok;
     };
@@ -246,16 +238,16 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
             if (dst_label_cache.find(vid) == dst_label_cache.end() && seen.insert(vid).second)
                 missing.push_back(vid);
             if (missing.size() == kLabelBatch) {
-                auto labels = co_await store_.getVertexLabelsBatch(missing);
+                auto matches = co_await store_.matchVertexLabelsBatch(missing, dst_label_ids_);
                 for (size_t i = 0; i < missing.size(); ++i)
-                    dst_label_cache.emplace(missing[i], labelsAllowed(labels[i]));
+                    dst_label_cache.emplace(missing[i], i < matches.size() && matches[i] != 0);
                 missing.clear();
             }
         }
         if (!missing.empty()) {
-            auto labels = co_await store_.getVertexLabelsBatch(missing);
+            auto matches = co_await store_.matchVertexLabelsBatch(missing, dst_label_ids_);
             for (size_t i = 0; i < missing.size(); ++i)
-                dst_label_cache.emplace(missing[i], labelsAllowed(labels[i]));
+                dst_label_cache.emplace(missing[i], i < matches.size() && matches[i] != 0);
         }
     };
 

@@ -41,6 +41,10 @@ public:
 
 private:
     static constexpr size_t kMaxCachedRows = 65536;
+    static constexpr size_t kMaxBufferedMatches = 65536;
+    static size_t maxCachedRows();
+    static size_t maxBufferedMatches();
+    static bool legacyFallbackEnabled();
 
     std::unique_ptr<PhysicalOperator> left_;
     std::unique_ptr<PhysicalOperator> right_;

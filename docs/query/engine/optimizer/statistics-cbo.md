@@ -396,3 +396,41 @@ query 681/681、optimizer 129/129 通过。SF1 c6 仍约 1.98s、c9 约 1.59s；
   `edge_count / source label vertex count` 估算，缺失才回退默认度数；
 - 修正原实现：未知度数先被默认值填成 10，导致统计永远不生效；
 - 单测：100 source vertices + 500 edges → Expand cardinality 500（5×）。
+
+#### 6.6 标签感知选择性、唯一索引与目的基数上限（2026-12）
+
+SF30 c11 的旧计划在 `Filter(country.name=…)-Expand(company→country)` 上选了
+`IndexProbeJoin`：Country.name 的 IndexScan 反向 Expand 87M 级 `IS_LOCATED_IN`
+得到 683,065 行，再 HashJoin。核查后发现的是几个**通用**估计缺陷，而不是 c11/Country
+的特判：
+
+1. **唯一索引等值选择性**：`estimatePropertyRefSelectivity` 现在结合输入列的
+   `label_ids` 缩小 bind-time property candidates；对 PUBLIC、单 accessor 的
+   unique vertex index 的完整等值，按 `1/|label|`（至少 1 行）计算。vertex index
+   的 key 列存在 `accessors` 而非 `prop_ids`，因此新增
+   `Catalog::hasIndexOnProperty` / `hasUniqueIndexOnProperty`；旧的
+   `Catalog::hasIndex(prop_id)` 保持原语义，只用于 legacy/A-B 路径。
+   `deriveCandidateCardinality` 的 IndexScan 等值 leaf 同样识别唯一等值；
+   非唯一索引/范围仍用 `kIndexedSelectivity` / `kIndexRangeSelectivity`。
+2. **label 传播**：`deriveExpand` 和 `deriveVarLenExpand` 的 forward 分支设置
+   `dstCol.label_ids`；`deriveProject` 对简单变量/列别名传播 `label_ids`。
+   后续 `estimateAvgOutDegree`、属性选择性和父 Expand 不再丢失 source/dst 约束。
+3. **IndexProbe 反查度数**：`avg_out_degree==0` 但 edge_count 已知时，用
+   `sum(edge_count) / target label vertex count`；否则才回退旧的 1.0。
+4. **Expand 目的基数上限**：有真实 edge 统计时，forward Expand 的输出基数
+   不超过目的 label 顶点数（例如 Company→Country ≤ 111）。该上限只在有 edge
+   统计时启用；没有 edge 统计的旧 probe-cascade 单测保持原行为，避免把默认度数
+   也误当成可截断的真实统计。
+
+这些估计只影响 CBO 候选代价/基数；`deriveLabelScan` 的 group LogProp 仍保持
+plan-independent 的标签基数，access-path 专属选择性放在 candidate cardinality，
+避免 `cost_model` 的 IndexScan 代价与 group LP 重复折扣。
+同二进制 A/B：`EUGRAPH_CBO_STATS_FIX_OFF=1` 恢复旧估计，结果不变、只影响计划。
+回归单测：`LogPropTest.LabelAwareUniqueEqualityAndIndexScanCardinality`、
+`LogPropTest.LabelIdsPropagateThroughExpandVarLenAndProject`、
+`LogPropTest.ExpandDestinationCapRequiresEdgeStatistics`、
+`LogPropTest.IndexProbeReverseDegreeUsesEdgeCount`、
+`IndexProbeCascadeTest.ForwardWinsWithEdgeStatsAndDestinationCap`（同时保留
+`ChoosesProbeJoinForLabelledDestination` 的无统计行为）。
+SF30 c11 实测与 Neo4j 计划对照见
+[ldbc-snb-sf30-comparison.md](../../../benchmark/ldbc-snb-sf30-comparison.md)。
