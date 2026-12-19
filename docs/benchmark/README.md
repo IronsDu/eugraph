@@ -6,7 +6,7 @@
 
 | 文档 | 内容 |
 |---|---|
-| [ldbc-snb-sf30-comparison.md](ldbc-snb-sf30-comparison.md) | SF30：complex-10/11/14 同二进制 A/B、优化后 Neo4j 对照、计划/CPU/IO 瓶颈归因 |
+| [ldbc-snb-sf30-comparison.md](ldbc-snb-sf30-comparison.md) | SF30：complex-10/11/14 同二进制 A/B、优化后 Neo4j 对照、计划/CPU/IO 瓶颈归因；附全 21 条探索性性能表 |
 | [ldbc-snb-sf1-comparison.md](ldbc-snb-sf1-comparison.md) | SF1：EuGraph vs Neo4j 同机交错 A/B、21 条读查询、RSS/计划注释 |
 | [ldbc-snb-sf0.1-comparison.md](ldbc-snb-sf0.1-comparison.md) | SF0.1：同口径 A/B、并发 QPS、慢查询/能力缺口 |
 | [methodology/storage-operation-costs.md](methodology/storage-operation-costs.md) | WT seek / IO dispatch 单次成本与语句级归因 |

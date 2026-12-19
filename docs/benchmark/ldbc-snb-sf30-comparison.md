@@ -18,8 +18,10 @@
 > CVP anchor，Neo4j 从路径端点的 Person.id 索引种子），迟物化已把 231,990 行的
 > `a.id` 提前加载移走，但 Expand 后的端点 Filter 仍有第二次加载。详见 §4/§7。
 >
-> 当前只验证目标 3 条查询；全量 21 条语义/EXPLAIN 对照、TCK、ASan 与全量 ctest
-> 尚未执行；本分支未 push/PR/merge。
+> 目标 3 条的正式 warmup 5 / rounds 10 结果与语义核对见 §7.2；全部 21 条的性能/
+> 行数补充表见 §8（warmup 1 + 2 轮，探索性口径，2026-12-19）。全量 21 条语义/
+> EXPLAIN 对照仍未执行；TCK 子集与 CI 结果见 PR #400。本分支已 push，PR #400，
+> 尚未 merge。
 
 ## 1. 数据与环境
 
@@ -140,7 +142,7 @@ server 同机驻留/缓存竞争下的波动；A 侧仍稳定低于 B 侧。此�
 
 行数：10/10、10/10、1/1。目标 3 条语义对照
 `verify_ldbc_results.py`：**3/3 MATCH**。
-全量 21 条语义/EXPLAIN 对照本轮未跑（等待确认后作为交付验证执行）。
+全量 21 条语义/EXPLAIN 对照本轮未跑；全部 21 条的性能/行数补充表见 §8。
 
 ### 3.4 单次 warm PROFILE 的代表值（与 A/B 的 min 分开看）
 
@@ -317,7 +319,7 @@ NodeUniqueIndexSeek b:Person(id) WHERE id IN [三个端点 id]
    OptionalExpand 的直接 lowering 或批量 join 优化；内层 tag/interest pattern
    的批量化。
 4. **验证**：全量 21 条 LDBC 语义/EXPLAIN 对照、受影响 TCK 子集、目标 A/B 的
-   更长轮次；当前仅完成目标 3 条语义 MATCH 与 §3 的 A/B。
+   更长轮次；目标 3 条语义已完成，全 21 条性能/行数补充表见 §8。
 
 ## 6. 证据与复现
 
@@ -353,8 +355,9 @@ python3 scripts/bench_ldbc_ab.py \
 # 然后用相同的交错 warmup/round 循环对 7788/7798 计时。
 ```
 
-未执行项：全量 21 条语义/EXPLAIN、全量 A/B、TCK、ASan、全量 ctest。
-本分支未 push/PR/merge；导入错误分类缺陷未修。
+首轮结束时未执行项：全量 21 条语义/EXPLAIN、全量 A/B、TCK、ASan、全量 ctest；
+后续状态见 §7.3/§8 与 PR #400。分支已 push，PR #400（未 merge）；导入错误分类
+缺陷另见 [known-defects #16](../development/known-defects.md)。
 
 ## 7. 后续：CVP 右锚点与 friend 属性迟物化（2026-12-18）
 
@@ -435,8 +438,8 @@ read_bytes 约 25KB/45KB/79KB（每查询平均）。两边当前都不是持续
 
 - 未实现：c14 端点 id 索引种子；c11 VLE 的 BFS/distinct 唯一语义；c10 label
   bitmap 缓存提案（用户已决定先不做）；CVP 预扫描跳过。
-- 未执行：同二进制交错 A/B（本轮无开关）、全量 21 条语义/EXPLAIN、全量 A/B、
-  TCK、ASan、全量 ctest。
+- 未执行：同二进制交错 A/B（本轮无开关）、全量 21 条语义/EXPLAIN（全 21
+  性能/行数见 §8）、全量 A/B。受影响 TCK 子集与 CI（含 ASan）结果见 PR #400。
 - 证据文件（`/home/dodo/sf30-opt-artifacts/`）：
   `optimized_vs_neo4j_late_mat_final.{json,txt}`、
   `optimized_vs_neo4j_final_fix.{json,txt}`、
@@ -447,7 +450,8 @@ read_bytes 约 25KB/45KB/79KB（每查询平均）。两边当前都不是持续
   `profile_c{10,11,14}_late_mat_final.txt`、
   `profile_c{10,11,14}_after_final_fix.txt`、
   `late_mat_final_build.log`、`review_fix_build.log`、`review_fix_test_optimizer.txt`、
-  `review_fix_test_query_executor.txt`、`review_fix_tck.log`；迟物化前二进制保留为
+  `review_fix_test_query_executor.txt`、`review_fix_tck.log`、
+  `bench_all21_sf30_r2_resume.{json,txt}`；迟物化前二进制保留为
   `eugraph-server-pre-late-mat`。
 
 ### 7.4 代码评审发现（2026-12-18）
@@ -474,3 +478,63 @@ read_bytes 约 25KB/45KB/79KB（每查询平均）。两边当前都不是持续
   `DemandClassificationTest.EdgeEqualityIsIdentityOnly`、
   `VertexEqualityStillCollectsPropertyOperand` 与 CVP guard 单测；CVP physical
   end-to-end/未选中分支与 coalesce forwarding 的专门单测仍未补齐。
+
+## 8. 全 21 条 SF30 性能对比（2026-12-19，探索性）
+
+§7.2 的目标 3 条仍是正式的 warmup 5 / rounds 10 结果；本节补充**全部 21 条**
+（complex-1..14、short-1..7）的 eugraph vs Neo4j 对照。SF30 的 c3/c5/c9 单条
+就是分钟级，因此这里使用较短的探索性口径：
+
+- 每个查询 **warmup 1 + 2 轮计时**（脚本 `scripts/bench_ldbc_ab.py`），每条查询
+  新建连接；两引擎在同轮交错执行；使用 §文档开头的固定参数；
+- eugraph：PR #400 最终代码构建的 server（2026-12-18 20:30，数据目录
+  `/home/dodo/eugraph-sf30-opt-data`）；Neo4j：SF30 实例（Bolt 8689）；
+- 无查询超时；脚本的 `--timeout 900` 仅作连接超时，不设置查询中止时限；
+- 运行窗口：2026-12-19 09:38–11:24（约 1h46m）；**21/21 条 rows 一致**；
+- 结果文件：`/home/dodo/sf30-opt-artifacts/bench_all21_sf30_r2_resume.{json,txt}`。
+
+命令：
+
+```bash
+python3 scripts/bench_ldbc_ab.py \
+  --queries-dir /home/dodo/code/fuck/ldbc_snb_interactive_v1_impls/cypher/queries \
+  --eg-uri bolt://127.0.0.1:7788 --eg-db sf30 \
+  --neo-uri bolt://127.0.0.1:8689 --neo-db neo4j \
+  --neo4j-id-type int --warmup 1 --rounds 2 --timeout 900 \
+  --json /home/dodo/sf30-opt-artifacts/bench_all21_sf30_r2_resume.json
+```
+
+由于只有两轮计时且 warmup 较少，本表会受 JIT/cache 热态影响，不能替代 §7.2
+的目标 3 正式结果；目标 3 应以 §7.2 为准。以下 `eugraph`/`Neo4j` 为轮的 min，
+`eg/neo` 为 eugraph min / Neo4j min（与 §3/§7 同向；不是脚本 stdout 中的
+Neo4j/eugraph ratio）。p50 与完整数据在 JSON 中。
+
+| query | rows | eugraph | Neo4j | eg/neo |
+|---|---:|---:|---:|---:|
+| complex-1 | 20 | 166.68 | 429.38 | 0.39× |
+| complex-10 | 10 | 676.33 | 702.45 | 0.96× |
+| complex-11 | 10 | 38.83 | 27.56 | 1.41× |
+| complex-12 | 12 | 389.15 | 274.03 | 1.42× |
+| complex-13 | 1 | 1.34 | 3.36 | 0.40× |
+| complex-14 | 1 | 61.76 | 26.22 | 2.36× |
+| complex-2 | 20 | 93.82 | 42.99 | 2.18× |
+| complex-3 | 16 | 85524.63 | 457437.78 | 0.19× |
+| complex-4 | 10 | 113.16 | 39.69 | 2.85× |
+| complex-5 | 20 | 359920.78 | 496581.71 | 0.72× |
+| complex-6 | 10 | 2616.86 | 16336.77 | 0.16× |
+| complex-7 | 20 | 15.86 | 9.21 | 1.72× |
+| complex-8 | 20 | 4.75 | 4.64 | 1.02× |
+| complex-9 | 20 | 76885.50 | 555328.20 | 0.14× |
+| short-1 | 1 | 1.88 | 2.86 | 0.66× |
+| short-2 | 10 | 4.48 | 4.77 | 0.94× |
+| short-3 | 13 | 2.01 | 3.45 | 0.58× |
+| short-4 | 1 | 1.12 | 2.58 | 0.43× |
+| short-5 | 1 | 1.46 | 3.06 | 0.48× |
+| short-6 | 1 | 1.71 | 2.99 | 0.57× |
+| short-7 | 0 | 1.64 | 2.66 | 0.62× |
+
+complex 合计 **526,509.44 vs 1,527,243.98 ms（eg/neo 0.34×）**；short 合计
+**14.30 vs 22.36 ms（0.64×）**。complex 合计被 c3/c5/c9 主导（eugraph 分别
+85.5s / 359.9s / 76.9s），不能当作单一性能指标。目标 3 在本表为
+0.96×/1.41×/2.36×，与 §7.2 正式表的 0.99×/1.63×/3.02× 接近但不等价。
+本表只核对每查询 rows；全量 21 条逐行语义/EXPLAIN 对照仍未执行。
