@@ -4,6 +4,7 @@
 #include "query/optimizer/analysis/index_condition.hpp"
 #include "query/optimizer/analysis/order_analysis.hpp"
 #include "query/optimizer/analysis/slot_refs.hpp"
+#include "query/optimizer/framework/log_prop.hpp"
 #include "query/optimizer/framework/memo.hpp"
 #include "query/optimizer/framework/order_key.hpp"
 #include "query/planner/bound_expression/bound_column_ref.hpp"
@@ -146,6 +147,13 @@ std::vector<std::unique_ptr<GroupExpr>> GenerateOrderedProbeJoinRule::substitute
 
     const auto* sort = std::get_if<std::unique_ptr<binder::BoundSortOp>>(&expr.op);
     if (sort == nullptr || !*sort)
+        return {};
+    // The index-ordered access path pays a fixed hash/index setup and can only
+    // stop at operator output-chunk boundaries. Below one default output chunk
+    // the dynamic-boundary TopN plan is cheaper; keep the ordered-probe candidate
+    // for larger inputs where the early stop can amortize.
+    const LogProp& sort_input_lp = memo.getGroup(expr.child_groups[0]).getLogProp(memo, memo.getCatalog());
+    if (sort_input_lp.cardinality < kMinLargeInputRows)
         return {};
     // This candidate exists to turn the fused LIMIT into an early stop.
     if (!(*sort)->top_n.has_value()) {

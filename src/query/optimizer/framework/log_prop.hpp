@@ -14,6 +14,13 @@
 namespace eugraph {
 namespace optimizer {
 
+/// Conservative scale floor for optimizer candidates that replace a per-row
+/// correlated/scan plan with a global scan plus new hash/index setup. The
+/// executor emits work in operator output chunks (default 131,072 rows); below
+/// one chunk the setup is not amortized and the old plan wins in calibration.
+/// This is a rule-level scale guard, not a query switch or a full cost model.
+inline constexpr double kMinLargeInputRows = 131'072.0;
+
 // ============================================================
 // ColumnInfo — schema entry for one output column (Columbia: ATTRIBUTE)
 //

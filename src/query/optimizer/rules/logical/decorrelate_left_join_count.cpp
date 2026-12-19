@@ -1,6 +1,7 @@
 #include "query/optimizer/rules/logical/decorrelate_left_join_count.hpp"
 
 #include "common/config/env_vars.hpp"
+#include "query/optimizer/framework/log_prop.hpp"
 #include "query/optimizer/framework/memo.hpp"
 #include "query/planner/bound_expression/bound_binary_op.hpp"
 #include "query/planner/bound_expression/bound_column_ref.hpp"
@@ -293,6 +294,13 @@ std::vector<std::unique_ptr<GroupExpr>> DecorrelateLeftJoinCountRule::substitute
 
     const auto left_aggregate = uniqueAggregate(memo, left_gid);
     if (!left_aggregate)
+        return {};
+    // The decorrelation trade (global friend-message scan and hash join) only
+    // pays off when the per-left-row correlated plan would be re-executed for a
+    // large left side. Stay with the original LeftJoin below one output chunk;
+    // this keeps small inputs on the original plan without special-casing data.
+    const double left_rows = memo.getGroup(left_gid).getLogProp(memo, memo.getCatalog()).cardinality;
+    if (left_rows < kMinLargeInputRows)
         return {};
     const binder::BoundAggregateOp& l_agg = **left_aggregate;
     if (l_agg.group_keys.size() != 1 || l_agg.aggregates.size() != 1)

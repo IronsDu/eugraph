@@ -7184,12 +7184,18 @@ BoundLogicalOperator makeOrderedProbePlan(bool with_limit, bool sort_ascending) 
     return BoundLogicalOperator(std::move(sort));
 }
 
+void configureLargeOrderedProbeStats(catalog::Catalog& catalog) {
+    catalog.setLabelStats(LabelId{5}, 1'000'000);
+    catalog.setEdgeLabelStats(EdgeLabelId{3}, 10'000'000, 10.0);
+}
+
 } // namespace
 
 TEST(GenerateOrderedProbeJoinTest, ProducesDirectionAwareProbeCandidate) {
     auto schema = makeOrderedProbeCatalogSchema();
     catalog::Catalog catalog;
     catalog.load(schema);
+    configureLargeOrderedProbeStats(catalog);
 
     BoundLogicalOperator root = makeOrderedProbePlan(/*with_limit=*/true, /*sort_ascending=*/false);
     Memo memo;
@@ -7223,6 +7229,7 @@ TEST(GenerateOrderedProbeJoinTest, RefusesWhenOrderOrWindowDoesNotMatch) {
     auto schema = makeOrderedProbeCatalogSchema();
     catalog::Catalog catalog;
     catalog.load(schema);
+    configureLargeOrderedProbeStats(catalog);
 
     auto run = [&](bool with_limit, bool sort_ascending) {
         BoundLogicalOperator root = makeOrderedProbePlan(with_limit, sort_ascending);
@@ -7236,6 +7243,21 @@ TEST(GenerateOrderedProbeJoinTest, RefusesWhenOrderOrWindowDoesNotMatch) {
     };
     EXPECT_EQ(run(/*with_limit=*/true, /*sort_ascending=*/true), 0u) << "DESC index cannot provide ASC order";
     EXPECT_EQ(run(/*with_limit=*/false, /*sort_ascending=*/false), 0u) << "candidate is for limit windows";
+}
+
+TEST(GenerateOrderedProbeJoinTest, RefusesBelowScaleGuard) {
+    auto schema = makeOrderedProbeCatalogSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    BoundLogicalOperator root = makeOrderedProbePlan(/*with_limit=*/true, /*sort_ascending=*/false);
+    Memo memo;
+    memo.setCommuteSafe(true);
+    memo.setCatalog(&catalog);
+    GroupId root_gid = memo.copyIn(root);
+    GroupExpr& sort_expr = memo.getExpr(memo.getGroup(root_gid).logical_exprs.at(0));
+    GenerateOrderedProbeJoinRule rule;
+    EXPECT_TRUE(rule.substitute(sort_expr, memo).empty());
 }
 
 // ============================================================
@@ -8042,6 +8064,7 @@ void buildCountLeftJoinShape(Memo& memo, GroupId& final_gid, bool count_post = t
     friend_scan.variable = "friend";
     friend_scan.column_index = 0;
     friend_scan.slot_id = binder::SlotId{20};
+    friend_scan.label_ids = {LabelId{5}};
     GroupId friend_gid = addC5TestGroup(memo, binder::BoundLogicalOperator(std::move(friend_scan)), {});
     ASSERT_NE(friend_gid, INVALID_GROUP_ID);
 
@@ -8162,6 +8185,8 @@ TEST(DecorrelateLeftJoinCountRuleTest, RewritesCountLeftJoinIntoUnion) {
     Memo memo;
     memo.setCommuteSafe(true);
     catalog::Catalog catalog;
+    catalog.setLabelStats(LabelId{5}, 1'000'000);
+    catalog.setEdgeLabelStats(EdgeLabelId{3}, 10'000'000, 10.0);
     memo.setCatalog(&catalog);
     GroupId final_gid = INVALID_GROUP_ID;
     buildCountLeftJoinShape(memo, final_gid);
@@ -8182,6 +8207,19 @@ TEST(DecorrelateLeftJoinCountRuleTest, RewritesCountLeftJoinIntoUnion) {
         }
     }
     EXPECT_TRUE(found_union);
+}
+
+TEST(DecorrelateLeftJoinCountRuleTest, RefusesBelowScaleGuard) {
+    Memo memo;
+    memo.setCommuteSafe(true);
+    catalog::Catalog catalog;
+    memo.setCatalog(&catalog);
+    GroupId final_gid = INVALID_GROUP_ID;
+    buildCountLeftJoinShape(memo, final_gid);
+
+    GroupExpr& final_expr = memo.getExpr(memo.getGroup(final_gid).logical_exprs.at(0));
+    DecorrelateLeftJoinCountRule rule;
+    EXPECT_TRUE(rule.substitute(final_expr, memo).empty());
 }
 
 TEST(DecorrelateLeftJoinCountRuleTest, RefusesNonCountAggregate) {
