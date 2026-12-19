@@ -24,7 +24,7 @@
 > | 13 | 零或多跳 VLE lowering 丢谓词 | ✅ 已修复（2026-11-29） |
 > | 14 | dynamic-key IndexJoin 缺 source key 列导致规划失败（#345） | ⏳ 待办 |
 > | 15 | 批量导入 RPC 超时/断连后的重复边风险（#392 后续） | ⏳ 待办（需幂等标识） |
-> | 16 | 批量导入失败的首个 WT_ROLLBACK 丢失，loader 收到 Unknown/22 不重试 | ⏳ 待定位（数据已恢复） |
+> | 16 | 批量导入失败的首个 WT_ROLLBACK 丢失，loader 收到 Unknown/22 不重试 | ⏳ 待定位（数据已恢复；Issue #401） |
 >
 > 新会话的待办入口见 [roadmap.md](optimizer-roadmap.md) §3。
 
@@ -524,6 +524,8 @@ WT_ROLLBACK 没有传到 `BatchImportException`，变成了后续的 Unknown/22�
 batch commit 失败时丢失底层 WT 错误并让 loader 重试；本次 SF30 导入发生在该修复之后，
 仍出现首个 WT_ROLLBACK 未粘住、最终变成 Unknown/22 的残余路径。因此 #16 不按
 “已修复”处理，需单独定位或作为 #392 的回归复核。
+
+**跟踪 issue**：[#401](https://github.com/IronsDu/eugraph/issues/401)（本 PR 不修复）。
 
 **证据**：`/home/dodo/sf30-opt-import.log`（loader 错误与已提交行进度）、
 `/home/dodo/eugraph-sf30-opt-server.log`（`table_put edge_index -31800`）。
