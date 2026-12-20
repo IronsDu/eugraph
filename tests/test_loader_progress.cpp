@@ -45,6 +45,37 @@ std::string stripAnsi(std::string_view text) {
     return out;
 }
 
+/// 模拟 `std::cerr` 的 unitbuf 输出：每次 insertion 都可能触发一次底层写入。
+/// 交互进度每帧必须只写一次，否则终端会在擦除与重画之间显示空白帧。
+class CountingStreamBuf : public std::streambuf {
+public:
+    std::size_t write_calls = 0;
+    std::string data;
+
+    void reset() {
+        write_calls = 0;
+        data.clear();
+    }
+
+protected:
+    std::streamsize xsputn(const char* s, std::streamsize n) override {
+        ++write_calls;
+        data.append(s, static_cast<std::size_t>(n));
+        return n;
+    }
+
+    int overflow(int ch) override {
+        if (ch == traits_type::eof())
+            return traits_type::not_eof(ch);
+        data.push_back(static_cast<char>(ch));
+        return ch;
+    }
+
+    int sync() override {
+        return 0;
+    }
+};
+
 } // namespace
 
 namespace {
@@ -311,4 +342,23 @@ TEST(ProgressInteractiveTest, UnknownTotalsDoNotClaimPercentOrFullBar) {
     const std::string plain = stripAnsi(text);
     EXPECT_NE(plain.find("total unknown"), std::string::npos) << plain;
     EXPECT_EQ(plain.find("100%"), std::string::npos) << "未知总数不得显示 100% 假进度\n" << plain;
+}
+
+TEST(ProgressInteractiveTest, EachFrameIsOneBufferedWriteWithoutFullBlockErase) {
+    CountingStreamBuf buf;
+    std::ostream out(&buf);
+    out << std::unitbuf;
+
+    ProgressReporter progress(ProgressMode::AUTO, out, /*force_interactive=*/true);
+    progress.beginPhase("vertices", "labels", {{"Person", 1, 200, ""}});
+    progress.beginFile("Person", "person.csv", 200);
+    buf.reset();
+
+    progress.addRows("Person", "person.csv", 50);
+    progress.flush();
+
+    EXPECT_EQ(buf.write_calls, 1u) << "一帧被拆成了多次写入；unitbuf 终端会在擦除与重画之间显示空白帧";
+    EXPECT_EQ(buf.data.find("\x1b[J"), std::string::npos) << "稳定刷新帧不应整块清屏（ESC[J]）；应逐行覆盖并清行尾";
+    EXPECT_NE(buf.data.find("\x1b[K"), std::string::npos) << "逐行覆盖必须清行尾，避免旧行尾残留";
+    EXPECT_NE(stripAnsi(buf.data).find("25%"), std::string::npos) << buf.data;
 }
