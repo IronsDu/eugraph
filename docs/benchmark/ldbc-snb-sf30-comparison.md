@@ -29,6 +29,12 @@
 > 由通用 scale guard 回退到旧计划，SF30 仍保留有序 probe 与 c5 去相关；最终
 > 两引擎数据见 [SF1 报告](ldbc-snb-sf1-comparison.md)。
 
+> **2026-12-20 后续（移除 import-time property bounds）**：已删除 loader →
+> schema-relations sidecar → GraphManager/GraphSchema/Catalog/LogProp 的属性范围统计
+> 链路。随后复核 complex-2/3/5/9：计划未变（c9 仍为 ordered-prefix + Message
+> creationDate range index，c5 仍为 UnionAll）；未见该统计在当前查询上的可测
+> 计划/性能收益，未创建运行时统计 issue。
+
 ## 1. 数据与环境
 
 ### 1.1 数据

@@ -3,6 +3,12 @@
 > 状态：PR #402 测量记录（2026-12-20，测量提交 `fbcbc724`）。
 > 相关 issue：SF10 complex-5 的 count-left-join 去相关回退 [#403](https://github.com/IronsDu/eugraph/issues/403)。
 
+> **2026-12-20 后续（移除 import-time property bounds）**：本表使用带属性范围
+> sidecar 的构建测得。随后已删除该统计链路并复核 complex-2/3/5/9：计划完全一致
+> （c9 仍为 ordered-prefix）；eugraph-only（warmup 1 + iters 2）c9 为
+> **791.7 → 800.3 ms**（删除前 → 删除后，min；轮间噪声），未观察到该统计在
+> 当前查询上的计划/性能收益，因此未创建运行时统计 issue。
+
 - 日期：2026-12-20
 - 数据集：`/home/dodo/下载/social_network-sf10-CsvComposite-LongDateFormatter`（CsvComposite / LongDateFormatter）
 - eugraph 数据目录：`/home/dodo/eugraph-sf10-opt-data`，graph `sf10`；**29,987,835 顶点 / 176,623,433 边 / 17 个索引 PUBLIC**。

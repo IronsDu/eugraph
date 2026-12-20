@@ -1,6 +1,6 @@
 # Ordered-probe join 与 count-left-join 去相关
 
-> 状态：当前实现记录（2026-12-20，含小输入 scale guard）。
+> 状态：当前实现记录（2026-12-20，含小输入 scale guard，已移除 property-bounds sidecar）。
 > 目标：为 LDBC complex-9 的有序消息流与 complex-5 的
 > `OPTIONAL MATCH ... count(post)` 提供通用计划候选；不引入派生 label 或边端点
 > label 推断，也不按 query id / query text 特判。
@@ -16,9 +16,8 @@
 | 执行 | `physical_plan` | 只消费 descriptor；不重新判断形状/标签/成本 |
 
 本实现**不启用** `EUGRAPH_DERIVED_LABEL_PROBE` 或任何 derived-label / edge-endpoint
-label 推理；也没有 schema-relations 的 `derived` / `edges` 消费路径。
-`schema-relations` sidecar 仅保留可选的 import-time **property bounds**（属性范围
-统计，用于索引范围选择率）。
+label 推理；也不读取 schema-relations `derived` / `edges`，并且不使用/不加载
+import-time property bounds。索引范围选择率使用固定的保守常量。
 
 ## 2. count-left-join 去相关
 
@@ -141,8 +140,6 @@ label 推断。
 
 保留的通用估计改进：
 
-- import-time property bounds：索引范围选择率（数值属性 min/max；索引 scan 与
-  CBO 共用）；
 - NDV 传播：`ColumnInfo.ndv` 经 Project/Distinct/Aggregate collect/Unwind 传播；
   Distinct 优先使用输入 NDV 作为上界；
 - Aggregate group-key 的 label/NDV 基数（显式 label）；Unwind 使用 list length；
@@ -152,10 +149,21 @@ label 推断。
 第二组估计开关 `EUGRAPH_CBO_V2_OFF=1` 可关闭这些第二轮修正；更早的估计基线由
 `EUGRAPH_CBO_STATS_FIX_OFF=1` 控制。只影响计划/基数，结果不变。
 
+> **2026-12-20 移除 import-time property bounds**：原 loader → sidecar → GraphManager →
+> Catalog → LogProp 的属性范围统计已全部移除。原因是它只在 import 时生成，后续写入
+> 会陈旧且没有失效/刷新路径，而且当前只有 `vertexPropertyRange` 有 CBO 消费者、
+> 边属性范围无消费者。移除后索引范围选择率回到固定 10%。同条件的相关查询复核
+> （SF30/SF10 的 c2/c3/c5/c9）计划完全一致（c9 仍为 ordered prefix，c5 仍为
+> UnionAll）；c9 同数据旧/新二进制复测为 SF10 791.7→800.3ms、SF30
+> 859.5→870.1ms（min，约 1% 噪声；SF30 为 warmup 3 + iters 10，SF10 为
+> warmup 1 + iters 2）。未观察到该统计在 LDBC 读查询上的可测收益，
+> 因此本次未创建运行时统计 issue。
+
 ## 6. 验证与性能
 
-- 单测：`optimizer_tests` **263/263**（含 scale guard 正/反向用例）；
-  `query_executor_tests` **819/819**；`metadata_tests` **23/23**（2026-12-20）。
+- 单测：`optimizer_tests` **262/262**（含 scale guard 正/反向用例）；
+  `query_executor_tests` **819/819**；`metadata_tests` **20/20**；
+  `loader_integration_tests` **62/62**（2026-12-20，移除属性范围 sidecar 后）。
 - 语义：SF1 与 SF0.1 全 21 条对 Neo4j **21/21 MATCH**；SF30 全 21 条 rows
   与 baseline 一致（c9 逐行一致）。
 - SF30（eugraph-only，warmup 1 + 2 轮）：c3 **66,830.40 ms**、c5
