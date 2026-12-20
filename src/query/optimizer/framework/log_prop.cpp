@@ -57,9 +57,9 @@ bool cboStatsFixesEnabled() {
     return !(std::strcmp(value, "1") == 0 || std::strcmp(value, "true") == 0 || std::strcmp(value, "TRUE") == 0);
 }
 
-/// Second-round estimate fixes: endpoint-aware degrees, loader property bounds
-/// and probe-join join-key selectivity. Kept behind a separate A/B switch so
-/// the older CBO_STATS_FIX baseline stays reproducible with the same binary.
+/// Second-round estimate fixes: endpoint-aware degrees and probe-join join-key
+/// selectivity. Kept behind a separate A/B switch so the older CBO_STATS_FIX
+/// baseline stays reproducible with the same binary.
 bool cboV2Enabled() {
     const char* value = std::getenv(config::kEnvCboV2Off);
     if (value == nullptr || *value == '\0')
@@ -973,7 +973,7 @@ LogProp LogPropDeriver::deriveIndexProbe(const binder::BoundIndexProbeOp& op) co
             selected_target_rows = 1.0;
         }
     } else if (op.lower || op.upper) {
-        selected_target_rows = target_label_rows * indexRangeSelectivity(op);
+        selected_target_rows = target_label_rows * kIndexRangeSelectivity;
     }
 
     double avg_deg = 1.0; // one edge per probe row is the common case
@@ -1028,56 +1028,6 @@ LogProp LogPropDeriver::deriveIndexProbe(const binder::BoundIndexProbeOp& op) co
     push_vertex(op.source_variable, {});
     lp.valid = true;
     return lp;
-}
-
-double LogPropDeriver::indexRangeSelectivity(const binder::BoundIndexProbeOp& op) const {
-    if (!cboStatsFixesEnabled() || !cboV2Enabled() || catalog_ == nullptr || op.equality.has_value() ||
-        op.index_property_name.empty() || op.target_label_ids.empty()) {
-        return kIndexRangeSelectivity;
-    }
-
-    auto selectivity_for = [&](const PropertyRangeStats& stats) -> std::optional<double> {
-        if (!stats.valid || !(stats.max_value > stats.min_value))
-            return std::nullopt;
-        double lo = stats.min_value;
-        double hi = stats.max_value;
-        if (op.lower) {
-            auto value = numericPropertyValue(*op.lower);
-            if (!value)
-                return std::nullopt;
-            lo = std::max(lo, *value);
-        }
-        if (op.upper) {
-            auto value = numericPropertyValue(*op.upper);
-            if (!value)
-                return std::nullopt;
-            hi = std::min(hi, *value);
-        }
-        if (!op.lower && !op.upper)
-            return 1.0;
-        if (hi < lo)
-            return 0.0;
-        return (hi - lo) / (stats.max_value - stats.min_value);
-    };
-
-    double weighted = 0.0;
-    double total_rows = 0.0;
-    for (LabelId lid : op.target_label_ids) {
-        const uint64_t rows = catalog_->getVertexCount(lid);
-        const PropertyRangeStats* stats = catalog_->vertexPropertyRange(lid, op.index_property_name);
-        if (rows == 0 || stats == nullptr) {
-            return kIndexRangeSelectivity;
-        }
-        auto sel = selectivity_for(*stats);
-        if (!sel)
-            return kIndexRangeSelectivity;
-        weighted += static_cast<double>(rows) * *sel;
-        total_rows += static_cast<double>(rows);
-    }
-    if (total_rows <= 0.0)
-        return kIndexRangeSelectivity;
-    const double floor = 1.0 / total_rows;
-    return std::clamp(weighted / total_rows, floor, 1.0);
 }
 
 double LogPropDeriver::estimateIndexProbeJoinRows(const binder::BoundIndexProbeJoinOp& op, const LogProp& columns_lp,

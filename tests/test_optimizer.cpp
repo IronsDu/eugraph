@@ -4154,41 +4154,6 @@ TEST(IndexProbeCascadeTest, ChoosesProbeJoinForLabelledDestination) {
     EXPECT_EQ(chosen_plan->children[1]->tag, PhysicalOpTag::IndexProbe);
 }
 
-TEST(ProbeJoinCardinalityTest, IndexRangeUsesPropertyBounds) {
-    auto schema = makeProbeCatalogSchema();
-    schema->vertex_property_ranges[LabelId{10}]["creationDate"] = PropertyRangeStats{true, /*min=*/0.0, /*max=*/1000.0};
-    catalog::Catalog catalog;
-    catalog.load(schema);
-    catalog.setLabelStats(LabelId{10}, 1000);
-
-    auto probe = std::make_unique<BoundIndexProbeOp>();
-    probe->source_variable = "friend";
-    probe->target_variable = "message";
-    probe->target_label_ids = {LabelId{10}};
-    probe->index_property_name = "creationDate";
-    probe->lower = PropertyValue{int64_t{100}};
-    probe->upper = PropertyValue{int64_t{150}};
-
-    LogPropDeriver deriver(&catalog);
-    LogProp with_stats = deriver.derive(BoundLogicalOperator(std::move(probe)), {});
-    EXPECT_NEAR(with_stats.cardinality, 50.0, 1e-6) << "5% of the Message label, one edge per row";
-
-    auto fallback_probe = std::make_unique<BoundIndexProbeOp>();
-    fallback_probe->source_variable = "friend";
-    fallback_probe->target_variable = "message";
-    fallback_probe->target_label_ids = {LabelId{10}};
-    fallback_probe->index_property_name = "creationDate";
-    fallback_probe->lower = PropertyValue{int64_t{100}};
-    fallback_probe->upper = PropertyValue{int64_t{150}};
-    auto schema_without_stats = makeProbeCatalogSchema();
-    catalog::Catalog catalog_without_stats;
-    catalog_without_stats.load(schema_without_stats);
-    catalog_without_stats.setLabelStats(LabelId{10}, 1000);
-    LogPropDeriver fallback_deriver(&catalog_without_stats);
-    LogProp fallback = fallback_deriver.derive(BoundLogicalOperator(std::move(fallback_probe)), {});
-    EXPECT_NEAR(fallback.cardinality, 100.0, 1e-6) << "the historical 10% convention remains the fallback";
-}
-
 TEST(ProbeJoinCardinalityTest, UsesAnchorSetOverJoinKeyDomain) {
     auto schema = makeProbeCatalogSchema();
     catalog::Catalog catalog;

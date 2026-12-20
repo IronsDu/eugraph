@@ -142,9 +142,6 @@ private:
     /// Logical row count is bounded by the probe side (vertex-key join).
     LogProp deriveIndexProbeJoin(const binder::BoundIndexProbeJoinOp& op, const LogProp& anchor,
                                  const LogProp& probe_input) const;
-    /// Selectivity of an index range from the optional import-time property
-    /// bounds; falls back to the historical constant when unavailable.
-    double indexRangeSelectivity(const binder::BoundIndexProbeOp& op) const;
     /// Vertex-key hash join: each probe row matches if its source vertex is in
     /// the anchor set. Uses the source label cardinality as the key domain and
     /// falls back to the probe cardinality when no label statistics exist.

@@ -88,8 +88,8 @@ inline constexpr const char* kEnvLabelMembershipPath = "EUGRAPH_LABEL_MEMBERSHIP
 /// (default on). Used only to compare old and new plan estimates with the same
 /// binary; it is not a query switch.
 inline constexpr const char* kEnvCboStatsFixOff = "EUGRAPH_CBO_STATS_FIX_OFF";
-/// A/B diagnostic: disable the second-round estimate fixes (import-time
-/// property bounds, NDV/label-aware aggregate and distinct estimates, and
+/// A/B diagnostic: disable the second-round estimate fixes (NDV/label-aware
+/// aggregate and distinct estimates, probe-join join-key selectivity and
 /// multi-key equality join selectivity). Default on; the older CBO_STATS_FIX
 /// switch remains the baseline for the earlier label-aware fixes.
 inline constexpr const char* kEnvCboV2Off = "EUGRAPH_CBO_V2_OFF";

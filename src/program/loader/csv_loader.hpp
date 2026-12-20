@@ -126,17 +126,6 @@ struct SchemaConfig {
     std::unordered_map<std::string, std::vector<PropertySpec>> merged_properties;
 };
 
-/// One numeric property's import-time min/max bounds. The loader records these
-/// as advisory planning statistics in the optional schema-relations sidecar;
-/// derived labels receive the bounds of every child file that produces them.
-struct PropertyStatsEntry {
-    std::string label;
-    std::string property;
-    bool edge = false;
-    double min_value = 0.0;
-    double max_value = 0.0;
-};
-
 /// 解析 --schema JSON 并做完整校验（文件存在性、pk 引用、端点标签、冲突等）。
 /// 失败抛 std::runtime_error，消息含文件/标签/字段名。
 ///
@@ -150,19 +139,6 @@ SchemaConfig loadSchemaConfig(const std::filesystem::path& schema_path, const st
 
 /// 某个文件的有效 CSV 方言 = schema 全局默认 + 文件级覆盖。
 CsvDialect resolveDialect(const SchemaConfig& config, const FileSpec& fs);
-
-/// Write the optional property-bounds sidecar consumed by the server at graph
-/// open (`<out_dir>/<graph>.json`): advisory numeric min/max bounds for scalar
-/// vertex/edge properties. Header/index-derived type labels are data-dependent
-/// and are not represented here.
-void writeSchemaRelationsFile(const SchemaConfig& config, const std::filesystem::path& out_dir,
-                              const std::vector<PropertyStatsEntry>& property_stats = {});
-
-/// Scan the schema's CSV files and compute min/max for scalar INT64/DOUBLE
-/// properties. Bounds are propagated to statically derived labels (e.g.
-/// Post/Comment.creationDate -> Message.creationDate). This is an offline,
-/// advisory statistics pass and does not write data.
-std::vector<PropertyStatsEntry> scanPropertyStats(const SchemaConfig& config, ProgressReporter* progress = nullptr);
 
 /// 某个文件的有效时间解析格式 = schema 全局默认 + 文件级覆盖。
 const std::string& resolveDateFormat(const SchemaConfig& config, const FileSpec& fs);

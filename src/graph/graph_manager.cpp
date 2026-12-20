@@ -3,7 +3,6 @@
 #include "common/thread/numa_thread_factory.hpp"
 #include "query/physical_plan/spill/spill_context.hpp"
 #include "storage/index/index_runtime_factory.hpp"
-#include "storage/meta/schema_relations.hpp"
 
 #include <folly/coro/BlockingWait.h>
 #include <folly/executors/thread_factory/NamedThreadFactory.h>
@@ -268,12 +267,6 @@ bool GraphManager::dropGraph(const std::string& name) {
     if (ec)
         spdlog::warn("Failed to clean graph directory {}: {}", graph_dir, ec.message());
 
-    // The optional property-bounds sidecar lives outside graph_<id>/; dropping
-    // the graph must drop it too, or a later graph with the same name would
-    // inherit stale import-time statistics.
-    std::error_code relations_ec;
-    std::filesystem::remove(data_dir_ + "/schema-relations/" + name + ".json", relations_ec);
-
     return true;
 }
 
@@ -354,26 +347,6 @@ std::unique_ptr<GraphInstance> GraphManager::openGraphInstanceUnchecked(uint32_t
     if (!opened) {
         spdlog::error("Failed to initialize async meta store for graph '{}'", name);
         return nullptr;
-    }
-
-    // Optional import-time property bounds from
-    // <data-dir>/schema-relations/<graph>.json. In-memory only; absent/invalid
-    // leaves the schema unchanged.
-    {
-        const std::string relations_path = data_dir_ + "/schema-relations/" + name + ".json";
-        std::error_code relations_ec;
-        if (std::filesystem::exists(relations_path, relations_ec)) {
-            GraphSchema relations_schema = instance->async_meta->schemaSnapshot();
-            auto relations = loadSchemaRelationsFile(relations_path, relations_schema);
-            if (relations.loaded) {
-                instance->async_meta->applySchemaRelations(std::move(relations_schema.vertex_property_ranges),
-                                                           std::move(relations_schema.edge_property_ranges));
-                spdlog::info("Loaded property bounds for graph '{}' from {} ({} stats)", name, relations_path,
-                             relations.property_relations);
-            } else {
-                spdlog::warn("Ignoring property bounds for graph '{}' ({}): {}", name, relations_path, relations.error);
-            }
-        }
     }
 
     // Planning heuristic: count vertices per label once per graph open. The

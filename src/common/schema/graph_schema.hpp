@@ -9,14 +9,6 @@
 
 namespace eugraph {
 
-/// Import-time numeric property bounds. Advisory planning statistics: they are
-/// used only to estimate index range selectivity and never affect semantics.
-struct PropertyRangeStats {
-    bool valid = false;
-    double min_value = 0.0;
-    double max_value = 0.0;
-};
-
 /// In-memory schema of the current database.
 /// Maintained by AsyncGraphMetaStore, passed to data store during read/write operations.
 /// Decouples data store from meta store — no need to share WT connections.
@@ -34,17 +26,6 @@ struct GraphSchema {
     /// planning heuristic (e.g. whether a destination-label filter is worth
     /// deferring to materialization), never for semantics.
     std::unordered_map<LabelId, uint64_t> label_vertex_counts;
-
-    // ==================== Import-time property bounds (optional) ====================
-    // Loaded from the graph-level `schema-relations/<graph>.json` sidecar at
-    // open. These are advisory import-time statistics, not persisted in the meta
-    // codec; an absent sidecar leaves them empty. They are never used for
-    // user-visible semantics.
-    /// A child label's file contributes its bounds to every derived parent label
-    /// (e.g. Post/Comment.creationDate -> Message.creationDate), because weak
-    /// indexes are declared on the derived label.
-    std::unordered_map<LabelId, std::unordered_map<std::string, PropertyRangeStats>> vertex_property_ranges;
-    std::unordered_map<EdgeLabelId, std::unordered_map<std::string, PropertyRangeStats>> edge_property_ranges;
 
     // Tombstone — deleted labels/edge labels
     std::set<LabelId> deleted_labels;
