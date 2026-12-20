@@ -129,6 +129,14 @@ label 推断。
 关闭相应开关仍会完全禁用候选。2026-12-20 验证中，SF0.1 c9/c5 与 SF1 c5 回退到原
 计划；SF1 c9 与 SF30 c5/c9 仍使用新计划。
 
+> **已知未解（SF10，issue [#403](https://github.com/IronsDu/eugraph/issues/403)）**：
+> SF10 complex-5 的左输入实际为 469,298 个 forum；当前 guard 的 CBO 估计仍
+> 放行该候选，计划使用去相关 Union 后反而比原 LeftJoin 慢约 4.1×（256.6s vs
+> 62.5s）；Neo4j 为 55.6s。
+> 该门槛只解决了 SF0.1/SF1 的小输入回退，SF10 需要更强的成本/收益判断或更高的
+> 校准门槛。全 21 条结果见
+> [SF10 报告](../../../benchmark/ldbc-snb-sf10-comparison.md)。
+
 ## 5. CBO 支持
 
 保留的通用估计改进：
@@ -160,6 +168,10 @@ label 推断。
 - SF0.1（两引擎同轮，warmup 5 + 15 轮，scale guard 后；v3 重导数据）：c5
   **146.68 ms**、c9 **45.51 ms**，回到 151.13 / 47.14 ms 基线；语义
   21/21 MATCH。
+- SF10（两引擎同轮，warmup 1 + 2 轮，scale guard 后；2026-12-20）：
+  语义 21/21 MATCH；complex-3 43,557.67 ms、c9 3,191.31 ms 等保持优势，
+  但 complex-5 的 256,581.07 ms 回退由 [#403](https://github.com/IronsDu/eugraph/issues/403)
+  跟踪；见 [SF10 报告](../../../benchmark/ldbc-snb-sf10-comparison.md)。
 - **排查记录**：未加 guard 时 SF1 c5 曾回退到 2829.39 ms、SF0.1 c9 曾回退到
   82.92 ms。分别关闭相关 LeftJoin 成本修正或 prefix TopN 成本缩放并不能改变
   计划选择（只改变代价数值），因此需要规则级小输入门槛；guard 已验证不会关闭
