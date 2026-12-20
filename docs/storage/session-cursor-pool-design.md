@@ -220,6 +220,12 @@ public:
 毒化后仍需 `rollback()` 收尾 ✓（否则泄漏 WT 事务）。`rollback_transaction` 本身失败 ⇒
 会话毒化并粘错，池销毁它（绝不带着未收尾事务回池 ✗）。
 
+**实现约束**：`SyncGraphDataStore` 用户在事务内使用的 adjacency helper 必须接收
+`GraphSession&` 并调用会话重载的表原语；不得取 `gs.wt_session()` 后调用
+`wt::table_put(WT_SESSION*)` / `wt::table_del(WT_SESSION*)`。原始会话重载不认识
+`GraphSession`，写入返回 `WT_ROLLBACK` 时不经过 `fail_from_wt()`，会让首个失败丢失，
+随后 WT commit 以 `EINVAL(22)` 失败并被误分类为 `Unknown`（Issue #401）。
+
 ### 5.1 批量导入的失败重放
 
 WiredTiger 的 eviction assist 在缓存紧张且当前写事务成为最老事务时，会返回

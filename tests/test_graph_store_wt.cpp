@@ -2,6 +2,7 @@
 
 #include "common/config/env_vars.hpp"
 #include "storage/data/sync_graph_data_store.hpp"
+#include "storage/wt_table_ops_test_hooks.hpp"
 #include "test_sync_store.hpp"
 
 #include <algorithm>
@@ -60,6 +61,7 @@ protected:
     }
 
     void TearDown() override {
+        wt_table_hooks::clear();
         store_.reset();
         std::filesystem::remove_all(db_path_);
     }
@@ -175,6 +177,61 @@ TEST_F(WTGraphStoreTest, CreateAndDropEdgeLabel) {
     // Edge properties and type index should be gone
     auto props = store_->getEdgeProperties(store_->autoSession(), elabel_id, 2000);
     EXPECT_FALSE(props.has_value());
+}
+
+TEST_F(WTGraphStoreTest, InsertEdgeAdjacencyWtErrorSticksToSession) {
+    EdgeLabelId elabel_id = 100;
+    ASSERT_TRUE(store_->createEdgeLabel(elabel_id));
+    auto txn = writeTxn();
+
+    int remaining = 1;
+    wt_table_hooks::install([&](std::string_view table, std::string_view operation) {
+        if (operation == "put" && table == TABLE_EDGE_INDEX && remaining-- > 0)
+            return WT_ROLLBACK;
+        return 0;
+    });
+    EXPECT_FALSE(store_->insertEdge(txn.get(), 2000, 1, 2, elabel_id, Properties{}));
+    EXPECT_TRUE(txn.get().transaction_failed()) << "adjacency 写入的 WT_ROLLBACK 必须粘到 GraphSession";
+    EXPECT_EQ(txn.get().error().error_class(), TxnErrorClass::Rollback);
+    EXPECT_EQ(txn.get().error().outcome().wt_error, WT_ROLLBACK);
+
+    const auto out = txn.get().commit();
+    EXPECT_FALSE(out.committed());
+    EXPECT_EQ(out.wt_error, WT_ROLLBACK);
+    EXPECT_EQ(out.error_class, TxnErrorClass::Rollback);
+    EXPECT_TRUE(out.retryable_on_new_session());
+    store_->rollbackTransaction(txn);
+    wt_table_hooks::clear();
+}
+
+TEST_F(WTGraphStoreTest, DeleteEdgeAdjacencyWtErrorSticksToSession) {
+    EdgeLabelId elabel_id = 100;
+    ASSERT_TRUE(store_->createEdgeLabel(elabel_id));
+    auto setup = writeTxn();
+    ASSERT_TRUE(store_->insertEdge(setup.get(), 2000, 1, 2, elabel_id, Properties{}));
+    ASSERT_TRUE(store_->commitTransaction(setup));
+
+    auto txn = writeTxn();
+    int remaining = 1;
+    wt_table_hooks::install([&](std::string_view table, std::string_view operation) {
+        if (operation == "delete" && table == TABLE_EDGE_INDEX && remaining-- > 0)
+            return WT_ROLLBACK;
+        return 0;
+    });
+    EXPECT_FALSE(store_->deleteEdge(txn.get(), 2000, elabel_id, 1, 2)) << "adjacency 删除失败不得被吞掉";
+    EXPECT_TRUE(txn.get().transaction_failed()) << "adjacency 删除的 WT_ROLLBACK 必须粘到 GraphSession";
+    EXPECT_EQ(txn.get().error().error_class(), TxnErrorClass::Rollback);
+    EXPECT_EQ(txn.get().error().outcome().wt_error, WT_ROLLBACK);
+
+    const auto out = txn.get().commit();
+    EXPECT_FALSE(out.committed());
+    EXPECT_EQ(out.wt_error, WT_ROLLBACK);
+    EXPECT_EQ(out.error_class, TxnErrorClass::Rollback);
+    store_->rollbackTransaction(txn);
+    wt_table_hooks::clear();
+
+    EXPECT_EQ(store_->countDegree(store_->autoSession(), 1, Direction::OUT, std::nullopt), 1u)
+        << "失败事务不得留下部分删除";
 }
 
 TEST_F(WTGraphStoreTest, InsertFailsWithoutLabelCreation) {
