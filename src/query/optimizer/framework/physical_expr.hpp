@@ -56,6 +56,14 @@ struct PhysicalExpr {
     /// streaming enforcer (no heap/full sort, local cost 0). The normal Sort
     /// candidate keeps this false and sorts an "any"-ordered child.
     bool sort_streaming = false;
+    /// Sort only: child provides a prefix of the sort keys and the window is a
+    /// TopN. The heap still sorts within the boundary, but may stop the ordered
+    /// child once the incoming first key is strictly worse than the heap top.
+    bool sort_prefix_streaming = false;
+    /// Prefix-streaming candidate whose ordered child is guaranteed by an
+    /// optimizer rule descriptor (ordered probe join forced to stream its
+    /// probe). No second order-context search is needed.
+    bool sort_prefix_unchecked = false;
     /// ExistsProbe only: edge/destination descriptor produced by the analysis
     /// and selected by ImplExistsProbeRule. Lowering forwards it; it must not
     /// re-derive it from the source shape.

@@ -391,7 +391,7 @@ public:
     virtual std::unique_ptr<IIndexScanCursor> createIndexRangeCursor(
         GraphSession& session, const std::string& table, const std::optional<std::vector<PropertyValue>>& start,
         const std::optional<std::vector<PropertyValue>>& end, bool start_inclusive = false, bool end_inclusive = false,
-        const IndexAccessorDirections& directions = {}, bool unique = false) = 0;
+        const IndexAccessorDirections& directions = {}, bool unique = false, bool reverse = false) = 0;
 
     // Index scan that also returns the stored value (for edge indexes with adjacency info)
     virtual void scanIndexEqualityWithValue(GraphSession& session, const std::string& table, const PropertyValue& value,

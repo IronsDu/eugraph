@@ -50,6 +50,10 @@ struct ChosenPlan {
     /// a heap/full sort. Computed by Memo::extractChosen from the child
     /// winner, never inferred in physical lowering.
     bool input_ordered = false;
+    /// Sort only: child provides a prefix of the sort keys and lowering may
+    /// stop it at the TopN heap boundary. Distinct from input_ordered (full
+    /// order, streaming window).
+    bool input_ordered_prefix = false;
     binder::BoundLogicalOperator op;
     std::vector<std::unique_ptr<ChosenPlan>> children;
 

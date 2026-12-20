@@ -20,6 +20,9 @@ inline constexpr const char* kEnvOptimizerForceRbo = "EUGRAPH_OPTIMIZER_FORCE_RB
 inline constexpr const char* kEnvDisableProbeRules = "EUGRAPH_DISABLE_PROBE_RULES";
 /// Kill switch for the order-driven probe-join candidate (c9/a4 shape).
 inline constexpr const char* kEnvOrderedProbeOff = "EUGRAPH_ORDERED_PROBE_OFF";
+/// Kill switch for the logical decorrelation of
+/// Aggregate(..., count(post)) over OPTIONAL MATCH (a correlated LeftJoin).
+inline constexpr const char* kEnvDecorrelateCountLeftJoinOff = "EUGRAPH_DECORRELATE_COUNT_LEFT_JOIN_OFF";
 /// A/B diagnostic: disable the shared-prefix pattern-comprehension fork
 /// candidate so the same binary can serve both plans in an interleaved run.
 inline constexpr const char* kEnvSharedPrefixOff = "EUGRAPH_SHARED_PREFIX_OFF";
@@ -85,6 +88,11 @@ inline constexpr const char* kEnvLabelMembershipPath = "EUGRAPH_LABEL_MEMBERSHIP
 /// (default on). Used only to compare old and new plan estimates with the same
 /// binary; it is not a query switch.
 inline constexpr const char* kEnvCboStatsFixOff = "EUGRAPH_CBO_STATS_FIX_OFF";
+/// A/B diagnostic: disable the second-round estimate fixes (NDV/label-aware
+/// aggregate and distinct estimates, probe-join join-key selectivity and
+/// multi-key equality join selectivity). Default on; the older CBO_STATS_FIX
+/// switch remains the baseline for the earlier label-aware fixes.
+inline constexpr const char* kEnvCboV2Off = "EUGRAPH_CBO_V2_OFF";
 /// CorrelatedVertexProbe (pattern-comprehension anchor) cache/fallback knobs.
 /// The defaults keep the 64K cache and the left-batch overflow fallback; the
 /// legacy switch restores per-left-row right re-execution for A/B runs.

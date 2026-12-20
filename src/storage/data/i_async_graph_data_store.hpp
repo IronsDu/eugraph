@@ -312,7 +312,7 @@ public:
     scanVerticesByIndexIdRange(uint32_t index_id, const std::optional<std::vector<PropertyValue>>& start,
                                const std::optional<std::vector<PropertyValue>>& end, std::vector<VertexId>& out,
                                bool start_inclusive = false, bool end_inclusive = false,
-                               const IndexAccessorDirections& directions = {}) = 0;
+                               const IndexAccessorDirections& directions = {}, bool reverse = false) = 0;
 
     // Edge Index Scan
     virtual folly::coro::AsyncGenerator<std::span<const EdgeIndexScanEntry>>

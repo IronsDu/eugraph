@@ -275,7 +275,7 @@ public:
                                                              const std::optional<std::vector<PropertyValue>>& end,
                                                              bool start_inclusive = false, bool end_inclusive = false,
                                                              const IndexAccessorDirections& directions = {},
-                                                             bool unique = false) override;
+                                                             bool unique = false, bool reverse = false) override;
 
 private:
     // ==================== vertex_data adjacency helpers ====================
@@ -449,6 +449,7 @@ public:
         bool prefix_mode = false;   // true ⇒ equality：key 必须以 start_key 开头
         bool end_inclusive = false; // 唯一索引：end_key 本身是否包含
         bool unique_layout = false; // true ⇒ key 不含 entity_id，entity_id/payload 在 value
+        bool reverse = false;       // true ⇒ 反向遍历（next() 实际调用 WT prev）
     };
 
     IndexScanCursorImpl(GraphSession& session, CursorHandle cursor, Spec spec);

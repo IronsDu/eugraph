@@ -23,6 +23,18 @@
 > EXPLAIN 对照仍未执行；TCK 子集与 CI 结果见 PR #400。本分支已 push，PR #400，
 > 尚未 merge。
 
+> **2026-12-19 后续（c3/c5/c9，移除派生/端点 label 探针）**：§8 的
+> complex-3/5/9 三行已在本分支重测（eugraph-only，warmup 1 + 2 轮）；
+> c3/c5/c9 分别为 66,830.40 / 256,866.70 / 941.80 ms。小数据上的 c5/c9 回退
+> 由通用 scale guard 回退到旧计划，SF30 仍保留有序 probe 与 c5 去相关；最终
+> 两引擎数据见 [SF1 报告](ldbc-snb-sf1-comparison.md)。
+
+> **2026-12-20 后续（移除 import-time property bounds）**：已删除 loader →
+> schema-relations sidecar → GraphManager/GraphSchema/Catalog/LogProp 的属性范围统计
+> 链路。随后复核 complex-2/3/5/9：计划未变（c9 仍为 ordered-prefix + Message
+> creationDate range index，c5 仍为 UnionAll）；未见该统计在当前查询上的可测
+> 计划/性能收益，未创建运行时统计 issue。
+
 ## 1. 数据与环境
 
 ### 1.1 数据
@@ -487,8 +499,10 @@ read_bytes 约 25KB/45KB/79KB（每查询平均）。两边当前都不是持续
 
 - 每个查询 **warmup 1 + 2 轮计时**（脚本 `scripts/bench_ldbc_ab.py`），每条查询
   新建连接；两引擎在同轮交错执行；使用 §文档开头的固定参数；
-- eugraph：PR #400 最终代码构建的 server（2026-12-18 20:30，数据目录
-  `/home/dodo/eugraph-sf30-opt-data`）；Neo4j：SF30 实例（Bolt 8689）；
+- eugraph：除 complex-3/5/9 外，为 PR #400 最终代码构建的 server（2026-12-18 20:30，
+  数据目录 `/home/dodo/eugraph-sf30-opt-data`）；complex-3/5/9 三行为 2026-12-19
+  后续本分支（移除派生/端点 label 探针）在同一数据目录重测，见本节表后说明；
+  Neo4j：SF30 实例（Bolt 8689），complex-3/5/9 的 Neo4j 值未重测，沿用本轮参考值；
 - 无查询超时；脚本的 `--timeout 900` 仅作连接超时，不设置查询中止时限；
 - 运行窗口：2026-12-19 09:38–11:24（约 1h46m）；**21/21 条 rows 一致**；
 - 结果文件：`/home/dodo/sf30-opt-artifacts/bench_all21_sf30_r2_resume.{json,txt}`。
@@ -518,13 +532,13 @@ Neo4j/eugraph ratio）。p50 与完整数据在 JSON 中。
 | complex-13 | 1 | 1.34 | 3.36 | 0.40× |
 | complex-14 | 1 | 61.76 | 26.22 | 2.36× |
 | complex-2 | 20 | 93.82 | 42.99 | 2.18× |
-| complex-3 | 16 | 85524.63 | 457437.78 | 0.19× |
+| complex-3 | 16 | 66830.40 | 457437.78 | 0.15× |
 | complex-4 | 10 | 113.16 | 39.69 | 2.85× |
-| complex-5 | 20 | 359920.78 | 496581.71 | 0.72× |
+| complex-5 | 20 | 256866.70 | 496581.71 | 0.52× |
 | complex-6 | 10 | 2616.86 | 16336.77 | 0.16× |
 | complex-7 | 20 | 15.86 | 9.21 | 1.72× |
 | complex-8 | 20 | 4.75 | 4.64 | 1.02× |
-| complex-9 | 20 | 76885.50 | 555328.20 | 0.14× |
+| complex-9 | 20 | 941.80 | 555328.20 | 0.0017× |
 | short-1 | 1 | 1.88 | 2.86 | 0.66× |
 | short-2 | 10 | 4.48 | 4.77 | 0.94× |
 | short-3 | 13 | 2.01 | 3.45 | 0.58× |
@@ -533,8 +547,20 @@ Neo4j/eugraph ratio）。p50 与完整数据在 JSON 中。
 | short-6 | 1 | 1.71 | 2.99 | 0.57× |
 | short-7 | 0 | 1.64 | 2.66 | 0.62× |
 
-complex 合计 **526,509.44 vs 1,527,243.98 ms（eg/neo 0.34×）**；short 合计
-**14.30 vs 22.36 ms（0.64×）**。complex 合计被 c3/c5/c9 主导（eugraph 分别
-85.5s / 359.9s / 76.9s），不能当作单一性能指标。目标 3 在本表为
+> **2026-12-19 后续重测（移除派生/端点 label 探针）**：本分支在同一
+> `/home/dodo/eugraph-sf30-opt-data`、8 compute / 4 storage IO、2 GiB WT cache 下，
+> 对 complex-3/5/9 重新运行 `scripts/bench_ldbc_interactive.py --warmup 1 --iters 2`
+> （eugraph-only；Neo4j SF30 未启动）。eugraph min 分别为 **66,830.40 /
+> 256,866.70 / 941.80 ms**，rows 为 16/20/20；Neo4j 列沿用上方参考值，因此
+> `eg/neo` 为跨轮参考，不等于新的同轮交错结果。complex-3 不再走 inferred-label
+> IndexProbe，计划回退到 forward Expand；complex-5 仍走 count-left-join 去相关
+> Union，但不再带 `CONTAINER_OF` endpoint label 过滤；小输入（SF1/SF0.1）由
+> scale guard 回退到原计划，SF30 保留该 Union（见
+> [SF1 报告](ldbc-snb-sf1-comparison.md)）；complex-9 走单列
+> `Message(creationDate)` 索引的 `orderedPrefix=1` TopN 早停。
+
+complex 合计 **328,817.43 vs 1,527,243.98 ms（eg/neo 0.22×）**；short 合计
+**14.30 vs 22.36 ms（0.64×）**。complex 合计仍由 c5 主导（eugraph c3/c5/c9
+分别为 66.8s / 256.9s / 0.94s），不能当作单一性能指标。目标 3 在本表为
 0.96×/1.41×/2.36×，与 §7.2 正式表的 0.99×/1.63×/3.02× 接近但不等价。
 本表只核对每查询 rows；全量 21 条逐行语义/EXPLAIN 对照仍未执行。

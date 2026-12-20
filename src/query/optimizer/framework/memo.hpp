@@ -304,6 +304,9 @@ public:
     GroupExpr& getExpr(ExprId id) {
         return *exprs_[id];
     }
+    size_t groupCount() const {
+        return groups_.size();
+    }
 
     GroupId newGroupId();
     ExprId newExprId();

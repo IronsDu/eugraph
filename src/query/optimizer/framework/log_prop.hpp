@@ -2,6 +2,7 @@
 
 #include "common/types/graph_types.hpp"
 #include "query/catalog/catalog.hpp"
+#include "query/parser/ast.hpp"
 #include "query/planner/bound_expression/bound_expression_fwd.hpp"
 #include "query/planner/bound_logical_plan_fwd.hpp"
 #include "query/planner/bound_type.hpp"
@@ -12,6 +13,13 @@
 
 namespace eugraph {
 namespace optimizer {
+
+/// Conservative scale floor for optimizer candidates that replace a per-row
+/// correlated/scan plan with a global scan plus new hash/index setup. The
+/// executor emits work in operator output chunks (default 131,072 rows); below
+/// one chunk the setup is not amortized and the old plan wins in calibration.
+/// This is a rule-level scale guard, not a query switch or a full cost model.
+inline constexpr double kMinLargeInputRows = 131'072.0;
 
 // ============================================================
 // ColumnInfo — schema entry for one output column (Columbia: ATTRIBUTE)
@@ -25,6 +33,18 @@ struct ColumnInfo {
     uint32_t column_index = 0;
     binder::BoundTypeKind type_kind = binder::BoundTypeKind::ANY;
     std::vector<LabelId> label_ids; // node labels; empty for edges/literals
+    /// Expected per-row length for LIST columns (e.g. collect(...) aggregate
+    /// outputs). Zero = unknown. Propagated through forwarding columns so an
+    /// Unwind can estimate its row multiplication instead of the old constant
+    /// 1-row (or 3-row) guesses.
+    double list_length = 0.0;
+    /// Known/estimated distinct values for this column. For LIST columns it is
+    /// the distinct count of the elements (so an Unwind carries the element
+    /// NDV to the unwound variable). Zero = unknown. A Distinct output can
+    /// preserve a tighter input NDV even when label cardinality cannot (e.g.
+    /// a small friend set), which prevents a later Distinct from falling back
+    /// to the whole label cardinality and over-estimating the friend scan.
+    double ndv = 0.0;
 };
 
 // ============================================================
@@ -120,7 +140,13 @@ private:
     LogProp deriveIndexProbe(const binder::BoundIndexProbeOp& op) const;
     /// ProbeJoin: anchor schema plus the probe's output columns (target + edge).
     /// Logical row count is bounded by the probe side (vertex-key join).
-    LogProp deriveIndexProbeJoin(const LogProp& anchor, const LogProp& probe_input) const;
+    LogProp deriveIndexProbeJoin(const binder::BoundIndexProbeJoinOp& op, const LogProp& anchor,
+                                 const LogProp& probe_input) const;
+    /// Vertex-key hash join: each probe row matches if its source vertex is in
+    /// the anchor set. Uses the source label cardinality as the key domain and
+    /// falls back to the probe cardinality when no label statistics exist.
+    double estimateIndexProbeJoinRows(const binder::BoundIndexProbeJoinOp& op, const LogProp& columns_lp,
+                                      double anchor_card, double probe_card) const;
     LogProp derivePassthrough(const LogProp& input) const;
 
     // Selectivity estimation for filter predicates

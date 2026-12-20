@@ -288,7 +288,10 @@ jobs:
       working-directory: build/coverage
       run: |
         set -o pipefail
+        # gcov can occasionally emit negative branch hits (gcc#68080); gcovr
+        # treats them as fatal by default. cursor_provider.hpp triggers it.
         gcovr --xml-pretty --exclude-unreachable-branches --print-summary \
+          --gcov-ignore-parse-errors=negative_hits.warn_once_per_file \
           --output coverage.xml \
           --root ${{ github.workspace }} \
           --filter '${{ github.workspace }}/src' \

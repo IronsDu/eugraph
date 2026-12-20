@@ -34,12 +34,12 @@ IndexScanPhysicalOp::IndexScanPhysicalOp(std::string variable, LabelId label_id,
                                          std::optional<std::vector<PropertyValue>> range_end,
                                          std::vector<binder::BoundType> output_types, IAsyncGraphDataStore& store,
                                          std::shared_ptr<const GraphSchema> schema, size_t prefix_col,
-                                         bool range_start_inclusive, bool range_end_inclusive)
+                                         bool range_start_inclusive, bool range_end_inclusive, bool reverse_scan)
     : variable_(std::move(variable)), label_id_(label_id), index_id_(0), prop_ids_(std::move(prop_ids)), mode_(mode),
       eq_values_(std::move(eq_values)), prefix_col_(prefix_col), range_start_(std::move(range_start)),
       range_end_(std::move(range_end)), range_start_inclusive_(range_start_inclusive),
-      range_end_inclusive_(range_end_inclusive), output_types_(std::move(output_types)), store_(store),
-      schema_(std::move(schema)) {}
+      range_end_inclusive_(range_end_inclusive), reverse_scan_(reverse_scan), output_types_(std::move(output_types)),
+      store_(store), schema_(std::move(schema)) {}
 
 // Index-id based composite constructor
 IndexScanPhysicalOp::IndexScanPhysicalOp(std::string variable, uint32_t index_id, std::vector<uint16_t> prop_ids,
@@ -48,12 +48,12 @@ IndexScanPhysicalOp::IndexScanPhysicalOp(std::string variable, uint32_t index_id
                                          std::optional<std::vector<PropertyValue>> range_end,
                                          std::vector<binder::BoundType> output_types, IAsyncGraphDataStore& store,
                                          std::shared_ptr<const GraphSchema> schema, size_t prefix_col,
-                                         bool range_start_inclusive, bool range_end_inclusive)
+                                         bool range_start_inclusive, bool range_end_inclusive, bool reverse_scan)
     : variable_(std::move(variable)), label_id_(INVALID_LABEL_ID), index_id_(index_id), prop_ids_(std::move(prop_ids)),
       mode_(mode), eq_values_(std::move(eq_values)), prefix_col_(prefix_col), range_start_(std::move(range_start)),
       range_end_(std::move(range_end)), range_start_inclusive_(range_start_inclusive),
-      range_end_inclusive_(range_end_inclusive), output_types_(std::move(output_types)), store_(store),
-      schema_(std::move(schema)) {
+      range_end_inclusive_(range_end_inclusive), reverse_scan_(reverse_scan), output_types_(std::move(output_types)),
+      store_(store), schema_(std::move(schema)) {
     resolveDirections();
 }
 
@@ -84,7 +84,7 @@ folly::coro::AsyncGenerator<DataChunk> IndexScanPhysicalOp::executeChunk() {
         } else {
             gen = cancellable(store_.scanVerticesByIndexIdRange(index_id_, range_start_, range_end_, scan_batch,
                                                                 range_start_inclusive_, range_end_inclusive_,
-                                                                directions_));
+                                                                directions_, reverse_scan_));
         }
     } else if (mode_ == ScanMode::EQUALITY) {
         if (prop_ids_.size() == 1) {
@@ -162,7 +162,7 @@ std::string IndexScanPhysicalOp::toString() const {
     }
     std::string modestr = (mode_ == ScanMode::EQUALITY) ? "eq" : (mode_ == ScanMode::PREFIX ? "prefix" : "range");
     return "IndexScan(variable=" + variable_ + ", label=" + label_name + ", props=[" + prop_list +
-           "], mode=" + modestr + ")";
+           "], mode=" + modestr + (reverse_scan_ ? ", reverse=true" : "") + ")";
 }
 
 } // namespace compute
@@ -243,6 +243,8 @@ void IndexScanPhysicalOp::explain(ExplainNode& node, const ExplainContext& ctx) 
     node.details.push_back(std::string("mode=") + (mode_ == ScanMode::EQUALITY ? "eq"
                                                    : mode_ == ScanMode::PREFIX ? "prefix"
                                                                                : "range"));
+    if (reverse_scan_)
+        node.details.push_back("reverse=true");
     std::string key_desc;
     for (size_t i = 0; i < eq_values_.size(); ++i) {
         if (i > 0)

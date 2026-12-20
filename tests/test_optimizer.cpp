@@ -2,6 +2,7 @@
 
 #include "common/config/env_vars.hpp"
 #include "query/catalog/catalog.hpp"
+#include "query/function/function_def.hpp"
 #include "query/optimizer/analysis/expand_strategy.hpp"
 #include "query/optimizer/analysis/index_condition.hpp"
 #include "query/optimizer/analysis/materialization_req.hpp"
@@ -28,6 +29,7 @@
 #include "query/optimizer/framework/physical_expr.hpp"
 #include "query/optimizer/normalization/plan_normalizations.hpp"
 #include "query/optimizer/query_optimizer.hpp"
+#include "query/optimizer/rules/logical/decorrelate_left_join_count.hpp"
 #include "query/optimizer/rules/logical/edge_uniqueness_pushdown.hpp"
 #include "query/optimizer/rules/logical/filter_pushdown.hpp"
 #include "query/optimizer/rules/logical/generate_index_join.hpp"
@@ -374,6 +376,11 @@ TEST(ProbeJoinMemoTest, HashAndEqualityCoverFullProbeDescriptor) {
     auto d = makeProbeJoinTree();
     std::get<std::unique_ptr<BoundIndexProbeJoinOp>>(d)->probe.lower_inclusive = false;
     EXPECT_FALSE(equalBoundLogicalOperator(a, d));
+
+    auto e = makeProbeJoinTree();
+    std::get<std::unique_ptr<BoundIndexProbeJoinOp>>(e)->probe.target_slot_id = SlotId{77};
+    EXPECT_FALSE(equalBoundLogicalOperator(a, e)) << "the target slot is descriptor content";
+    EXPECT_NE(hashBoundLogicalOperator(a), hashBoundLogicalOperator(e));
 }
 
 TEST(ProbeJoinMemoTest, LogPropAddsProbeColumnsToAnchor) {
@@ -4147,6 +4154,26 @@ TEST(IndexProbeCascadeTest, ChoosesProbeJoinForLabelledDestination) {
     EXPECT_EQ(chosen_plan->children[1]->tag, PhysicalOpTag::IndexProbe);
 }
 
+TEST(ProbeJoinCardinalityTest, UsesAnchorSetOverJoinKeyDomain) {
+    auto schema = makeProbeCatalogSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{5}, 1000);
+
+    auto join = std::make_unique<BoundIndexProbeJoinOp>();
+    join->probe.source_variable = "friend";
+    LogProp group_lp;
+    eugraph::optimizer::ColumnInfo friend_col;
+    friend_col.variable = "friend";
+    friend_col.label_ids = {LabelId{5}};
+    group_lp.columns.push_back(friend_col);
+
+    LogPropDeriver deriver(&catalog);
+    const double out = deriver.deriveCandidateCardinality(BoundLogicalOperator(std::move(join)), group_lp,
+                                                          {/*anchor=*/10.0, /*probe=*/1000.0});
+    EXPECT_NEAR(out, 10.0, 1e-6) << "anchor selects 10 of the 1000 Person keys";
+}
+
 TEST(GenerateIndexProbeRuleTest, RejectsPredicatesItCannotConsumeWhole) {
     // A probe replaces the whole Filter(Expand): every conjunct must be an
     // indexable comparison on the same destination property. Anything else
@@ -7122,12 +7149,18 @@ BoundLogicalOperator makeOrderedProbePlan(bool with_limit, bool sort_ascending) 
     return BoundLogicalOperator(std::move(sort));
 }
 
+void configureLargeOrderedProbeStats(catalog::Catalog& catalog) {
+    catalog.setLabelStats(LabelId{5}, 1'000'000);
+    catalog.setEdgeLabelStats(EdgeLabelId{3}, 10'000'000, 10.0);
+}
+
 } // namespace
 
 TEST(GenerateOrderedProbeJoinTest, ProducesDirectionAwareProbeCandidate) {
     auto schema = makeOrderedProbeCatalogSchema();
     catalog::Catalog catalog;
     catalog.load(schema);
+    configureLargeOrderedProbeStats(catalog);
 
     BoundLogicalOperator root = makeOrderedProbePlan(/*with_limit=*/true, /*sort_ascending=*/false);
     Memo memo;
@@ -7161,6 +7194,7 @@ TEST(GenerateOrderedProbeJoinTest, RefusesWhenOrderOrWindowDoesNotMatch) {
     auto schema = makeOrderedProbeCatalogSchema();
     catalog::Catalog catalog;
     catalog.load(schema);
+    configureLargeOrderedProbeStats(catalog);
 
     auto run = [&](bool with_limit, bool sort_ascending) {
         BoundLogicalOperator root = makeOrderedProbePlan(with_limit, sort_ascending);
@@ -7174,6 +7208,21 @@ TEST(GenerateOrderedProbeJoinTest, RefusesWhenOrderOrWindowDoesNotMatch) {
     };
     EXPECT_EQ(run(/*with_limit=*/true, /*sort_ascending=*/true), 0u) << "DESC index cannot provide ASC order";
     EXPECT_EQ(run(/*with_limit=*/false, /*sort_ascending=*/false), 0u) << "candidate is for limit windows";
+}
+
+TEST(GenerateOrderedProbeJoinTest, RefusesBelowScaleGuard) {
+    auto schema = makeOrderedProbeCatalogSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    BoundLogicalOperator root = makeOrderedProbePlan(/*with_limit=*/true, /*sort_ascending=*/false);
+    Memo memo;
+    memo.setCommuteSafe(true);
+    memo.setCatalog(&catalog);
+    GroupId root_gid = memo.copyIn(root);
+    GroupExpr& sort_expr = memo.getExpr(memo.getGroup(root_gid).logical_exprs.at(0));
+    GenerateOrderedProbeJoinRule rule;
+    EXPECT_TRUE(rule.substitute(sort_expr, memo).empty());
 }
 
 // ============================================================
@@ -7379,8 +7428,65 @@ TEST(LogPropTest, LabelIdsPropagateThroughExpandVarLenAndProject) {
     }
 }
 
-TEST(LogPropTest, ExpandDestinationCapRequiresEdgeStatistics) {
+TEST(LogPropTest, AggregateGroupKeysKeepSourceLabels) {
+    LogProp input;
+    input.cardinality = 6.0;
+    input.valid = true;
+    optimizer::ColumnInfo person;
+    person.variable = "person";
+    person.type_kind = binder::BoundTypeKind::VERTEX_REF;
+    person.label_ids = {LabelId{5}};
+    input.columns.push_back(person);
+
+    BoundAggregateOp aggregate;
+    aggregate.group_keys.push_back(BoundExpression(BoundVariableRef("person", BoundType::Vertex())));
+    aggregate.output_names = {"person", "cities"};
+    BoundLogicalOperator aggregate_op = std::make_unique<BoundAggregateOp>(std::move(aggregate));
+
+    catalog::Catalog catalog;
+    catalog.setLabelStats(LabelId{5}, 165430);
+    LogPropDeriver deriver(&catalog);
+    LogProp out = deriver.derive(aggregate_op, {input});
+    EXPECT_EQ(labelsOf(out, "person"), (std::vector<LabelId>{LabelId{5}}));
+    EXPECT_TRUE(labelsOf(out, "cities").empty());
+
+    // The preserved label keeps a downstream VLE's average degree tied to the
+    // source label count instead of the tiny aggregate group count.
+    catalog.setEdgeLabelStats(EdgeLabelId{8}, 6017657, 36.4);
+    BoundVarLenExpandOp vle;
+    vle.src_variable = "person";
+    vle.src_column_index = 0;
+    vle.dst_variable = "friend";
+    vle.dst_column_index = 2;
+    vle.edge_label_ids = {EdgeLabelId{8}};
+    vle.direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    vle.min_hops = 1;
+    vle.max_hops = 2;
+    vle.dst_label_ids = {LabelId{5}};
+    BoundLogicalOperator vle_op = std::make_unique<BoundVarLenExpandOp>(std::move(vle));
+    LogProp vle_out = deriver.derive(vle_op, {out});
+    EXPECT_LT(vle_out.cardinality, 1e9) << "label cardinality, not the aggregate group count, must drive the degree";
+}
+
+TEST(LogPropTest, ExpandExplicitSourceKeepsDestinationCap) {
+    auto schema = std::make_shared<GraphSchema>();
+    LabelDef n_label;
+    n_label.id = LabelId{1};
+    n_label.name = "N";
+    schema->labels[LabelId{1}] = n_label;
+    schema->label_name_to_id["N"] = LabelId{1};
+    LabelDef m_label;
+    m_label.id = LabelId{10};
+    m_label.name = "M";
+    schema->labels[LabelId{10}] = m_label;
+    schema->label_name_to_id["M"] = LabelId{10};
+    EdgeLabelDef edge;
+    edge.id = EdgeLabelId{100};
+    edge.name = "E";
+    schema->edge_labels[EdgeLabelId{100}] = edge;
+    schema->edge_label_name_to_id["E"] = EdgeLabelId{100};
     catalog::Catalog with_edges;
+    with_edges.load(schema);
     with_edges.setLabelStats(LabelId{1}, 1000);
     with_edges.setLabelStats(LabelId{10}, 100);
     with_edges.setEdgeLabelStats(EdgeLabelId{100}, 1000000, 5.0);
@@ -7814,4 +7920,282 @@ TEST(DemandClassificationTest, VertexEqualityStillCollectsPropertyOperand) {
     EXPECT_FALSE(reqs[1].need_whole_vertex);
     EXPECT_FALSE(reqs[4].need_whole_vertex);
     EXPECT_FALSE(reqs[4].vertex_props.empty());
+}
+
+TEST(BoundBinaryJoinIdentityTest, BuildSpillDescriptorParticipatesInIdentityAndClone) {
+    auto make_join = [](bool allow_build_spill) {
+        auto join = std::make_unique<binder::BoundBinaryJoinOp>();
+        join->join_type = binder::JoinType::Inner;
+        join->allow_build_spill = allow_build_spill;
+        return binder::BoundLogicalOperator(std::move(join));
+    };
+    binder::BoundLogicalOperator plain_op = make_join(false);
+    binder::BoundLogicalOperator spilling_op = make_join(true);
+    EXPECT_FALSE(equalBoundLogicalOperator(plain_op, spilling_op));
+    EXPECT_NE(hashBoundLogicalOperator(plain_op), hashBoundLogicalOperator(spilling_op));
+
+    auto cloned = cloneBoundLogicalOperator(spilling_op);
+    const auto* cloned_join = std::get_if<std::unique_ptr<binder::BoundBinaryJoinOp>>(&cloned);
+    ASSERT_TRUE(cloned_join != nullptr && *cloned_join != nullptr);
+    EXPECT_TRUE((*cloned_join)->allow_build_spill);
+    EXPECT_TRUE(equalBoundLogicalOperator(spilling_op, cloned));
+}
+
+TEST(LogPropTest, MultiKeyEquiJoinUsesCompositeSelectivity) {
+    LogProp left;
+    left.cardinality = 1000.0;
+    left.valid = true;
+    LogProp right;
+    right.cardinality = 10000.0;
+    right.valid = true;
+
+    auto join = std::make_unique<BoundBinaryJoinOp>();
+    join->join_type = binder::JoinType::Inner;
+    for (const char* name : {"a", "b"}) {
+        auto eq = std::make_unique<BoundBinaryOp>();
+        eq->op = cypher::BinaryOperator::EQ;
+        eq->left = BoundExpression(BoundColumnRef(0, BoundType::VertexRef(), name, SlotId{1}));
+        eq->right = BoundExpression(BoundColumnRef(0, BoundType::VertexRef(), name, SlotId{2}));
+        join->join_conditions.push_back(BoundExpression(std::move(eq)));
+    }
+
+    LogPropDeriver deriver(nullptr);
+    auto lp = deriver.derive(BoundLogicalOperator(std::move(join)), {left, right});
+    // Two equality keys over a 1000-row side: 1000 * 10000 / 1000^2.
+    EXPECT_NEAR(lp.cardinality, 10.0, 1e-9);
+}
+
+TEST(LogPropTest, DistinctUsesColumnNdv) {
+    LogProp input;
+    input.cardinality = 1000.0;
+    input.valid = true;
+    optimizer::ColumnInfo friend_col;
+    friend_col.variable = "friend";
+    friend_col.column_index = 0;
+    friend_col.ndv = 100.0;
+    input.columns.push_back(friend_col);
+
+    LogPropDeriver deriver(nullptr);
+    auto lp = deriver.derive(BoundLogicalOperator(std::make_unique<BoundDistinctOp>()), {input});
+    EXPECT_NEAR(lp.cardinality, 100.0, 1e-9);
+    ASSERT_EQ(lp.columns.size(), 1u);
+    EXPECT_NEAR(lp.columns[0].ndv, 100.0, 1e-9);
+}
+
+TEST(LogPropTest, AggregateGroupKeysUseLabelCards) {
+    catalog::Catalog catalog;
+    catalog.setLabelStats(LabelId{7}, 100000);
+
+    LogProp input;
+    input.cardinality = 1000.0;
+    input.valid = true;
+    eugraph::optimizer::ColumnInfo forum_col;
+    forum_col.variable = "forum";
+    forum_col.column_index = 0;
+    forum_col.label_ids = {LabelId{7}};
+    input.columns.push_back(forum_col);
+
+    auto aggregate = std::make_unique<BoundAggregateOp>();
+    aggregate->group_keys.push_back(BoundExpression(BoundColumnRef(0, BoundType::Vertex(), "forum", SlotId{1})));
+    aggregate->output_names.push_back("forum");
+
+    LogPropDeriver deriver(&catalog);
+    auto lp = deriver.derive(BoundLogicalOperator(std::move(aggregate)), {input});
+    EXPECT_NEAR(lp.cardinality, 1000.0, 1e-9);
+    ASSERT_EQ(lp.columns.size(), 1u);
+    EXPECT_NEAR(lp.columns[0].ndv, 1000.0, 1e-9);
+}
+
+// ============================================================
+// Count-left-join decorrelation
+// ============================================================
+
+namespace {
+
+GroupId addC5TestGroup(Memo& memo, binder::BoundLogicalOperator op, std::vector<GroupId> children) {
+    GroupExpr* expr = memo.createGroupWithExpr(std::move(op), std::move(children));
+    return expr != nullptr ? expr->group_id : INVALID_GROUP_ID;
+}
+
+binder::BoundExpression c5Column(uint32_t index, const binder::BoundType& type, const std::string& name,
+                                 binder::SlotId slot) {
+    return binder::BoundExpression(binder::BoundColumnRef(index, type, name, slot));
+}
+
+void buildCountLeftJoinShape(Memo& memo, GroupId& final_gid, bool count_post = true) {
+    const binder::BoundType vertex = binder::BoundType::Vertex();
+
+    binder::BoundLabelScanOp friend_scan;
+    friend_scan.variable = "friend";
+    friend_scan.column_index = 0;
+    friend_scan.slot_id = binder::SlotId{20};
+    friend_scan.label_ids = {LabelId{5}};
+    GroupId friend_gid = addC5TestGroup(memo, binder::BoundLogicalOperator(std::move(friend_scan)), {});
+    ASSERT_NE(friend_gid, INVALID_GROUP_ID);
+
+    auto member_expand = std::make_unique<binder::BoundExpandOp>();
+    member_expand->src_variable = "friend";
+    member_expand->src_column_index = 0;
+    member_expand->src_slot_id = binder::SlotId{20};
+    member_expand->edge_variable = "membership";
+    member_expand->edge_column_index = 1;
+    member_expand->edge_slot_id = binder::SlotId{30};
+    member_expand->dst_variable = "forum";
+    member_expand->dst_column_index = 2;
+    member_expand->dst_slot_id = binder::SlotId{10};
+    member_expand->edge_label_ids = {EdgeLabelId{3}};
+    member_expand->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    GroupId member_expand_gid =
+        addC5TestGroup(memo, binder::BoundLogicalOperator(std::move(member_expand)), {friend_gid});
+    ASSERT_NE(member_expand_gid, INVALID_GROUP_ID);
+
+    auto member_filter = std::make_unique<binder::BoundFilterOp>();
+    member_filter->predicate = binder::BoundLiteral(true);
+    GroupId membership_gid =
+        addC5TestGroup(memo, binder::BoundLogicalOperator(std::move(member_filter)), {member_expand_gid});
+    ASSERT_NE(membership_gid, INVALID_GROUP_ID);
+
+    auto l_agg = std::make_unique<binder::BoundAggregateOp>();
+    l_agg->group_keys.push_back(c5Column(0, vertex, "forum", binder::SlotId{10}));
+    binder::BoundAggregateOp::AggregateItem l_item;
+    l_item.function_name = "collect";
+    l_item.arguments.push_back(c5Column(1, vertex, "friend", binder::SlotId{20}));
+    l_item.alias = "friends";
+    l_item.func_def = nullptr;
+    l_agg->aggregates.push_back(std::move(l_item));
+    l_agg->output_names = {"forum", "friends"};
+    GroupId l_gid = addC5TestGroup(memo, binder::BoundLogicalOperator(std::move(l_agg)), {membership_gid});
+    ASSERT_NE(l_gid, INVALID_GROUP_ID);
+
+    binder::BoundCorrelatedSourceOp source;
+    source.variables = {"forum", "friends"};
+    source.types = {vertex, binder::BoundType::List(vertex)};
+    source.column_indices = {0, 1};
+    source.slot_ids = {binder::SlotId{10}, binder::SlotId{21}};
+    GroupId source_gid = addC5TestGroup(memo, binder::BoundLogicalOperator(std::move(source)), {});
+    ASSERT_NE(source_gid, INVALID_GROUP_ID);
+
+    auto second_expand = std::make_unique<binder::BoundExpandOp>();
+    second_expand->src_variable = "forum";
+    second_expand->src_column_index = 0;
+    second_expand->src_slot_id = binder::SlotId{10};
+    second_expand->edge_variable = "e2";
+    second_expand->edge_column_index = 1;
+    second_expand->edge_slot_id = binder::SlotId{32};
+    second_expand->dst_variable = "post";
+    second_expand->dst_column_index = 2;
+    second_expand->dst_slot_id = binder::SlotId{11};
+    second_expand->edge_label_ids = {EdgeLabelId{2}};
+    second_expand->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    GroupId second_gid = addC5TestGroup(memo, binder::BoundLogicalOperator(std::move(second_expand)), {source_gid});
+    ASSERT_NE(second_gid, INVALID_GROUP_ID);
+
+    auto top_expand = std::make_unique<binder::BoundExpandOp>();
+    top_expand->src_variable = "post";
+    top_expand->src_column_index = 1;
+    top_expand->src_slot_id = binder::SlotId{11};
+    top_expand->edge_variable = "e1";
+    top_expand->edge_column_index = 2;
+    top_expand->edge_slot_id = binder::SlotId{31};
+    top_expand->dst_variable = "friend";
+    top_expand->dst_column_index = 3;
+    top_expand->dst_slot_id = binder::SlotId{20};
+    top_expand->edge_label_ids = {EdgeLabelId{1}};
+    top_expand->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    GroupId top_gid = addC5TestGroup(memo, binder::BoundLogicalOperator(std::move(top_expand)), {second_gid});
+    ASSERT_NE(top_gid, INVALID_GROUP_ID);
+
+    auto member_in = std::make_unique<binder::BoundBinaryOp>();
+    member_in->op = cypher::BinaryOperator::IN;
+    member_in->left = c5Column(0, vertex, "friend", binder::SlotId{20});
+    member_in->right = c5Column(1, binder::BoundType::List(vertex), "friends", binder::SlotId{21});
+    auto right_member_filter = std::make_unique<binder::BoundFilterOp>();
+    right_member_filter->predicate = binder::BoundExpression(std::move(member_in));
+    GroupId right_member_gid =
+        addC5TestGroup(memo, binder::BoundLogicalOperator(std::move(right_member_filter)), {top_gid});
+    ASSERT_NE(right_member_gid, INVALID_GROUP_ID);
+
+    static function::FunctionDef edge_unique_def;
+    edge_unique_def.name = "__edge_unique";
+    auto unique_call = std::make_unique<binder::BoundFunctionCall>();
+    unique_call->func_def = &edge_unique_def;
+    unique_call->return_type = binder::BoundType::Bool();
+    unique_call->args.push_back(c5Column(0, binder::BoundType::Edge(), "e1", binder::SlotId{31}));
+    unique_call->args.push_back(c5Column(0, binder::BoundType::Edge(), "e2", binder::SlotId{32}));
+    auto unique_filter = std::make_unique<binder::BoundFilterOp>();
+    unique_filter->predicate = binder::BoundExpression(std::move(unique_call));
+    GroupId right_gid =
+        addC5TestGroup(memo, binder::BoundLogicalOperator(std::move(unique_filter)), {right_member_gid});
+    ASSERT_NE(right_gid, INVALID_GROUP_ID);
+
+    auto left_join = std::make_unique<binder::BoundLeftJoinOp>();
+    GroupId join_gid = addC5TestGroup(memo, binder::BoundLogicalOperator(std::move(left_join)), {l_gid, right_gid});
+    ASSERT_NE(join_gid, INVALID_GROUP_ID);
+
+    auto final_agg = std::make_unique<binder::BoundAggregateOp>();
+    final_agg->group_keys.push_back(c5Column(0, vertex, "forum", binder::SlotId{10}));
+    binder::BoundAggregateOp::AggregateItem final_item;
+    final_item.function_name = count_post ? "count" : "sum";
+    final_item.arguments.push_back(c5Column(0, vertex, "post", binder::SlotId{11}));
+    final_item.func_def = nullptr;
+    final_agg->aggregates.push_back(std::move(final_item));
+    final_agg->output_names = {"forum", "postCount"};
+    final_gid = addC5TestGroup(memo, binder::BoundLogicalOperator(std::move(final_agg)), {join_gid});
+    ASSERT_NE(final_gid, INVALID_GROUP_ID);
+}
+
+} // namespace
+
+TEST(DecorrelateLeftJoinCountRuleTest, RewritesCountLeftJoinIntoUnion) {
+    Memo memo;
+    memo.setCommuteSafe(true);
+    catalog::Catalog catalog;
+    catalog.setLabelStats(LabelId{5}, 1'000'000);
+    catalog.setEdgeLabelStats(EdgeLabelId{3}, 10'000'000, 10.0);
+    memo.setCatalog(&catalog);
+    GroupId final_gid = INVALID_GROUP_ID;
+    buildCountLeftJoinShape(memo, final_gid);
+
+    GroupExpr& final_expr = memo.getExpr(memo.getGroup(final_gid).logical_exprs.at(0));
+    DecorrelateLeftJoinCountRule rule;
+    auto produced = rule.substitute(final_expr, memo);
+    ASSERT_EQ(produced.size(), 1u);
+    ASSERT_EQ(produced[0]->child_groups.size(), 1u);
+
+    Group& union_group = memo.getGroup(produced[0]->child_groups[0]);
+    bool found_union = false;
+    for (ExprId eid : union_group.logical_exprs) {
+        GroupExpr& expr = memo.getExpr(eid);
+        if (std::holds_alternative<std::unique_ptr<binder::BoundUnionOp>>(expr.op)) {
+            found_union = true;
+            EXPECT_EQ(expr.child_groups.size(), 2u);
+        }
+    }
+    EXPECT_TRUE(found_union);
+}
+
+TEST(DecorrelateLeftJoinCountRuleTest, RefusesBelowScaleGuard) {
+    Memo memo;
+    memo.setCommuteSafe(true);
+    catalog::Catalog catalog;
+    memo.setCatalog(&catalog);
+    GroupId final_gid = INVALID_GROUP_ID;
+    buildCountLeftJoinShape(memo, final_gid);
+
+    GroupExpr& final_expr = memo.getExpr(memo.getGroup(final_gid).logical_exprs.at(0));
+    DecorrelateLeftJoinCountRule rule;
+    EXPECT_TRUE(rule.substitute(final_expr, memo).empty());
+}
+
+TEST(DecorrelateLeftJoinCountRuleTest, RefusesNonCountAggregate) {
+    Memo memo;
+    memo.setCommuteSafe(true);
+    catalog::Catalog catalog;
+    memo.setCatalog(&catalog);
+    GroupId final_gid = INVALID_GROUP_ID;
+    buildCountLeftJoinShape(memo, final_gid, /*count_post=*/false);
+
+    GroupExpr& final_expr = memo.getExpr(memo.getGroup(final_gid).logical_exprs.at(0));
+    DecorrelateLeftJoinCountRule rule;
+    EXPECT_TRUE(rule.substitute(final_expr, memo).empty());
 }

@@ -268,6 +268,7 @@ target_include_directories(eugraph_metadata PUBLIC
 target_link_libraries(eugraph_metadata PUBLIC
     eugraph_lib
     Folly::folly
+    nlohmann_json::nlohmann_json
     spdlog::spdlog
 )
 
@@ -425,6 +426,7 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/rules/logical/split_varlen_or_by_index.cpp
     src/query/optimizer/rules/logical/generate_reverse_varlen.cpp
     src/query/optimizer/rules/logical/edge_uniqueness_pushdown.cpp
+    src/query/optimizer/rules/logical/decorrelate_left_join_count.cpp
     src/query/optimizer/rules/logical/path_count_fusion.cpp
     src/query/optimizer/rules/logical/join_commute.cpp
     src/query/optimizer/rules/logical/pattern_comprehension_shared_prefix.cpp

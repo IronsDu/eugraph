@@ -72,7 +72,6 @@ int main(int argc, char* argv[]) {
     args::Flag no_strict_flag(parser, "no-schema-strict",
                               "Infer types for columns not declared in the schema (default: error)",
                               {"no-schema-strict"});
-
     try {
         parser.ParseCLI(argc, argv);
     } catch (const args::Help&) {
@@ -143,6 +142,16 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    // Parse the schema before connecting; a schema error should fail before any
+    // graph is touched.
+    eugraph::loader::SchemaConfig config;
+    try {
+        config = eugraph::loader::loadSchemaConfig(schema_path, data_dir, strict_types);
+    } catch (const std::exception& e) {
+        spdlog::error("[loader] schema error: {}", e.what());
+        return 1;
+    }
+    config.graph = graph_name;
     // folly::Init only needs program name; our custom flags confuse gflags
     int folly_argc = 1;
     folly::Init init(&folly_argc, &argv);
@@ -180,16 +189,6 @@ int main(int argc, char* argv[]) {
         clients.push_back(extra_clients.back().get());
     }
     spdlog::info("[loader] Connected to {}:{} with {} RPC connection(s)", host, port, clients.size());
-
-    eugraph::loader::SchemaConfig config;
-    try {
-        config = eugraph::loader::loadSchemaConfig(schema_path, data_dir, strict_types);
-    } catch (const std::exception& e) {
-        spdlog::error("[loader] schema error: {}", e.what());
-        return 1;
-    }
-    // 目标图是运行期去向（不来自 schema），由 --graph 决定
-    config.graph = graph_name;
 
     if (config.undeclared_files == "error") {
         auto undeclared = eugraph::loader::findUndeclaredCsvFiles(config);

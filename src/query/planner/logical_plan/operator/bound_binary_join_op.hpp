@@ -15,6 +15,12 @@ struct BoundBinaryJoinOp {
     /// label-scan 顶点限制在该边变量的两个端点。非空时 `CorrelatedVertexProbe`
     /// 才是合法候选；lowering 按这个变量名解析边列（不做谓词反解）。
     std::string endpoint_probe_edge_var;
+    /// Optimizer descriptor: this join may legitimately have a build side
+    /// larger than the global fail-fast row budget after runtime cardinalities
+    /// are resolved (the decorrelated membership join builds the membership
+    /// side). Lowering passes an unbounded row budget and the operator's
+    /// memory manager spills when needed instead of aborting the query.
+    bool allow_build_spill = false;
     BoundLogicalOperator left;
     BoundLogicalOperator right;
 };

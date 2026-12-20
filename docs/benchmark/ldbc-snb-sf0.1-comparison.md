@@ -13,6 +13,15 @@
 > 只保留当前结论：可运行性、最近一次有效耗时，以及剩余性能缺口的原因/思路。
 > 历史轮次的过程数据已删除；需要复现时以本文的查询参数和测量口径为准。
 
+> **2026-12-19/20 回归复测（移除 label 探针 + scale guard）**：原
+> `eugraph-data-direction-sf01` 的 8 个 unique 索引 encoding 为 v2，当前 main 启动
+> 时会标 ERROR（c6 因此报错），已用当前 loader/schema 重导到
+> `/home/dodo/eugraph-sf01-opt-data`（327,588 顶点 / 1,477,965 边 / 17 indexes）。
+> 两引擎同轮全 21 条 `verify_ldbc_results.py` **21/21 MATCH**。加入 scale guard 后
+> c5 为 **146.68 / 84.14 ms**、c9 为 **45.51 / 27.03 ms**（eugraph / Neo4j），回到
+> 2026-12-12 的 151.13 / 47.14 ms 基线水平；其余查询无新增回退。未加 guard 时
+> SF0.1 c9 曾由 47.14 回退到 82.92 ms，已修复。
+
 ## 1. 口径
 
 - 数据：LDBC SNB Interactive **sf0.1**，CsvComposite 副本。eugraph 于 2026-12-12 用当前
