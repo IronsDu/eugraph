@@ -8199,3 +8199,236 @@ TEST(DecorrelateLeftJoinCountRuleTest, RefusesNonCountAggregate) {
     DecorrelateLeftJoinCountRule rule;
     EXPECT_TRUE(rule.substitute(final_expr, memo).empty());
 }
+
+namespace {
+
+std::shared_ptr<GraphSchema> makeBoundDstJoinSchema() {
+    auto schema = std::make_shared<GraphSchema>();
+    LabelDef person;
+    person.id = LabelId{1};
+    person.name = "Person";
+    schema->labels[LabelId{1}] = person;
+    schema->label_name_to_id["Person"] = LabelId{1};
+    LabelDef tag;
+    tag.id = LabelId{2};
+    tag.name = "Tag";
+    schema->labels[LabelId{2}] = tag;
+    schema->label_name_to_id["Tag"] = LabelId{2};
+    EdgeLabelDef knows;
+    knows.id = EdgeLabelId{7};
+    knows.name = "KNOWS";
+    schema->edge_labels[EdgeLabelId{7}] = knows;
+    schema->edge_label_name_to_id["KNOWS"] = EdgeLabelId{7};
+    EdgeLabelDef has_interest;
+    has_interest.id = EdgeLabelId{8};
+    has_interest.name = "HAS_INTEREST";
+    schema->edge_labels[EdgeLabelId{8}] = has_interest;
+    schema->edge_label_name_to_id["HAS_INTEREST"] = EdgeLabelId{8};
+    return schema;
+}
+
+/// Shape:
+///   (p:Person)-[:HAS_INTEREST]->(t:Tag)
+///   WITH p,t
+///   MATCH (p)-[:KNOWS]-(friend:Person)-[:HAS_INTEREST]->(t)
+/// modeled as a destination-bound final Expand.
+BoundLogicalOperator makeBoundDstJoinPlan(bool final_undirected = false) {
+    BoundLabelScanOp p_scan;
+    p_scan.variable = "p";
+    p_scan.column_index = 0;
+    p_scan.slot_id = SlotId{100};
+    p_scan.label_ids = {LabelId{1}};
+    p_scan.label_names = {"Person"};
+
+    auto first_expand = std::make_unique<BoundExpandOp>();
+    first_expand->src_variable = "p";
+    first_expand->src_column_index = 0;
+    first_expand->src_slot_id = SlotId{100};
+    first_expand->edge_variable = "e0";
+    first_expand->edge_column_index = 1;
+    first_expand->edge_slot_id = SlotId{101};
+    first_expand->dst_variable = "t";
+    first_expand->dst_column_index = 2;
+    first_expand->dst_slot_id = SlotId{102};
+    first_expand->edge_label_ids = {EdgeLabelId{8}};
+    first_expand->dst_label_ids = {LabelId{2}};
+    first_expand->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    first_expand->child = BoundLogicalOperator(std::move(p_scan));
+
+    auto project = std::make_unique<BoundProjectOp>();
+    BoundProjectOp::ProjectItem p_item;
+    p_item.expr = BoundExpression(BoundColumnRef(0, BoundType::Vertex(), "p", SlotId{100}));
+    p_item.alias = "p";
+    p_item.result_type = BoundType::Vertex();
+    p_item.slot = SlotId{100};
+    project->items.push_back(std::move(p_item));
+    BoundProjectOp::ProjectItem t_item;
+    t_item.expr = BoundExpression(BoundColumnRef(2, BoundType::Vertex(), "t", SlotId{102}));
+    t_item.alias = "t";
+    t_item.result_type = BoundType::Vertex();
+    t_item.slot = SlotId{102};
+    project->items.push_back(std::move(t_item));
+    project->child = BoundLogicalOperator(std::move(first_expand));
+
+    auto second_expand = std::make_unique<BoundExpandOp>();
+    second_expand->src_variable = "p";
+    second_expand->src_column_index = 0;
+    second_expand->src_slot_id = SlotId{100};
+    second_expand->edge_variable = "e1";
+    second_expand->edge_column_index = 2;
+    second_expand->edge_slot_id = SlotId{103};
+    second_expand->dst_variable = "friend";
+    second_expand->dst_column_index = 3;
+    second_expand->dst_slot_id = SlotId{104};
+    second_expand->edge_label_ids = {EdgeLabelId{7}};
+    second_expand->dst_label_ids = {LabelId{1}};
+    second_expand->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    second_expand->child = BoundLogicalOperator(std::move(project));
+
+    auto final_expand = std::make_unique<BoundExpandOp>();
+    final_expand->src_variable = "friend";
+    final_expand->src_column_index = 3;
+    final_expand->src_slot_id = SlotId{104};
+    final_expand->edge_variable = "e2";
+    final_expand->edge_column_index = 4;
+    final_expand->edge_slot_id = SlotId{105};
+    final_expand->dst_variable = "t";
+    final_expand->dst_column_index = 1;
+    final_expand->dst_slot_id = SlotId{102};
+    final_expand->edge_label_ids = {EdgeLabelId{8}};
+    final_expand->direction =
+        final_undirected ? cypher::RelationshipDirection::UNDIRECTED : cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    final_expand->child = BoundLogicalOperator(std::move(second_expand));
+    return BoundLogicalOperator(std::move(final_expand));
+}
+
+BoundLogicalOperator makeFreshDstJoinPlan() {
+    BoundLabelScanOp scan;
+    scan.variable = "p";
+    scan.column_index = 0;
+    scan.slot_id = SlotId{200};
+    scan.label_ids = {LabelId{1}};
+    scan.label_names = {"Person"};
+
+    auto expand = std::make_unique<BoundExpandOp>();
+    expand->src_variable = "p";
+    expand->src_column_index = 0;
+    expand->src_slot_id = SlotId{200};
+    expand->edge_variable = "e";
+    expand->edge_column_index = 1;
+    expand->edge_slot_id = SlotId{201};
+    expand->dst_variable = "t";
+    expand->dst_column_index = 2;
+    expand->dst_slot_id = SlotId{202};
+    expand->edge_label_ids = {EdgeLabelId{8}};
+    expand->dst_label_ids = {LabelId{2}};
+    expand->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    expand->child = BoundLogicalOperator(std::move(scan));
+    return BoundLogicalOperator(std::move(expand));
+}
+
+struct ScopedEnv {
+    std::string name;
+    std::optional<std::string> old_value;
+
+    ScopedEnv(std::string n, const char* value) : name(std::move(n)) {
+        if (const char* old = std::getenv(name.c_str()))
+            old_value = old;
+        setenv(name.c_str(), value, 1);
+    }
+    ~ScopedEnv() {
+        if (old_value)
+            setenv(name.c_str(), old_value->c_str(), 1);
+        else
+            unsetenv(name.c_str());
+    }
+};
+
+} // namespace
+
+TEST(BoundDstJoinTest, CboChoosesHashJoinForBoundDestinationExpand) {
+    auto schema = makeBoundDstJoinSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{1}, 65645);
+    catalog.setLabelStats(LabelId{2}, 16080);
+    catalog.setEdgeLabelStats(EdgeLabelId{7}, 1938516, 0.0);
+    catalog.setEdgeLabelStats(EdgeLabelId{8}, 1535511, 0.0);
+
+    BoundLogicalPlan plan;
+    plan.root = makeBoundDstJoinPlan();
+    binder::SlotSemanticMap semantics;
+    QueryOptimizer optimizer;
+    auto chosen = optimizer.optimize(plan, &catalog, &semantics);
+    ASSERT_TRUE(chosen);
+    ASSERT_EQ(chosen->tag, PhysicalOpTag::Project);
+    ASSERT_FALSE(chosen->children.empty());
+    EXPECT_EQ(chosen->children[0]->tag, PhysicalOpTag::HashJoin);
+    const auto* join = std::get_if<std::unique_ptr<BoundBinaryJoinOp>>(&chosen->children[0]->op);
+    ASSERT_TRUE(join && *join);
+    EXPECT_EQ((*join)->join_conditions.size(), 2u);
+
+    const auto* project = std::get_if<std::unique_ptr<BoundProjectOp>>(&chosen->op);
+    ASSERT_TRUE(project && *project);
+    ASSERT_EQ((*project)->items.size(), 5u);
+    EXPECT_EQ((*project)->items[0].alias, "p");
+    EXPECT_EQ((*project)->items[1].alias, "t");
+    EXPECT_EQ((*project)->items[2].alias, "e1");
+    EXPECT_EQ((*project)->items[3].alias, "friend");
+    EXPECT_EQ((*project)->items[4].alias, "e2");
+    EXPECT_EQ((*project)->items[4].slot, SlotId{105});
+}
+
+TEST(BoundDstJoinTest, KillSwitchRestoresExactSeekPlan) {
+    auto schema = makeBoundDstJoinSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{1}, 65645);
+    catalog.setLabelStats(LabelId{2}, 16080);
+    catalog.setEdgeLabelStats(EdgeLabelId{7}, 1938516, 0.0);
+    catalog.setEdgeLabelStats(EdgeLabelId{8}, 1535511, 0.0);
+
+    ScopedEnv off(config::kEnvBoundDstJoinOff, "1");
+    BoundLogicalPlan plan;
+    plan.root = makeBoundDstJoinPlan();
+    binder::SlotSemanticMap semantics;
+    QueryOptimizer optimizer;
+    auto chosen = optimizer.optimize(plan, &catalog, &semantics);
+    ASSERT_TRUE(chosen);
+    EXPECT_EQ(chosen->tag, PhysicalOpTag::Expand);
+}
+
+TEST(BoundDstJoinTest, DoesNotRewriteUndirectedBoundDestination) {
+    auto schema = makeBoundDstJoinSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{1}, 65645);
+    catalog.setLabelStats(LabelId{2}, 16080);
+    catalog.setEdgeLabelStats(EdgeLabelId{7}, 1938516, 0.0);
+    catalog.setEdgeLabelStats(EdgeLabelId{8}, 1535511, 0.0);
+
+    BoundLogicalPlan plan;
+    plan.root = makeBoundDstJoinPlan(/*final_undirected=*/true);
+    binder::SlotSemanticMap semantics;
+    QueryOptimizer optimizer;
+    auto chosen = optimizer.optimize(plan, &catalog, &semantics);
+    ASSERT_TRUE(chosen);
+    EXPECT_EQ(chosen->tag, PhysicalOpTag::Expand);
+}
+
+TEST(BoundDstJoinTest, DoesNotRewriteFreshDestinationExpand) {
+    auto schema = makeBoundDstJoinSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{1}, 65645);
+    catalog.setLabelStats(LabelId{2}, 16080);
+    catalog.setEdgeLabelStats(EdgeLabelId{8}, 1535511, 0.0);
+
+    BoundLogicalPlan plan;
+    plan.root = makeFreshDstJoinPlan();
+    binder::SlotSemanticMap semantics;
+    QueryOptimizer optimizer;
+    auto chosen = optimizer.optimize(plan, &catalog, &semantics);
+    ASSERT_TRUE(chosen);
+    EXPECT_EQ(chosen->tag, PhysicalOpTag::Expand);
+}

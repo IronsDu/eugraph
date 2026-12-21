@@ -20,6 +20,8 @@ inline constexpr const char* kEnvOptimizerForceRbo = "EUGRAPH_OPTIMIZER_FORCE_RB
 inline constexpr const char* kEnvDisableProbeRules = "EUGRAPH_DISABLE_PROBE_RULES";
 /// Kill switch for the order-driven probe-join candidate (c9/a4 shape).
 inline constexpr const char* kEnvOrderedProbeOff = "EUGRAPH_ORDERED_PROBE_OFF";
+/// A/B diagnostic: disable the bound-destination Expand -> HashJoin candidate.
+inline constexpr const char* kEnvBoundDstJoinOff = "EUGRAPH_BOUND_DST_JOIN_OFF";
 /// Kill switch for the logical decorrelation of
 /// Aggregate(..., count(post)) over OPTIONAL MATCH (a correlated LeftJoin).
 inline constexpr const char* kEnvDecorrelateCountLeftJoinOff = "EUGRAPH_DECORRELATE_COUNT_LEFT_JOIN_OFF";

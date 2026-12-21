@@ -418,6 +418,7 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/rules/logical/filter_pushdown.cpp
     src/query/optimizer/rules/logical/generate_index_scan.cpp
     src/query/optimizer/rules/logical/generate_index_join.cpp
+    src/query/optimizer/rules/logical/generate_bound_dst_join.cpp
     src/query/optimizer/rules/logical/generate_index_probe.cpp
     src/query/optimizer/rules/logical/generate_ordered_probe.cpp
     src/query/optimizer/rules/logical/resolve_index_probe.cpp

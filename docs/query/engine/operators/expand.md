@@ -764,3 +764,48 @@ Country 4,551→111），wall 35.8 → 29.9ms。
 注意：c11 剩余时间仍在 2,572 行 `friend` 的属性/顶点点读（9.3ms，实测换成 3 个扁平
 属性同样价）与 WORK_AT/IS_LOCATED_IN 两跳的逐源点查上；那部分属于「单次点读成本 +
 单 IO 线程串行」问题，不在本 memo 的覆盖范围。
+
+## Bound-dst Expand 的独立边扫描 HashJoin 候选
+
+`optimizer/rules/logical/generate_bound_dst_join.cpp` 对满足条件的
+**destination-bound Expand** 生成等价计划候选：
+
+```text
+Project(原 child 列 + edge)
+└─ HashJoin(左 = 原 child, 右 = 独立边扫描)
+   on (src = right.src AND dst = right.dst)
+```
+
+- 只在只读/commute-safe 计划、catalog 可用、Expand 有向、边类型显式（非
+  `all_edge_labels`）、destination 已由左 child 绑定、edge 未绑定时生成；
+  至少一端有已知 label。左 child 的输出 schema 必须能由当前支持的基本只读链
+  （scan/label scan/expand/project/filter/sort/limit/skip/distinct）推导，否则
+  不生成候选，保留原精确 seek Expand。
+- 右分支是从一端 label 开始的 `LabelScan -> Expand`：可同时生成从 source label
+  正向扫描和从 destination label 反向扫描两个候选，由 CBO 选择。原 edge label、
+  方向、edge 变量/slot 以及原 child 列顺序/类型/slot 都由根 Project 保持；
+  临时变量使用高位保留 slot，只存在于 helper group 中。
+- 若某一端有单一已知 label，规则会把该已知 label 作为冗余 label 约束传给右分支
+  目的端（左端已经通过 join/绑定保证该约束）。这既降低执行端不必要的 label 检查，
+  也让现有 label-aware CBO 估计能看到右分支的真实限制。
+- 两个 join key 由规则直接构造，不依赖跨 Filter 链的 join-condition 提取（#414）。
+  规则只产出逻辑候选；实现规则/CBO 选择 HashJoin，physical 只 lowering。
+  `EUGRAPH_BOUND_DST_JOIN_OFF` 可关闭候选做同二进制 A/B。
+- 估计器仍使用现有 CBO 统计；尤其是 #415 的 Expand destination-label 行数上限
+  尚未修复（移除它会让 SF30 c11 的 forward plan 退化到 reverse IndexProbe），
+  因此本候选的计划选择目前仍受该 label-aware 估计影响。
+
+SF10 #33 验证（`MATCH (p:Person)-[:HAS_INTEREST]->(t:Tag) WITH p,t MATCH
+(p)-[:KNOWS]-(friend:Person)-[:HAS_INTEREST]->(t) RETURN count(*)`）：
+
+- CBO 选择 `HashJoin(build=right, keys=[friend, t])` 的计划，结果仍为
+  `3,535,566`；初始 PROFILE wall 约 **47s**（此前精确 seek 基线 109–115s）。
+- 初始 PROFILE：HashJoin self **40.0s**（89,347,772 probe rows、3,535,566 输出），
+  query memory peak **589,636,448 bytes**，无 spill。
+- #417 的 HashJoin 执行优化（探测 key 复用、<=2 key 内联存储）后，profile 中
+  HashJoin self 降至 **31.2–31.5s**，query memory peak 约 601.9MB；热态单次查询约
+  **38.6s**，冷态 profile 约 49.6s。与 Neo4j（约 21s）仍有差距。
+- 当前 HashJoin 的主要剩余成本仍是哈希表探测（perf 采样约 73% 在
+  `std::_Hashtable` 相关路径），不是 key 分配本身；计划形状已经消除 bound-dst
+  的 89M 次逐行存储 seek，后续应继续优化 HashJoin 表结构/列裁剪，而不是回到
+  runtime cache。上述为 profile 级证据，正式同二进制交错 A/B 留待交付验证。

@@ -2489,6 +2489,49 @@ TEST_F(QueryExecutorTest, ExplainFinalHopCountFusion) {
     EXPECT_NE(one.find("PathCount"), std::string::npos) << one;
 }
 
+TEST_F(QueryExecutorTest, PathCountFusionSkipsBoundDestination) {
+    ASSERT_TRUE(execSync(*executor_, "CREATE (p:Person {name:'p'})-[:KNOWS]->(t:Person {name:'t'}), "
+                                     "(p)-[:KNOWS]->(f:Person {name:'f'}), (f)-[:KNOWS]->(t), "
+                                     "(f)-[:KNOWS]->(u:Person {name:'u'})")
+                    .error.empty());
+
+    const std::string with_query = "MATCH (p:Person {name:'p'})-[:KNOWS]->(t:Person {name:'t'}) WITH p, t "
+                                   "MATCH (p)-[:KNOWS]->(f:Person)-[:KNOWS]->(t) RETURN count(*) AS cnt";
+    auto with_result = execSync(*executor_, with_query);
+    ASSERT_TRUE(with_result.error.empty()) << with_result.error;
+    ASSERT_EQ(with_result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(with_result.rows[0][0]), 1);
+
+    auto match_result = execSync(*executor_, "MATCH (p:Person {name:'p'})-[:KNOWS]->(t:Person {name:'t'}) "
+                                             "MATCH (p)-[:KNOWS]->(f:Person)-[:KNOWS]->(t) RETURN count(*) AS cnt");
+    ASSERT_TRUE(match_result.error.empty()) << match_result.error;
+    ASSERT_EQ(match_result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(match_result.rows[0][0]), 1);
+
+    const std::string plan = getExplainPlanText(*executor_, with_query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_EQ(plan.find("PathCount"), std::string::npos) << plan;
+}
+
+TEST_F(QueryExecutorTest, PathCountFusionSkipsBoundEdge) {
+    ASSERT_TRUE(execSync(*executor_, "CREATE (b:Person {name:'b'})-[:KNOWS]->(d:Person {name:'d'}), "
+                                     "(b)-[:KNOWS]->(e:Person {name:'e'}), "
+                                     "(d)-[:KNOWS]->(g:Person {name:'g'}), "
+                                     "(e)-[:KNOWS]->(f:Person {name:'f'})")
+                    .error.empty());
+
+    const std::string query = "MATCH (b:Person {name:'b'})-[r:KNOWS]->(d:Person {name:'d'}) WITH b, r "
+                              "MATCH (b)-[:KNOWS]->(x:Person)-[r]->(z) RETURN count(*) AS cnt";
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 0);
+
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_EQ(plan.find("PathCount"), std::string::npos) << plan;
+}
+
 TEST_F(QueryExecutorTest, RelationshipUniquenessRejectsReusedEdgeBeforeThirdHop) {
     ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name: 'a'})-[:KNOWS]->(a)").error.empty());
     auto result = execSync(*executor_, "MATCH (n:Person)-[]->()-[]->(m) RETURN count(m)");
@@ -14259,6 +14302,27 @@ TEST_F(QueryExecutorTest, GenericHashJoinHandlesReversedPropertyOperands) {
     EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
 }
 
+TEST_F(QueryExecutorTest, GenericHashJoinThreeKeysExercisesOverflowKeyStorage) {
+    blockingWait(
+        async_meta_->addVertexLabelProperties("Person", {{"age", PropertyType::INT64}, {"pid", PropertyType::INT64}}));
+    ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name:'same', age:1, pid:1}), "
+                                     "(b:Person {name:'same', age:1, pid:1}), "
+                                     "(c:Person {name:'other', age:2, pid:2})")
+                    .error.empty());
+    async_meta_->setLabelVertexCount(PERSON_LABEL, 3);
+
+    const std::string query = "MATCH (a:Person), (b:Person) "
+                              "WHERE a.name = b.name AND a.age = b.age AND a.pid = b.pid "
+                              "RETURN count(*) AS c";
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 5); // 2x2 matching a/b pairs + 1 c-c
+    auto plan = getExplainPlanText(*executor_, query);
+    EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+}
+
 TEST_F(QueryExecutorTest, GenericHashJoinSkipsWhenOneSideEstimateIsUnknown) {
     ASSERT_TRUE(execSync(*executor_, "CREATE (p:Person {name:'x'}), (c1:City {name:'x'}), "
                                      "(c2:City {name:'y'})")
@@ -16313,4 +16377,24 @@ TEST(CorrelatedVertexProbeFallbackTest, MatchBufferOverflowFallsBackToBoundedLeg
     // 1 doomed cache build + 1 partial batch scan + 2 per-left-row scans.
     EXPECT_EQ(run.right_executions, 4);
     EXPECT_EQ(run.rows, kCvpExpected);
+}
+
+TEST_F(QueryExecutorTest, BoundDestinationExpandUsesHashJoinCandidate) {
+    auto setup = execSync(*executor_, "CREATE (a:Person {name:'a'})-[:KNOWS]->(b:Person {name:'b'}), "
+                                      "(b)-[:KNOWS]->(c:Person {name:'c'}), (a)-[:KNOWS]->(c)");
+    ASSERT_TRUE(setup.error.empty()) << setup.error;
+
+    const std::string query = "MATCH (p:Person)-[:KNOWS]->(f:Person) "
+                              "WITH p, f "
+                              "MATCH (p)-[:KNOWS]->(f) "
+                              "RETURN count(*) AS cnt";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 3);
 }

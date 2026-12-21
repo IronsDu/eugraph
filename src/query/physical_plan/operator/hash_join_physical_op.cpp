@@ -5,6 +5,7 @@
 #include "query/physical_plan/spill/spill_memory_manager.hpp"
 #include "query/physical_plan/spill/spillable_row_store.hpp"
 
+#include <array>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -14,14 +15,57 @@ namespace eugraph {
 namespace compute {
 
 namespace {
-using Key = std::vector<Value>;
+
+/// Small hash-join key with inline storage for the common 1–2 key case.
+///
+/// A std::vector<Value> key puts every build key and every probe lookup on a
+/// separate heap allocation. For large probes (89M rows in SF10 #33) that is a
+/// large random-access cost in addition to the bucket lookup. Keys longer than
+/// two values keep the old growable representation.
+class Key {
+public:
+    static constexpr size_t kInline = 2;
+
+    void reserve(size_t count) {
+        if (count > kInline)
+            overflow_.reserve(count - kInline);
+    }
+    void push_back(Value value) {
+        if (size_ < kInline)
+            inline_[size_] = std::move(value);
+        else
+            overflow_.push_back(std::move(value));
+        ++size_;
+    }
+    void clear() noexcept {
+        overflow_.clear();
+        size_ = 0;
+    }
+    size_t size() const noexcept {
+        return size_;
+    }
+    bool empty() const noexcept {
+        return size_ == 0;
+    }
+    const Value& operator[](size_t index) const noexcept {
+        return index < kInline ? inline_[index] : overflow_[index - kInline];
+    }
+    size_t overflowCapacity() const noexcept {
+        return overflow_.capacity();
+    }
+
+private:
+    std::array<Value, kInline> inline_;
+    std::vector<Value> overflow_;
+    size_t size_ = 0;
+};
 
 constexpr size_t kGracePartitions = 16;
 constexpr int kMaxGraceDepth = 4;
 
 bool hasNullKey(const Key& key) {
-    for (const auto& value : key) {
-        if (std::holds_alternative<std::monostate>(value))
+    for (size_t i = 0; i < key.size(); ++i) {
+        if (std::holds_alternative<std::monostate>(key[i]))
             return true;
     }
     return false;
@@ -60,8 +104,8 @@ bool joinValueEquals(const Value& a, const Value& b) {
 struct KeyHash {
     size_t operator()(const Key& k) const noexcept {
         size_t h = 0x9e3779b9;
-        for (const auto& v : k)
-            h ^= ValueHash{}(v) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        for (size_t i = 0; i < k.size(); ++i)
+            h ^= ValueHash{}(k[i]) + 0x9e3779b9 + (h << 6) + (h >> 2);
         return h;
     }
 };
@@ -100,12 +144,32 @@ Key keyFromChunk(const DataChunk& chunk, size_t row, const std::vector<uint32_t>
     return key;
 }
 
+void fillKeyFromChunk(Key& key, const DataChunk& chunk, size_t row, const std::vector<uint32_t>& key_cols) {
+    key.clear();
+    for (uint32_t col : key_cols)
+        key.push_back(chunk.getValue(col, row));
+}
+
 Key keyFromRow(const Row& row, const std::vector<uint32_t>& key_cols) {
     Key key;
     key.reserve(key_cols.size());
     for (uint32_t col : key_cols)
         key.push_back(row[col]);
     return key;
+}
+
+uint64_t estimateJoinKeyBytes(const Key& key) {
+    uint64_t total = sizeof(Key);
+    total = memory_detail::add(total, memory_detail::mul(key.overflowCapacity(), sizeof(Value)));
+    for (size_t i = 0; i < key.size(); ++i)
+        total = memory_detail::add(total, memory_detail::estimateValuePayloadBytes(key[i], 4));
+    return total;
+}
+
+void fillKeyFromRow(Key& key, const Row& row, const std::vector<uint32_t>& key_cols) {
+    key.clear();
+    for (uint32_t col : key_cols)
+        key.push_back(row[col]);
 }
 
 std::vector<Value> rowFromChunk(const DataChunk& chunk, size_t row) {
@@ -181,7 +245,7 @@ folly::coro::AsyncGenerator<DataChunk> HashJoinPhysicalOp::executeChunk() {
             // Cypher: null = null is null, not true; null keys never join.
             if (hasNullKey(key))
                 continue;
-            const uint64_t key_bytes = estimateRowBytes(key);
+            const uint64_t key_bytes = estimateJoinKeyBytes(key);
             std::vector<Value> vals;
             vals.reserve(build_cols);
             for (size_t c = 0; c < build_cols; ++c)
@@ -274,12 +338,13 @@ folly::coro::AsyncGenerator<DataChunk> HashJoinPhysicalOp::executeChunk() {
         co_await build_store->finalizeAsync();
 
         auto probe_gen_partitioned = cancellable(probe.executeChunkTraced());
+        Key probe_key;
         while (auto chunk = co_await probe_gen_partitioned.next()) {
             for (size_t row = 0; row < chunk->count; ++row) {
-                Key key = keyFromChunk(*chunk, row, probe_key_cols);
-                if (hasNullKey(key))
+                fillKeyFromChunk(probe_key, *chunk, row, probe_key_cols);
+                if (hasNullKey(probe_key))
                     continue;
-                co_await probe_store->appendRow(partitionFor(key, 0), rowFromChunk(*chunk, row));
+                co_await probe_store->appendRow(partitionFor(probe_key, 0), rowFromChunk(*chunk, row));
             }
         }
         co_await probe_store->finalizeAsync();
@@ -312,7 +377,7 @@ folly::coro::AsyncGenerator<DataChunk> HashJoinPhysicalOp::executeChunk() {
                     Key key = keyFromRow(*row, build_key_cols);
                     if (hasNullKey(key))
                         continue;
-                    const uint64_t key_bytes = estimateRowBytes(key);
+                    const uint64_t key_bytes = estimateJoinKeyBytes(key);
                     const uint64_t row_bytes = estimateRowBytes(*row);
                     const auto existing = hash_table.find(key);
                     const bool new_key = existing == hash_table.end();
@@ -366,20 +431,22 @@ folly::coro::AsyncGenerator<DataChunk> HashJoinPhysicalOp::executeChunk() {
                 }
                 {
                     auto parent_rows = job.build_store->scan(job.partition);
+                    Key parent_build_key;
                     while (auto row = co_await parent_rows.next()) {
-                        Key key = keyFromRow(*row, build_key_cols);
-                        if (hasNullKey(key))
+                        fillKeyFromRow(parent_build_key, *row, build_key_cols);
+                        if (hasNullKey(parent_build_key))
                             continue;
-                        co_await child_build->appendRow(partitionFor(key, job.level + 1), std::move(*row));
+                        co_await child_build->appendRow(partitionFor(parent_build_key, job.level + 1), std::move(*row));
                     }
                 }
                 {
                     auto parent_rows = job.probe_store->scan(job.partition);
+                    Key parent_probe_key;
                     while (auto row = co_await parent_rows.next()) {
-                        Key key = keyFromRow(*row, probe_key_cols);
-                        if (hasNullKey(key))
+                        fillKeyFromRow(parent_probe_key, *row, probe_key_cols);
+                        if (hasNullKey(parent_probe_key))
                             continue;
-                        co_await child_probe->appendRow(partitionFor(key, job.level + 1), std::move(*row));
+                        co_await child_probe->appendRow(partitionFor(parent_probe_key, job.level + 1), std::move(*row));
                     }
                 }
                 co_await child_build->finalizeAsync();
@@ -394,11 +461,12 @@ folly::coro::AsyncGenerator<DataChunk> HashJoinPhysicalOp::executeChunk() {
             DataChunk output = make_output();
             if (!hash_table.empty()) {
                 auto probe_rows = job.probe_store->scan(job.partition);
+                Key probe_key;
                 while (auto probe_row = co_await probe_rows.next()) {
-                    Key key = keyFromRow(*probe_row, probe_key_cols);
-                    if (hasNullKey(key))
+                    fillKeyFromRow(probe_key, *probe_row, probe_key_cols);
+                    if (hasNullKey(probe_key))
                         continue;
-                    auto it = hash_table.find(key);
+                    auto it = hash_table.find(probe_key);
                     if (it == hash_table.end())
                         continue;
                     for (const auto& build_vals : it->second) {
@@ -448,16 +516,17 @@ folly::coro::AsyncGenerator<DataChunk> HashJoinPhysicalOp::executeChunk() {
     }
 
     auto probe_gen = cancellable(probe.executeChunkTraced());
+    Key probe_key;
     while (auto probe_chunk = co_await probe_gen.next()) {
         if (!probe_chunk || probe_chunk->count == 0)
             continue;
         DataChunk output = make_output();
 
         for (size_t row = 0; row < probe_chunk->count; ++row) {
-            Key key = keyFromChunk(*probe_chunk, row, probe_key_cols);
-            if (hasNullKey(key))
+            fillKeyFromChunk(probe_key, *probe_chunk, row, probe_key_cols);
+            if (hasNullKey(probe_key))
                 continue;
-            auto it = hash_table.find(key);
+            auto it = hash_table.find(probe_key);
             if (it == hash_table.end())
                 continue;
 
