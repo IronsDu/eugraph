@@ -16357,3 +16357,23 @@ TEST(CorrelatedVertexProbeFallbackTest, MatchBufferOverflowFallsBackToBoundedLeg
     EXPECT_EQ(run.right_executions, 4);
     EXPECT_EQ(run.rows, kCvpExpected);
 }
+
+TEST_F(QueryExecutorTest, BoundDestinationExpandUsesHashJoinCandidate) {
+    auto setup = execSync(*executor_, "CREATE (a:Person {name:'a'})-[:KNOWS]->(b:Person {name:'b'}), "
+                                      "(b)-[:KNOWS]->(c:Person {name:'c'}), (a)-[:KNOWS]->(c)");
+    ASSERT_TRUE(setup.error.empty()) << setup.error;
+
+    const std::string query = "MATCH (p:Person)-[:KNOWS]->(f:Person) "
+                              "WITH p, f "
+                              "MATCH (p)-[:KNOWS]->(f) "
+                              "RETURN count(*) AS cnt";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 3);
+}
