@@ -608,19 +608,39 @@ void ProgressReporter::renderLocked() {
         return;
     refreshTerminalMetricsLocked();
     pruneFinishedLocked();
-    eraseBlockLocked();
+
+    // 终端帧必须一次写入：`std::cerr` 默认 unitbuf，若把擦除、每行文本和颜色段拆成多次
+    // `<<`，终端可能在两次 write 之间画出一帧空白/半成品，表现为静态文字闪动。
+    // 帧内先用 CSI F 回到块首，再逐行覆盖并用 ESC[K 清行尾；只有块变短时才 ESC[J。
+    const auto old_lines = rendered_lines_;
+    std::string frame;
+    if (old_lines > 0) {
+        frame += "\x1b[";
+        frame += std::to_string(old_lines);
+        frame += 'F';
+    }
     if (!cursor_hidden_) {
-        out_ << kHideCursor;
+        frame += kHideCursor;
         cursor_hidden_ = true;
     }
+    const auto append_line = [&frame](const std::string& line) {
+        frame += line;
+        frame += "\x1b[K\n";
+    };
+    const auto permanent_lines = permanent_.size();
     for (const auto& line : permanent_)
-        out_ << line << '\n';
+        append_line(line);
     permanent_.clear();
     auto lines = composeLocked();
     for (const auto& line : lines)
-        out_ << line << '\n';
-    out_.flush();
+        append_line(line);
+    const auto drawn_lines = permanent_lines + lines.size();
+    if (drawn_lines < old_lines)
+        frame += "\x1b[J"; // 仅块变短时清掉残留行；正常刷新不整块清屏
+
     rendered_lines_ = lines.size();
+    out_.write(frame.data(), static_cast<std::streamsize>(frame.size()));
+    out_.flush();
 }
 
 void ProgressReporter::refreshTerminalMetricsLocked() {
@@ -660,8 +680,11 @@ void ProgressReporter::pruneFinishedLocked() {
 void ProgressReporter::eraseBlockLocked() {
     if (!interactive_ || rendered_lines_ == 0)
         return;
-    // 上移到块首行行首并清屏到末尾：块内所有行都是我们画的，直接整体重绘
-    out_ << "\x1b[" << rendered_lines_ << "F\x1b[J";
+    // 上移到块首行行首并清屏到末尾；用于结束相位/打印日志前，非动画热路径。
+    std::string frame = "\x1b[";
+    frame += std::to_string(rendered_lines_);
+    frame += "F\x1b[J";
+    out_.write(frame.data(), static_cast<std::streamsize>(frame.size()));
     out_.flush();
     rendered_lines_ = 0;
 }

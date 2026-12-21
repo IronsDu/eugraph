@@ -5,7 +5,7 @@
 >
 > 来源复盘见 Git 历史。
 >
-> **状态总览（更新至 2026-12-18）**：
+> **状态总览（更新至 2026-12-20）**：
 >
 > | # | 缺陷 | 状态 |
 > |---|---|---|
@@ -24,7 +24,7 @@
 > | 13 | 零或多跳 VLE lowering 丢谓词 | ✅ 已修复（2026-11-29） |
 > | 14 | dynamic-key IndexJoin 缺 source key 列导致规划失败（#345） | ⏳ 待办 |
 > | 15 | 批量导入 RPC 超时/断连后的重复边风险（#392 后续） | ⏳ 待办（需幂等标识） |
-> | 16 | 批量导入失败的首个 WT_ROLLBACK 丢失，loader 收到 Unknown/22 不重试 | ⏳ 待定位（数据已恢复；Issue #401） |
+> | 16 | 批量导入失败的首个 WT_ROLLBACK 丢失，loader 收到 Unknown/22 不重试 | ✅ 已修复（adjacency 写路径未经过 GraphSession 粘错；Issue #401） |
 >
 > 新会话的待办入口见 [roadmap.md](optimizer-roadmap.md) §3。
 
@@ -504,7 +504,7 @@ source 子树输出；lowering 找不到该列即失败。
 或让服务端明确返回可安全重试的结果；这属于 T2 协议/存储设计。相关讨论见
 https://github.com/IronsDu/eugraph/issues/392 。
 
-## 16. 批量导入失败的首个 WT_ROLLBACK 丢失，loader 收到 Unknown/22 —— 待定位
+## 16. 批量导入失败的首个 WT_ROLLBACK 丢失，loader 收到 Unknown/22 —— 已修复（2026-12-20）
 
 **现象**（2026-12 SF30 导入）：首次用新的 loader 全量导入在
 `dynamic/person_likes_post_0_0.csv` 第 9,862,001 行失败。server 日志中可见
@@ -520,12 +520,30 @@ error_class=Unknown, wt_error=22, message=Batch edge-insert transaction failed: 
 WT_ROLLBACK 没有传到 `BatchImportException`，变成了后续的 Unknown/22；loader 因此
 没有走重试路径，直接中止了全量导入。受影响的是 4 个并发 batch（不是 CSV 数据错误）。
 
-**与 issue #392 的关系**：#392（2026-12-17 已关闭，相关提交 #395/#398）修的是
-batch commit 失败时丢失底层 WT 错误并让 loader 重试；本次 SF30 导入发生在该修复之后，
-仍出现首个 WT_ROLLBACK 未粘住、最终变成 Unknown/22 的残余路径。因此 #16 不按
-“已修复”处理，需单独定位或作为 #392 的回归复核。
+**根因**：#392/#395 修的是 commit 失败的保留与分类，本次失败发生在更早的数据写入
+阶段。`SyncGraphDataStore::insertEdge` 把 `gs.wt_session()` 交给
+`insertAdjacencyEdge`，adjacency 写入/删除 helper 又直接调用
+`wt::table_put(WT_SESSION*)` / `wt::table_del(WT_SESSION*)`。原始会话重载遇到
+`WT_ROLLBACK` 只返回 `false`，无法调用 `GraphSession::fail_from_wt()`；因此首个
+`-31800` 没有进入 `StickyError`，批量循环继续执行。随后 WT `commit_transaction`
+因事务已带 `WT_TXN_ERROR` 且有修改而返回 `EINVAL(22)`，被归类为 `Unknown`，与日志
+`wt_error=22, message=Batch edge-insert transaction failed: WiredTiger error` 完全对应。
+首个 `-31800` 并非被 22 覆盖，而是从未传到会话层。
 
-**跟踪 issue**：[#401](https://github.com/IronsDu/eugraph/issues/401)（本 PR 不修复）。
+**修复**：用户事务内的 adjacency 写/删路径改为 `GraphSession` 重载，失败统一经
+`fail_from_wt()` 粘住并可阻止 commit；insert/delete/promote/state 均检查
+WT 返回值，不再吞掉删除或 promote 失败。只读/manage 路径继续使用原始会话重载。
+回归测试通过 `wt_table_hooks` 在 put/delete 原语前注入 `WT_ROLLBACK`：
+
+- `WTGraphStoreTest.InsertEdgeAdjacencyWtErrorSticksToSession`
+- `WTGraphStoreTest.DeleteEdgeAdjacencyWtErrorSticksToSession`
+- `LoaderE2ETest.BatchInsertPreservesAdjacencyWtError`
+
+修复前这些用例失败（会话未粘错、commit 成功、批量导入不报错）；修复后得到
+`Rollback/-31800`，`GraphService::batchInsertEdges` 返回可重试的
+`BatchImportException`，事务回滚且无部分写入。loader 对 `Unknown` 仍不自动重试。
+
+**跟踪 issue**：[#401](https://github.com/IronsDu/eugraph/issues/401)。
 
 **证据**：`/home/dodo/sf30-opt-import.log`（loader 错误与已提交行进度）、
 `/home/dodo/eugraph-sf30-opt-server.log`（`table_put edge_index -31800`）。
@@ -536,14 +554,4 @@ REPLY_OF / STUDY_AT / WORK_AT 等其余边。数据核验为 88,789,833 顶点 /
 
 **影响**：批量导入遇到可重试的 WT rollback 时可能被误报为不可重试并中止；需要人工
 按 batch 恢复。与 #15 的“RPC 超时未知结果”不同，这里服务端已经明确知道事务失败。
-
-**定位起点**（根因尚未确认）：`AsyncGraphDataStore`/`SyncGraphDataStore` 的
-`batchInsertEdges` 失败路径、`GraphSession::commit` 对事务首个失败的保留、
-`TxnOutcome::effective_error_class()` 与 `StickyError`，以及 loader 的
-`BatchImportException.retryable` 分类。先复现“table_put 返回 WT_ROLLBACK 后
-commit 返回另一个错误码”的最小场景，确认是哪一层覆盖/丢失了首个 outcome；再决定
-是否恢复 retryable 语义。修复前不要放宽 loader 对 Unknown 的自动重试（避免重复边）。
-
-**当前处理**：未修代码；本次 SF30 数据已通过逐批恢复补齐并完成查询验证。
-用户确认该错误分类问题后续单独解决，本轮不修；修复前保持“Unknown 不自动重试”
-的保守行为，避免重复边。
+修复后该路径恢复为可重试，同时保持 `Unknown` 不自动重试（避免重复边）。

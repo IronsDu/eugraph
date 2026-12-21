@@ -1636,6 +1636,15 @@ void SyncGraphDataStore::scanAllVertices(GraphSession& gs, folly::FunctionRef<bo
 
 // ==================== Edge ====================
 
+std::optional<SyncGraphDataStore::AdjState> SyncGraphDataStore::getAdjacencyState(GraphSession& session, VertexId vid,
+                                                                                  Direction direction) {
+    auto val = wt::table_get(session, TABLE_VERTEX_DATA, KeyCodec::encodeVertexDataAdjStateKey(vid, direction));
+    if (!val)
+        return std::nullopt;
+    auto [state, count] = KeyCodec::decodeAdjacencyState(*val);
+    return AdjState{state, count};
+}
+
 std::optional<SyncGraphDataStore::AdjState> SyncGraphDataStore::getAdjacencyState(WT_SESSION* session, VertexId vid,
                                                                                   Direction direction) {
     auto val = wt::table_get(session, TABLE_VERTEX_DATA, KeyCodec::encodeVertexDataAdjStateKey(vid, direction));
@@ -1645,13 +1654,19 @@ std::optional<SyncGraphDataStore::AdjState> SyncGraphDataStore::getAdjacencyStat
     return AdjState{state, count};
 }
 
+bool SyncGraphDataStore::putAdjacencyState(GraphSession& session, VertexId vid, Direction direction,
+                                           KeyCodec::AdjacencyCacheState state, uint32_t count) {
+    return wt::table_put(session, TABLE_VERTEX_DATA, KeyCodec::encodeVertexDataAdjStateKey(vid, direction),
+                         KeyCodec::encodeAdjacencyState(state, count));
+}
+
 bool SyncGraphDataStore::putAdjacencyState(WT_SESSION* session, VertexId vid, Direction direction,
                                            KeyCodec::AdjacencyCacheState state, uint32_t count) {
     return wt::table_put(session, TABLE_VERTEX_DATA, KeyCodec::encodeVertexDataAdjStateKey(vid, direction),
                          KeyCodec::encodeAdjacencyState(state, count));
 }
 
-bool SyncGraphDataStore::promoteAdjacency(WT_SESSION* session, VertexId vid, Direction direction,
+bool SyncGraphDataStore::promoteAdjacency(GraphSession& session, VertexId vid, Direction direction,
                                           uint32_t cached_count) {
     (void)cached_count;
     const std::string prefix = KeyCodec::encodeVertexDataAdjPrefix(vid, direction);
@@ -1666,15 +1681,18 @@ bool SyncGraphDataStore::promoteAdjacency(WT_SESSION* session, VertexId vid, Dir
         keys.emplace_back(key);
         return true;
     });
+    if (session.transaction_failed())
+        return false;
     for (const auto& [key, value] : entries)
         if (!wt::table_put(session, TABLE_EDGE_INDEX, key, value))
             return false;
     for (const auto& key : keys)
-        wt::table_del(session, TABLE_VERTEX_DATA, key);
+        if (!wt::table_del(session, TABLE_VERTEX_DATA, key))
+            return false;
     return putAdjacencyState(session, vid, direction, KeyCodec::AdjacencyCacheState::OVERFLOWED, 0);
 }
 
-bool SyncGraphDataStore::insertAdjacencyEdge(WT_SESSION* session, VertexId vid, Direction direction,
+bool SyncGraphDataStore::insertAdjacencyEdge(GraphSession& session, VertexId vid, Direction direction,
                                              EdgeLabelId label_id, VertexId neighbor_id, EdgeId eid) {
     const std::string edge_val = ValueCodec::encodeU64(eid);
     if (adjacency_cache_capacity_ == 0) {
@@ -1682,6 +1700,8 @@ bool SyncGraphDataStore::insertAdjacencyEdge(WT_SESSION* session, VertexId vid, 
         return wt::table_put(session, TABLE_EDGE_INDEX, KeyCodec::encodeEdgeIndexKey(idx), edge_val);
     }
     auto state = getAdjacencyState(session, vid, direction);
+    if (session.transaction_failed())
+        return false;
     if (!state || state->state == KeyCodec::AdjacencyCacheState::OVERFLOWED) {
         KeyCodec::EdgeIndexKey idx{vid, direction, label_id, neighbor_id, eid};
         return wt::table_put(session, TABLE_EDGE_INDEX, KeyCodec::encodeEdgeIndexKey(idx), edge_val);
@@ -1698,24 +1718,25 @@ bool SyncGraphDataStore::insertAdjacencyEdge(WT_SESSION* session, VertexId vid, 
     return putAdjacencyState(session, vid, direction, KeyCodec::AdjacencyCacheState::COMPLETE, state->count + 1);
 }
 
-bool SyncGraphDataStore::deleteAdjacencyEdge(WT_SESSION* session, VertexId vid, Direction direction,
+bool SyncGraphDataStore::deleteAdjacencyEdge(GraphSession& session, VertexId vid, Direction direction,
                                              EdgeLabelId label_id, VertexId neighbor_id, EdgeId eid) {
     (void)eid;
     if (adjacency_cache_capacity_ == 0) {
         KeyCodec::EdgeIndexKey idx{vid, direction, label_id, neighbor_id, eid};
-        wt::table_del(session, TABLE_EDGE_INDEX, KeyCodec::encodeEdgeIndexKey(idx));
-        return true;
+        return wt::table_del(session, TABLE_EDGE_INDEX, KeyCodec::encodeEdgeIndexKey(idx));
     }
     auto state = getAdjacencyState(session, vid, direction);
+    if (session.transaction_failed())
+        return false;
     if (state && state->state == KeyCodec::AdjacencyCacheState::COMPLETE) {
         KeyCodec::VertexDataAdjEdgeKey key{vid, direction, label_id, neighbor_id, eid};
-        wt::table_del(session, TABLE_VERTEX_DATA, KeyCodec::encodeVertexDataAdjEdgeKey(key));
+        if (!wt::table_del(session, TABLE_VERTEX_DATA, KeyCodec::encodeVertexDataAdjEdgeKey(key)))
+            return false;
         uint32_t count = state->count > 0 ? state->count - 1 : 0;
         return putAdjacencyState(session, vid, direction, KeyCodec::AdjacencyCacheState::COMPLETE, count);
     }
     KeyCodec::EdgeIndexKey idx{vid, direction, label_id, neighbor_id, eid};
-    wt::table_del(session, TABLE_EDGE_INDEX, KeyCodec::encodeEdgeIndexKey(idx));
-    return true;
+    return wt::table_del(session, TABLE_EDGE_INDEX, KeyCodec::encodeEdgeIndexKey(idx));
 }
 
 bool SyncGraphDataStore::collectCachedEdges(WT_SESSION* session, VertexId vid, Direction direction,
@@ -1757,9 +1778,9 @@ bool SyncGraphDataStore::insertEdge(GraphSession& gs, EdgeId eid, VertexId src_i
         }
     }
 
-    if (!insertAdjacencyEdge(gs.wt_session(), src_id, Direction::OUT, label_id, dst_id, eid))
+    if (!insertAdjacencyEdge(gs, src_id, Direction::OUT, label_id, dst_id, eid))
         return false;
-    if (!insertAdjacencyEdge(gs.wt_session(), dst_id, Direction::IN, label_id, src_id, eid))
+    if (!insertAdjacencyEdge(gs, dst_id, Direction::IN, label_id, src_id, eid))
         return false;
     gs.statsDelta().edge_delta[label_id] += 1;
     return true;
@@ -1771,9 +1792,9 @@ bool SyncGraphDataStore::deleteEdge(GraphSession& gs, EdgeId eid, EdgeLabelId la
     if (!session)
         return false;
 
-    if (!deleteAdjacencyEdge(gs.wt_session(), src_id, Direction::OUT, label_id, dst_id, eid))
+    if (!deleteAdjacencyEdge(gs, src_id, Direction::OUT, label_id, dst_id, eid))
         return false;
-    if (!deleteAdjacencyEdge(gs.wt_session(), dst_id, Direction::IN, label_id, src_id, eid))
+    if (!deleteAdjacencyEdge(gs, dst_id, Direction::IN, label_id, src_id, eid))
         return false;
 
     KeyCodec::EdgeTypeIndexKey type_key{src_id, dst_id, eid};
