@@ -673,8 +673,10 @@ Deliberately not yet implemented (framework supports adding them):
 - general join-order enumeration/reordering rules；
 - 通用 HashJoin 只覆盖可落到已有列的等值 join（Filter+CrossProduct）；构建侧是 CBO
   候选属性（`build_left`），成本含预算可行性（超过 `EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS`
-  或估计为 0 → 不可行，由 CrossProduct 兜底）；运行期算子仍有硬上限；lowering 解析
-  失败已改为 fail-fast（不再静默回退）；
+  或估计为 0 → 不可行，由 CrossProduct 兜底）；join descriptor 的
+  `allow_build_spill` 可在正数预算下覆盖该可行性检查（预算 0 仍硬禁用），运行期交给
+  query memory/spill；非 spill 候选的运行期算子仍有行上限；lowering 解析失败已改为
+  fail-fast（不再静默回退）；
 - general projection/column-pruning rules (projection pushdown is currently a
   deterministic pass, not a memo rule);
 - aggregate/distinct pushdown rules;

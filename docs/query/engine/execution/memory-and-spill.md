@@ -163,8 +163,9 @@ SF30 的对照、剩余计划差异和 Neo4j 计划比较见
   资源管理议题。
 - 不改 WiredTiger cache、loader、索引构建、网络协议；它们的内存和本次账本分开。
 - 不把流式算子改造成 spill；不给单行列表/路径输出提供流式协议。
-- 不在 v1 引入 CBO 的 spill 成本或改变 HashJoin/DynamicIndexJoin 的计划选择；
-  spill 只是已选计划的一种运行期执行方式。
+- 不在 v1 引入 CBO 的 spill 成本；HashJoin 的 join descriptor
+  `allow_build_spill` 是显式的**可行性覆盖**（正数行预算下仍保留候选，预算 0 仍
+  硬禁用，见 #419），不按内存预测 spill 计划；spill 仍是已选计划的运行期执行方式。
 - 不按查询文本、query id、label 名、关系名或单条 benchmark 做特判。
 - 不做配置热加载、配置中心/远程配置或按图独立配置；JSON 配置先覆盖 server 启动
   参数与 query memory/spill，loader/shell 和现有其它调优 env 不迁入。
@@ -583,9 +584,11 @@ Spill 不是 OS 换页/swap，也不是把整条查询 dump 到磁盘：算子�
   5. probe 侧和 build 侧的输入都只消费一次，不重新执行 source。
 - 需要监控 `partition_count`、每分区字节和溢出次数；`build_left` 等策略属性
   继续来自 optimizer 的 descriptor，算子只执行，不重新判断。
-- `EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS` 的兼容：CBO 仍用 `joinBuildRowBudget()` 决定
-  HashJoin 是否可行（本轮不改计划选择）；运行期转成字节预算后，行数硬报错只在
-  显式把内存预算设为 0 时作为兜底保留（见 §10.1）。
+- `EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS` 的兼容：普通 HashJoin 的 CBO 仍用
+  `joinBuildRowBudget()` 决定是否可行；optimizer 可通过 join descriptor 的
+  `allow_build_spill` 在正数预算下保留候选（#419），运行时交给 query memory/spill；
+  预算 0 仍是显式禁用。运行期转成字节预算后，行数硬报错只在显式把内存预算设为 0
+  时作为兜底保留（见 §10.1）。
 
 ### 6.3 DynamicIndexJoin
 
@@ -770,8 +773,9 @@ DynamicIndexJoin 的 `max_build_rows` 迁移、Thrift/shell 字段、取消路�
 - 默认预算 1 GiB / 4 GiB / 8 GiB、spill 默认开启，自阶段 0 起生效；显式设为 0 可
   关闭对应上限，`EUGRAPH_SPILL_OFF=1` 只关闭落盘。未达预算的查询保持原路径与性能；
   这是本轮确认的用户可见行为变化（原先可能 OOM 的大查询现在得到明确错误或走 spill）。
-- `EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS`：仍是 CBO 的 HashJoin 可行性阈值；运行期
-  `max_build_rows` 行数护栏继续保留，尚未迁移为纯字节账本。
+- `EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS`：仍是普通 HashJoin 的 CBO 可行性阈值；
+  `allow_build_spill` descriptor 可在正数预算下保留候选（#419），预算 0 仍硬禁用；
+  非 spill 候选的运行期 `max_build_rows` 行数护栏继续保留，尚未迁移为纯字节账本。
 - `DynamicIndexJoin` 的 `max_build_rows` 同理；`EUGRAPH_FORK_SPOOL_MAX_ROWS` 等
   现有参数也不删除，迁移到统一字节账本属于后续工作。
 - JSON/环境变量的默认值和字段以
