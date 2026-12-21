@@ -799,11 +799,13 @@ SF10 #33 验证（`MATCH (p:Person)-[:HAS_INTEREST]->(t:Tag) WITH p,t MATCH
 (p)-[:KNOWS]-(friend:Person)-[:HAS_INTEREST]->(t) RETURN count(*)`）：
 
 - CBO 选择 `HashJoin(build=right, keys=[friend, t])` 的计划，结果仍为
-  `3,535,566`；PROFILE wall 约 **47s**（此前精确 seek 基线 109–115s）。
-- PROFILE：HashJoin self **40.0s**（89,347,772 probe rows、3,535,566 输出），
-  左侧 Expand self 6.0s，右侧独立边扫描 self 0.3s；query memory peak
-  **589,636,448 bytes**，无 spill。
-- 与 Neo4j（约 21s，两层 NodeHashJoin）仍有差距。当前瓶颈在通用
-  `HashJoinPhysicalOp` 的执行路径（每 probe row 构造 `Key=std::vector<Value>`、
-  每 build row 存储 `std::vector<Value>`）；计划形状已经消除 bound-dst 的 89M
-  次逐行存储 seek，后续应优化 HashJoin 执行或列裁剪，而不是回到 runtime cache。
+  `3,535,566`；初始 PROFILE wall 约 **47s**（此前精确 seek 基线 109–115s）。
+- 初始 PROFILE：HashJoin self **40.0s**（89,347,772 probe rows、3,535,566 输出），
+  query memory peak **589,636,448 bytes**，无 spill。
+- #417 的 HashJoin 执行优化（探测 key 复用、<=2 key 内联存储）后，profile 中
+  HashJoin self 降至 **30.9s**，query memory peak 约 601.9MB；热态单次查询约
+  **38.2s**，冷态 profile 约 46s。与 Neo4j（约 21s）仍有差距。
+- 当前 HashJoin 的主要剩余成本仍是哈希表探测（perf 采样约 73% 在
+  `std::_Hashtable` 相关路径），不是 key 分配本身；计划形状已经消除 bound-dst
+  的 89M 次逐行存储 seek，后续应继续优化 HashJoin 表结构/列裁剪，而不是回到
+  runtime cache。上述为 profile 级证据，正式同二进制交错 A/B 留待交付验证。
