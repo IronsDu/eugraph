@@ -14302,6 +14302,27 @@ TEST_F(QueryExecutorTest, GenericHashJoinHandlesReversedPropertyOperands) {
     EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
 }
 
+TEST_F(QueryExecutorTest, GenericHashJoinThreeKeysExercisesOverflowKeyStorage) {
+    blockingWait(
+        async_meta_->addVertexLabelProperties("Person", {{"age", PropertyType::INT64}, {"pid", PropertyType::INT64}}));
+    ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name:'same', age:1, pid:1}), "
+                                     "(b:Person {name:'same', age:1, pid:1}), "
+                                     "(c:Person {name:'other', age:2, pid:2})")
+                    .error.empty());
+    async_meta_->setLabelVertexCount(PERSON_LABEL, 3);
+
+    const std::string query = "MATCH (a:Person), (b:Person) "
+                              "WHERE a.name = b.name AND a.age = b.age AND a.pid = b.pid "
+                              "RETURN count(*) AS c";
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 5); // 2x2 matching a/b pairs + 1 c-c
+    auto plan = getExplainPlanText(*executor_, query);
+    EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+}
+
 TEST_F(QueryExecutorTest, GenericHashJoinSkipsWhenOneSideEstimateIsUnknown) {
     ASSERT_TRUE(execSync(*executor_, "CREATE (p:Person {name:'x'}), (c1:City {name:'x'}), "
                                      "(c2:City {name:'y'})")
