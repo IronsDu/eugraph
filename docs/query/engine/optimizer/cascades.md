@@ -634,8 +634,10 @@ See [src/query/optimizer/README.md](../../../../src/query/optimizer/README.md).
   `JoinSafetyNormalization`、`AnnotateCorrelatedEndpointProbeNormalization`、
   `AnnotateEndpointProbeNormalization`（endpoint-probe 语义事实）；
   这些是 memo 前的不变量/标注，不参与 alternative 搜索。
-  **契约**：`JoinConditionNormalization` 只做语义规范化——把 Filter 下 Cross/Inner join 的
+  **契约**：`JoinConditionNormalization` 只做语义规范化——把连续 Filter 链下 Cross/Inner join 的
   等值谓词挂到 `join_conditions` 并保留 Filter 残差，**不选择 join 算法、不比较成本**；
+  链内所有 Filter 都作用在 join 的输出行上，因此 binder 为下推而把同一 WHERE 拆成嵌套
+  Filter 时，等值 conjunct 仍合并进同一 descriptor（Filter 残差原样保留）；
   `join_conditions` 是 CBO 的事实输入，算法/tag 由 Impl 规则产出、由成本模型选 winner。
   **策略属性**：会改变执行策略但依赖运行期数据的标志（`build_left`、`batch_shortest_path`）
   是 `PhysicalExpr`/`ChosenPlan` 属性，由 Impl 规则产出、lowering 只转发；logical operator

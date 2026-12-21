@@ -788,7 +788,7 @@ Project(原 child 列 + edge)
 - 若某一端有单一已知 label，规则会把该已知 label 作为冗余 label 约束传给右分支
   目的端（左端已经通过 join/绑定保证该约束）。这既降低执行端不必要的 label 检查，
   也让现有 label-aware CBO 估计能看到右分支的真实限制。
-- 两个 join key 由规则直接构造，不依赖跨 Filter 链的 join-condition 提取（#414）。
+- 两个 join key 由规则直接构造，不依赖跨 Filter 链的 join-condition 提取（#414 已让通用提取覆盖连续 Filter 链）。
   规则只产出逻辑候选；实现规则/CBO 选择 HashJoin，physical 只 lowering。
   `EUGRAPH_BOUND_DST_JOIN_OFF` 可关闭候选做同二进制 A/B。
 - 估计器仍使用现有 CBO 统计；尤其是 #415 的 Expand destination-label 行数上限
