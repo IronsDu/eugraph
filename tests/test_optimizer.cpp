@@ -5203,6 +5203,50 @@ TEST(CostModelTest, HashJoinPricesBuildSideAndBudget) {
     EXPECT_TRUE(findLocalCost(PhysicalOpTag::HashJoin, group_lp, {zero, large}, &build_left).isInfinity());
 }
 
+TEST(CostModelTest, HashJoinAllowBuildSpillBypassesPositiveBudget) {
+    LogProp group_lp;
+    group_lp.cardinality = 40;
+    group_lp.valid = true;
+    LogProp small;
+    small.cardinality = 2;
+    small.valid = true;
+    LogProp large;
+    large.cardinality = 20;
+    large.valid = true;
+
+    auto make_hash_join = [](bool allow_build_spill) {
+        auto join = std::make_unique<BoundBinaryJoinOp>();
+        join->join_type = JoinType::Inner;
+        join->allow_build_spill = allow_build_spill;
+        PhysicalExpr phys;
+        phys.tag = PhysicalOpTag::HashJoin;
+        phys.source = BoundLogicalOperator(std::move(join));
+        return phys;
+    };
+    const PhysicalExpr plain = make_hash_join(false);
+    const PhysicalExpr spillable = make_hash_join(true);
+
+    const char* old = std::getenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS");
+    std::string old_value = old ? old : "";
+    auto restore_budget = [&]() {
+        if (old)
+            setenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", old_value.c_str(), 1);
+        else
+            unsetenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS");
+    };
+    setenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", "1", 1);
+
+    EXPECT_TRUE(findLocalCost(PhysicalOpTag::HashJoin, group_lp, {small, large}, &plain).isInfinity());
+    const Cost spill_cost = findLocalCost(PhysicalOpTag::HashJoin, group_lp, {small, large}, &spillable);
+    EXPECT_FALSE(spill_cost.isInfinity()) << "allow_build_spill must keep an over-budget HashJoin feasible";
+    EXPECT_DOUBLE_EQ(spill_cost.value(), 1.1 * 20.0 + 2.0);
+
+    // 0 is the explicit "disable HashJoin" switch, not a tiny budget.
+    setenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", "0", 1);
+    EXPECT_TRUE(findLocalCost(PhysicalOpTag::HashJoin, group_lp, {small, large}, &spillable).isInfinity());
+    restore_budget();
+}
+
 // ── 用户 slot 归属：clone 保真 + 高水位校验 ──────────────────────────────────
 
 TEST(ProjectSlotOwnershipTest, CloneKeepsOutputIdentity) {
@@ -8345,6 +8389,28 @@ struct ScopedEnv {
 };
 
 } // namespace
+
+TEST(BoundDstJoinTest, CboKeepsHashJoinFeasibleWhenBuildBudgetIsTight) {
+    auto schema = makeBoundDstJoinSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{1}, 65645);
+    catalog.setLabelStats(LabelId{2}, 16080);
+    catalog.setEdgeLabelStats(EdgeLabelId{7}, 1938516, 0.0);
+    catalog.setEdgeLabelStats(EdgeLabelId{8}, 1535511, 0.0);
+
+    ScopedEnv budget(config::kEnvHashJoinMaxBuildRows, "1");
+    BoundLogicalPlan plan;
+    plan.root = makeBoundDstJoinPlan();
+    binder::SlotSemanticMap semantics;
+    QueryOptimizer optimizer;
+    auto chosen = optimizer.optimize(plan, &catalog, &semantics);
+    ASSERT_TRUE(chosen);
+    ASSERT_EQ(chosen->tag, PhysicalOpTag::Project);
+    ASSERT_FALSE(chosen->children.empty());
+    EXPECT_EQ(chosen->children[0]->tag, PhysicalOpTag::HashJoin)
+        << "the rule's allow_build_spill descriptor must keep the HashJoin candidate feasible over the row budget";
+}
 
 TEST(BoundDstJoinTest, CboChoosesHashJoinForBoundDestinationExpand) {
     auto schema = makeBoundDstJoinSchema();

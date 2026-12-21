@@ -4,6 +4,7 @@
 
 #include "query/optimizer/framework/log_prop.hpp"
 #include "query/optimizer/framework/physical_expr.hpp"
+#include "query/planner/logical_plan/operator/bound_binary_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_label_scan_op.hpp"
 
 #include <algorithm>
@@ -12,6 +13,21 @@
 
 namespace eugraph {
 namespace optimizer {
+
+namespace {
+
+/// `allow_build_spill` is an optimizer descriptor on the logical join: the
+/// candidate is explicitly allowed to exceed the fail-fast build-row budget
+/// and let the physical HashJoin rely on query memory/spill. It does not change
+/// the per-row cost model; spill pricing is a separate memory-aware CBO step.
+bool joinAllowsBuildSpill(const PhysicalExpr* phys) {
+    if (phys == nullptr)
+        return false;
+    const auto* join = std::get_if<std::unique_ptr<binder::BoundBinaryJoinOp>>(&phys->source);
+    return join != nullptr && *join != nullptr && (*join)->allow_build_spill;
+}
+
+} // namespace
 
 Cost findLocalCost(PhysicalOpTag tag, const LogProp& group_lp, const std::vector<LogProp>& input_lps,
                    const PhysicalExpr* phys) {
@@ -74,7 +90,12 @@ Cost findLocalCost(PhysicalOpTag tag, const LogProp& group_lp, const std::vector
         // infeasible so the optimizer never picks HashJoin on unknown estimates.
         if (build <= 0.0 || probe <= 0.0)
             return Cost::infinity();
-        if (build > static_cast<double>(joinBuildRowBudget()))
+        const size_t budget = joinBuildRowBudget();
+        // A zero budget is the explicit "disable HashJoin" switch; keep it
+        // authoritative even for spill-capable candidates.
+        if (budget == 0)
+            return Cost::infinity();
+        if (build > static_cast<double>(budget) && !joinAllowsBuildSpill(phys))
             return Cost::infinity();
         return Cost(kBuildMemoryPremium * build + probe);
     }

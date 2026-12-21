@@ -110,6 +110,8 @@ Cost findLocalCost(PhysicalOpTag tag, const LogProp& group_lp, const std::vector
 
 /// Runtime hash-table row budget (same env as the HashJoin operator). Candidate
 /// feasibility is decided here so lowering never has to reject a chosen join.
+/// A positive budget can be overridden by the optimizer's `allow_build_spill`
+/// join descriptor; 0 remains the explicit HashJoin-disable switch.
 size_t joinBuildRowBudget();
 
 } // namespace optimizer
