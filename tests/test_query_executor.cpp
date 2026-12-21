@@ -2489,6 +2489,49 @@ TEST_F(QueryExecutorTest, ExplainFinalHopCountFusion) {
     EXPECT_NE(one.find("PathCount"), std::string::npos) << one;
 }
 
+TEST_F(QueryExecutorTest, PathCountFusionSkipsBoundDestination) {
+    ASSERT_TRUE(execSync(*executor_, "CREATE (p:Person {name:'p'})-[:KNOWS]->(t:Person {name:'t'}), "
+                                     "(p)-[:KNOWS]->(f:Person {name:'f'}), (f)-[:KNOWS]->(t), "
+                                     "(f)-[:KNOWS]->(u:Person {name:'u'})")
+                    .error.empty());
+
+    const std::string with_query = "MATCH (p:Person {name:'p'})-[:KNOWS]->(t:Person {name:'t'}) WITH p, t "
+                                   "MATCH (p)-[:KNOWS]->(f:Person)-[:KNOWS]->(t) RETURN count(*) AS cnt";
+    auto with_result = execSync(*executor_, with_query);
+    ASSERT_TRUE(with_result.error.empty()) << with_result.error;
+    ASSERT_EQ(with_result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(with_result.rows[0][0]), 1);
+
+    auto match_result = execSync(*executor_, "MATCH (p:Person {name:'p'})-[:KNOWS]->(t:Person {name:'t'}) "
+                                             "MATCH (p)-[:KNOWS]->(f:Person)-[:KNOWS]->(t) RETURN count(*) AS cnt");
+    ASSERT_TRUE(match_result.error.empty()) << match_result.error;
+    ASSERT_EQ(match_result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(match_result.rows[0][0]), 1);
+
+    const std::string plan = getExplainPlanText(*executor_, with_query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_EQ(plan.find("PathCount"), std::string::npos) << plan;
+}
+
+TEST_F(QueryExecutorTest, PathCountFusionSkipsBoundEdge) {
+    ASSERT_TRUE(execSync(*executor_, "CREATE (b:Person {name:'b'})-[:KNOWS]->(d:Person {name:'d'}), "
+                                     "(b)-[:KNOWS]->(e:Person {name:'e'}), "
+                                     "(d)-[:KNOWS]->(g:Person {name:'g'}), "
+                                     "(e)-[:KNOWS]->(f:Person {name:'f'})")
+                    .error.empty());
+
+    const std::string query = "MATCH (b:Person {name:'b'})-[r:KNOWS]->(d:Person {name:'d'}) WITH b, r "
+                              "MATCH (b)-[:KNOWS]->(x:Person)-[r]->(z) RETURN count(*) AS cnt";
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 0);
+
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_EQ(plan.find("PathCount"), std::string::npos) << plan;
+}
+
 TEST_F(QueryExecutorTest, RelationshipUniquenessRejectsReusedEdgeBeforeThirdHop) {
     ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name: 'a'})-[:KNOWS]->(a)").error.empty());
     auto result = execSync(*executor_, "MATCH (n:Person)-[]->()-[]->(m) RETURN count(m)");

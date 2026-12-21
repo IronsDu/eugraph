@@ -1,12 +1,15 @@
 #include "query/optimizer/rules/logical/path_count_fusion.hpp"
 
 #include "query/dataset/row.hpp"
+#include "query/optimizer/framework/memo.hpp"
 #include "query/planner/bound_expression/bound_function_call.hpp"
 #include "query/planner/bound_expression/bound_variable_ref.hpp"
 #include "query/planner/bound_logical_plan.hpp"
 #include "query/planner/logical_plan/operator/bound_expand_op.hpp"
 #include "query/planner/logical_plan/operator/bound_filter_op.hpp"
 #include "query/planner/logical_plan/operator/bound_path_count_op.hpp"
+
+#include <algorithm>
 
 namespace eugraph {
 namespace optimizer {
@@ -73,6 +76,22 @@ bool findShape(GroupExpr& expr, Memo& memo, const binder::BoundAggregateOp::Aggr
             if (final.direction != cypher::RelationshipDirection::LEFT_TO_RIGHT || !final.dst_label_ids.empty())
                 continue;
             if (!countAcceptsPath(item, final.dst_variable))
+                continue;
+
+            // A destination or edge variable already produced by the child
+            // (bound by a previous MATCH/WITH) is not a free final hop: the
+            // Expand must join against that specific vertex/edge, so counting
+            // the source's outdegree would ignore the equality constraint
+            // (issue #405). Keep this in sync with the documented precondition
+            // in docs/query/engine/operators/misc-operators.md and the physical
+            // planner's dst_bound/edge_bound detection via child schema.
+            const LogProp& child_lp = memo.getGroup(expand_expr.child_groups[0]).getLogProp(memo, memo.getCatalog());
+            auto bound_in_child = [&](const std::string& variable) {
+                return !variable.empty() &&
+                       std::any_of(child_lp.columns.begin(), child_lp.columns.end(),
+                                   [&](const ColumnInfo& column) { return column.variable == variable; });
+            };
+            if (bound_in_child(final.dst_variable) || bound_in_child(final.edge_variable))
                 continue;
 
             std::vector<std::string> edge_names;
