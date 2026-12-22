@@ -1122,3 +1122,21 @@ TEST_F(CypherParserTest, ProfileExplainCombinationIsRejected) {
     auto error = parseError("PROFILE EXPLAIN MATCH (n) RETURN n");
     EXPECT_FALSE(error.message.empty());
 }
+
+TEST_F(CypherParserTest, ExistsPatternPredicateSyntax) {
+    const char* queries[] = {
+        "MATCH (n:Person) WHERE EXISTS((n)-[:KNOWS]->(:Person)) RETURN n",
+        "MATCH (n:Person) WHERE NOT EXISTS((n)-[:KNOWS]->(:Person)) RETURN n",
+        "MATCH path = (a:Person)-[:KNOWS*1..3]->(b:Person) "
+        "WHERE ALL(p IN nodes(path) WHERE EXISTS((p)-[:KNOWS]-())) RETURN b",
+        "MATCH (n:Person) RETURN EXISTS((n)-[:KNOWS]->()) AS has_out",
+        "MATCH (n:Person) "
+        "RETURN CASE WHEN EXISTS((n)-[:KNOWS]->()) THEN 1 ELSE 0 END AS has_out",
+    };
+    for (const char* query : queries) {
+        auto result = parser.parse(query);
+        EXPECT_TRUE(std::holds_alternative<Statement>(result)) << query;
+        if (std::holds_alternative<ParseError>(result))
+            ADD_FAILURE() << std::get<ParseError>(result).message;
+    }
+}

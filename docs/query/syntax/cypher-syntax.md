@@ -142,6 +142,8 @@ MATCH (n), (m) WHERE (n)-[:KNOWS]->(m) RETURN n, m
 | 嵌套 EXISTS | 已实现（pattern / full 子查询） |
 | EXISTS 在 RETURN/CASE 中的 pattern 形式 | 已实现 |
 | `EXISTS { MATCH ... RETURN ... }` 在 RETURN/CASE/表达式中 | 已实现（相关变量、单 MATCH + 可选 WHERE/RETURN；无外部相关变量或复杂 WITH/聚合仍拒绝） |
+| `EXISTS((pattern))` / `NOT EXISTS((pattern))` | 已实现（解析为 bare pattern predicate 的 `ExistsExpr`，支持 WHERE / RETURN / CASE；所有命名变量须已在外层绑定） |
+| `ALL/ANY/NONE/SINGLE(v IN list WHERE EXISTS((pattern)))` | 已实现（WHERE 中量词的纯模式布尔谓词：`EXISTS`/`NOT`/`AND`/`OR`；逐元素复用 `UNWIND + PatternComprehensionApply`） |
 
 **模式推导式（Pattern Comprehension）**：`[(n)-->(m) | expr]` 已实现，且支持嵌套在列表推导式中，例如 `[x IN nodes(p) | size([(x)-->(:Y) | 1])]`。含模式推导式的顶层列表推导式在绑定阶段降级为外层 `PatternComprehensionApplyOp`：右子树先 `UNWIND` 迭代列表，再对每个元素执行模式推导式，最后 `collect` 回单行列表；不改变普通列表推导式与普通模式推导式的既有执行路径。
 

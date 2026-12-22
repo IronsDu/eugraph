@@ -96,7 +96,7 @@ Expression = variant<
     unique_ptr<PatternComprehension>, // [(a)-->(b) WHERE pred | proj]
     unique_ptr<SubscriptExpr>,  // list[index]
     unique_ptr<SliceExpr>,      // list[from..to]
-    unique_ptr<ExistsExpr>,     // EXISTS { pattern }
+    unique_ptr<ExistsExpr>,     // EXISTS { pattern } / EXISTS((pattern))
     unique_ptr<AllExpr>,        // ALL(x IN list WHERE pred)
     unique_ptr<AnyExpr>,        // ANY(...)
     unique_ptr<NoneExpr>,       // NONE(...)
