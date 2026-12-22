@@ -36,6 +36,7 @@
 #include "query/optimizer/rules/logical/generate_index_probe.hpp"
 #include "query/optimizer/rules/logical/generate_ordered_probe.hpp"
 #include "query/optimizer/rules/logical/generate_reverse_varlen.hpp"
+#include "query/optimizer/rules/logical/generate_shared_anchor_expand.hpp"
 #include "query/optimizer/rules/logical/join_associate.hpp"
 #include "query/optimizer/rules/logical/join_commute.hpp"
 #include "query/optimizer/rules/logical/prune_expand_edge_labels.hpp"
@@ -3683,6 +3684,82 @@ TEST(NormalizationTest, ExtractsJoinConditionsAcrossConsecutiveFilterChain) {
     // The pass only annotates; reapplying it must not duplicate conditions.
     pass.apply(current, ctx);
     EXPECT_EQ((*join_out)->join_conditions.size(), 2u);
+}
+
+TEST(GenerateSharedAnchorExpandRuleTest, ProducesReorderAndJoinCandidates) {
+    auto scan = makeLabelScanWithLabel("p", 0, LabelId{1});
+    std::get<BoundLabelScanOp>(scan).slot_id = SlotId{1};
+
+    auto expand1 = std::make_unique<BoundExpandOp>();
+    expand1->src_variable = "p";
+    expand1->src_column_index = 0;
+    expand1->src_slot_id = SlotId{1};
+    expand1->edge_variable = "e1";
+    expand1->edge_column_index = 1;
+    expand1->edge_slot_id = SlotId{2};
+    expand1->dst_variable = "v";
+    expand1->dst_column_index = 2;
+    expand1->dst_slot_id = SlotId{3};
+    expand1->edge_label_ids = {EdgeLabelId{7}};
+    expand1->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    expand1->child = std::move(scan);
+
+    auto expand2 = std::make_unique<BoundExpandOp>();
+    expand2->src_variable = "p";
+    expand2->src_column_index = 0;
+    expand2->src_slot_id = SlotId{1};
+    expand2->edge_variable = "e2";
+    expand2->edge_column_index = 3;
+    expand2->edge_slot_id = SlotId{4};
+    expand2->dst_variable = "w";
+    expand2->dst_column_index = 4;
+    expand2->dst_slot_id = SlotId{5};
+    expand2->edge_label_ids = {EdgeLabelId{8}};
+    expand2->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    expand2->child = BoundLogicalOperator(std::move(expand1));
+
+    auto expand3 = std::make_unique<BoundExpandOp>();
+    expand3->src_variable = "w";
+    expand3->src_column_index = 4;
+    expand3->src_slot_id = SlotId{5};
+    expand3->edge_variable = "e3";
+    expand3->edge_column_index = 5;
+    expand3->edge_slot_id = SlotId{6};
+    expand3->dst_variable = "v";
+    expand3->dst_column_index = 2;
+    expand3->dst_slot_id = SlotId{3};
+    expand3->edge_label_ids = {EdgeLabelId{8}};
+    expand3->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    expand3->child = BoundLogicalOperator(std::move(expand2));
+
+    BoundLogicalOperator root(std::move(expand3));
+    Memo memo;
+    memo.setCommuteSafe(true);
+    const GroupId gid = memo.copyIn(root);
+    GroupExpr& outer = memo.getExpr(memo.getGroup(gid).logical_exprs.front());
+    GenerateSharedAnchorExpandRule rule;
+    auto subs = rule.substitute(outer, memo);
+    ASSERT_EQ(subs.size(), 2u);
+    EXPECT_TRUE(std::holds_alternative<std::unique_ptr<BoundProjectOp>>(subs[0]->op));
+    EXPECT_TRUE(std::holds_alternative<std::unique_ptr<BoundProjectOp>>(subs[1]->op));
+
+    ASSERT_EQ(subs[1]->child_groups.size(), 1u);
+    Group& filter_group = memo.getGroup(subs[1]->child_groups[0]);
+    ASSERT_FALSE(filter_group.logical_exprs.empty());
+    GroupExpr& filter_expr = memo.getExpr(filter_group.logical_exprs.back());
+    EXPECT_TRUE(std::holds_alternative<std::unique_ptr<BoundFilterOp>>(filter_expr.op));
+    ASSERT_EQ(filter_expr.child_groups.size(), 1u);
+    Group& join_group = memo.getGroup(filter_expr.child_groups[0]);
+    ASSERT_FALSE(join_group.logical_exprs.empty());
+    GroupExpr& join_expr = memo.getExpr(join_group.logical_exprs.back());
+    auto* join = std::get_if<std::unique_ptr<BoundBinaryJoinOp>>(&join_expr.op);
+    ASSERT_NE(join, nullptr);
+    ASSERT_NE(*join, nullptr);
+    EXPECT_EQ((*join)->join_conditions.size(), 2u);
+
+    setenv(config::kEnvSharedAnchorExpandOff, "1", 1);
+    EXPECT_TRUE(rule.substitute(outer, memo).empty());
+    unsetenv(config::kEnvSharedAnchorExpandOff);
 }
 
 TEST(ImplRuleTest, HashJoinCandidateRequiresEqualityConditions) {

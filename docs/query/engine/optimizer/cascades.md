@@ -646,7 +646,7 @@ See [src/query/optimizer/README.md](../../../../src/query/optimizer/README.md).
   形状，lowering 只按 child layout 解析列，不做“列 → label/property”反解（E1）。
 - `rules/logical/` — `FilterPushdown`、`EdgeUniquenessPushdown`、`PathCountFusion`、
   `JoinCommute`、`JoinAssociate`、`GenerateIndexScan`、`GenerateIndexJoin`、
-  `GenerateIndexProbe`、`ResolveIndexProbe`、`PruneExpandEdgeLabels`、
+  `GenerateIndexProbe`、`GenerateBoundDstJoin`、`GenerateSharedAnchorExpand`、`ResolveIndexProbe`、`PruneExpandEdgeLabels`、
   `PruneVarlenOrFilters`、`PatternComprehensionSharedPrefix`（stacked pattern
   comprehension 的共享前缀 fork 候选，纯结构等价 + CBO 选择）；不包含按 LDBC
   label/关系名特判的规则。
