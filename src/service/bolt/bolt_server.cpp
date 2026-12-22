@@ -13,6 +13,8 @@
 #include <chrono>
 #include <cstring>
 #include <exception>
+#include <mutex>
+#include <vector>
 
 namespace eugraph {
 namespace service {
@@ -31,6 +33,21 @@ struct ListenerState {
     std::unique_ptr<ListenerAcceptCallback> accept_callback;
     std::thread thread;
 };
+
+#if defined(_WIN32)
+namespace {
+std::mutex g_abandoned_listeners_mutex;
+
+std::vector<std::unique_ptr<ListenerState>>* abandonedListeners() {
+    // Deliberately leaked until process exit: after a timed-out acceptStopped()
+    // a callback may still be queued, and destroying its EventBase/
+    // AsyncServerSocket after the loop stopped is unsafe (RemoteAcceptor::stop
+    // would run on a dead loop). Preserving the objects is safer than a UAF.
+    static auto* abandoned = new std::vector<std::unique_ptr<ListenerState>>();
+    return abandoned;
+}
+} // namespace
+#endif
 
 // ==================== BoltConnection ====================
 
@@ -644,8 +661,12 @@ void BoltConnection::processWsFrame() {
 
 // ==================== BoltServer ====================
 
-BoltServer::BoltServer(service::GraphService& service, uint16_t port, size_t io_threads)
-    : service_(service), port_(port), io_threads_(io_threads > 0 ? io_threads : 1) {
+BoltServer::BoltServer(service::GraphService& service, uint16_t port, size_t io_threads,
+                       std::chrono::milliseconds accept_stopped_timeout)
+    : service_(service), port_(port), io_threads_(io_threads > 0 ? io_threads : 1),
+      accept_stopped_timeout_(accept_stopped_timeout < std::chrono::milliseconds::zero()
+                                  ? std::chrono::milliseconds::zero()
+                                  : accept_stopped_timeout) {
 #if defined(_WIN32)
     pending_messages_counter_ = std::make_shared<std::atomic<size_t>>(0);
 #endif
@@ -658,6 +679,7 @@ BoltServer::~BoltServer() {
 void BoltServer::start() {
     if (running_.exchange(true))
         return;
+    stop_timed_out_ = false;
 
 #if defined(_WIN32)
     try {
@@ -747,8 +769,9 @@ void BoltServer::stop() {
                 listeners_.front()->socket->stopAccepting();
         });
         for (auto& state : listeners_) {
-            if (state->accept_callback && !state->accept_callback->stopped().try_wait_for(std::chrono::seconds(5))) {
-                spdlog::error("[bolt] acceptStopped() did not fire within 5s for listener");
+            if (state->accept_callback && !state->accept_callback->stopped().try_wait_for(accept_stopped_timeout_)) {
+                spdlog::error("[bolt] acceptStopped() did not fire within {}ms for listener",
+                              accept_stopped_timeout_.count());
                 all_accept_stopped = false;
             }
         }
@@ -768,6 +791,7 @@ void BoltServer::stop() {
             });
         }
     }
+    stop_timed_out_ = !all_accept_stopped;
 
     std::vector<std::shared_ptr<BoltConnection>> conns;
     {
@@ -804,7 +828,20 @@ void BoltServer::stop() {
         if (state->thread.joinable())
             state->thread.join();
     }
-    listeners_.clear();
+    if (!all_accept_stopped && !listeners_.empty()) {
+        const size_t preserved = listeners_.size();
+        {
+            std::lock_guard<std::mutex> lock(g_abandoned_listeners_mutex);
+            auto* abandoned = abandonedListeners();
+            abandoned->reserve(abandoned->size() + preserved);
+            for (auto& state : listeners_)
+                abandoned->push_back(std::move(state));
+        }
+        listeners_.clear();
+        spdlog::error("[bolt] preserved {} listener(s) after acceptStopped timeout", preserved);
+    } else {
+        listeners_.clear();
+    }
 #else
     // Tear down the acceptor while its EventBase is still running. Destroying
     // the AsyncServerSocket after the loop has stopped makes folly's

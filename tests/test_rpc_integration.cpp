@@ -1267,6 +1267,25 @@ TEST_F(RpcIntegrationTest, BoltServerStopDrainsInFlightQuery) {
     closeTestSocket(active);
 }
 
+TEST_F(RpcIntegrationTest, BoltServerStopPreservesListenersOnAcceptStopTimeout) {
+    const uint16_t port = findFreeLoopbackPort();
+    ASSERT_NE(port, 0u);
+    service::bolt::BoltServer server(*graph_service_, port, 4, std::chrono::milliseconds(0));
+    server.setAcceptStoppedDelayForTest(std::chrono::milliseconds(100));
+    ASSERT_NO_THROW(server.start());
+    ASSERT_NO_THROW(server.stop());
+    EXPECT_TRUE(server.stopTimedOut());
+
+    // The retained listener state must not poison a restart/stop cycle.
+    ASSERT_NO_THROW(server.start());
+    const TestSocket fd = connectLoopback(port);
+    ASSERT_NE(fd, kInvalidTestSocket);
+    EXPECT_TRUE(sendBoltHandshake51(fd));
+    closeBoltConnection(fd);
+    ASSERT_NO_THROW(server.stop());
+    EXPECT_TRUE(server.stopTimedOut());
+}
+
 struct WinProcess {
     HANDLE process = nullptr;
     HANDLE thread = nullptr;

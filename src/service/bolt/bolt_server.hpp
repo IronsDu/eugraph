@@ -10,6 +10,7 @@
 #include <folly/synchronization/Baton.h>
 
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -18,6 +19,7 @@
 #include <thread>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace eugraph {
 namespace service {
@@ -113,7 +115,8 @@ private:
 /// Listens on the given port and accepts Neo4j driver connections.
 class BoltServer {
 public:
-    BoltServer(service::GraphService& service, uint16_t port, size_t io_threads = 1);
+    BoltServer(service::GraphService& service, uint16_t port, size_t io_threads = 1,
+               std::chrono::milliseconds accept_stopped_timeout = std::chrono::milliseconds{5000});
     ~BoltServer();
 
     BoltServer(const BoltServer&) = delete;
@@ -127,6 +130,18 @@ public:
 
     uint16_t port() const {
         return port_;
+    }
+
+    /// True when the last stop() timed out waiting for acceptStopped() on
+    /// Windows; the affected listener state is deliberately retained.
+    bool stopTimedOut() const noexcept {
+        return stop_timed_out_;
+    }
+
+    /// Test hook: delay acceptStopped() notification so the stop() timeout
+    /// path can be exercised deterministically.
+    void setAcceptStoppedDelayForTest(std::chrono::milliseconds delay) noexcept {
+        accept_stopped_delay_ = delay < std::chrono::milliseconds::zero() ? std::chrono::milliseconds::zero() : delay;
     }
 
     void removeConnection(BoltConnection* conn);
@@ -155,9 +170,12 @@ private:
     service::GraphService& service_;
     uint16_t port_;
     size_t io_threads_ = 1;
+    std::chrono::milliseconds accept_stopped_timeout_{5000};
+    std::chrono::milliseconds accept_stopped_delay_{0};
 
     std::vector<std::unique_ptr<ListenerState>> listeners_;
     std::atomic<bool> running_{false};
+    bool stop_timed_out_ = false;
     std::atomic<uint64_t> bookmark_counter_{0};
     OriginValidator origin_validator_;
 
@@ -178,6 +196,8 @@ public:
     }
     void acceptError(const std::exception& ex) noexcept override;
     void acceptStopped() noexcept override {
+        if (server_ != nullptr && server_->accept_stopped_delay_.count() > 0)
+            std::this_thread::sleep_for(server_->accept_stopped_delay_);
         stopped_.post();
     }
 
