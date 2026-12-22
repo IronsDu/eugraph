@@ -809,3 +809,33 @@ SF10 #33 验证（`MATCH (p:Person)-[:HAS_INTEREST]->(t:Tag) WITH p,t MATCH
   `std::_Hashtable` 相关路径），不是 key 分配本身；计划形状已经消除 bound-dst
   的 89M 次逐行存储 seek，后续应继续优化 HashJoin 表结构/列裁剪，而不是回到
   runtime cache。上述为 profile 级证据，正式同二进制交错 A/B 留待交付验证。
+
+## Shared-anchor Expand 链重排候选（#409）
+
+`GenerateSharedAnchorExpand` 识别同一已绑定锚点 `s` 上的连续固定长度 Expand：
+
+```text
+Expand1(s -> v) -> Expand2(s -> w) -> Expand3(w -> v, v already bound)
+```
+
+其中 `s` 已在 Expand1 的 child 中存在，且 Expand2 只依赖 `s`。原计划会把
+Expand2 在每个 Expand1 行上重复执行，并把 Expand3 变成逐行精确 seek；规则在
+`rules/logical` 生成两个等价 CBO 候选，由成本模型决定，不强制替换：
+
+1. 重排链：`Expand2(s -> w) -> Expand3(w -> v) -> Expand1(s -> v, bound)`，根
+   Project 恢复原输出列顺序/slot；
+2. 共享锚点分支 HashJoin：`HashJoin(Expand1(s -> v), Expand2 -> Expand3)`，join
+   key 通过内部 helper slot 复制，并保留一个等价残差 Filter 保证 RBO fallback
+   （CrossProduct + Filter）语义正确。
+
+规则只处理只读/commuteSafe 计划、固定长度有向且显式边类型的 Expand；join
+候选还要求锚点子树不含 `rand()` 等 volatile 函数（锚点会在两个分支各执行一次）。
+不按查询文本、label 或 ID 特判，也不改物理算子。
+`EUGRAPH_SHARED_ANCHOR_EXPAND_OFF` 可关闭该候选做同二进制 A/B。
+
+SF10 #25（`MATCH (p1:Person {id:8599})-[:KNOWS]->(p2:Person) MATCH
+(p1)-[:LIKES]->(c:Comment)<-[:LIKES]-(p2) RETURN count(*)`）同二进制交错 A/B
+（warmup 1 + 3 轮，结果均为 `30,778`）：关闭候选 min **1742.1 ms** / p50
+**1743.8 ms**，开启候选 min **94.4 ms** / p50 **98.0 ms**。修复前最终
+bound-dst Expand 的 `wtSearchNear` 为 **4,466,850**（self 约 1.65 s），修复后
+为 **3,074**，执行时间约 **93 ms**。

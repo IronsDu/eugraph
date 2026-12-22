@@ -14349,6 +14349,47 @@ TEST_F(QueryExecutorTest, CrossWithMultiKeyEquiJoinExtractsAllKeys) {
     EXPECT_NE(plan.find("t = t2"), std::string::npos) << plan;
 }
 
+TEST_F(QueryExecutorTest, SharedAnchorExpandCandidateKeepsResults) {
+    ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name:'a'}), (b:Person {name:'b'}), "
+                                     "(c:City {name:'c'})")
+                    .error.empty());
+    ASSERT_TRUE(execSync(*executor_, "MATCH (a:Person {name:'a'}), (b:Person {name:'b'}), (c:City {name:'c'}) "
+                                     "CREATE (a)-[:KNOWS]->(b), (a)-[:LIVES_IN]->(c), (b)-[:LIVES_IN]->(c)")
+                    .error.empty());
+    async_meta_->setLabelVertexCount(PERSON_LABEL, 2);
+    async_meta_->setLabelVertexCount(CITY_LABEL, 1);
+
+    const std::string query = "MATCH (p1:Person)-[:KNOWS]->(p2:Person) "
+                              "MATCH (p1)-[:LIVES_IN]->(c:City)<-[:LIVES_IN]-(p2) "
+                              "RETURN count(*) AS cnt";
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 1);
+    ScopedEnvVar bound_off("EUGRAPH_BOUND_DST_JOIN_OFF", "1");
+    auto plan = getExplainPlanText(*executor_, query);
+
+    std::string off_plan;
+    {
+        ScopedEnvVar off("EUGRAPH_SHARED_ANCHOR_EXPAND_OFF", "1");
+        auto off_result = execSync(*executor_, query);
+        ASSERT_TRUE(off_result.error.empty()) << off_result.error;
+        ASSERT_EQ(off_result.rows.size(), 1u);
+        EXPECT_EQ(std::get<int64_t>(off_result.rows[0][0]), 1);
+        off_plan = getExplainPlanText(*executor_, query);
+    }
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+    EXPECT_NE(plan, off_plan) << "the shared-anchor candidate should change the chosen plan";
+
+    ScopedEnvVar force_rbo("EUGRAPH_OPTIMIZER_FORCE_RBO", "1");
+    auto rbo_result = execSync(*executor_, query);
+    ASSERT_TRUE(rbo_result.error.empty()) << rbo_result.error;
+    ASSERT_EQ(rbo_result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(rbo_result.rows[0][0]), 1);
+}
+
 TEST_F(QueryExecutorTest, GenericHashJoinSkipsWhenOneSideEstimateIsUnknown) {
     ASSERT_TRUE(execSync(*executor_, "CREATE (p:Person {name:'x'}), (c1:City {name:'x'}), "
                                      "(c2:City {name:'y'})")
