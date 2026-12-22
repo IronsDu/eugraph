@@ -3622,6 +3622,69 @@ TEST(NormalizationTest, ExtractsEqualityJoinConditionAndKeepsFilter) {
     EXPECT_FALSE(out_filter->predicate.valueless_by_exception());
 }
 
+TEST(NormalizationTest, ExtractsJoinConditionsAcrossConsecutiveFilterChain) {
+    auto make_side = [](const std::string& src, const std::string& dst, uint32_t src_col, uint32_t dst_col) {
+        auto scan = makeLabelScanWithLabel(src, src_col, LabelId{1});
+        auto expand = std::make_unique<BoundExpandOp>();
+        expand->src_variable = src;
+        expand->src_column_index = src_col;
+        expand->dst_variable = dst;
+        expand->dst_column_index = dst_col;
+        expand->child = std::move(scan);
+        return BoundLogicalOperator(std::move(expand));
+    };
+    auto equality = [](uint32_t left_col, const std::string& left, uint32_t right_col, const std::string& right) {
+        auto eq = std::make_unique<BoundBinaryOp>();
+        eq->op = cypher::BinaryOperator::EQ;
+        eq->left = BoundColumnRef(left_col, BoundType::Any(), left);
+        eq->right = BoundColumnRef(right_col, BoundType::Any(), right);
+        eq->result_type = BoundType::Bool();
+        return BoundExpression(std::move(eq));
+    };
+    auto join = std::make_unique<BoundBinaryJoinOp>();
+    join->join_type = JoinType::Cross;
+    join->left = make_side("p", "t", 0, 1);
+    join->right = make_side("x", "t2", 2, 3);
+    BoundLogicalOperator current(std::move(join));
+    auto push_filter = [&current](BoundExpression predicate) {
+        auto filter = std::make_unique<BoundFilterOp>();
+        filter->predicate = std::move(predicate);
+        filter->child = std::move(current);
+        current = std::move(filter);
+    };
+    // Binder's WHERE split: the first conjunct lands in the innermost Filter.
+    push_filter(equality(0, "p", 2, "x"));
+    push_filter(equality(1, "t", 3, "t2"));
+    push_filter(BoundLiteral(true)); // residual conjunct
+
+    NormalizationContext ctx;
+    JoinConditionNormalization pass;
+    pass.apply(current, ctx);
+
+    const auto* outer = std::get_if<std::unique_ptr<BoundFilterOp>>(&current);
+    ASSERT_TRUE(outer && *outer);
+    const auto* middle = std::get_if<std::unique_ptr<BoundFilterOp>>(&(*outer)->child);
+    ASSERT_TRUE(middle && *middle);
+    const auto* inner = std::get_if<std::unique_ptr<BoundFilterOp>>(&(*middle)->child);
+    ASSERT_TRUE(inner && *inner);
+    const auto* join_out = std::get_if<std::unique_ptr<BoundBinaryJoinOp>>(&(*inner)->child);
+    ASSERT_TRUE(join_out && *join_out);
+    ASSERT_EQ((*join_out)->join_conditions.size(), 2u);
+    auto left_name = [](const BoundExpression& expr) {
+        const auto* bin = std::get_if<std::unique_ptr<BoundBinaryOp>>(&expr);
+        if (bin == nullptr || !*bin)
+            return std::string{};
+        const auto* col = std::get_if<BoundColumnRef>(&(*bin)->left);
+        return col != nullptr ? col->name : std::string{};
+    };
+    EXPECT_EQ(left_name((*join_out)->join_conditions[0]), "p");
+    EXPECT_EQ(left_name((*join_out)->join_conditions[1]), "t");
+
+    // The pass only annotates; reapplying it must not duplicate conditions.
+    pass.apply(current, ctx);
+    EXPECT_EQ((*join_out)->join_conditions.size(), 2u);
+}
+
 TEST(ImplRuleTest, HashJoinCandidateRequiresEqualityConditions) {
     auto make_join = [](cypher::BinaryOperator op) {
         auto join = std::make_unique<BoundBinaryJoinOp>();

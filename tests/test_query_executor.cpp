@@ -14323,6 +14323,32 @@ TEST_F(QueryExecutorTest, GenericHashJoinThreeKeysExercisesOverflowKeyStorage) {
     EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
 }
 
+TEST_F(QueryExecutorTest, CrossWithMultiKeyEquiJoinExtractsAllKeys) {
+    ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name:'a'}), (b:Person {name:'b'}), "
+                                     "(c:Person {name:'c'}), "
+                                     "(a)-[:KNOWS]->(b), (b)-[:KNOWS]->(c)")
+                    .error.empty());
+    async_meta_->setLabelVertexCount(PERSON_LABEL, 3);
+
+    const std::string query = "MATCH (p:Person)-[:KNOWS]->(t:Person) WITH p, t "
+                              "MATCH (x:Person)-[:KNOWS]->(t2:Person) "
+                              "WHERE x = p AND t2 = t "
+                              "RETURN count(*) AS cnt";
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 2); // one pair per KNOWS edge
+
+    auto plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+    // The binder splits this WHERE into nested Filters (Expand below); the
+    // normalization must collect both equalities from the chain.
+    EXPECT_NE(plan.find("p = x"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("t = t2"), std::string::npos) << plan;
+}
+
 TEST_F(QueryExecutorTest, GenericHashJoinSkipsWhenOneSideEstimateIsUnknown) {
     ASSERT_TRUE(execSync(*executor_, "CREATE (p:Person {name:'x'}), (c1:City {name:'x'}), "
                                      "(c2:City {name:'y'})")

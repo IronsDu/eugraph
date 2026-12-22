@@ -186,7 +186,7 @@ value = {version, StatsDelta, txn_id?}
 std::vector<BoundExpression> join_conditions;
 ```
 
-- Filter 上的可下推等值谓词规范化到 join_conditions；
+- 连续 Filter 链上的可下推等值谓词规范化到 join_conditions（binder 在 Expand 下可能把同一 WHERE 拆成嵌套 Filter，链上等值 conjunct 都归属同一 join descriptor）；
 - 残差 Filter 保留；
 - 这是语义/条件，不是 HashJoin 算法。
 
