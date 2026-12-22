@@ -105,7 +105,8 @@ bool equalIndexProbe(const binder::BoundIndexProbeOp& a, const binder::BoundInde
            a.edge_label_ids == b.edge_label_ids && a.direction == b.direction &&
            a.target_label_ids == b.target_label_ids && a.index_id == b.index_id && a.index_prop == b.index_prop &&
            a.index_property_name == b.index_property_name && a.equality == b.equality && a.lower == b.lower &&
-           a.upper == b.upper && a.lower_inclusive == b.lower_inclusive && a.upper_inclusive == b.upper_inclusive;
+           a.upper == b.upper && a.lower_inclusive == b.lower_inclusive && a.upper_inclusive == b.upper_inclusive &&
+           a.reverse_scan == b.reverse_scan && a.require_probe_stream == b.require_probe_stream;
 }
 
 } // namespace
@@ -320,11 +321,11 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                     return false;
                 if (av.label_names != bv.label_names)
                     return false;
-                return av.index_scan == bv.index_scan && av.index_prefix == bv.index_prefix &&
-                       av.index_id == bv.index_id && av.cost_cardinality_hint == bv.cost_cardinality_hint &&
-                       av.index_prop_ids == bv.index_prop_ids && av.index_eq_values == bv.index_eq_values &&
-                       av.index_lower == bv.index_lower && av.index_upper == bv.index_upper &&
-                       av.index_lower_inclusive == bv.index_lower_inclusive &&
+                return av.index_scan == bv.index_scan && av.reverse_scan == bv.reverse_scan &&
+                       av.index_prefix == bv.index_prefix && av.index_id == bv.index_id &&
+                       av.cost_cardinality_hint == bv.cost_cardinality_hint && av.index_prop_ids == bv.index_prop_ids &&
+                       av.index_eq_values == bv.index_eq_values && av.index_lower == bv.index_lower &&
+                       av.index_upper == bv.index_upper && av.index_lower_inclusive == bv.index_lower_inclusive &&
                        av.index_upper_inclusive == bv.index_upper_inclusive;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundIndexProbeJoinOp>>) {
                 if (!av || !bv)
@@ -405,7 +406,8 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                     return false;
                 if (av->top_n && (av->top_n->capacity != bv->top_n->capacity || av->top_n->offset != bv->top_n->offset))
                     return false;
-                return av->input_ordered == bv->input_ordered;
+                return av->input_ordered == bv->input_ordered && av->input_ordered_prefix == bv->input_ordered_prefix &&
+                       av->ordered_probe_verified == bv->ordered_probe_verified;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundSkipOp>>) {
                 if (!av || !bv)
                     return !av && !bv;
@@ -728,6 +730,8 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                 if (av->join_type != bv->join_type || av->join_conditions.size() != bv->join_conditions.size())
                     return false;
                 if (av->endpoint_probe_edge_var != bv->endpoint_probe_edge_var)
+                    return false;
+                if (av->allow_build_spill != bv->allow_build_spill)
                     return false;
                 for (size_t i = 0; i < av->join_conditions.size(); ++i) {
                     if (!equalBoundExpression(av->join_conditions[i], bv->join_conditions[i]))

@@ -275,7 +275,7 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                     const auto skip_rows =
                         static_cast<size_t>(std::min<uint64_t>(v.top_n->offset, std::numeric_limits<size_t>::max()));
                     auto result = std::make_unique<TopNPhysicalOp>(std::move(topn_items), limit_rows, skip_rows,
-                                                                   std::move(cr.op));
+                                                                   std::move(cr.op), v.input_ordered_prefix);
                     // P9a: optimizer/analysis decided a dynamic boundary for
                     // this TopN; lowering only wires the shared runtime state.
                     if (auto boundary = ctx.topn_boundary_by_sort.find(&op);

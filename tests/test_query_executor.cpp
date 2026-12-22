@@ -12,6 +12,7 @@
 #include "query/executor/query_executor.hpp"
 #include "query/physical_plan/explain/explain.hpp"
 #include "query/physical_plan/operator/correlated_source_physical_op.hpp"
+#include "query/physical_plan/operator/correlated_vertex_probe_physical_op.hpp"
 #include "query/physical_plan/operator/expand_physical_op.hpp"
 #include "query/physical_plan/operator/pattern_comprehension_fork_physical_op.hpp"
 #include "query/physical_plan/operator/projection_extract_physical_op.hpp"
@@ -30,7 +31,6 @@
 #include "storage/meta/async_graph_meta_store.hpp"
 #include "storage/meta/sync_graph_meta_store.hpp"
 #include "test_chunk_helpers.hpp"
-#include "test_platform.hpp"
 #include "test_sync_store.hpp"
 
 #include <algorithm>
@@ -53,7 +53,7 @@ std::shared_ptr<SessionPool> makeTestPool(test::TestSyncGraphDataStore& store) {
 }
 
 std::string getTestDbPath() {
-    return eugraph::test::tempPath("eugraph_executor_test_");
+    return "/tmp/eugraph_executor_test_" + std::to_string(getpid());
 }
 
 class QueryExecutorTest : public ::testing::Test {
@@ -372,10 +372,10 @@ std::string getExplainPlanText(QueryExecutor& executor, const std::string& query
 /// when a gtest assertion returns early from the test body.
 struct ScopedEnvVar {
     ScopedEnvVar(const char* name, const char* value) : name_(name) {
-        eugraph::test::setEnv(name, value, 1);
+        ::setenv(name, value, 1);
     }
     ~ScopedEnvVar() {
-        eugraph::test::unsetEnv(name_);
+        ::unsetenv(name_);
     }
     ScopedEnvVar(const ScopedEnvVar&) = delete;
     ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
@@ -1860,7 +1860,7 @@ TEST_F(QueryExecutorTest, ReturnStarWithLimit) {
 // ==================== Restart Persistence Tests ====================
 
 TEST(QueryExecutorRestartTest, DataPersistsAcrossRestart) {
-    const std::string db_path = eugraph::test::tempPath("eugraph_restart_test_");
+    const std::string db_path = "/tmp/eugraph_restart_test_" + std::to_string(getpid());
     std::filesystem::remove_all(db_path);
     std::filesystem::create_directories(db_path + "/data");
     std::filesystem::create_directories(db_path + "/meta");
@@ -1964,7 +1964,7 @@ TEST(QueryExecutorRestartTest, DataPersistsAcrossRestart) {
 }
 
 TEST(QueryExecutorRestartTest, DataWithPropertiesPersistsAcrossRestart) {
-    const std::string db_path = eugraph::test::tempPath("eugraph_restart_props_test_");
+    const std::string db_path = "/tmp/eugraph_restart_props_test_" + std::to_string(getpid());
     std::filesystem::remove_all(db_path);
     std::filesystem::create_directories(db_path + "/data");
     std::filesystem::create_directories(db_path + "/meta");
@@ -2048,7 +2048,7 @@ TEST(QueryExecutorRestartTest, DataWithPropertiesPersistsAcrossRestart) {
 }
 
 TEST(QueryExecutorRestartTest, EdgeDataPersistsAcrossRestart) {
-    const std::string db_path = eugraph::test::tempPath("eugraph_restart_edge_test_");
+    const std::string db_path = "/tmp/eugraph_restart_edge_test_" + std::to_string(getpid());
     std::filesystem::remove_all(db_path);
     std::filesystem::create_directories(db_path + "/data");
     std::filesystem::create_directories(db_path + "/meta");
@@ -2396,10 +2396,10 @@ TEST_F(QueryExecutorTest, SupernodeBypassesNeighborCacheAndStaysCorrect) {
     // edges into the test database.
     struct EnvGuard {
         ~EnvGuard() {
-            eugraph::test::unsetEnv("EUGRAPH_CACHE_MAX_EDGES_PER_SOURCE");
+            unsetenv("EUGRAPH_CACHE_MAX_EDGES_PER_SOURCE");
         }
     } env_guard;
-    ASSERT_EQ(eugraph::test::setEnv("EUGRAPH_CACHE_MAX_EDGES_PER_SOURCE", "64", 1), 0);
+    ASSERT_EQ(setenv("EUGRAPH_CACHE_MAX_EDGES_PER_SOURCE", "64", 1), 0);
 
     ExpandPhysicalOp::resetCacheHitCount();
     auto result =
@@ -2461,10 +2461,10 @@ TEST_F(QueryExecutorTest, PathCountMatchesUnfusedAggregate) {
 TEST_F(QueryExecutorTest, PathCountCacheLimitPreservesResult) {
     struct EnvGuard {
         ~EnvGuard() {
-            eugraph::test::unsetEnv("EUGRAPH_PATH_COUNT_CACHE_MAX_ENTRIES");
+            unsetenv("EUGRAPH_PATH_COUNT_CACHE_MAX_ENTRIES");
         }
     } guard;
-    eugraph::test::setEnv("EUGRAPH_PATH_COUNT_CACHE_MAX_ENTRIES", "1", 1);
+    setenv("EUGRAPH_PATH_COUNT_CACHE_MAX_ENTRIES", "1", 1);
 
     ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name: 'a'}), (b:Person {name: 'b'}), "
                                      "(a)-[:KNOWS]->(b), (b)-[:KNOWS]->(a)")
@@ -2488,6 +2488,49 @@ TEST_F(QueryExecutorTest, ExplainFinalHopCountFusion) {
     EXPECT_NE(star.find("PathCount"), std::string::npos) << star;
     const std::string one = getExplainPlanText(*executor_, "MATCH (n:Person)-[]->()-[]->()-[]->(m) RETURN count(1)");
     EXPECT_NE(one.find("PathCount"), std::string::npos) << one;
+}
+
+TEST_F(QueryExecutorTest, PathCountFusionSkipsBoundDestination) {
+    ASSERT_TRUE(execSync(*executor_, "CREATE (p:Person {name:'p'})-[:KNOWS]->(t:Person {name:'t'}), "
+                                     "(p)-[:KNOWS]->(f:Person {name:'f'}), (f)-[:KNOWS]->(t), "
+                                     "(f)-[:KNOWS]->(u:Person {name:'u'})")
+                    .error.empty());
+
+    const std::string with_query = "MATCH (p:Person {name:'p'})-[:KNOWS]->(t:Person {name:'t'}) WITH p, t "
+                                   "MATCH (p)-[:KNOWS]->(f:Person)-[:KNOWS]->(t) RETURN count(*) AS cnt";
+    auto with_result = execSync(*executor_, with_query);
+    ASSERT_TRUE(with_result.error.empty()) << with_result.error;
+    ASSERT_EQ(with_result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(with_result.rows[0][0]), 1);
+
+    auto match_result = execSync(*executor_, "MATCH (p:Person {name:'p'})-[:KNOWS]->(t:Person {name:'t'}) "
+                                             "MATCH (p)-[:KNOWS]->(f:Person)-[:KNOWS]->(t) RETURN count(*) AS cnt");
+    ASSERT_TRUE(match_result.error.empty()) << match_result.error;
+    ASSERT_EQ(match_result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(match_result.rows[0][0]), 1);
+
+    const std::string plan = getExplainPlanText(*executor_, with_query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_EQ(plan.find("PathCount"), std::string::npos) << plan;
+}
+
+TEST_F(QueryExecutorTest, PathCountFusionSkipsBoundEdge) {
+    ASSERT_TRUE(execSync(*executor_, "CREATE (b:Person {name:'b'})-[:KNOWS]->(d:Person {name:'d'}), "
+                                     "(b)-[:KNOWS]->(e:Person {name:'e'}), "
+                                     "(d)-[:KNOWS]->(g:Person {name:'g'}), "
+                                     "(e)-[:KNOWS]->(f:Person {name:'f'})")
+                    .error.empty());
+
+    const std::string query = "MATCH (b:Person {name:'b'})-[r:KNOWS]->(d:Person {name:'d'}) WITH b, r "
+                              "MATCH (b)-[:KNOWS]->(x:Person)-[r]->(z) RETURN count(*) AS cnt";
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 0);
+
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_EQ(plan.find("PathCount"), std::string::npos) << plan;
 }
 
 TEST_F(QueryExecutorTest, RelationshipUniquenessRejectsReusedEdgeBeforeThirdHop) {
@@ -3418,7 +3461,7 @@ protected:
     EdgeLabelId KNOWS_LABEL = INVALID_EDGE_LABEL_ID;
 
     void SetUp() override {
-        db_path_ = eugraph::test::tempPath("eugraph_agg_test_");
+        db_path_ = "/tmp/eugraph_agg_test_" + std::to_string(getpid());
         std::filesystem::remove_all(db_path_);
         std::filesystem::create_directories(db_path_ + "/data");
         std::filesystem::create_directories(db_path_ + "/meta");
@@ -3808,7 +3851,7 @@ protected:
     LabelId VIP_LABEL = INVALID_LABEL_ID;
 
     void SetUp() override {
-        db_path_ = eugraph::test::tempPath("eugraph_multilabel_test_");
+        db_path_ = "/tmp/eugraph_multilabel_test_" + std::to_string(getpid());
         std::filesystem::remove_all(db_path_);
         std::filesystem::create_directories(db_path_ + "/data");
         std::filesystem::create_directories(db_path_ + "/meta");
@@ -4615,7 +4658,7 @@ protected:
     EdgeLabelId KNOWS_LABEL = INVALID_EDGE_LABEL_ID;
 
     void SetUp() override {
-        db_path_ = eugraph::test::tempPath("eugraph_with_test_");
+        db_path_ = "/tmp/eugraph_with_test_" + std::to_string(getpid());
         std::filesystem::remove_all(db_path_);
         std::filesystem::create_directories(db_path_ + "/data");
         std::filesystem::create_directories(db_path_ + "/meta");
@@ -6712,6 +6755,74 @@ TEST_F(QueryExecutorTest, ExistsFullSubqueryInReturnError) {
     insertExistsTestGraph(*sync_data_, PERSON_LABEL, KNOWS_LABEL);
     auto result = execSync(*executor_, "MATCH (n) RETURN EXISTS { MATCH (m) WHERE m = n RETURN m } AS has_rel");
     EXPECT_FALSE(result.error.empty());
+}
+
+TEST_F(QueryExecutorTest, ExistsPatternPredicateSyntaxTopLevel) {
+    insertExistsTestGraph(*sync_data_, PERSON_LABEL, KNOWS_LABEL);
+    auto out = execSync(*executor_, "MATCH (n:Person) WHERE EXISTS((n)-[:KNOWS]->(:Person)) "
+                                    "RETURN n.name AS name ORDER BY name");
+    ASSERT_TRUE(out.error.empty()) << out.error;
+    ASSERT_EQ(out.rows.size(), 3u);
+    EXPECT_EQ(std::get<std::string>(out.rows[0][0]), "name1");
+    EXPECT_EQ(std::get<std::string>(out.rows[1][0]), "name2");
+    EXPECT_EQ(std::get<std::string>(out.rows[2][0]), "name3");
+
+    auto not_out = execSync(*executor_, "MATCH (n:Person) WHERE NOT EXISTS((n)-[:KNOWS]->(:Person)) "
+                                        "RETURN n.name AS name ORDER BY name");
+    ASSERT_TRUE(not_out.error.empty()) << not_out.error;
+    ASSERT_EQ(not_out.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(not_out.rows[0][0]), "name4");
+    EXPECT_EQ(std::get<std::string>(not_out.rows[1][0]), "name5");
+
+    auto projected = execSync(*executor_, "MATCH (n:Person) RETURN n.name AS name, "
+                                          "EXISTS((n)-[:KNOWS]->()) AS has_out ORDER BY name");
+    ASSERT_TRUE(projected.error.empty()) << projected.error;
+    ASSERT_EQ(projected.rows.size(), 5u);
+    const bool expected[] = {true, true, true, false, false};
+    for (size_t i = 0; i < projected.rows.size(); ++i) {
+        ASSERT_TRUE(std::holds_alternative<bool>(projected.rows[i][1])) << "row " << i;
+        EXPECT_EQ(std::get<bool>(projected.rows[i][1]), expected[i]) << "row " << i;
+    }
+}
+
+TEST_F(QueryExecutorTest, ExistsPatternPredicateInListQuantifier) {
+    insertExistsTestGraph(*sync_data_, PERSON_LABEL, KNOWS_LABEL);
+    auto all = execSync(*executor_, "MATCH (n:Person) "
+                                    "WHERE ALL(x IN [n] WHERE EXISTS((x)-[:KNOWS]->())) "
+                                    "RETURN n.name AS name ORDER BY name");
+    ASSERT_TRUE(all.error.empty()) << all.error;
+    ASSERT_EQ(all.rows.size(), 3u);
+    EXPECT_EQ(std::get<std::string>(all.rows[0][0]), "name1");
+    EXPECT_EQ(std::get<std::string>(all.rows[1][0]), "name2");
+    EXPECT_EQ(std::get<std::string>(all.rows[2][0]), "name3");
+
+    auto none = execSync(*executor_, "MATCH (n:Person) "
+                                     "WHERE NONE(x IN [n] WHERE EXISTS((x)-[:KNOWS]->())) "
+                                     "RETURN n.name AS name ORDER BY name");
+    ASSERT_TRUE(none.error.empty()) << none.error;
+    ASSERT_EQ(none.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(none.rows[0][0]), "name4");
+    EXPECT_EQ(std::get<std::string>(none.rows[1][0]), "name5");
+
+    auto anything = execSync(*executor_, "MATCH (n:Person) "
+                                         "WHERE ANY(x IN [n] WHERE EXISTS((x)-[:KNOWS]->())) "
+                                         "RETURN n.name AS name ORDER BY name");
+    ASSERT_TRUE(anything.error.empty()) << anything.error;
+    ASSERT_EQ(anything.rows.size(), 3u);
+
+    auto single = execSync(*executor_, "MATCH (n:Person) "
+                                       "WHERE SINGLE(x IN [n] WHERE EXISTS((x)-[:KNOWS]->())) "
+                                       "RETURN n.name AS name ORDER BY name");
+    ASSERT_TRUE(single.error.empty()) << single.error;
+    ASSERT_EQ(single.rows.size(), 3u);
+
+    auto paths = execSync(*executor_, "MATCH path = (p1:Person {name:'name1'})-[:KNOWS*1..3]->(p2:Person) "
+                                      "WHERE ALL(p IN nodes(path) WHERE EXISTS((p)-[:KNOWS]-())) "
+                                      "RETURN count(*) AS cnt");
+    ASSERT_TRUE(paths.error.empty()) << paths.error;
+    ASSERT_EQ(paths.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(paths.rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(paths.rows[0][0]), 4);
 }
 
 // ── Bare pattern predicate with two outer-correlated nodes (Pattern1 [12]) ──
@@ -13436,7 +13547,7 @@ TEST(PatternComprehensionForkPhysicalTest, BatchBoundaryAndSpoolReplay) {
 /// The spool budget fails the query fast instead of materialising an unbounded
 /// batch.
 TEST(PatternComprehensionForkPhysicalTest, SpoolBudgetFailsFast) {
-    eugraph::test::setEnv("EUGRAPH_FORK_SPOOL_MAX_ROWS", "1", 1);
+    setenv("EUGRAPH_FORK_SPOOL_MAX_ROWS", "1", 1);
     CorrelatedSourcePhysicalOp* anchor_source = nullptr;
     auto fork = makeTestFork(3, &anchor_source);
     auto gen = fork->executeChunk();
@@ -13448,14 +13559,14 @@ TEST(PatternComprehensionForkPhysicalTest, SpoolBudgetFailsFast) {
         threw = true;
         EXPECT_NE(std::string(e.what()).find("spool exceeded"), std::string::npos) << e.what();
     }
-    eugraph::test::unsetEnv("EUGRAPH_FORK_SPOOL_MAX_ROWS");
+    unsetenv("EUGRAPH_FORK_SPOOL_MAX_ROWS");
     EXPECT_TRUE(threw) << "exceeding EUGRAPH_FORK_SPOOL_MAX_ROWS must fail fast";
 }
 
 TEST(OperatorTraceTest, SiblingChildrenAttachToTheirOwnParent) {
-    eugraph::test::setEnv("EUGRAPH_OP_TRACE", "1", 1);
+    setenv("EUGRAPH_OP_TRACE", "1", 1);
     auto ctx = std::make_shared<QueryContext>();
-    eugraph::test::unsetEnv("EUGRAPH_OP_TRACE");
+    unsetenv("EUGRAPH_OP_TRACE");
     ASSERT_TRUE(ctx->opTraceEnabled());
 
     TraceTwoChildOp op(std::make_unique<TraceConstOp>("left", 1), std::make_unique<TraceConstOp>("right", 1));
@@ -14171,14 +14282,14 @@ TEST_F(QueryExecutorTest, GenericHashJoinHonorsBuildBudget) {
 
     const char* old = std::getenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS");
     std::string old_value = old ? old : "";
-    eugraph::test::setEnv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", "1", 1);
+    setenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", "1", 1);
     const std::string query = "MATCH (a:Person), (b:Person) WHERE a.name = b.name RETURN count(*) AS c";
     auto plan = getExplainPlanText(*executor_, query);
     auto result = execSync(*executor_, query);
     if (old)
-        eugraph::test::setEnv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", old_value.c_str(), 1);
+        setenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", old_value.c_str(), 1);
     else
-        eugraph::test::unsetEnv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS");
+        unsetenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS");
 
     ASSERT_TRUE(result.error.empty()) << result.error;
     ASSERT_EQ(result.rows.size(), 1u);
@@ -14258,6 +14369,94 @@ TEST_F(QueryExecutorTest, GenericHashJoinHandlesReversedPropertyOperands) {
     EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 5);
     auto plan = getExplainPlanText(*executor_, query);
     EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+}
+
+TEST_F(QueryExecutorTest, GenericHashJoinThreeKeysExercisesOverflowKeyStorage) {
+    blockingWait(
+        async_meta_->addVertexLabelProperties("Person", {{"age", PropertyType::INT64}, {"pid", PropertyType::INT64}}));
+    ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name:'same', age:1, pid:1}), "
+                                     "(b:Person {name:'same', age:1, pid:1}), "
+                                     "(c:Person {name:'other', age:2, pid:2})")
+                    .error.empty());
+    async_meta_->setLabelVertexCount(PERSON_LABEL, 3);
+
+    const std::string query = "MATCH (a:Person), (b:Person) "
+                              "WHERE a.name = b.name AND a.age = b.age AND a.pid = b.pid "
+                              "RETURN count(*) AS c";
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 5); // 2x2 matching a/b pairs + 1 c-c
+    auto plan = getExplainPlanText(*executor_, query);
+    EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+}
+
+TEST_F(QueryExecutorTest, CrossWithMultiKeyEquiJoinExtractsAllKeys) {
+    ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name:'a'}), (b:Person {name:'b'}), "
+                                     "(c:Person {name:'c'}), "
+                                     "(a)-[:KNOWS]->(b), (b)-[:KNOWS]->(c)")
+                    .error.empty());
+    async_meta_->setLabelVertexCount(PERSON_LABEL, 3);
+
+    const std::string query = "MATCH (p:Person)-[:KNOWS]->(t:Person) WITH p, t "
+                              "MATCH (x:Person)-[:KNOWS]->(t2:Person) "
+                              "WHERE x = p AND t2 = t "
+                              "RETURN count(*) AS cnt";
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 2); // one pair per KNOWS edge
+
+    auto plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+    // The binder splits this WHERE into nested Filters (Expand below); the
+    // normalization must collect both equalities from the chain.
+    EXPECT_NE(plan.find("p = x"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("t = t2"), std::string::npos) << plan;
+}
+
+TEST_F(QueryExecutorTest, SharedAnchorExpandCandidateKeepsResults) {
+    ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name:'a'}), (b:Person {name:'b'}), "
+                                     "(c:City {name:'c'})")
+                    .error.empty());
+    ASSERT_TRUE(execSync(*executor_, "MATCH (a:Person {name:'a'}), (b:Person {name:'b'}), (c:City {name:'c'}) "
+                                     "CREATE (a)-[:KNOWS]->(b), (a)-[:LIVES_IN]->(c), (b)-[:LIVES_IN]->(c)")
+                    .error.empty());
+    async_meta_->setLabelVertexCount(PERSON_LABEL, 2);
+    async_meta_->setLabelVertexCount(CITY_LABEL, 1);
+
+    const std::string query = "MATCH (p1:Person)-[:KNOWS]->(p2:Person) "
+                              "MATCH (p1)-[:LIVES_IN]->(c:City)<-[:LIVES_IN]-(p2) "
+                              "RETURN count(*) AS cnt";
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 1);
+    ScopedEnvVar bound_off("EUGRAPH_BOUND_DST_JOIN_OFF", "1");
+    auto plan = getExplainPlanText(*executor_, query);
+
+    std::string off_plan;
+    {
+        ScopedEnvVar off("EUGRAPH_SHARED_ANCHOR_EXPAND_OFF", "1");
+        auto off_result = execSync(*executor_, query);
+        ASSERT_TRUE(off_result.error.empty()) << off_result.error;
+        ASSERT_EQ(off_result.rows.size(), 1u);
+        EXPECT_EQ(std::get<int64_t>(off_result.rows[0][0]), 1);
+        off_plan = getExplainPlanText(*executor_, query);
+    }
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+    EXPECT_NE(plan, off_plan) << "the shared-anchor candidate should change the chosen plan";
+
+    ScopedEnvVar force_rbo("EUGRAPH_OPTIMIZER_FORCE_RBO", "1");
+    auto rbo_result = execSync(*executor_, query);
+    ASSERT_TRUE(rbo_result.error.empty()) << rbo_result.error;
+    ASSERT_EQ(rbo_result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(rbo_result.rows[0][0]), 1);
 }
 
 TEST_F(QueryExecutorTest, GenericHashJoinSkipsWhenOneSideEstimateIsUnknown) {
@@ -16181,6 +16380,159 @@ TEST_F(QueryExecutorTest, DistinctSpillEarlyLimitCleansFiles) {
     ctx.reset();
     if (std::filesystem::exists(spill_root))
         EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "early LIMIT left Distinct spill files behind";
+}
+
+// ============================================================
+// CorrelatedVertexProbe overflow fallback
+// ============================================================
+
+namespace {
+
+class CvpTestLeftOp : public PhysicalOperator {
+public:
+    explicit CvpTestLeftOp(std::vector<std::pair<VertexId, VertexId>> edges) : edges_(std::move(edges)) {}
+    folly::coro::AsyncGenerator<DataChunk> executeChunk() override {
+        DataChunk chunk;
+        chunk.columns.push_back(Column::flat(binder::BoundTypeKind::INT64, edges_.size()));
+        chunk.columns.push_back(Column::flat(binder::BoundTypeKind::EDGE_KEY, edges_.size()));
+        for (size_t i = 0; i < edges_.size(); ++i) {
+            chunk.columns[0].setValue(i, static_cast<int64_t>(i));
+            chunk.columns[1].setValue(
+                i, Value(EdgeKey{static_cast<EdgeId>(i + 1), edges_[i].first, edges_[i].second, EdgeLabelId{1}}));
+        }
+        chunk.count = edges_.size();
+        chunk.sel = SelectionVector::identity(edges_.size());
+        co_yield std::move(chunk);
+    }
+    std::string toString() const override {
+        return "CvpTestLeft";
+    }
+
+private:
+    std::vector<std::pair<VertexId, VertexId>> edges_;
+};
+
+class CvpTestRightOp : public PhysicalOperator {
+public:
+    CvpTestRightOp(std::vector<VertexId> vids, int* executions) : vids_(std::move(vids)), executions_(executions) {}
+    folly::coro::AsyncGenerator<DataChunk> executeChunk() override {
+        ++*executions_;
+        DataChunk chunk;
+        chunk.columns.push_back(Column::flat(binder::BoundTypeKind::VERTEX_REF, vids_.size()));
+        for (size_t i = 0; i < vids_.size(); ++i)
+            chunk.columns[0].setValue(i, Value(VertexRef{vids_[i]}));
+        chunk.count = vids_.size();
+        chunk.sel = SelectionVector::identity(vids_.size());
+        co_yield std::move(chunk);
+    }
+    std::string toString() const override {
+        return "CvpTestRight";
+    }
+
+private:
+    std::vector<VertexId> vids_;
+    int* executions_;
+};
+
+struct CvpRun {
+    std::vector<std::pair<int64_t, VertexId>> rows;
+    int right_executions = 0;
+};
+
+CvpRun runCvpProbe(const std::vector<std::pair<VertexId, VertexId>>& edges, const std::vector<VertexId>& right_vids) {
+    int executions = 0;
+    auto left = std::make_unique<CvpTestLeftOp>(edges);
+    auto right = std::make_unique<CvpTestRightOp>(right_vids, &executions);
+    Schema left_schema{"rid", "edge"};
+    Schema right_schema{"rv"};
+    std::vector<binder::BoundType> output_types;
+    output_types.push_back(binder::BoundType::Int64());
+    output_types.push_back(binder::BoundType::EdgeKey());
+    output_types.push_back(binder::BoundType::VertexRef());
+    CorrelatedVertexProbePhysicalOp op(std::move(left), std::move(right), /*left_edge_col=*/1,
+                                       /*right_vertex_col=*/0, std::move(left_schema), std::move(right_schema),
+                                       std::move(output_types));
+    CvpRun out;
+    auto gen = op.executeChunk();
+    while (auto chunk = blockingWait(gen.next())) {
+        for (size_t i = 0; i < chunk->count; ++i) {
+            out.rows.emplace_back(std::get<int64_t>(chunk->getValue(0, i)),
+                                  std::get<VertexRef>(chunk->getValue(2, i)).id);
+        }
+    }
+    out.right_executions = executions;
+    return out;
+}
+
+const std::vector<std::pair<VertexId, VertexId>> kCvpLeftEdges{{88001, 88002}, {88003, 88005}};
+const std::vector<VertexId> kCvpRightVids{88001, 88002, 88003, 88004, 88005, 88006, 88007, 88008};
+const std::vector<std::pair<int64_t, VertexId>> kCvpExpected{{0, 88001}, {0, 88002}, {1, 88003}, {1, 88005}};
+
+} // namespace
+
+TEST(CorrelatedVertexProbeFallbackTest, CacheFitsExecutesRightOnce) {
+    ScopedEnvVar cache_cap("EUGRAPH_CVP_CACHE_MAX_ROWS", "64");
+    ScopedEnvVar legacy("EUGRAPH_CVP_LEGACY_FALLBACK", "0");
+    auto run = runCvpProbe(kCvpLeftEdges, kCvpRightVids);
+    EXPECT_EQ(run.right_executions, 1);
+    ASSERT_EQ(run.rows.size(), 4u);
+    // The cache path emits all src matches then all dst matches for each left
+    // row. Each right vertex appears once, so the order is source then dest.
+    EXPECT_EQ(run.rows[0], kCvpExpected[0]);
+    EXPECT_EQ(run.rows[1], kCvpExpected[1]);
+    EXPECT_EQ(run.rows[2], kCvpExpected[2]);
+    EXPECT_EQ(run.rows[3], kCvpExpected[3]);
+}
+
+TEST(CorrelatedVertexProbeFallbackTest, OverflowBatchFallbackExecutesRightOncePerLeftChunk) {
+    ScopedEnvVar cache_cap("EUGRAPH_CVP_CACHE_MAX_ROWS", "4");
+    ScopedEnvVar legacy("EUGRAPH_CVP_LEGACY_FALLBACK", "0");
+    auto run = runCvpProbe(kCvpLeftEdges, kCvpRightVids);
+    // One execution is the doomed cache build (it already sees an 8-row chunk
+    // over the 4-row cap); the batch fallback then scans the right side once for
+    // the whole left chunk instead of once per left row.
+    EXPECT_EQ(run.right_executions, 2);
+    EXPECT_EQ(run.rows, kCvpExpected);
+}
+
+TEST(CorrelatedVertexProbeFallbackTest, LegacyFallbackStillExecutesPerLeftRow) {
+    ScopedEnvVar cache_cap("EUGRAPH_CVP_CACHE_MAX_ROWS", "4");
+    ScopedEnvVar legacy("EUGRAPH_CVP_LEGACY_FALLBACK", "1");
+    auto run = runCvpProbe(kCvpLeftEdges, kCvpRightVids);
+    EXPECT_EQ(run.right_executions, 3);
+    EXPECT_EQ(run.rows, kCvpExpected);
+}
+
+TEST(CorrelatedVertexProbeFallbackTest, MatchBufferOverflowFallsBackToBoundedLegacyPath) {
+    ScopedEnvVar cache_cap("EUGRAPH_CVP_CACHE_MAX_ROWS", "4");
+    ScopedEnvVar max_matches("EUGRAPH_CVP_MAX_BUFFERED_MATCHES", "1");
+    ScopedEnvVar legacy("EUGRAPH_CVP_LEGACY_FALLBACK", "0");
+    auto run = runCvpProbe(kCvpLeftEdges, kCvpRightVids);
+    // The bounded buffer refuses the second match; the chunk falls back to the
+    // per-left-row path, which is also bounded, and results stay identical.
+    // 1 doomed cache build + 1 partial batch scan + 2 per-left-row scans.
+    EXPECT_EQ(run.right_executions, 4);
+    EXPECT_EQ(run.rows, kCvpExpected);
+}
+
+TEST_F(QueryExecutorTest, BoundDestinationExpandUsesHashJoinCandidate) {
+    auto setup = execSync(*executor_, "CREATE (a:Person {name:'a'})-[:KNOWS]->(b:Person {name:'b'}), "
+                                      "(b)-[:KNOWS]->(c:Person {name:'c'}), (a)-[:KNOWS]->(c)");
+    ASSERT_TRUE(setup.error.empty()) << setup.error;
+
+    const std::string query = "MATCH (p:Person)-[:KNOWS]->(f:Person) "
+                              "WITH p, f "
+                              "MATCH (p)-[:KNOWS]->(f) "
+                              "RETURN count(*) AS cnt";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 3);
 }
 
 TEST_F(QueryExecutorTest, GlobalAggregatePublishesMinimumBeforeChildSpill) {

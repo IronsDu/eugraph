@@ -346,6 +346,7 @@ atom
     | functionInvocation
     | symbol
     | subqueryExist
+    | patternExists
     ;
 
 lhs
@@ -371,6 +372,10 @@ unionSt
 
 subqueryExist
     : EXISTS LBRACE (regularQuery | patternWhere) RBRACE
+    ;
+
+patternExists
+    : EXISTS LPAREN pattern RPAREN
     ;
 
 invocationName

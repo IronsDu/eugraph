@@ -495,6 +495,10 @@ must not raise whole-object demand for identity-only uses:
   `QueryExecutorTest.IdFunctionDoesNotConstructObject`, with
   `PropertiesFunctionStillConstructsObject` as the guard that
   `properties()/keys()` still materialise the object.
+- 两个图实体的括号相等比较（`EQ` / `NEQ`，如 `NOT (person = friend)`）：
+  实体相等是身份相等，运行时 `valueEquals` 已经把 `VertexRef`/`VertexValue`
+  和 `EdgeKey`/`EdgeValue` 折叠到实体 id。需求收集对 `EQ`/`NEQ` 的直接实体
+  操作数不再设置 whole-object；另一个操作数若是属性/函数/列表仍照常收集。
 
 Only true object consumers (statement output that returns the entity, SET /
 REMOVE / DELETE / MERGE, dynamic property access, labels()/type(), ...) raise it.
@@ -618,6 +622,64 @@ SF1 same-binary interleaved 3x(3 warmup+5): c5 **2613.5/2682.0 → 2005.2/2030.2
 (min/median, −23.3%/−24.3%)**, 20 rows unchanged; c11/c14 within noise.
 Unit coverage: `MaterializationBoundaryTest.LeftJoinRightSideSkipsUnusedOuterPe`
 (positive + negative where the right side reads the property slot).
+
+### CorrelatedVertexProbe right-anchor property deferral
+
+A `CorrelatedVertexProbe` matches its right-side LabelScan anchor by vertex id;
+flat properties of that anchor are often demanded only by a Filter above the
+probe. Extraction records those flat/coalesced PE output slots in
+`SplitPEPlans::endpoint_probe_deferrals`, keyed by the annotated
+`BoundBinaryJoinOp`. Lowering passes that set to the right sub-plan only when
+CBO actually picked `CorrelatedVertexProbe`, then calls `materializeDeferred`
+immediately above the probe. The LabelScan still supplies the identity column
+used for matching; property loads move above the probe. Representation columns
+(object/labels/type) are not moved by this boundary.
+
+SF30 c14: the CVP right LabelScan (231,990 rows) no longer carries an
+`a.id` ProjectionExtract; the first `a.id` load is above the probe on its 4
+matching rows. A second `a.id` load remains above the later Expands (6,825 rows)
+for the upper endpoint Filter; that residual is part of the endpoint-id index
+seed follow-up, not this boundary. Unit coverage:
+`MaterializationBoundaryTest.EndpointProbeRightPropertiesDeferAboveCvp`.
+Single warm PROFILE root inclusive moved 214.2 ms → 54.8 ms; measurement
+protocol and caveats are in the
+[SF30 benchmark report](../../../benchmark/ldbc-snb-sf30-comparison.md).
+
+Cost guard (review, 2026-12-18): moving a property load above the probe changes
+its cost from once per right-scan row to once per emitted match. Anchor property
+deferral is therefore only considered when the right anchor is a plain
+single-label LabelScan whose label cardinality (from the catalog) exceeds the
+CVP cache row budget (`EUGRAPH_CVP_CACHE_MAX_ROWS`, default 65536). Small
+cache-fit anchors, index-backed scans and multi-label scans keep their property
+loads on the right side. This removes the high-fanout small-anchor case where
+per-match loads could multiply; a full CBO match-cardinality estimate for
+large-label outliers remains a possible follow-up.
+
+### Flat-property forwarding transparency
+
+`lowerAliasPassthrough` appends internal `__fwd_*` Project items so a forwarded
+graph entity keeps its PE columns alive across a `WITH`/Project boundary. For
+flat vertex properties and coalesced properties those items are carriers, not
+consumers: if a Filter or LIMIT above can defer the property, the forwarding
+item must not make the property look used below the boundary.
+
+`computeMaterializationBoundaries` now lifts those flat vertex-property
+forwarding items before walking the tree, records each Project's inherited
+deferral context, and restores an item only if its property was not deferred
+above that Project. Object/labels/type and edge-property forwarding stays in
+the tree, so representation boundaries are not weakened. The restore/drop
+decision is extraction-owned; lowering only consumes the resulting boundary
+maps. LIMIT demand (`limit_deferrals`) is computed on the lifted tree with the
+direct Limit Project's own lifted forwarding items added back as output columns;
+forwarding items deeper below the LIMIT stay transparent for
+`required_below_limit`. The moved-above-LIMIT Project therefore sees its
+carriers as outputs, while child forwarding items do not look like consumers.
+SF30 c11: `friend.firstName/lastName` now materialise above LIMIT
+(10 rows) and `friend.id` above the filter chain (23 rows); the VLE output no
+longer has a friend property ProjectionExtract. Unit coverage:
+`MaterializationBoundaryTest.FilterDefersFlatPropertyCarriedByInternalForwarding`,
+`MaterializationBoundaryTest.LimitKeepsForwardedPropertyDemand`, and
+`MaterializationBoundaryTest.LimitSeesThroughDeeperForwardingItems`.
 
 ## 延迟目标标签过滤
 

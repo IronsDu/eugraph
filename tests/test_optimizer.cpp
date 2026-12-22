@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
+#include "common/config/env_vars.hpp"
 #include "query/catalog/catalog.hpp"
+#include "query/function/function_def.hpp"
 #include "query/optimizer/analysis/expand_strategy.hpp"
 #include "query/optimizer/analysis/index_condition.hpp"
 #include "query/optimizer/analysis/materialization_req.hpp"
@@ -27,12 +29,15 @@
 #include "query/optimizer/framework/physical_expr.hpp"
 #include "query/optimizer/normalization/plan_normalizations.hpp"
 #include "query/optimizer/query_optimizer.hpp"
+#include "query/optimizer/rules/logical/decorrelate_left_join_count.hpp"
 #include "query/optimizer/rules/logical/edge_uniqueness_pushdown.hpp"
 #include "query/optimizer/rules/logical/filter_pushdown.hpp"
+#include "query/optimizer/rules/logical/generate_fixed_chain_destination_anchor.hpp"
 #include "query/optimizer/rules/logical/generate_index_join.hpp"
 #include "query/optimizer/rules/logical/generate_index_probe.hpp"
 #include "query/optimizer/rules/logical/generate_ordered_probe.hpp"
 #include "query/optimizer/rules/logical/generate_reverse_varlen.hpp"
+#include "query/optimizer/rules/logical/generate_shared_anchor_expand.hpp"
 #include "query/optimizer/rules/logical/join_associate.hpp"
 #include "query/optimizer/rules/logical/join_commute.hpp"
 #include "query/optimizer/rules/logical/prune_expand_edge_labels.hpp"
@@ -374,6 +379,11 @@ TEST(ProbeJoinMemoTest, HashAndEqualityCoverFullProbeDescriptor) {
     auto d = makeProbeJoinTree();
     std::get<std::unique_ptr<BoundIndexProbeJoinOp>>(d)->probe.lower_inclusive = false;
     EXPECT_FALSE(equalBoundLogicalOperator(a, d));
+
+    auto e = makeProbeJoinTree();
+    std::get<std::unique_ptr<BoundIndexProbeJoinOp>>(e)->probe.target_slot_id = SlotId{77};
+    EXPECT_FALSE(equalBoundLogicalOperator(a, e)) << "the target slot is descriptor content";
+    EXPECT_NE(hashBoundLogicalOperator(a), hashBoundLogicalOperator(e));
 }
 
 TEST(ProbeJoinMemoTest, LogPropAddsProbeColumnsToAnchor) {
@@ -1404,6 +1414,16 @@ TEST(CostModelTest, ScanCost) {
     lp.cardinality = 5000.0;
     auto cost = findLocalCost(PhysicalOpTag::LabelScan, lp, {});
     EXPECT_DOUBLE_EQ(cost.value(), 5000.0);
+}
+
+TEST(CostModelTest, ExpandCostIncludesSourceAdjacencyAccess) {
+    LogProp out;
+    out.cardinality = 1000.0;
+    LogProp in;
+    in.cardinality = 200.0;
+    auto cost = findLocalCost(PhysicalOpTag::Expand, out, {in});
+    // Output rows plus the per-input-source adjacency access term.
+    EXPECT_DOUBLE_EQ(cost.value(), 2000.0);
 }
 
 TEST(CostModelTest, FilterCost) {
@@ -3615,6 +3635,145 @@ TEST(NormalizationTest, ExtractsEqualityJoinConditionAndKeepsFilter) {
     EXPECT_FALSE(out_filter->predicate.valueless_by_exception());
 }
 
+TEST(NormalizationTest, ExtractsJoinConditionsAcrossConsecutiveFilterChain) {
+    auto make_side = [](const std::string& src, const std::string& dst, uint32_t src_col, uint32_t dst_col) {
+        auto scan = makeLabelScanWithLabel(src, src_col, LabelId{1});
+        auto expand = std::make_unique<BoundExpandOp>();
+        expand->src_variable = src;
+        expand->src_column_index = src_col;
+        expand->dst_variable = dst;
+        expand->dst_column_index = dst_col;
+        expand->child = std::move(scan);
+        return BoundLogicalOperator(std::move(expand));
+    };
+    auto equality = [](uint32_t left_col, const std::string& left, uint32_t right_col, const std::string& right) {
+        auto eq = std::make_unique<BoundBinaryOp>();
+        eq->op = cypher::BinaryOperator::EQ;
+        eq->left = BoundColumnRef(left_col, BoundType::Any(), left);
+        eq->right = BoundColumnRef(right_col, BoundType::Any(), right);
+        eq->result_type = BoundType::Bool();
+        return BoundExpression(std::move(eq));
+    };
+    auto join = std::make_unique<BoundBinaryJoinOp>();
+    join->join_type = JoinType::Cross;
+    join->left = make_side("p", "t", 0, 1);
+    join->right = make_side("x", "t2", 2, 3);
+    BoundLogicalOperator current(std::move(join));
+    auto push_filter = [&current](BoundExpression predicate) {
+        auto filter = std::make_unique<BoundFilterOp>();
+        filter->predicate = std::move(predicate);
+        filter->child = std::move(current);
+        current = std::move(filter);
+    };
+    // Binder's WHERE split: the first conjunct lands in the innermost Filter.
+    push_filter(equality(0, "p", 2, "x"));
+    push_filter(equality(1, "t", 3, "t2"));
+    push_filter(BoundLiteral(true)); // residual conjunct
+
+    NormalizationContext ctx;
+    JoinConditionNormalization pass;
+    pass.apply(current, ctx);
+
+    const auto* outer = std::get_if<std::unique_ptr<BoundFilterOp>>(&current);
+    ASSERT_TRUE(outer && *outer);
+    const auto* middle = std::get_if<std::unique_ptr<BoundFilterOp>>(&(*outer)->child);
+    ASSERT_TRUE(middle && *middle);
+    const auto* inner = std::get_if<std::unique_ptr<BoundFilterOp>>(&(*middle)->child);
+    ASSERT_TRUE(inner && *inner);
+    const auto* join_out = std::get_if<std::unique_ptr<BoundBinaryJoinOp>>(&(*inner)->child);
+    ASSERT_TRUE(join_out && *join_out);
+    ASSERT_EQ((*join_out)->join_conditions.size(), 2u);
+    auto left_name = [](const BoundExpression& expr) {
+        const auto* bin = std::get_if<std::unique_ptr<BoundBinaryOp>>(&expr);
+        if (bin == nullptr || !*bin)
+            return std::string{};
+        const auto* col = std::get_if<BoundColumnRef>(&(*bin)->left);
+        return col != nullptr ? col->name : std::string{};
+    };
+    EXPECT_EQ(left_name((*join_out)->join_conditions[0]), "p");
+    EXPECT_EQ(left_name((*join_out)->join_conditions[1]), "t");
+
+    // The pass only annotates; reapplying it must not duplicate conditions.
+    pass.apply(current, ctx);
+    EXPECT_EQ((*join_out)->join_conditions.size(), 2u);
+}
+
+TEST(GenerateSharedAnchorExpandRuleTest, ProducesReorderAndJoinCandidates) {
+    auto scan = makeLabelScanWithLabel("p", 0, LabelId{1});
+    std::get<BoundLabelScanOp>(scan).slot_id = SlotId{1};
+
+    auto expand1 = std::make_unique<BoundExpandOp>();
+    expand1->src_variable = "p";
+    expand1->src_column_index = 0;
+    expand1->src_slot_id = SlotId{1};
+    expand1->edge_variable = "e1";
+    expand1->edge_column_index = 1;
+    expand1->edge_slot_id = SlotId{2};
+    expand1->dst_variable = "v";
+    expand1->dst_column_index = 2;
+    expand1->dst_slot_id = SlotId{3};
+    expand1->edge_label_ids = {EdgeLabelId{7}};
+    expand1->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    expand1->child = std::move(scan);
+
+    auto expand2 = std::make_unique<BoundExpandOp>();
+    expand2->src_variable = "p";
+    expand2->src_column_index = 0;
+    expand2->src_slot_id = SlotId{1};
+    expand2->edge_variable = "e2";
+    expand2->edge_column_index = 3;
+    expand2->edge_slot_id = SlotId{4};
+    expand2->dst_variable = "w";
+    expand2->dst_column_index = 4;
+    expand2->dst_slot_id = SlotId{5};
+    expand2->edge_label_ids = {EdgeLabelId{8}};
+    expand2->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    expand2->child = BoundLogicalOperator(std::move(expand1));
+
+    auto expand3 = std::make_unique<BoundExpandOp>();
+    expand3->src_variable = "w";
+    expand3->src_column_index = 4;
+    expand3->src_slot_id = SlotId{5};
+    expand3->edge_variable = "e3";
+    expand3->edge_column_index = 5;
+    expand3->edge_slot_id = SlotId{6};
+    expand3->dst_variable = "v";
+    expand3->dst_column_index = 2;
+    expand3->dst_slot_id = SlotId{3};
+    expand3->edge_label_ids = {EdgeLabelId{8}};
+    expand3->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    expand3->child = BoundLogicalOperator(std::move(expand2));
+
+    BoundLogicalOperator root(std::move(expand3));
+    Memo memo;
+    memo.setCommuteSafe(true);
+    const GroupId gid = memo.copyIn(root);
+    GroupExpr& outer = memo.getExpr(memo.getGroup(gid).logical_exprs.front());
+    GenerateSharedAnchorExpandRule rule;
+    auto subs = rule.substitute(outer, memo);
+    ASSERT_EQ(subs.size(), 2u);
+    EXPECT_TRUE(std::holds_alternative<std::unique_ptr<BoundProjectOp>>(subs[0]->op));
+    EXPECT_TRUE(std::holds_alternative<std::unique_ptr<BoundProjectOp>>(subs[1]->op));
+
+    ASSERT_EQ(subs[1]->child_groups.size(), 1u);
+    Group& filter_group = memo.getGroup(subs[1]->child_groups[0]);
+    ASSERT_FALSE(filter_group.logical_exprs.empty());
+    GroupExpr& filter_expr = memo.getExpr(filter_group.logical_exprs.back());
+    EXPECT_TRUE(std::holds_alternative<std::unique_ptr<BoundFilterOp>>(filter_expr.op));
+    ASSERT_EQ(filter_expr.child_groups.size(), 1u);
+    Group& join_group = memo.getGroup(filter_expr.child_groups[0]);
+    ASSERT_FALSE(join_group.logical_exprs.empty());
+    GroupExpr& join_expr = memo.getExpr(join_group.logical_exprs.back());
+    auto* join = std::get_if<std::unique_ptr<BoundBinaryJoinOp>>(&join_expr.op);
+    ASSERT_NE(join, nullptr);
+    ASSERT_NE(*join, nullptr);
+    EXPECT_EQ((*join)->join_conditions.size(), 2u);
+
+    setenv(config::kEnvSharedAnchorExpandOff, "1", 1);
+    EXPECT_TRUE(rule.substitute(outer, memo).empty());
+    unsetenv(config::kEnvSharedAnchorExpandOff);
+}
+
 TEST(ImplRuleTest, HashJoinCandidateRequiresEqualityConditions) {
     auto make_join = [](cypher::BinaryOperator op) {
         auto join = std::make_unique<BoundBinaryJoinOp>();
@@ -4145,6 +4304,26 @@ TEST(IndexProbeCascadeTest, ChoosesProbeJoinForLabelledDestination) {
     EXPECT_EQ(chosen_plan->tag, PhysicalOpTag::IndexProbeJoin);
     ASSERT_GE(chosen_plan->children.size(), 2u);
     EXPECT_EQ(chosen_plan->children[1]->tag, PhysicalOpTag::IndexProbe);
+}
+
+TEST(ProbeJoinCardinalityTest, UsesAnchorSetOverJoinKeyDomain) {
+    auto schema = makeProbeCatalogSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{5}, 1000);
+
+    auto join = std::make_unique<BoundIndexProbeJoinOp>();
+    join->probe.source_variable = "friend";
+    LogProp group_lp;
+    eugraph::optimizer::ColumnInfo friend_col;
+    friend_col.variable = "friend";
+    friend_col.label_ids = {LabelId{5}};
+    group_lp.columns.push_back(friend_col);
+
+    LogPropDeriver deriver(&catalog);
+    const double out = deriver.deriveCandidateCardinality(BoundLogicalOperator(std::move(join)), group_lp,
+                                                          {/*anchor=*/10.0, /*probe=*/1000.0});
+    EXPECT_NEAR(out, 10.0, 1e-6) << "anchor selects 10 of the 1000 Person keys";
 }
 
 TEST(GenerateIndexProbeRuleTest, RejectsPredicatesItCannotConsumeWhole) {
@@ -5174,6 +5353,50 @@ TEST(CostModelTest, HashJoinPricesBuildSideAndBudget) {
     LogProp zero;
     zero.cardinality = 0;
     EXPECT_TRUE(findLocalCost(PhysicalOpTag::HashJoin, group_lp, {zero, large}, &build_left).isInfinity());
+}
+
+TEST(CostModelTest, HashJoinAllowBuildSpillBypassesPositiveBudget) {
+    LogProp group_lp;
+    group_lp.cardinality = 40;
+    group_lp.valid = true;
+    LogProp small;
+    small.cardinality = 2;
+    small.valid = true;
+    LogProp large;
+    large.cardinality = 20;
+    large.valid = true;
+
+    auto make_hash_join = [](bool allow_build_spill) {
+        auto join = std::make_unique<BoundBinaryJoinOp>();
+        join->join_type = JoinType::Inner;
+        join->allow_build_spill = allow_build_spill;
+        PhysicalExpr phys;
+        phys.tag = PhysicalOpTag::HashJoin;
+        phys.source = BoundLogicalOperator(std::move(join));
+        return phys;
+    };
+    const PhysicalExpr plain = make_hash_join(false);
+    const PhysicalExpr spillable = make_hash_join(true);
+
+    const char* old = std::getenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS");
+    std::string old_value = old ? old : "";
+    auto restore_budget = [&]() {
+        if (old)
+            setenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", old_value.c_str(), 1);
+        else
+            unsetenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS");
+    };
+    setenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", "1", 1);
+
+    EXPECT_TRUE(findLocalCost(PhysicalOpTag::HashJoin, group_lp, {small, large}, &plain).isInfinity());
+    const Cost spill_cost = findLocalCost(PhysicalOpTag::HashJoin, group_lp, {small, large}, &spillable);
+    EXPECT_FALSE(spill_cost.isInfinity()) << "allow_build_spill must keep an over-budget HashJoin feasible";
+    EXPECT_DOUBLE_EQ(spill_cost.value(), 1.1 * 20.0 + 2.0);
+
+    // 0 is the explicit "disable HashJoin" switch, not a tiny budget.
+    setenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", "0", 1);
+    EXPECT_TRUE(findLocalCost(PhysicalOpTag::HashJoin, group_lp, {small, large}, &spillable).isInfinity());
+    restore_budget();
 }
 
 // ── 用户 slot 归属：clone 保真 + 高水位校验 ──────────────────────────────────
@@ -7122,12 +7345,18 @@ BoundLogicalOperator makeOrderedProbePlan(bool with_limit, bool sort_ascending) 
     return BoundLogicalOperator(std::move(sort));
 }
 
+void configureLargeOrderedProbeStats(catalog::Catalog& catalog) {
+    catalog.setLabelStats(LabelId{5}, 1'000'000);
+    catalog.setEdgeLabelStats(EdgeLabelId{3}, 10'000'000, 10.0);
+}
+
 } // namespace
 
 TEST(GenerateOrderedProbeJoinTest, ProducesDirectionAwareProbeCandidate) {
     auto schema = makeOrderedProbeCatalogSchema();
     catalog::Catalog catalog;
     catalog.load(schema);
+    configureLargeOrderedProbeStats(catalog);
 
     BoundLogicalOperator root = makeOrderedProbePlan(/*with_limit=*/true, /*sort_ascending=*/false);
     Memo memo;
@@ -7161,6 +7390,7 @@ TEST(GenerateOrderedProbeJoinTest, RefusesWhenOrderOrWindowDoesNotMatch) {
     auto schema = makeOrderedProbeCatalogSchema();
     catalog::Catalog catalog;
     catalog.load(schema);
+    configureLargeOrderedProbeStats(catalog);
 
     auto run = [&](bool with_limit, bool sort_ascending) {
         BoundLogicalOperator root = makeOrderedProbePlan(with_limit, sort_ascending);
@@ -7174,4 +7404,1441 @@ TEST(GenerateOrderedProbeJoinTest, RefusesWhenOrderOrWindowDoesNotMatch) {
     };
     EXPECT_EQ(run(/*with_limit=*/true, /*sort_ascending=*/true), 0u) << "DESC index cannot provide ASC order";
     EXPECT_EQ(run(/*with_limit=*/false, /*sort_ascending=*/false), 0u) << "candidate is for limit windows";
+}
+
+TEST(GenerateOrderedProbeJoinTest, RefusesBelowScaleGuard) {
+    auto schema = makeOrderedProbeCatalogSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    BoundLogicalOperator root = makeOrderedProbePlan(/*with_limit=*/true, /*sort_ascending=*/false);
+    Memo memo;
+    memo.setCommuteSafe(true);
+    memo.setCatalog(&catalog);
+    GroupId root_gid = memo.copyIn(root);
+    GroupExpr& sort_expr = memo.getExpr(memo.getGroup(root_gid).logical_exprs.at(0));
+    GenerateOrderedProbeJoinRule rule;
+    EXPECT_TRUE(rule.substitute(sort_expr, memo).empty());
+}
+
+// ============================================================
+// Label-aware / unique-index CBO statistics
+// ============================================================
+
+namespace {
+
+class ScopedCboOff {
+public:
+    ScopedCboOff() : name_(config::kEnvCboStatsFixOff) {
+        const char* old = std::getenv(name_.c_str());
+        if (old != nullptr) {
+            had_old_ = true;
+            old_ = old;
+        }
+        setenv(name_.c_str(), "1", 1);
+    }
+    ~ScopedCboOff() {
+        if (had_old_)
+            setenv(name_.c_str(), old_.c_str(), 1);
+        else
+            unsetenv(name_.c_str());
+    }
+    ScopedCboOff(const ScopedCboOff&) = delete;
+    ScopedCboOff& operator=(const ScopedCboOff&) = delete;
+
+private:
+    std::string name_;
+    std::string old_;
+    bool had_old_ = false;
+};
+
+std::shared_ptr<GraphSchema> makeIdIndexSchema() {
+    auto schema = std::make_shared<GraphSchema>();
+    LabelDef person;
+    person.id = LabelId{5};
+    person.name = "Person";
+    PropertyDef id_prop;
+    id_prop.id = 0;
+    id_prop.name = "id";
+    id_prop.type = PropertyType::INT64;
+    person.properties.push_back(id_prop);
+    LabelDef::IndexDef unique_index;
+    unique_index.index_id = 77;
+    unique_index.name = "idx_Person_id_unique";
+    unique_index.unique = true;
+    unique_index.state = IndexState::PUBLIC;
+    unique_index.encoding_version = 3;
+    IndexAccessorDef accessor;
+    accessor.is_strong = true;
+    accessor.source_label_id = LabelId{5};
+    accessor.property_name = "id";
+    unique_index.accessors.push_back(accessor);
+    person.indexes.push_back(unique_index);
+    schema->labels[LabelId{5}] = person;
+    schema->label_name_to_id["Person"] = LabelId{5};
+
+    LabelDef company;
+    company.id = LabelId{10};
+    company.name = "Company";
+    company.properties.push_back(id_prop);
+    schema->labels[LabelId{10}] = company;
+    schema->label_name_to_id["Company"] = LabelId{10};
+    return schema;
+}
+
+std::vector<LabelId> labelsOf(const LogProp& lp, const std::string& variable) {
+    for (const auto& column : lp.columns)
+        if (column.variable == variable)
+            return column.label_ids;
+    return {};
+}
+
+BoundLogicalOperator makePersonIdFilter() {
+    BoundLabelScanOp scan;
+    scan.variable = "person";
+    scan.column_index = 0;
+    scan.label_ids = {LabelId{5}};
+    auto pref = std::make_unique<BoundPropertyRef>();
+    pref->property_name = "id";
+    pref->object = BoundVariableRef("person", BoundType::Vertex());
+    BoundPropertyRef::ResolvedProperty person_candidate;
+    person_candidate.label_id = LabelId{5};
+    person_candidate.prop_id = 0;
+    person_candidate.type = BoundType::Int64();
+    pref->candidates.push_back(person_candidate);
+    BoundPropertyRef::ResolvedProperty company_candidate;
+    company_candidate.label_id = LabelId{10};
+    company_candidate.prop_id = 0;
+    company_candidate.type = BoundType::Int64();
+    pref->candidates.push_back(company_candidate);
+    pref->result_type = BoundType::Int64();
+    auto eq = std::make_unique<BoundBinaryOp>();
+    eq->op = cypher::BinaryOperator::EQ;
+    eq->left = BoundExpression(std::move(pref));
+    eq->right = BoundLiteral(int64_t{42});
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = BoundExpression(std::move(eq));
+    filter->child = BoundLogicalOperator(scan);
+    return filter;
+}
+
+} // namespace
+
+TEST(LogPropTest, LabelAwareUniqueEqualityAndIndexScanCardinality) {
+    auto schema = makeIdIndexSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{5}, 1000);
+    catalog.setLabelStats(LabelId{10}, 100);
+
+    auto scan = makeLabelScanWithLabel("person", 0, LabelId{5});
+    LogPropDeriver deriver(&catalog);
+    LogProp scan_lp = deriver.derive(scan, {});
+    auto filter_op = makePersonIdFilter();
+
+    // The property ref's two candidates span Person(id, unique) and
+    // Company(id, no index), but the input column is Person. The unique
+    // equality must be priced as one row, not 0.1*input or 0.5*input.
+    auto filtered = deriver.derive(filter_op, {scan_lp});
+    EXPECT_NEAR(filtered.cardinality, 1.0, 1e-9);
+
+    BoundLabelScanOp eq_scan;
+    eq_scan.variable = "person";
+    eq_scan.column_index = 0;
+    eq_scan.label_ids = {LabelId{5}};
+    eq_scan.index_scan = true;
+    eq_scan.index_id = 77;
+    eq_scan.index_eq_values = {PropertyValue{int64_t{42}}};
+    BoundLogicalOperator eq_op = eq_scan;
+    EXPECT_NEAR(deriver.deriveCandidateCardinality(eq_op, scan_lp, {}), 1.0, 1e-9);
+
+    {
+        ScopedCboOff off;
+        LogPropDeriver legacy(&catalog);
+        // Legacy path: vertex indexes were invisible to hasIndex(prop_id), so
+        // the equality fell back to the default 0.1 selectivity.
+        auto legacy_filtered = legacy.derive(filter_op, {scan_lp});
+        EXPECT_NEAR(legacy_filtered.cardinality, 100.0, 1e-9);
+        EXPECT_NEAR(legacy.deriveCandidateCardinality(eq_op, scan_lp, {}), 10.0, 1e-9);
+    }
+}
+
+TEST(LogPropTest, LabelIdsPropagateThroughExpandVarLenAndProject) {
+    catalog::Catalog catalog;
+    catalog.setLabelStats(LabelId{5}, 1000);
+    catalog.setLabelStats(LabelId{10}, 100);
+    catalog.setEdgeLabelStats(EdgeLabelId{7}, 1000000, 5.0);
+    catalog.setEdgeLabelStats(EdgeLabelId{8}, 100000, 3.0);
+
+    auto scan = makeLabelScanWithLabel("person", 0, LabelId{5});
+    LogPropDeriver deriver(&catalog);
+    LogProp person_lp = deriver.derive(scan, {});
+
+    BoundExpandOp expand;
+    expand.src_variable = "person";
+    expand.src_column_index = 0;
+    expand.edge_variable = "work";
+    expand.edge_column_index = 1;
+    expand.dst_variable = "company";
+    expand.dst_column_index = 2;
+    expand.direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    expand.edge_label_ids = {EdgeLabelId{7}};
+    expand.dst_label_ids = {LabelId{10}};
+    BoundLogicalOperator expand_op = std::make_unique<BoundExpandOp>(std::move(expand));
+    LogProp expand_lp = deriver.derive(expand_op, {person_lp});
+    EXPECT_EQ(labelsOf(expand_lp, "company"), (std::vector<LabelId>{LabelId{10}}));
+
+    BoundProjectOp project;
+    BoundProjectOp::ProjectItem item;
+    item.expr = BoundExpression(BoundVariableRef("company", BoundType::Vertex()));
+    item.alias = "company";
+    item.result_type = BoundType::Vertex();
+    project.items.push_back(std::move(item));
+    BoundLogicalOperator project_op = std::make_unique<BoundProjectOp>(std::move(project));
+    LogProp project_lp = deriver.derive(project_op, {expand_lp});
+    EXPECT_EQ(labelsOf(project_lp, "company"), (std::vector<LabelId>{LabelId{10}}));
+
+    BoundVarLenExpandOp vle;
+    vle.src_variable = "person";
+    vle.src_column_index = 0;
+    vle.dst_variable = "friend";
+    vle.dst_column_index = 2;
+    vle.edge_label_ids = {EdgeLabelId{8}};
+    vle.direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    vle.min_hops = 1;
+    vle.max_hops = 2;
+    vle.dst_label_ids = {LabelId{5}};
+    BoundLogicalOperator vle_op = std::make_unique<BoundVarLenExpandOp>(std::move(vle));
+    LogProp vle_lp = deriver.derive(vle_op, {person_lp});
+    EXPECT_EQ(labelsOf(vle_lp, "friend"), (std::vector<LabelId>{LabelId{5}}));
+
+    {
+        ScopedCboOff off;
+        LogPropDeriver legacy(&catalog);
+        auto legacy_expand = legacy.derive(expand_op, {person_lp});
+        EXPECT_TRUE(labelsOf(legacy_expand, "company").empty());
+        auto legacy_project = legacy.derive(project_op, {legacy_expand});
+        EXPECT_TRUE(labelsOf(legacy_project, "company").empty());
+        auto legacy_vle = legacy.derive(vle_op, {person_lp});
+        EXPECT_TRUE(labelsOf(legacy_vle, "friend").empty());
+    }
+}
+
+TEST(LogPropTest, AggregateGroupKeysKeepSourceLabels) {
+    LogProp input;
+    input.cardinality = 6.0;
+    input.valid = true;
+    optimizer::ColumnInfo person;
+    person.variable = "person";
+    person.type_kind = binder::BoundTypeKind::VERTEX_REF;
+    person.label_ids = {LabelId{5}};
+    input.columns.push_back(person);
+
+    BoundAggregateOp aggregate;
+    aggregate.group_keys.push_back(BoundExpression(BoundVariableRef("person", BoundType::Vertex())));
+    aggregate.output_names = {"person", "cities"};
+    BoundLogicalOperator aggregate_op = std::make_unique<BoundAggregateOp>(std::move(aggregate));
+
+    catalog::Catalog catalog;
+    catalog.setLabelStats(LabelId{5}, 165430);
+    LogPropDeriver deriver(&catalog);
+    LogProp out = deriver.derive(aggregate_op, {input});
+    EXPECT_EQ(labelsOf(out, "person"), (std::vector<LabelId>{LabelId{5}}));
+    EXPECT_TRUE(labelsOf(out, "cities").empty());
+
+    // The preserved label keeps a downstream VLE's average degree tied to the
+    // source label count instead of the tiny aggregate group count.
+    catalog.setEdgeLabelStats(EdgeLabelId{8}, 6017657, 36.4);
+    BoundVarLenExpandOp vle;
+    vle.src_variable = "person";
+    vle.src_column_index = 0;
+    vle.dst_variable = "friend";
+    vle.dst_column_index = 2;
+    vle.edge_label_ids = {EdgeLabelId{8}};
+    vle.direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    vle.min_hops = 1;
+    vle.max_hops = 2;
+    vle.dst_label_ids = {LabelId{5}};
+    BoundLogicalOperator vle_op = std::make_unique<BoundVarLenExpandOp>(std::move(vle));
+    LogProp vle_out = deriver.derive(vle_op, {out});
+    EXPECT_LT(vle_out.cardinality, 1e9) << "label cardinality, not the aggregate group count, must drive the degree";
+}
+
+TEST(LogPropTest, ExpandExplicitSourceKeepsDestinationCap) {
+    auto schema = std::make_shared<GraphSchema>();
+    LabelDef n_label;
+    n_label.id = LabelId{1};
+    n_label.name = "N";
+    schema->labels[LabelId{1}] = n_label;
+    schema->label_name_to_id["N"] = LabelId{1};
+    LabelDef m_label;
+    m_label.id = LabelId{10};
+    m_label.name = "M";
+    schema->labels[LabelId{10}] = m_label;
+    schema->label_name_to_id["M"] = LabelId{10};
+    EdgeLabelDef edge;
+    edge.id = EdgeLabelId{100};
+    edge.name = "E";
+    schema->edge_labels[EdgeLabelId{100}] = edge;
+    schema->edge_label_name_to_id["E"] = EdgeLabelId{100};
+    catalog::Catalog with_edges;
+    with_edges.load(schema);
+    with_edges.setLabelStats(LabelId{1}, 1000);
+    with_edges.setLabelStats(LabelId{10}, 100);
+    with_edges.setEdgeLabelStats(EdgeLabelId{100}, 1000000, 5.0);
+
+    auto scan = makeLabelScanWithLabel("n", 0, LabelId{1});
+    BoundExpandOp expand;
+    expand.src_variable = "n";
+    expand.src_column_index = 0;
+    expand.edge_variable = "e";
+    expand.edge_column_index = 1;
+    expand.dst_variable = "m";
+    expand.dst_column_index = 2;
+    expand.direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    expand.edge_label_ids = {EdgeLabelId{100}};
+    expand.dst_label_ids = {LabelId{10}};
+    BoundLogicalOperator expand_op = std::make_unique<BoundExpandOp>(std::move(expand));
+
+    {
+        LogPropDeriver deriver(&with_edges);
+        auto scan_lp = deriver.derive(scan, {});
+        auto expand_lp = deriver.derive(expand_op, {scan_lp});
+        EXPECT_NEAR(expand_lp.cardinality, 100.0, 1e-9);
+        EXPECT_NEAR(deriver.deriveCandidateCardinality(expand_op, expand_lp, {1000.0}), 100.0, 1e-9);
+    }
+    {
+        // Without edge statistics, a default degree must not be silently
+        // capped by the destination label count (that would turn a plan-shape
+        // independence test into a different cost model).
+        catalog::Catalog without_edges;
+        without_edges.setLabelStats(LabelId{1}, 1000);
+        without_edges.setLabelStats(LabelId{10}, 100);
+        LogPropDeriver deriver(&without_edges);
+        auto scan_lp = deriver.derive(scan, {});
+        auto expand_lp = deriver.derive(expand_op, {scan_lp});
+        EXPECT_DOUBLE_EQ(expand_lp.cardinality, 10000.0);
+    }
+}
+
+TEST(LogPropTest, IndexProbeReverseDegreeUsesEdgeCount) {
+    catalog::Catalog catalog;
+    catalog.setLabelStats(LabelId{10}, 100);
+    catalog.setEdgeLabelStats(EdgeLabelId{2}, 1000000, 0.0);
+
+    BoundIndexProbeOp probe;
+    probe.target_variable = "country";
+    probe.source_variable = "user";
+    probe.edge_variable = "e";
+    probe.target_label_ids = {LabelId{10}};
+    probe.edge_label_ids = {EdgeLabelId{2}};
+    probe.equality = PropertyValue{int64_t{5}};
+    BoundLogicalOperator op = std::make_unique<BoundIndexProbeOp>(std::move(probe));
+    LogPropDeriver deriver(&catalog);
+    auto lp = deriver.derive(op, {});
+    // 1 target row x (1M edges / 100 target vertices) = 10,000 rows.
+    EXPECT_NEAR(lp.cardinality, 10000.0, 1e-9);
+
+    {
+        ScopedCboOff off;
+        LogPropDeriver legacy(&catalog);
+        auto legacy_lp = legacy.derive(op, {});
+        EXPECT_NEAR(legacy_lp.cardinality, 1.0, 1e-9);
+    }
+}
+
+TEST(IndexProbeCascadeTest, ForwardWinsWithEdgeStatsAndDestinationCap) {
+    auto schema = makeProbeCatalogSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{5}, 1000);
+    catalog.setLabelStats(LabelId{10}, 1000);
+    catalog.setEdgeLabelStats(EdgeLabelId{2}, 1000000, 0.0);
+
+    binder::SlotSemanticMap semantics;
+    {
+        BoundLogicalPlan plan;
+        plan.root = makeFilterOverExpandPlan(/*explicit_destination_label=*/true);
+        QueryOptimizer optimizer;
+        auto chosen = optimizer.optimize(plan, &catalog, &semantics);
+        ASSERT_TRUE(chosen);
+        EXPECT_EQ(chosen->tag, PhysicalOpTag::Filter)
+            << "edge statistics + destination cardinality must price the forward Expand above the reverse probe";
+    }
+    {
+        ScopedCboOff off;
+        BoundLogicalPlan plan;
+        plan.root = makeFilterOverExpandPlan(/*explicit_destination_label=*/true);
+        QueryOptimizer optimizer;
+        auto chosen = optimizer.optimize(plan, &catalog, &semantics);
+        ASSERT_TRUE(chosen);
+        EXPECT_EQ(chosen->tag, PhysicalOpTag::IndexProbeJoin)
+            << "the A/B kill switch must restore the legacy probe estimate";
+    }
+}
+
+// ============================================================
+// Late materialization at the CVP boundary and identity comparisons
+// ============================================================
+
+TEST(DemandClassificationTest, VertexEqualityIsIdentityOnly) {
+    // `NOT (person = friend)` compares graph entities by id. It must not force
+    // a whole VertexValue for either operand; runtime equality already folds
+    // VertexRef/VertexValue to the same identity.
+    auto eq = std::make_unique<BoundBinaryOp>();
+    eq->op = cypher::BinaryOperator::EQ;
+    eq->left = BoundExpression(BoundColumnRef(0, BoundType::Vertex(), "a", SlotId{1}));
+    eq->right = BoundExpression(BoundColumnRef(0, BoundType::Vertex(), "b", SlotId{4}));
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = BoundExpression(std::move(eq));
+    filter->child = makeLabelScan("a", 0);
+
+    NameSlotMap names{{"a", 1}, {"b", 4}};
+    AliasSlotMap aliases;
+    SlotResolver resolver(names, aliases);
+    auto reqs = collectPlanRequirements(BoundLogicalOperator(std::move(filter)), resolver);
+    EXPECT_FALSE(reqs[1].need_whole_vertex);
+    EXPECT_FALSE(reqs[4].need_whole_vertex);
+}
+
+TEST(MaterializationBoundaryTest, EndpointProbeRightPropertiesDeferAboveCvp) {
+    // CVP matches its right LabelScan by vertex id. `a.id` loaded for the
+    // endpoint Filter above may therefore be materialised above the CVP rather
+    // than for every anchor row. The optimizer records the flat/coalesced PE
+    // columns; lowering only consumes the map when it actually chooses CVP.
+    auto join = std::make_unique<BoundBinaryJoinOp>();
+    join->join_type = JoinType::Cross;
+    join->left = makeLabelScan("e", 0);
+    binder::BoundLabelScanOp anchor;
+    anchor.variable = "a";
+    anchor.column_index = 1;
+    anchor.slot_id = SlotId{1};
+    anchor.label_ids = {LabelId{5}};
+    join->right = BoundLogicalOperator(anchor);
+    join->endpoint_probe_edge_var = "e";
+
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = BoundExpression(BoundColumnRef(0, BoundType::Int64(), "a_id", SlotId{11}));
+    filter->child = BoundLogicalOperator(std::move(join));
+    BoundLogicalOperator root = BoundLogicalOperator(std::move(filter));
+
+    PEPlan pe;
+    pe.source_slot_id = SlotId{1};
+    pe.prop_order = {{LabelId{5}, 0}};
+    pe.prop_slot_ids = {SlotId{11}};
+    PEPlans plans;
+    plans.emplace(SlotId{1}, pe);
+
+    NameSlotMap names{{"a", 1}, {"a_id", 11}};
+    AliasSlotMap aliases;
+    SlotResolver resolver(names, aliases);
+    SplitPEPlans split;
+    catalog::Catalog catalog;
+    catalog.setLabelStats(LabelId{5}, config::cvpCacheMaxRows() + 1);
+    computeMaterializationBoundaries(root, plans, resolver, split, &catalog);
+
+    auto* filter_node = std::get_if<std::unique_ptr<BoundFilterOp>>(&root);
+    ASSERT_TRUE(filter_node && *filter_node);
+    auto* join_node = std::get_if<std::unique_ptr<BoundBinaryJoinOp>>(&(*filter_node)->child);
+    ASSERT_TRUE(join_node && *join_node);
+    auto it = split.endpoint_probe_deferrals.find(join_node->get());
+    ASSERT_NE(it, split.endpoint_probe_deferrals.end());
+    EXPECT_TRUE(it->second.contains(SlotId{11}));
+    // The Filter itself still needs the property for its predicate, so the
+    // ordinary filter boundary must not also defer it above the Filter.
+    auto filter_it = split.filter_deferrals.find(filter_node->get());
+    if (filter_it != split.filter_deferrals.end())
+        EXPECT_FALSE(filter_it->second.contains(SlotId{11}));
+}
+
+TEST(MaterializationBoundaryTest, FilterDefersFlatPropertyCarriedByInternalForwarding) {
+    // `Project(friend, __fwd_friend_v_...)` is how a WITH-alias keeps a PE
+    // property alive. The internal forwarding item is a carrier, not a
+    // consumer: a Filter above it may still defer the property and materialise
+    // it on the surviving rows. The fwd item must then disappear from the
+    // Project below the boundary. A property the Filter predicate reads stays.
+    auto project = std::make_unique<BoundProjectOp>();
+    {
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundExpression(BoundColumnRef(0, BoundType::Vertex(), "n", SlotId{1}));
+        item.alias = "n";
+        item.result_type = BoundType::Vertex();
+        item.slot = SlotId{1};
+        project->items.push_back(std::move(item));
+    }
+    for (SlotId prop : {SlotId{11}, SlotId{12}}) {
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundExpression(BoundColumnRef(0, BoundType::Int64(), "__fwd", prop));
+        item.alias = "__fwd_n_v_1_" + std::to_string(prop);
+        item.result_type = BoundType::Int64();
+        item.slot = INVALID_SLOT_ID;
+        project->items.push_back(std::move(item));
+    }
+    project->child = makeLabelScan("n", 0);
+
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = BoundExpression(BoundColumnRef(0, BoundType::Bool(), "x", SlotId{12}));
+    filter->child = BoundLogicalOperator(std::move(project));
+    BoundLogicalOperator root = BoundLogicalOperator(std::move(filter));
+
+    PEPlan pe;
+    pe.source_slot_id = SlotId{1};
+    pe.prop_order = {{LabelId{1}, 1}, {LabelId{1}, 2}};
+    pe.prop_slot_ids = {SlotId{11}, SlotId{12}};
+    PEPlans plans;
+    plans.emplace(SlotId{1}, pe);
+
+    NameSlotMap names{{"n", 1}};
+    AliasSlotMap aliases;
+    SlotResolver resolver(names, aliases);
+    SplitPEPlans split;
+    computeMaterializationBoundaries(root, plans, resolver, split);
+
+    auto* filter_node = std::get_if<std::unique_ptr<BoundFilterOp>>(&root);
+    ASSERT_TRUE(filter_node && *filter_node);
+    auto it = split.filter_deferrals.find(filter_node->get());
+    ASSERT_NE(it, split.filter_deferrals.end());
+    EXPECT_TRUE(it->second.contains(SlotId{11}));
+    EXPECT_FALSE(it->second.contains(SlotId{12})) << "the predicate reads this property";
+
+    auto* project_node = std::get_if<std::unique_ptr<BoundProjectOp>>(&(*filter_node)->child);
+    ASSERT_TRUE(project_node && *project_node);
+    bool has_11 = false;
+    bool has_12 = false;
+    for (const auto& item : (*project_node)->items) {
+        if (const auto* cr = std::get_if<BoundColumnRef>(&item.expr)) {
+            has_11 = has_11 || cr->slot_id == SlotId{11};
+            has_12 = has_12 || cr->slot_id == SlotId{12};
+        }
+    }
+    EXPECT_FALSE(has_11) << "the deferred forwarding column must not remain below the Filter";
+    EXPECT_TRUE(has_12) << "the non-deferred forwarding column must be restored";
+}
+
+TEST(MaterializationBoundaryTest, LimitKeepsForwardedPropertyDemand) {
+    // LIMIT(Project(n, __fwd_n.name)) -> LIMIT moves the Project above the
+    // LIMIT. The internal forwarding item is a real Project output for that
+    // demand analysis, even though it is lifted for other boundary decisions;
+    // otherwise n.name would not be deferred above the LIMIT.
+    auto project = std::make_unique<BoundProjectOp>();
+    {
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundExpression(BoundColumnRef(0, BoundType::Vertex(), "n", SlotId{1}));
+        item.alias = "n";
+        item.result_type = BoundType::Vertex();
+        item.slot = SlotId{1};
+        project->items.push_back(std::move(item));
+    }
+    {
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundExpression(BoundColumnRef(0, BoundType::Int64(), "__fwd", SlotId{11}));
+        item.alias = "__fwd_n_v_1_0";
+        item.result_type = BoundType::Int64();
+        item.slot = INVALID_SLOT_ID;
+        project->items.push_back(std::move(item));
+    }
+    project->child = makeLabelScan("n", 0);
+
+    auto limit = std::make_unique<BoundLimitOp>();
+    limit->constant = 10;
+    limit->child = BoundLogicalOperator(std::move(project));
+    BoundLogicalOperator root = BoundLogicalOperator(std::move(limit));
+
+    PEPlan pe;
+    pe.source_slot_id = SlotId{1};
+    pe.prop_order = {{LabelId{1}, 0}};
+    pe.prop_slot_ids = {SlotId{11}};
+    PEPlans plans;
+    plans.emplace(SlotId{1}, pe);
+
+    NameSlotMap names{{"n", 1}};
+    AliasSlotMap aliases;
+    SlotResolver resolver(names, aliases);
+    SplitPEPlans split;
+    computeMaterializationBoundaries(root, plans, resolver, split);
+
+    auto* limit_node = std::get_if<std::unique_ptr<BoundLimitOp>>(&root);
+    ASSERT_TRUE(limit_node && *limit_node);
+    auto deferred_it = split.limit_deferrals.find(limit_node->get());
+    ASSERT_NE(deferred_it, split.limit_deferrals.end());
+    EXPECT_TRUE(deferred_it->second.contains(SlotId{11}));
+
+    auto* project_node = std::get_if<std::unique_ptr<BoundProjectOp>>(&(*limit_node)->child);
+    ASSERT_TRUE(project_node && *project_node);
+    bool has_forwarded_prop = false;
+    for (const auto& item : (*project_node)->items) {
+        if (const auto* cr = std::get_if<BoundColumnRef>(&item.expr))
+            has_forwarded_prop = has_forwarded_prop || cr->slot_id == SlotId{11};
+    }
+    EXPECT_TRUE(has_forwarded_prop);
+}
+
+TEST(MaterializationBoundaryTest, LimitSeesThroughDeeperForwardingItems) {
+    // The final Project above the LIMIT reads n.name, while a lower Project
+    // forwards it through an internal `__fwd_*` item. The lower carrier is not
+    // a required-below consumer; only the direct Limit Project's own carriers
+    // count as output. n.name must therefore still be deferred above the LIMIT.
+    auto deeper_project = std::make_unique<BoundProjectOp>();
+    {
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundExpression(BoundColumnRef(0, BoundType::Vertex(), "n", SlotId{1}));
+        item.alias = "n";
+        item.result_type = BoundType::Vertex();
+        item.slot = SlotId{1};
+        deeper_project->items.push_back(std::move(item));
+    }
+    {
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundExpression(BoundColumnRef(0, BoundType::Int64(), "__fwd", SlotId{11}));
+        item.alias = "__fwd_n_v_1_0";
+        item.result_type = BoundType::Int64();
+        item.slot = INVALID_SLOT_ID;
+        deeper_project->items.push_back(std::move(item));
+    }
+    deeper_project->child = makeLabelScan("n", 0);
+
+    auto final_project = std::make_unique<BoundProjectOp>();
+    {
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundExpression(BoundColumnRef(0, BoundType::Int64(), "n_name", SlotId{11}));
+        item.alias = "name";
+        item.result_type = BoundType::Int64();
+        item.slot = SlotId{2};
+        final_project->items.push_back(std::move(item));
+    }
+    final_project->child = BoundLogicalOperator(std::move(deeper_project));
+
+    auto limit = std::make_unique<BoundLimitOp>();
+    limit->constant = 10;
+    limit->child = BoundLogicalOperator(std::move(final_project));
+    BoundLogicalOperator root = BoundLogicalOperator(std::move(limit));
+
+    PEPlan pe;
+    pe.source_slot_id = SlotId{1};
+    pe.prop_order = {{LabelId{1}, 0}};
+    pe.prop_slot_ids = {SlotId{11}};
+    PEPlans plans;
+    plans.emplace(SlotId{1}, pe);
+
+    NameSlotMap names{{"n", 1}};
+    AliasSlotMap aliases;
+    SlotResolver resolver(names, aliases);
+    SplitPEPlans split;
+    computeMaterializationBoundaries(root, plans, resolver, split);
+
+    auto* limit_node = std::get_if<std::unique_ptr<BoundLimitOp>>(&root);
+    ASSERT_TRUE(limit_node && *limit_node);
+    auto deferred_it = split.limit_deferrals.find(limit_node->get());
+    ASSERT_NE(deferred_it, split.limit_deferrals.end());
+    EXPECT_TRUE(deferred_it->second.contains(SlotId{11}));
+}
+
+TEST(MaterializationBoundaryTest, EndpointProbeRightPropertiesStayForCacheFitAnchor) {
+    // High-fanout safety: when the anchor label fits the CVP cache budget,
+    // deferring the property to every emitted match can multiply loads. Keep
+    // the property load on the right side in that case.
+    auto join = std::make_unique<BoundBinaryJoinOp>();
+    join->join_type = JoinType::Cross;
+    join->left = makeLabelScan("e", 0);
+    binder::BoundLabelScanOp anchor;
+    anchor.variable = "a";
+    anchor.column_index = 1;
+    anchor.slot_id = SlotId{1};
+    anchor.label_ids = {LabelId{5}};
+    join->right = BoundLogicalOperator(anchor);
+    join->endpoint_probe_edge_var = "e";
+
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = BoundExpression(BoundColumnRef(0, BoundType::Int64(), "a_id", SlotId{11}));
+    filter->child = BoundLogicalOperator(std::move(join));
+    BoundLogicalOperator root = BoundLogicalOperator(std::move(filter));
+
+    PEPlan pe;
+    pe.source_slot_id = SlotId{1};
+    pe.prop_order = {{LabelId{5}, 0}};
+    pe.prop_slot_ids = {SlotId{11}};
+    PEPlans plans;
+    plans.emplace(SlotId{1}, pe);
+
+    NameSlotMap names{{"a", 1}, {"a_id", 11}};
+    AliasSlotMap aliases;
+    SlotResolver resolver(names, aliases);
+    SplitPEPlans split;
+    catalog::Catalog catalog;
+    catalog.setLabelStats(LabelId{5}, config::cvpCacheMaxRows());
+    computeMaterializationBoundaries(root, plans, resolver, split, &catalog);
+
+    auto* filter_node = std::get_if<std::unique_ptr<BoundFilterOp>>(&root);
+    ASSERT_TRUE(filter_node && *filter_node);
+    auto* join_node = std::get_if<std::unique_ptr<BoundBinaryJoinOp>>(&(*filter_node)->child);
+    ASSERT_TRUE(join_node && *join_node);
+    EXPECT_TRUE(split.endpoint_probe_deferrals.find(join_node->get()) == split.endpoint_probe_deferrals.end());
+}
+
+TEST(DemandClassificationTest, EdgeEqualityIsIdentityOnly) {
+    auto eq = std::make_unique<BoundBinaryOp>();
+    eq->op = cypher::BinaryOperator::EQ;
+    eq->left = BoundExpression(BoundColumnRef(0, BoundType::Edge(), "r", SlotId{4}));
+    eq->right = BoundExpression(BoundColumnRef(0, BoundType::Edge(), "s", SlotId{5}));
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = BoundExpression(std::move(eq));
+    filter->child = makeLabelScan("n", 0);
+
+    NameSlotMap names{{"r", 4}, {"s", 5}, {"n", 1}};
+    AliasSlotMap aliases;
+    SlotResolver resolver(names, aliases);
+    auto reqs = collectPlanRequirements(BoundLogicalOperator(std::move(filter)), resolver);
+    EXPECT_FALSE(reqs[4].need_whole_edge);
+    EXPECT_FALSE(reqs[5].need_whole_edge);
+}
+
+TEST(DemandClassificationTest, VertexEqualityStillCollectsPropertyOperand) {
+    auto eq = std::make_unique<BoundBinaryOp>();
+    eq->op = cypher::BinaryOperator::EQ;
+    eq->left = BoundExpression(BoundColumnRef(0, BoundType::Vertex(), "a", SlotId{1}));
+    auto prop = std::make_unique<BoundPropertyRef>();
+    prop->property_name = "name";
+    prop->object = BoundExpression(BoundColumnRef(0, BoundType::Vertex(), "b", SlotId{4}));
+    BoundPropertyRef::ResolvedProperty candidate;
+    candidate.label_id = LabelId{5};
+    candidate.prop_id = 0;
+    candidate.type = BoundType::String();
+    prop->candidates.push_back(candidate);
+    eq->right = BoundExpression(std::move(prop));
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = BoundExpression(std::move(eq));
+    filter->child = makeLabelScan("n", 0);
+
+    NameSlotMap names{{"a", 1}, {"b", 4}, {"n", 1}};
+    AliasSlotMap aliases;
+    SlotResolver resolver(names, aliases);
+    auto reqs = collectPlanRequirements(BoundLogicalOperator(std::move(filter)), resolver);
+    EXPECT_FALSE(reqs[1].need_whole_vertex);
+    EXPECT_FALSE(reqs[4].need_whole_vertex);
+    EXPECT_FALSE(reqs[4].vertex_props.empty());
+}
+
+TEST(BoundBinaryJoinIdentityTest, BuildSpillDescriptorParticipatesInIdentityAndClone) {
+    auto make_join = [](bool allow_build_spill) {
+        auto join = std::make_unique<binder::BoundBinaryJoinOp>();
+        join->join_type = binder::JoinType::Inner;
+        join->allow_build_spill = allow_build_spill;
+        return binder::BoundLogicalOperator(std::move(join));
+    };
+    binder::BoundLogicalOperator plain_op = make_join(false);
+    binder::BoundLogicalOperator spilling_op = make_join(true);
+    EXPECT_FALSE(equalBoundLogicalOperator(plain_op, spilling_op));
+    EXPECT_NE(hashBoundLogicalOperator(plain_op), hashBoundLogicalOperator(spilling_op));
+
+    auto cloned = cloneBoundLogicalOperator(spilling_op);
+    const auto* cloned_join = std::get_if<std::unique_ptr<binder::BoundBinaryJoinOp>>(&cloned);
+    ASSERT_TRUE(cloned_join != nullptr && *cloned_join != nullptr);
+    EXPECT_TRUE((*cloned_join)->allow_build_spill);
+    EXPECT_TRUE(equalBoundLogicalOperator(spilling_op, cloned));
+}
+
+TEST(LogPropTest, MultiKeyEquiJoinUsesCompositeSelectivity) {
+    LogProp left;
+    left.cardinality = 1000.0;
+    left.valid = true;
+    LogProp right;
+    right.cardinality = 10000.0;
+    right.valid = true;
+
+    auto join = std::make_unique<BoundBinaryJoinOp>();
+    join->join_type = binder::JoinType::Inner;
+    for (const char* name : {"a", "b"}) {
+        auto eq = std::make_unique<BoundBinaryOp>();
+        eq->op = cypher::BinaryOperator::EQ;
+        eq->left = BoundExpression(BoundColumnRef(0, BoundType::VertexRef(), name, SlotId{1}));
+        eq->right = BoundExpression(BoundColumnRef(0, BoundType::VertexRef(), name, SlotId{2}));
+        join->join_conditions.push_back(BoundExpression(std::move(eq)));
+    }
+
+    LogPropDeriver deriver(nullptr);
+    auto lp = deriver.derive(BoundLogicalOperator(std::move(join)), {left, right});
+    // Two equality keys over a 1000-row side: 1000 * 10000 / 1000^2.
+    EXPECT_NEAR(lp.cardinality, 10.0, 1e-9);
+}
+
+TEST(LogPropTest, DistinctUsesColumnNdv) {
+    LogProp input;
+    input.cardinality = 1000.0;
+    input.valid = true;
+    optimizer::ColumnInfo friend_col;
+    friend_col.variable = "friend";
+    friend_col.column_index = 0;
+    friend_col.ndv = 100.0;
+    input.columns.push_back(friend_col);
+
+    LogPropDeriver deriver(nullptr);
+    auto lp = deriver.derive(BoundLogicalOperator(std::make_unique<BoundDistinctOp>()), {input});
+    EXPECT_NEAR(lp.cardinality, 100.0, 1e-9);
+    ASSERT_EQ(lp.columns.size(), 1u);
+    EXPECT_NEAR(lp.columns[0].ndv, 100.0, 1e-9);
+}
+
+TEST(LogPropTest, AggregateGroupKeysUseLabelCards) {
+    catalog::Catalog catalog;
+    catalog.setLabelStats(LabelId{7}, 100000);
+
+    LogProp input;
+    input.cardinality = 1000.0;
+    input.valid = true;
+    eugraph::optimizer::ColumnInfo forum_col;
+    forum_col.variable = "forum";
+    forum_col.column_index = 0;
+    forum_col.label_ids = {LabelId{7}};
+    input.columns.push_back(forum_col);
+
+    auto aggregate = std::make_unique<BoundAggregateOp>();
+    aggregate->group_keys.push_back(BoundExpression(BoundColumnRef(0, BoundType::Vertex(), "forum", SlotId{1})));
+    aggregate->output_names.push_back("forum");
+
+    LogPropDeriver deriver(&catalog);
+    auto lp = deriver.derive(BoundLogicalOperator(std::move(aggregate)), {input});
+    EXPECT_NEAR(lp.cardinality, 1000.0, 1e-9);
+    ASSERT_EQ(lp.columns.size(), 1u);
+    EXPECT_NEAR(lp.columns[0].ndv, 1000.0, 1e-9);
+}
+
+// ============================================================
+// Count-left-join decorrelation
+// ============================================================
+
+namespace {
+
+GroupId addC5TestGroup(Memo& memo, binder::BoundLogicalOperator op, std::vector<GroupId> children) {
+    GroupExpr* expr = memo.createGroupWithExpr(std::move(op), std::move(children));
+    return expr != nullptr ? expr->group_id : INVALID_GROUP_ID;
+}
+
+binder::BoundExpression c5Column(uint32_t index, const binder::BoundType& type, const std::string& name,
+                                 binder::SlotId slot) {
+    return binder::BoundExpression(binder::BoundColumnRef(index, type, name, slot));
+}
+
+void buildCountLeftJoinShape(Memo& memo, GroupId& final_gid, bool count_post = true) {
+    const binder::BoundType vertex = binder::BoundType::Vertex();
+
+    binder::BoundLabelScanOp friend_scan;
+    friend_scan.variable = "friend";
+    friend_scan.column_index = 0;
+    friend_scan.slot_id = binder::SlotId{20};
+    friend_scan.label_ids = {LabelId{5}};
+    GroupId friend_gid = addC5TestGroup(memo, binder::BoundLogicalOperator(std::move(friend_scan)), {});
+    ASSERT_NE(friend_gid, INVALID_GROUP_ID);
+
+    auto member_expand = std::make_unique<binder::BoundExpandOp>();
+    member_expand->src_variable = "friend";
+    member_expand->src_column_index = 0;
+    member_expand->src_slot_id = binder::SlotId{20};
+    member_expand->edge_variable = "membership";
+    member_expand->edge_column_index = 1;
+    member_expand->edge_slot_id = binder::SlotId{30};
+    member_expand->dst_variable = "forum";
+    member_expand->dst_column_index = 2;
+    member_expand->dst_slot_id = binder::SlotId{10};
+    member_expand->edge_label_ids = {EdgeLabelId{3}};
+    member_expand->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    GroupId member_expand_gid =
+        addC5TestGroup(memo, binder::BoundLogicalOperator(std::move(member_expand)), {friend_gid});
+    ASSERT_NE(member_expand_gid, INVALID_GROUP_ID);
+
+    auto member_filter = std::make_unique<binder::BoundFilterOp>();
+    member_filter->predicate = binder::BoundLiteral(true);
+    GroupId membership_gid =
+        addC5TestGroup(memo, binder::BoundLogicalOperator(std::move(member_filter)), {member_expand_gid});
+    ASSERT_NE(membership_gid, INVALID_GROUP_ID);
+
+    auto l_agg = std::make_unique<binder::BoundAggregateOp>();
+    l_agg->group_keys.push_back(c5Column(0, vertex, "forum", binder::SlotId{10}));
+    binder::BoundAggregateOp::AggregateItem l_item;
+    l_item.function_name = "collect";
+    l_item.arguments.push_back(c5Column(1, vertex, "friend", binder::SlotId{20}));
+    l_item.alias = "friends";
+    l_item.func_def = nullptr;
+    l_agg->aggregates.push_back(std::move(l_item));
+    l_agg->output_names = {"forum", "friends"};
+    GroupId l_gid = addC5TestGroup(memo, binder::BoundLogicalOperator(std::move(l_agg)), {membership_gid});
+    ASSERT_NE(l_gid, INVALID_GROUP_ID);
+
+    binder::BoundCorrelatedSourceOp source;
+    source.variables = {"forum", "friends"};
+    source.types = {vertex, binder::BoundType::List(vertex)};
+    source.column_indices = {0, 1};
+    source.slot_ids = {binder::SlotId{10}, binder::SlotId{21}};
+    GroupId source_gid = addC5TestGroup(memo, binder::BoundLogicalOperator(std::move(source)), {});
+    ASSERT_NE(source_gid, INVALID_GROUP_ID);
+
+    auto second_expand = std::make_unique<binder::BoundExpandOp>();
+    second_expand->src_variable = "forum";
+    second_expand->src_column_index = 0;
+    second_expand->src_slot_id = binder::SlotId{10};
+    second_expand->edge_variable = "e2";
+    second_expand->edge_column_index = 1;
+    second_expand->edge_slot_id = binder::SlotId{32};
+    second_expand->dst_variable = "post";
+    second_expand->dst_column_index = 2;
+    second_expand->dst_slot_id = binder::SlotId{11};
+    second_expand->edge_label_ids = {EdgeLabelId{2}};
+    second_expand->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    GroupId second_gid = addC5TestGroup(memo, binder::BoundLogicalOperator(std::move(second_expand)), {source_gid});
+    ASSERT_NE(second_gid, INVALID_GROUP_ID);
+
+    auto top_expand = std::make_unique<binder::BoundExpandOp>();
+    top_expand->src_variable = "post";
+    top_expand->src_column_index = 1;
+    top_expand->src_slot_id = binder::SlotId{11};
+    top_expand->edge_variable = "e1";
+    top_expand->edge_column_index = 2;
+    top_expand->edge_slot_id = binder::SlotId{31};
+    top_expand->dst_variable = "friend";
+    top_expand->dst_column_index = 3;
+    top_expand->dst_slot_id = binder::SlotId{20};
+    top_expand->edge_label_ids = {EdgeLabelId{1}};
+    top_expand->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    GroupId top_gid = addC5TestGroup(memo, binder::BoundLogicalOperator(std::move(top_expand)), {second_gid});
+    ASSERT_NE(top_gid, INVALID_GROUP_ID);
+
+    auto member_in = std::make_unique<binder::BoundBinaryOp>();
+    member_in->op = cypher::BinaryOperator::IN;
+    member_in->left = c5Column(0, vertex, "friend", binder::SlotId{20});
+    member_in->right = c5Column(1, binder::BoundType::List(vertex), "friends", binder::SlotId{21});
+    auto right_member_filter = std::make_unique<binder::BoundFilterOp>();
+    right_member_filter->predicate = binder::BoundExpression(std::move(member_in));
+    GroupId right_member_gid =
+        addC5TestGroup(memo, binder::BoundLogicalOperator(std::move(right_member_filter)), {top_gid});
+    ASSERT_NE(right_member_gid, INVALID_GROUP_ID);
+
+    static function::FunctionDef edge_unique_def;
+    edge_unique_def.name = "__edge_unique";
+    auto unique_call = std::make_unique<binder::BoundFunctionCall>();
+    unique_call->func_def = &edge_unique_def;
+    unique_call->return_type = binder::BoundType::Bool();
+    unique_call->args.push_back(c5Column(0, binder::BoundType::Edge(), "e1", binder::SlotId{31}));
+    unique_call->args.push_back(c5Column(0, binder::BoundType::Edge(), "e2", binder::SlotId{32}));
+    auto unique_filter = std::make_unique<binder::BoundFilterOp>();
+    unique_filter->predicate = binder::BoundExpression(std::move(unique_call));
+    GroupId right_gid =
+        addC5TestGroup(memo, binder::BoundLogicalOperator(std::move(unique_filter)), {right_member_gid});
+    ASSERT_NE(right_gid, INVALID_GROUP_ID);
+
+    auto left_join = std::make_unique<binder::BoundLeftJoinOp>();
+    GroupId join_gid = addC5TestGroup(memo, binder::BoundLogicalOperator(std::move(left_join)), {l_gid, right_gid});
+    ASSERT_NE(join_gid, INVALID_GROUP_ID);
+
+    auto final_agg = std::make_unique<binder::BoundAggregateOp>();
+    final_agg->group_keys.push_back(c5Column(0, vertex, "forum", binder::SlotId{10}));
+    binder::BoundAggregateOp::AggregateItem final_item;
+    final_item.function_name = count_post ? "count" : "sum";
+    final_item.arguments.push_back(c5Column(0, vertex, "post", binder::SlotId{11}));
+    final_item.func_def = nullptr;
+    final_agg->aggregates.push_back(std::move(final_item));
+    final_agg->output_names = {"forum", "postCount"};
+    final_gid = addC5TestGroup(memo, binder::BoundLogicalOperator(std::move(final_agg)), {join_gid});
+    ASSERT_NE(final_gid, INVALID_GROUP_ID);
+}
+
+} // namespace
+
+TEST(DecorrelateLeftJoinCountRuleTest, RewritesCountLeftJoinIntoUnion) {
+    Memo memo;
+    memo.setCommuteSafe(true);
+    catalog::Catalog catalog;
+    catalog.setLabelStats(LabelId{5}, 1'000'000);
+    catalog.setEdgeLabelStats(EdgeLabelId{3}, 10'000'000, 10.0);
+    memo.setCatalog(&catalog);
+    GroupId final_gid = INVALID_GROUP_ID;
+    buildCountLeftJoinShape(memo, final_gid);
+
+    GroupExpr& final_expr = memo.getExpr(memo.getGroup(final_gid).logical_exprs.at(0));
+    DecorrelateLeftJoinCountRule rule;
+    auto produced = rule.substitute(final_expr, memo);
+    ASSERT_EQ(produced.size(), 1u);
+    ASSERT_EQ(produced[0]->child_groups.size(), 1u);
+
+    Group& union_group = memo.getGroup(produced[0]->child_groups[0]);
+    bool found_union = false;
+    for (ExprId eid : union_group.logical_exprs) {
+        GroupExpr& expr = memo.getExpr(eid);
+        if (std::holds_alternative<std::unique_ptr<binder::BoundUnionOp>>(expr.op)) {
+            found_union = true;
+            EXPECT_EQ(expr.child_groups.size(), 2u);
+        }
+    }
+    EXPECT_TRUE(found_union);
+}
+
+TEST(DecorrelateLeftJoinCountRuleTest, RefusesBelowScaleGuard) {
+    Memo memo;
+    memo.setCommuteSafe(true);
+    catalog::Catalog catalog;
+    memo.setCatalog(&catalog);
+    GroupId final_gid = INVALID_GROUP_ID;
+    buildCountLeftJoinShape(memo, final_gid);
+
+    GroupExpr& final_expr = memo.getExpr(memo.getGroup(final_gid).logical_exprs.at(0));
+    DecorrelateLeftJoinCountRule rule;
+    EXPECT_TRUE(rule.substitute(final_expr, memo).empty());
+}
+
+TEST(DecorrelateLeftJoinCountRuleTest, RefusesNonCountAggregate) {
+    Memo memo;
+    memo.setCommuteSafe(true);
+    catalog::Catalog catalog;
+    memo.setCatalog(&catalog);
+    GroupId final_gid = INVALID_GROUP_ID;
+    buildCountLeftJoinShape(memo, final_gid, /*count_post=*/false);
+
+    GroupExpr& final_expr = memo.getExpr(memo.getGroup(final_gid).logical_exprs.at(0));
+    DecorrelateLeftJoinCountRule rule;
+    EXPECT_TRUE(rule.substitute(final_expr, memo).empty());
+}
+
+namespace {
+
+std::shared_ptr<GraphSchema> makeBoundDstJoinSchema() {
+    auto schema = std::make_shared<GraphSchema>();
+    LabelDef person;
+    person.id = LabelId{1};
+    person.name = "Person";
+    schema->labels[LabelId{1}] = person;
+    schema->label_name_to_id["Person"] = LabelId{1};
+    LabelDef tag;
+    tag.id = LabelId{2};
+    tag.name = "Tag";
+    schema->labels[LabelId{2}] = tag;
+    schema->label_name_to_id["Tag"] = LabelId{2};
+    EdgeLabelDef knows;
+    knows.id = EdgeLabelId{7};
+    knows.name = "KNOWS";
+    schema->edge_labels[EdgeLabelId{7}] = knows;
+    schema->edge_label_name_to_id["KNOWS"] = EdgeLabelId{7};
+    EdgeLabelDef has_interest;
+    has_interest.id = EdgeLabelId{8};
+    has_interest.name = "HAS_INTEREST";
+    schema->edge_labels[EdgeLabelId{8}] = has_interest;
+    schema->edge_label_name_to_id["HAS_INTEREST"] = EdgeLabelId{8};
+    return schema;
+}
+
+/// Shape:
+///   (p:Person)-[:HAS_INTEREST]->(t:Tag)
+///   WITH p,t
+///   MATCH (p)-[:KNOWS]-(friend:Person)-[:HAS_INTEREST]->(t)
+/// modeled as a destination-bound final Expand.
+BoundLogicalOperator makeBoundDstJoinPlan(bool final_undirected = false) {
+    BoundLabelScanOp p_scan;
+    p_scan.variable = "p";
+    p_scan.column_index = 0;
+    p_scan.slot_id = SlotId{100};
+    p_scan.label_ids = {LabelId{1}};
+    p_scan.label_names = {"Person"};
+
+    auto first_expand = std::make_unique<BoundExpandOp>();
+    first_expand->src_variable = "p";
+    first_expand->src_column_index = 0;
+    first_expand->src_slot_id = SlotId{100};
+    first_expand->edge_variable = "e0";
+    first_expand->edge_column_index = 1;
+    first_expand->edge_slot_id = SlotId{101};
+    first_expand->dst_variable = "t";
+    first_expand->dst_column_index = 2;
+    first_expand->dst_slot_id = SlotId{102};
+    first_expand->edge_label_ids = {EdgeLabelId{8}};
+    first_expand->dst_label_ids = {LabelId{2}};
+    first_expand->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    first_expand->child = BoundLogicalOperator(std::move(p_scan));
+
+    auto project = std::make_unique<BoundProjectOp>();
+    BoundProjectOp::ProjectItem p_item;
+    p_item.expr = BoundExpression(BoundColumnRef(0, BoundType::Vertex(), "p", SlotId{100}));
+    p_item.alias = "p";
+    p_item.result_type = BoundType::Vertex();
+    p_item.slot = SlotId{100};
+    project->items.push_back(std::move(p_item));
+    BoundProjectOp::ProjectItem t_item;
+    t_item.expr = BoundExpression(BoundColumnRef(2, BoundType::Vertex(), "t", SlotId{102}));
+    t_item.alias = "t";
+    t_item.result_type = BoundType::Vertex();
+    t_item.slot = SlotId{102};
+    project->items.push_back(std::move(t_item));
+    project->child = BoundLogicalOperator(std::move(first_expand));
+
+    auto second_expand = std::make_unique<BoundExpandOp>();
+    second_expand->src_variable = "p";
+    second_expand->src_column_index = 0;
+    second_expand->src_slot_id = SlotId{100};
+    second_expand->edge_variable = "e1";
+    second_expand->edge_column_index = 2;
+    second_expand->edge_slot_id = SlotId{103};
+    second_expand->dst_variable = "friend";
+    second_expand->dst_column_index = 3;
+    second_expand->dst_slot_id = SlotId{104};
+    second_expand->edge_label_ids = {EdgeLabelId{7}};
+    second_expand->dst_label_ids = {LabelId{1}};
+    second_expand->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    second_expand->child = BoundLogicalOperator(std::move(project));
+
+    auto final_expand = std::make_unique<BoundExpandOp>();
+    final_expand->src_variable = "friend";
+    final_expand->src_column_index = 3;
+    final_expand->src_slot_id = SlotId{104};
+    final_expand->edge_variable = "e2";
+    final_expand->edge_column_index = 4;
+    final_expand->edge_slot_id = SlotId{105};
+    final_expand->dst_variable = "t";
+    final_expand->dst_column_index = 1;
+    final_expand->dst_slot_id = SlotId{102};
+    final_expand->edge_label_ids = {EdgeLabelId{8}};
+    final_expand->direction =
+        final_undirected ? cypher::RelationshipDirection::UNDIRECTED : cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    final_expand->child = BoundLogicalOperator(std::move(second_expand));
+    return BoundLogicalOperator(std::move(final_expand));
+}
+
+BoundLogicalOperator makeFreshDstJoinPlan() {
+    BoundLabelScanOp scan;
+    scan.variable = "p";
+    scan.column_index = 0;
+    scan.slot_id = SlotId{200};
+    scan.label_ids = {LabelId{1}};
+    scan.label_names = {"Person"};
+
+    auto expand = std::make_unique<BoundExpandOp>();
+    expand->src_variable = "p";
+    expand->src_column_index = 0;
+    expand->src_slot_id = SlotId{200};
+    expand->edge_variable = "e";
+    expand->edge_column_index = 1;
+    expand->edge_slot_id = SlotId{201};
+    expand->dst_variable = "t";
+    expand->dst_column_index = 2;
+    expand->dst_slot_id = SlotId{202};
+    expand->edge_label_ids = {EdgeLabelId{8}};
+    expand->dst_label_ids = {LabelId{2}};
+    expand->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    expand->child = BoundLogicalOperator(std::move(scan));
+    return BoundLogicalOperator(std::move(expand));
+}
+
+struct ScopedEnv {
+    std::string name;
+    std::optional<std::string> old_value;
+
+    ScopedEnv(std::string n, const char* value) : name(std::move(n)) {
+        if (const char* old = std::getenv(name.c_str()))
+            old_value = old;
+        setenv(name.c_str(), value, 1);
+    }
+    ~ScopedEnv() {
+        if (old_value)
+            setenv(name.c_str(), old_value->c_str(), 1);
+        else
+            unsetenv(name.c_str());
+    }
+};
+
+} // namespace
+
+TEST(BoundDstJoinTest, CboKeepsHashJoinFeasibleWhenBuildBudgetIsTight) {
+    auto schema = makeBoundDstJoinSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{1}, 65645);
+    catalog.setLabelStats(LabelId{2}, 16080);
+    catalog.setEdgeLabelStats(EdgeLabelId{7}, 1938516, 0.0);
+    catalog.setEdgeLabelStats(EdgeLabelId{8}, 1535511, 0.0);
+
+    ScopedEnv budget(config::kEnvHashJoinMaxBuildRows, "1");
+    BoundLogicalPlan plan;
+    plan.root = makeBoundDstJoinPlan();
+    binder::SlotSemanticMap semantics;
+    QueryOptimizer optimizer;
+    auto chosen = optimizer.optimize(plan, &catalog, &semantics);
+    ASSERT_TRUE(chosen);
+    ASSERT_EQ(chosen->tag, PhysicalOpTag::Project);
+    ASSERT_FALSE(chosen->children.empty());
+    EXPECT_EQ(chosen->children[0]->tag, PhysicalOpTag::HashJoin)
+        << "the rule's allow_build_spill descriptor must keep the HashJoin candidate feasible over the row budget";
+}
+
+TEST(BoundDstJoinTest, CboChoosesHashJoinForBoundDestinationExpand) {
+    auto schema = makeBoundDstJoinSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{1}, 65645);
+    catalog.setLabelStats(LabelId{2}, 16080);
+    catalog.setEdgeLabelStats(EdgeLabelId{7}, 1938516, 0.0);
+    catalog.setEdgeLabelStats(EdgeLabelId{8}, 1535511, 0.0);
+
+    BoundLogicalPlan plan;
+    plan.root = makeBoundDstJoinPlan();
+    binder::SlotSemanticMap semantics;
+    QueryOptimizer optimizer;
+    auto chosen = optimizer.optimize(plan, &catalog, &semantics);
+    ASSERT_TRUE(chosen);
+    ASSERT_EQ(chosen->tag, PhysicalOpTag::Project);
+    ASSERT_FALSE(chosen->children.empty());
+    EXPECT_EQ(chosen->children[0]->tag, PhysicalOpTag::HashJoin);
+    const auto* join = std::get_if<std::unique_ptr<BoundBinaryJoinOp>>(&chosen->children[0]->op);
+    ASSERT_TRUE(join && *join);
+    EXPECT_EQ((*join)->join_conditions.size(), 2u);
+
+    const auto* project = std::get_if<std::unique_ptr<BoundProjectOp>>(&chosen->op);
+    ASSERT_TRUE(project && *project);
+    ASSERT_EQ((*project)->items.size(), 5u);
+    EXPECT_EQ((*project)->items[0].alias, "p");
+    EXPECT_EQ((*project)->items[1].alias, "t");
+    EXPECT_EQ((*project)->items[2].alias, "e1");
+    EXPECT_EQ((*project)->items[3].alias, "friend");
+    EXPECT_EQ((*project)->items[4].alias, "e2");
+    EXPECT_EQ((*project)->items[4].slot, SlotId{105});
+}
+
+TEST(BoundDstJoinTest, KillSwitchRestoresExactSeekPlan) {
+    auto schema = makeBoundDstJoinSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{1}, 65645);
+    catalog.setLabelStats(LabelId{2}, 16080);
+    catalog.setEdgeLabelStats(EdgeLabelId{7}, 1938516, 0.0);
+    catalog.setEdgeLabelStats(EdgeLabelId{8}, 1535511, 0.0);
+
+    ScopedEnv off(config::kEnvBoundDstJoinOff, "1");
+    BoundLogicalPlan plan;
+    plan.root = makeBoundDstJoinPlan();
+    binder::SlotSemanticMap semantics;
+    QueryOptimizer optimizer;
+    auto chosen = optimizer.optimize(plan, &catalog, &semantics);
+    ASSERT_TRUE(chosen);
+    EXPECT_EQ(chosen->tag, PhysicalOpTag::Expand);
+}
+
+TEST(BoundDstJoinTest, DoesNotRewriteUndirectedBoundDestination) {
+    auto schema = makeBoundDstJoinSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{1}, 65645);
+    catalog.setLabelStats(LabelId{2}, 16080);
+    catalog.setEdgeLabelStats(EdgeLabelId{7}, 1938516, 0.0);
+    catalog.setEdgeLabelStats(EdgeLabelId{8}, 1535511, 0.0);
+
+    BoundLogicalPlan plan;
+    plan.root = makeBoundDstJoinPlan(/*final_undirected=*/true);
+    binder::SlotSemanticMap semantics;
+    QueryOptimizer optimizer;
+    auto chosen = optimizer.optimize(plan, &catalog, &semantics);
+    ASSERT_TRUE(chosen);
+    EXPECT_EQ(chosen->tag, PhysicalOpTag::Expand);
+}
+
+TEST(BoundDstJoinTest, DoesNotRewriteFreshDestinationExpand) {
+    auto schema = makeBoundDstJoinSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{1}, 65645);
+    catalog.setLabelStats(LabelId{2}, 16080);
+    catalog.setEdgeLabelStats(EdgeLabelId{8}, 1535511, 0.0);
+
+    BoundLogicalPlan plan;
+    plan.root = makeFreshDstJoinPlan();
+    binder::SlotSemanticMap semantics;
+    QueryOptimizer optimizer;
+    auto chosen = optimizer.optimize(plan, &catalog, &semantics);
+    ASSERT_TRUE(chosen);
+    EXPECT_EQ(chosen->tag, PhysicalOpTag::Expand);
+}
+
+namespace {
+
+std::shared_ptr<GraphSchema> makeFixedChainSchema() {
+    auto schema = std::make_shared<GraphSchema>();
+    const std::pair<LabelId, const char*> labels[] = {
+        {LabelId{1}, "Person"}, {LabelId{2}, "City"}, {LabelId{3}, "Country"}};
+    for (const auto& [id, name] : labels) {
+        LabelDef label;
+        label.id = id;
+        label.name = name;
+        schema->labels[id] = label;
+    }
+    const std::pair<EdgeLabelId, const char*> edge_labels[] = {{EdgeLabelId{7}, "IS_LOCATED_IN"},
+                                                               {EdgeLabelId{8}, "IS_PART_OF"}};
+    for (const auto& [id, name] : edge_labels) {
+        EdgeLabelDef label;
+        label.id = id;
+        label.name = name;
+        schema->edge_labels[id] = label;
+    }
+    return schema;
+}
+
+/// person(p) -[:IS_LOCATED_IN]-> city(city) -[:IS_PART_OF]-> country(country)
+BoundLogicalOperator makeFixedChainPlan(bool undirected = false, bool index_source = false, bool single_hop = false) {
+    auto scan = makeLabelScanWithLabel("p", 0, LabelId{1});
+    auto& scan_op = std::get<BoundLabelScanOp>(scan);
+    scan_op.slot_id = SlotId{1};
+    scan_op.index_scan = index_source;
+
+    auto inner = std::make_unique<BoundExpandOp>();
+    inner->src_variable = "p";
+    inner->src_column_index = 0;
+    inner->src_slot_id = SlotId{1};
+    inner->edge_variable = "e0";
+    inner->edge_column_index = 1;
+    inner->edge_slot_id = SlotId{2};
+    inner->dst_variable = "city";
+    inner->dst_column_index = 2;
+    inner->dst_slot_id = SlotId{3};
+    inner->edge_label_ids = {EdgeLabelId{7}};
+    inner->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    inner->dst_label_ids = {LabelId{2}};
+    inner->child = std::move(scan);
+    if (single_hop)
+        return inner;
+
+    auto outer = std::make_unique<BoundExpandOp>();
+    outer->src_variable = "city";
+    outer->src_column_index = 2;
+    outer->src_slot_id = SlotId{3};
+    outer->edge_variable = "e1";
+    outer->edge_column_index = 3;
+    outer->edge_slot_id = SlotId{4};
+    outer->dst_variable = "country";
+    outer->dst_column_index = 4;
+    outer->dst_slot_id = SlotId{5};
+    outer->edge_label_ids = {EdgeLabelId{8}};
+    outer->direction =
+        undirected ? cypher::RelationshipDirection::UNDIRECTED : cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    outer->dst_label_ids = {LabelId{3}};
+    outer->child = std::move(inner);
+    return outer;
+}
+
+} // namespace
+
+TEST(GenerateFixedChainDestinationAnchorTest, ProducesReverseChainAndRestoresSchema) {
+    auto schema = makeFixedChainSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{1}, 1000);
+    catalog.setLabelStats(LabelId{2}, 100);
+    catalog.setLabelStats(LabelId{3}, 10);
+
+    Memo memo;
+    memo.setCatalog(&catalog);
+    memo.setCommuteSafe(true);
+    BoundLogicalOperator root = makeFixedChainPlan();
+    GroupId gid = memo.copyIn(root);
+    GroupExpr& outer = memo.getExpr(memo.getGroup(gid).logical_exprs.front());
+
+    GenerateFixedChainDestinationAnchorRule rule;
+    auto produced = rule.substitute(outer, memo);
+    ASSERT_EQ(produced.size(), 1u);
+    ASSERT_EQ(produced[0]->group_id, gid);
+
+    const auto* project = std::get_if<std::unique_ptr<BoundProjectOp>>(&produced[0]->op);
+    ASSERT_TRUE(project && *project);
+    ASSERT_EQ((*project)->items.size(), 5u);
+    const char* aliases[] = {"p", "e0", "city", "e1", "country"};
+    for (size_t i = 0; i < 5; ++i)
+        EXPECT_EQ((*project)->items[i].alias, aliases[i]) << i;
+    EXPECT_EQ((*project)->items[0].slot, SlotId{1});
+    EXPECT_EQ((*project)->items[4].slot, SlotId{5});
+
+    ASSERT_EQ(produced[0]->child_groups.size(), 1u);
+    GroupExpr& reverse_inner = memo.getExpr(memo.getGroup(produced[0]->child_groups[0]).logical_exprs.back());
+    const auto* inner = std::get_if<std::unique_ptr<BoundExpandOp>>(&reverse_inner.op);
+    ASSERT_TRUE(inner && *inner);
+    EXPECT_EQ((*inner)->src_variable, "city");
+    EXPECT_EQ((*inner)->dst_variable, "p");
+    EXPECT_EQ((*inner)->direction, cypher::RelationshipDirection::RIGHT_TO_LEFT);
+    EXPECT_EQ((*inner)->edge_label_ids, (std::vector<EdgeLabelId>{EdgeLabelId{7}}));
+    EXPECT_EQ((*inner)->dst_label_ids, (std::vector<LabelId>{LabelId{1}}));
+
+    ASSERT_EQ(reverse_inner.child_groups.size(), 1u);
+    GroupExpr& reverse_outer = memo.getExpr(memo.getGroup(reverse_inner.child_groups[0]).logical_exprs.back());
+    const auto* outer_reverse = std::get_if<std::unique_ptr<BoundExpandOp>>(&reverse_outer.op);
+    ASSERT_TRUE(outer_reverse && *outer_reverse);
+    EXPECT_EQ((*outer_reverse)->src_variable, "country");
+    EXPECT_EQ((*outer_reverse)->dst_variable, "city");
+    EXPECT_EQ((*outer_reverse)->direction, cypher::RelationshipDirection::RIGHT_TO_LEFT);
+    EXPECT_EQ((*outer_reverse)->edge_label_ids, (std::vector<EdgeLabelId>{EdgeLabelId{8}}));
+    EXPECT_EQ((*outer_reverse)->dst_label_ids, (std::vector<LabelId>{LabelId{2}}));
+
+    ASSERT_EQ(reverse_outer.child_groups.size(), 1u);
+    Group& anchor_group = memo.getGroup(reverse_outer.child_groups[0]);
+    ASSERT_EQ(anchor_group.logical_exprs.size(), 1u);
+    const auto* anchor = std::get_if<BoundLabelScanOp>(&memo.getExpr(anchor_group.logical_exprs.back()).op);
+    ASSERT_TRUE(anchor != nullptr);
+    EXPECT_EQ(anchor->variable, "country");
+    EXPECT_EQ(anchor->label_ids, (std::vector<LabelId>{LabelId{3}}));
+    EXPECT_EQ(anchor->slot_id, SlotId{5});
+    EXPECT_FALSE(anchor->index_scan) << "the rule must leave access-path choice to existing rules";
+}
+
+TEST(GenerateFixedChainDestinationAnchorTest, RefusesLargerOrUnknownDestination) {
+    auto schema = makeFixedChainSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{1}, 1000);
+    catalog.setLabelStats(LabelId{2}, 100);
+    catalog.setLabelStats(LabelId{3}, 10);
+    GenerateFixedChainDestinationAnchorRule rule;
+
+    auto refuses = [&](const catalog::Catalog& current, BoundLogicalOperator root) {
+        Memo memo;
+        memo.setCatalog(&current);
+        memo.setCommuteSafe(true);
+        GroupId gid = memo.copyIn(root);
+        GroupExpr& expr = memo.getExpr(memo.getGroup(gid).logical_exprs.front());
+        return rule.substitute(expr, memo).empty();
+    };
+
+    catalog::Catalog larger_destination;
+    larger_destination.load(makeFixedChainSchema());
+    larger_destination.setLabelStats(LabelId{1}, 10);
+    larger_destination.setLabelStats(LabelId{2}, 100);
+    larger_destination.setLabelStats(LabelId{3}, 1000);
+    EXPECT_TRUE(refuses(larger_destination, makeFixedChainPlan()));
+
+    catalog::Catalog unknown;
+    unknown.load(makeFixedChainSchema());
+    EXPECT_TRUE(refuses(unknown, makeFixedChainPlan()));
+    EXPECT_TRUE(refuses(catalog, makeFixedChainPlan(/*undirected=*/true)));
+    EXPECT_TRUE(refuses(catalog, makeFixedChainPlan(false, /*index_source=*/true)));
+    EXPECT_TRUE(refuses(catalog, makeFixedChainPlan(false, false, /*single_hop=*/true)));
+
+    ScopedEnv off(config::kEnvFixedChainAnchorOff, "1");
+    EXPECT_TRUE(refuses(catalog, makeFixedChainPlan()));
+}
+
+TEST(GenerateFixedChainDestinationAnchorTest, CboSelectsTheDestinationAnchoredChain) {
+    auto schema = makeFixedChainSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{1}, 65645);
+    catalog.setLabelStats(LabelId{2}, 1343);
+    catalog.setLabelStats(LabelId{3}, 111);
+    catalog.setEdgeLabelStats(EdgeLabelId{7}, 29374771, 0.0);
+    catalog.setEdgeLabelStats(EdgeLabelId{8}, 1454, 0.0);
+
+    BoundLogicalPlan plan;
+    plan.root = makeFixedChainPlan();
+    binder::SlotSemanticMap semantics;
+    QueryOptimizer optimizer;
+    auto chosen = optimizer.optimize(plan, &catalog, &semantics);
+    ASSERT_TRUE(chosen);
+    EXPECT_EQ(chosen->tag, PhysicalOpTag::Project)
+        << "the destination-anchored chain candidate must win when the destination label is smaller";
+
+    // With the candidate disabled the original Person-anchored chain remains.
+    ScopedEnv off(config::kEnvFixedChainAnchorOff, "1");
+    BoundLogicalPlan fallback_plan;
+    fallback_plan.root = makeFixedChainPlan();
+    QueryOptimizer fallback_optimizer;
+    auto fallback = fallback_optimizer.optimize(fallback_plan, &catalog, &semantics);
+    ASSERT_TRUE(fallback);
+    EXPECT_EQ(fallback->tag, PhysicalOpTag::Expand);
 }

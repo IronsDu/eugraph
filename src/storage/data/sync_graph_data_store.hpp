@@ -91,6 +91,8 @@ public:
     // Vertex Labels
     LabelIdSet getVertexLabels(GraphSession& session, VertexId vid) override;
     std::vector<LabelIdSet> getVertexLabelsBatch(GraphSession& session, const std::vector<VertexId>& vids) override;
+    std::vector<uint8_t> matchVertexLabelsBatch(GraphSession& session, const std::vector<VertexId>& vids,
+                                                const std::vector<LabelId>& required_labels) override;
     std::vector<VertexDataBatchEntry> getVertexDataBatch(GraphSession& session,
                                                          const std::vector<VertexId>& vids) override;
     std::vector<std::optional<Properties>> getVertexPropertiesBatch(GraphSession& session, LabelId label_id,
@@ -273,7 +275,7 @@ public:
                                                              const std::optional<std::vector<PropertyValue>>& end,
                                                              bool start_inclusive = false, bool end_inclusive = false,
                                                              const IndexAccessorDirections& directions = {},
-                                                             bool unique = false) override;
+                                                             bool unique = false, bool reverse = false) override;
 
 private:
     // ==================== vertex_data adjacency helpers ====================
@@ -282,14 +284,19 @@ private:
         uint32_t count = 0;
     };
 
+    /// 用户事务内路径：必须走 GraphSession 重载；WT 失败由会话粘住并禁止 commit。
+    std::optional<AdjState> getAdjacencyState(GraphSession& session, VertexId vid, Direction direction);
+    bool putAdjacencyState(GraphSession& session, VertexId vid, Direction direction,
+                           KeyCodec::AdjacencyCacheState state, uint32_t count);
+    bool insertAdjacencyEdge(GraphSession& session, VertexId vid, Direction direction, EdgeLabelId label_id,
+                             VertexId neighbor_id, EdgeId eid);
+    bool deleteAdjacencyEdge(GraphSession& session, VertexId vid, Direction direction, EdgeLabelId label_id,
+                             VertexId neighbor_id, EdgeId eid);
+    bool promoteAdjacency(GraphSession& session, VertexId vid, Direction direction, uint32_t cached_count);
+    /// 只读/manage 路径的非会话重载（调用方自行处理事务/错误）。
     std::optional<AdjState> getAdjacencyState(WT_SESSION* session, VertexId vid, Direction direction);
     bool putAdjacencyState(WT_SESSION* session, VertexId vid, Direction direction, KeyCodec::AdjacencyCacheState state,
                            uint32_t count);
-    bool insertAdjacencyEdge(WT_SESSION* session, VertexId vid, Direction direction, EdgeLabelId label_id,
-                             VertexId neighbor_id, EdgeId eid);
-    bool deleteAdjacencyEdge(WT_SESSION* session, VertexId vid, Direction direction, EdgeLabelId label_id,
-                             VertexId neighbor_id, EdgeId eid);
-    bool promoteAdjacency(WT_SESSION* session, VertexId vid, Direction direction, uint32_t cached_count);
     /// Invalidate the disposable vertex-summary cache in its own autocommit
     /// transaction, before the caller mutates canonical vertex_data.  The
     /// deletion is retried on WT_ROLLBACK/WT_PREPARE_CONFLICT; WT_NOTFOUND is
@@ -447,6 +454,7 @@ public:
         bool prefix_mode = false;   // true ⇒ equality：key 必须以 start_key 开头
         bool end_inclusive = false; // 唯一索引：end_key 本身是否包含
         bool unique_layout = false; // true ⇒ key 不含 entity_id，entity_id/payload 在 value
+        bool reverse = false;       // true ⇒ 反向遍历（next() 实际调用 WT prev）
     };
 
     IndexScanCursorImpl(GraphSession& session, CursorHandle cursor, Spec spec);

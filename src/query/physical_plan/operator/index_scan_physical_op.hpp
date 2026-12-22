@@ -40,7 +40,8 @@ public:
                         std::optional<std::vector<PropertyValue>> range_end,
                         std::vector<binder::BoundType> output_types, IAsyncGraphDataStore& store,
                         std::shared_ptr<const GraphSchema> schema, size_t prefix_col = 0,
-                        bool range_start_inclusive = false, bool range_end_inclusive = false);
+                        bool range_start_inclusive = false, bool range_end_inclusive = false,
+                        bool reverse_scan = false);
 
     // Index-id based composite constructor (new index table naming)
     IndexScanPhysicalOp(std::string variable, uint32_t index_id, std::vector<uint16_t> prop_ids, ScanMode mode,
@@ -48,7 +49,8 @@ public:
                         std::optional<std::vector<PropertyValue>> range_end,
                         std::vector<binder::BoundType> output_types, IAsyncGraphDataStore& store,
                         std::shared_ptr<const GraphSchema> schema, size_t prefix_col = 0,
-                        bool range_start_inclusive = false, bool range_end_inclusive = false);
+                        bool range_start_inclusive = false, bool range_end_inclusive = false,
+                        bool reverse_scan = false);
 
     folly::coro::AsyncGenerator<DataChunk> executeChunk() override;
     std::string toString() const override;
@@ -70,6 +72,7 @@ private:
     std::optional<std::vector<PropertyValue>> range_end_;   // range end (composite or single)
     bool range_start_inclusive_ = false;
     bool range_end_inclusive_ = false;
+    bool reverse_scan_ = false;
     /// 键分量方向（按 prop_ids_ 顺序；空 = 全 ASC）。
     IndexAccessorDirections directions_;
     std::vector<binder::BoundType> output_types_;

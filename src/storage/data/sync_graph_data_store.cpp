@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <numeric>
@@ -1127,6 +1128,56 @@ std::vector<LabelIdSet> SyncGraphDataStore::getVertexLabelsBatch(GraphSession& g
     return out;
 }
 
+std::vector<uint8_t> SyncGraphDataStore::matchVertexLabelsBatch(GraphSession& gs, const std::vector<VertexId>& vids,
+                                                                const std::vector<LabelId>& required_labels) {
+    if (vids.empty())
+        return {};
+    if (required_labels.empty())
+        return std::vector<uint8_t>(vids.size(), 1);
+
+    // A/B diagnostic: keep the old full-label summary read available in the
+    // same binary. Results are identical; only the storage access path differs.
+    const char* membership_path = std::getenv(config::kEnvLabelMembershipPath);
+    if (membership_path != nullptr && std::strcmp(membership_path, "summary") == 0)
+        return ISyncGraphDataStore::matchVertexLabelsBatch(gs, vids, required_labels);
+
+    // Membership needs only "does this vertex have label L?", not the vertex's
+    // full label set. The per-label forward table is the authoritative
+    // (label, vid) index and is far smaller than vertex_summary, which also
+    // carries inline properties. Probe it directly and avoid constructing a
+    // LabelIdSet for every candidate.
+    std::vector<uint8_t> out(vids.size(), 1);
+    for (LabelId label_id : required_labels) {
+        if (label_id == INVALID_LABEL_ID) {
+            std::fill(out.begin(), out.end(), 0);
+            return out;
+        }
+        const std::string table = labelFwdTable(label_id);
+        CursorHandle cursor = gs.acquire_scan_cursor(table);
+        if (!cursor) {
+            const int error = cursor.error();
+            gs.fail_from_wt(error, "matchVertexLabelsBatch: cannot open cursor on " + table);
+            return std::vector<uint8_t>(vids.size(), 0);
+        }
+        auto* c = cursor.get();
+        for (size_t i = 0; i < vids.size(); ++i) {
+            if (out[i] == 0)
+                continue;
+            setItem(c, KeyCodec::encodeLabelForwardKey(vids[i]));
+            const int ret = (recordWtSearch(), c->search(c));
+            if (ret == WT_NOTFOUND) {
+                out[i] = 0;
+                continue;
+            }
+            if (ret != 0) {
+                gs.fail_from_wt(ret, "matchVertexLabelsBatch: label forward search failed");
+                return std::vector<uint8_t>(vids.size(), 0);
+            }
+        }
+    }
+    return out;
+}
+
 std::vector<ISyncGraphDataStore::VertexDataBatchEntry>
 SyncGraphDataStore::getVertexDataBatch(GraphSession& gs, const std::vector<VertexId>& vids) {
     std::vector<VertexDataBatchEntry> out(vids.size());
@@ -1585,6 +1636,15 @@ void SyncGraphDataStore::scanAllVertices(GraphSession& gs, folly::FunctionRef<bo
 
 // ==================== Edge ====================
 
+std::optional<SyncGraphDataStore::AdjState> SyncGraphDataStore::getAdjacencyState(GraphSession& session, VertexId vid,
+                                                                                  Direction direction) {
+    auto val = wt::table_get(session, TABLE_VERTEX_DATA, KeyCodec::encodeVertexDataAdjStateKey(vid, direction));
+    if (!val)
+        return std::nullopt;
+    auto [state, count] = KeyCodec::decodeAdjacencyState(*val);
+    return AdjState{state, count};
+}
+
 std::optional<SyncGraphDataStore::AdjState> SyncGraphDataStore::getAdjacencyState(WT_SESSION* session, VertexId vid,
                                                                                   Direction direction) {
     auto val = wt::table_get(session, TABLE_VERTEX_DATA, KeyCodec::encodeVertexDataAdjStateKey(vid, direction));
@@ -1594,13 +1654,19 @@ std::optional<SyncGraphDataStore::AdjState> SyncGraphDataStore::getAdjacencyStat
     return AdjState{state, count};
 }
 
+bool SyncGraphDataStore::putAdjacencyState(GraphSession& session, VertexId vid, Direction direction,
+                                           KeyCodec::AdjacencyCacheState state, uint32_t count) {
+    return wt::table_put(session, TABLE_VERTEX_DATA, KeyCodec::encodeVertexDataAdjStateKey(vid, direction),
+                         KeyCodec::encodeAdjacencyState(state, count));
+}
+
 bool SyncGraphDataStore::putAdjacencyState(WT_SESSION* session, VertexId vid, Direction direction,
                                            KeyCodec::AdjacencyCacheState state, uint32_t count) {
     return wt::table_put(session, TABLE_VERTEX_DATA, KeyCodec::encodeVertexDataAdjStateKey(vid, direction),
                          KeyCodec::encodeAdjacencyState(state, count));
 }
 
-bool SyncGraphDataStore::promoteAdjacency(WT_SESSION* session, VertexId vid, Direction direction,
+bool SyncGraphDataStore::promoteAdjacency(GraphSession& session, VertexId vid, Direction direction,
                                           uint32_t cached_count) {
     (void)cached_count;
     const std::string prefix = KeyCodec::encodeVertexDataAdjPrefix(vid, direction);
@@ -1615,15 +1681,18 @@ bool SyncGraphDataStore::promoteAdjacency(WT_SESSION* session, VertexId vid, Dir
         keys.emplace_back(key);
         return true;
     });
+    if (session.transaction_failed())
+        return false;
     for (const auto& [key, value] : entries)
         if (!wt::table_put(session, TABLE_EDGE_INDEX, key, value))
             return false;
     for (const auto& key : keys)
-        wt::table_del(session, TABLE_VERTEX_DATA, key);
+        if (!wt::table_del(session, TABLE_VERTEX_DATA, key))
+            return false;
     return putAdjacencyState(session, vid, direction, KeyCodec::AdjacencyCacheState::OVERFLOWED, 0);
 }
 
-bool SyncGraphDataStore::insertAdjacencyEdge(WT_SESSION* session, VertexId vid, Direction direction,
+bool SyncGraphDataStore::insertAdjacencyEdge(GraphSession& session, VertexId vid, Direction direction,
                                              EdgeLabelId label_id, VertexId neighbor_id, EdgeId eid) {
     const std::string edge_val = ValueCodec::encodeU64(eid);
     if (adjacency_cache_capacity_ == 0) {
@@ -1631,6 +1700,8 @@ bool SyncGraphDataStore::insertAdjacencyEdge(WT_SESSION* session, VertexId vid, 
         return wt::table_put(session, TABLE_EDGE_INDEX, KeyCodec::encodeEdgeIndexKey(idx), edge_val);
     }
     auto state = getAdjacencyState(session, vid, direction);
+    if (session.transaction_failed())
+        return false;
     if (!state || state->state == KeyCodec::AdjacencyCacheState::OVERFLOWED) {
         KeyCodec::EdgeIndexKey idx{vid, direction, label_id, neighbor_id, eid};
         return wt::table_put(session, TABLE_EDGE_INDEX, KeyCodec::encodeEdgeIndexKey(idx), edge_val);
@@ -1647,24 +1718,25 @@ bool SyncGraphDataStore::insertAdjacencyEdge(WT_SESSION* session, VertexId vid, 
     return putAdjacencyState(session, vid, direction, KeyCodec::AdjacencyCacheState::COMPLETE, state->count + 1);
 }
 
-bool SyncGraphDataStore::deleteAdjacencyEdge(WT_SESSION* session, VertexId vid, Direction direction,
+bool SyncGraphDataStore::deleteAdjacencyEdge(GraphSession& session, VertexId vid, Direction direction,
                                              EdgeLabelId label_id, VertexId neighbor_id, EdgeId eid) {
     (void)eid;
     if (adjacency_cache_capacity_ == 0) {
         KeyCodec::EdgeIndexKey idx{vid, direction, label_id, neighbor_id, eid};
-        wt::table_del(session, TABLE_EDGE_INDEX, KeyCodec::encodeEdgeIndexKey(idx));
-        return true;
+        return wt::table_del(session, TABLE_EDGE_INDEX, KeyCodec::encodeEdgeIndexKey(idx));
     }
     auto state = getAdjacencyState(session, vid, direction);
+    if (session.transaction_failed())
+        return false;
     if (state && state->state == KeyCodec::AdjacencyCacheState::COMPLETE) {
         KeyCodec::VertexDataAdjEdgeKey key{vid, direction, label_id, neighbor_id, eid};
-        wt::table_del(session, TABLE_VERTEX_DATA, KeyCodec::encodeVertexDataAdjEdgeKey(key));
+        if (!wt::table_del(session, TABLE_VERTEX_DATA, KeyCodec::encodeVertexDataAdjEdgeKey(key)))
+            return false;
         uint32_t count = state->count > 0 ? state->count - 1 : 0;
         return putAdjacencyState(session, vid, direction, KeyCodec::AdjacencyCacheState::COMPLETE, count);
     }
     KeyCodec::EdgeIndexKey idx{vid, direction, label_id, neighbor_id, eid};
-    wt::table_del(session, TABLE_EDGE_INDEX, KeyCodec::encodeEdgeIndexKey(idx));
-    return true;
+    return wt::table_del(session, TABLE_EDGE_INDEX, KeyCodec::encodeEdgeIndexKey(idx));
 }
 
 bool SyncGraphDataStore::collectCachedEdges(WT_SESSION* session, VertexId vid, Direction direction,
@@ -1706,9 +1778,9 @@ bool SyncGraphDataStore::insertEdge(GraphSession& gs, EdgeId eid, VertexId src_i
         }
     }
 
-    if (!insertAdjacencyEdge(gs.wt_session(), src_id, Direction::OUT, label_id, dst_id, eid))
+    if (!insertAdjacencyEdge(gs, src_id, Direction::OUT, label_id, dst_id, eid))
         return false;
-    if (!insertAdjacencyEdge(gs.wt_session(), dst_id, Direction::IN, label_id, src_id, eid))
+    if (!insertAdjacencyEdge(gs, dst_id, Direction::IN, label_id, src_id, eid))
         return false;
     gs.statsDelta().edge_delta[label_id] += 1;
     return true;
@@ -1720,9 +1792,9 @@ bool SyncGraphDataStore::deleteEdge(GraphSession& gs, EdgeId eid, EdgeLabelId la
     if (!session)
         return false;
 
-    if (!deleteAdjacencyEdge(gs.wt_session(), src_id, Direction::OUT, label_id, dst_id, eid))
+    if (!deleteAdjacencyEdge(gs, src_id, Direction::OUT, label_id, dst_id, eid))
         return false;
-    if (!deleteAdjacencyEdge(gs.wt_session(), dst_id, Direction::IN, label_id, src_id, eid))
+    if (!deleteAdjacencyEdge(gs, dst_id, Direction::IN, label_id, src_id, eid))
         return false;
 
     KeyCodec::EdgeTypeIndexKey type_key{src_id, dst_id, eid};
@@ -3098,6 +3170,84 @@ void IndexScanCursorImpl::fail(int wt_error, const char* what) {
 void IndexScanCursorImpl::position() {
     auto* c = cursor_.get();
     int ret = 0;
+    if (spec_.reverse) {
+        if (!spec_.end_key.empty()) {
+            setItem(c, spec_.end_key);
+            int cmp = 0;
+            ret = c->search_near(c, &cmp);
+            if (ret == WT_NOTFOUND)
+                return;
+            if (ret != 0) {
+                fail(ret, "search_near failed");
+                return;
+            }
+            // Non-unique range bounds encode inclusive uppers with an 8×0xFF
+            // entity-id suffix, so the valid key space is always key < end_key.
+            // Unique bounds may include end_key itself.
+            const bool move_prev = (spec_.unique_layout && spec_.end_inclusive) ? (cmp > 0) : (cmp >= 0);
+            if (move_prev) {
+                ret = c->prev(c);
+                if (ret == WT_NOTFOUND)
+                    return;
+                if (ret != 0) {
+                    fail(ret, "prev failed");
+                    return;
+                }
+            }
+            readCurrent();
+            return;
+        }
+        // No upper bound: position at the last record. Reverse candidates are
+        // created with an upper range bound; this slower path only keeps the
+        // cursor contract valid if one is ever built without it.
+        ret = c->reset(c);
+        if (ret != 0) {
+            fail(ret, "reset failed");
+            return;
+        }
+        std::string last_key;
+        bool have = false;
+        while (true) {
+            ret = c->next(c);
+            if (ret == WT_NOTFOUND)
+                break;
+            if (ret != 0) {
+                fail(ret, "next failed");
+                return;
+            }
+            std::string key;
+            if (getKeyChecked(c, key) != 0) {
+                fail(EINVAL, "get_key failed");
+                return;
+            }
+            last_key = std::move(key);
+            have = true;
+        }
+        if (!have)
+            return;
+        setItem(c, last_key);
+        int cmp = 0;
+        ret = c->search_near(c, &cmp);
+        if (ret == WT_NOTFOUND)
+            return;
+        if (ret != 0) {
+            fail(ret, "search_near failed");
+            return;
+        }
+        if (cmp > 0) {
+            ret = c->prev(c);
+        } else if (cmp < 0) {
+            ret = c->next(c);
+        }
+        if (ret == WT_NOTFOUND)
+            return;
+        if (ret != 0) {
+            fail(ret, "position at last key failed");
+            return;
+        }
+        readCurrent();
+        return;
+    }
     if (!spec_.start_key.empty()) {
         setItem(c, spec_.start_key);
         int cmp = 0;
@@ -3147,6 +3297,16 @@ void IndexScanCursorImpl::readCurrent() {
         if (!key.starts_with(spec_.start_key))
             return; // 前缀结束（正常）
     }
+    if (spec_.reverse && !spec_.start_key.empty()) {
+        // Reverse traversal reaches the lower bound from the high end. For a
+        // non-unique index, actual keys carry an 8B entity suffix, so even an
+        // inclusive value bound is strictly below every key of that value.
+        const bool below = spec_.unique_layout
+                               ? (spec_.exclusive_start ? key <= spec_.start_key : key < spec_.start_key)
+                               : (key <= spec_.start_key);
+        if (below)
+            return;
+    }
     if (!spec_.unique_layout && !spec_.end_key.empty()) {
         const std::string_view sortable =
             key.size() >= 8 ? std::string_view(key).substr(0, key.size() - 8) : std::string_view(key);
@@ -3183,7 +3343,7 @@ void IndexScanCursorImpl::next() {
         return;
     valid_ = false;
     auto* c = cursor_.get();
-    const int ret = c->next(c);
+    const int ret = spec_.reverse ? c->prev(c) : c->next(c);
     if (ret == WT_NOTFOUND)
         return;
     if (ret != 0) {
@@ -3268,11 +3428,10 @@ std::unique_ptr<ISyncGraphDataStore::IIndexScanCursor> SyncGraphDataStore::creat
                                   unique && bounds.end_inclusive, unique});
 }
 
-std::unique_ptr<ISyncGraphDataStore::IIndexScanCursor>
-SyncGraphDataStore::createIndexRangeCursor(GraphSession& gs, const std::string& table,
-                                           const std::optional<std::vector<PropertyValue>>& start,
-                                           const std::optional<std::vector<PropertyValue>>& end, bool start_inclusive,
-                                           bool end_inclusive, const IndexAccessorDirections& directions, bool unique) {
+std::unique_ptr<ISyncGraphDataStore::IIndexScanCursor> SyncGraphDataStore::createIndexRangeCursor(
+    GraphSession& gs, const std::string& table, const std::optional<std::vector<PropertyValue>>& start,
+    const std::optional<std::vector<PropertyValue>>& end, bool start_inclusive, bool end_inclusive,
+    const IndexAccessorDirections& directions, bool unique, bool reverse) {
     // 复合向量：最后一个是 range 分量，前面是等值前缀（方向按 accessor 顺序）。
     const std::vector<PropertyValue>* shape = start.has_value() ? &*start : (end.has_value() ? &*end : nullptr);
     std::vector<PropertyValue> eq_prefix;
@@ -3296,7 +3455,7 @@ SyncGraphDataStore::createIndexRangeCursor(GraphSession& gs, const std::string& 
     return std::make_unique<IndexScanCursorImpl>(
         gs, std::move(cursor),
         IndexScanCursorImpl::Spec{bounds.start, bounds.end, bounds.start_exclusive, /*prefix_mode=*/false,
-                                  unique && bounds.end_inclusive, unique});
+                                  unique && bounds.end_inclusive, unique, reverse});
 }
 
 } // namespace eugraph

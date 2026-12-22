@@ -118,13 +118,34 @@ bool isJoinEquality(const binder::BoundExpression& expr, const std::unordered_se
            ((subset(lv, left_vars) && subset(rv, right_vars)) || (subset(lv, right_vars) && subset(rv, left_vars)));
 }
 
-void extractJoinConditions(binder::BoundLogicalOperator& op) {
-    forEachLogicalChild(op, [&](binder::BoundLogicalOperator& child) { extractJoinConditions(child); });
-    auto* fp = std::get_if<std::unique_ptr<binder::BoundFilterOp>>(&op);
-    if (!fp || !*fp)
+bool isFilterOp(const binder::BoundLogicalOperator& op) {
+    const auto* fp = std::get_if<std::unique_ptr<binder::BoundFilterOp>>(&op);
+    return fp != nullptr && *fp;
+}
+
+void extractJoinConditions(binder::BoundLogicalOperator& op, bool inside_filter_chain = false) {
+    const bool op_is_filter = isFilterOp(op);
+    forEachLogicalChild(op, [&](binder::BoundLogicalOperator& child) {
+        // A contiguous Filter chain is owned by its outermost Filter; nested
+        // Filters in the same chain are visited from there.
+        extractJoinConditions(child, op_is_filter && isFilterOp(child));
+    });
+    if (!op_is_filter || inside_filter_chain)
         return;
-    auto& filter = **fp;
-    auto* jp = std::get_if<std::unique_ptr<binder::BoundBinaryJoinOp>>(&filter.child);
+
+    // The binder may split one WHERE into nested Filters (e.g. to push a
+    // variable-local conjunct below an Expand). Every Filter in a contiguous
+    // chain evaluates on the join's output rows, so all of their equality
+    // conjuncts belong to the same join descriptor. The Filters themselves
+    // stay untouched as the residual predicates.
+    std::vector<const binder::BoundExpression*> predicates;
+    binder::BoundLogicalOperator* node = &op;
+    while (isFilterOp(*node)) {
+        auto* fp = std::get_if<std::unique_ptr<binder::BoundFilterOp>>(node);
+        predicates.push_back(&(*fp)->predicate);
+        node = &(*fp)->child;
+    }
+    auto* jp = std::get_if<std::unique_ptr<binder::BoundBinaryJoinOp>>(node);
     if (!jp || !*jp)
         return;
     auto& join = **jp;
@@ -136,11 +157,15 @@ void extractJoinConditions(binder::BoundLogicalOperator& op) {
     std::unordered_set<std::string> rv;
     collectOpVars(join.left, lv);
     collectOpVars(join.right, rv);
-    std::vector<const binder::BoundExpression*> conjuncts;
-    splitAnd(filter.predicate, conjuncts);
-    for (const auto* c : conjuncts) {
-        if (isJoinEquality(*c, lv, rv))
-            join.join_conditions.push_back(cloneBoundExpression(*c));
+    // `predicates` is outer-to-inner; the binder's conjunct split emits later
+    // conjuncts further out, so walk bottom-up to preserve the WHERE order.
+    for (auto it = predicates.rbegin(); it != predicates.rend(); ++it) {
+        std::vector<const binder::BoundExpression*> conjuncts;
+        splitAnd(**it, conjuncts);
+        for (const auto* c : conjuncts) {
+            if (isJoinEquality(*c, lv, rv))
+                join.join_conditions.push_back(cloneBoundExpression(*c));
+        }
     }
 }
 

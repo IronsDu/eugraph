@@ -6,6 +6,8 @@
 
 | 文档 | 内容 |
 |---|---|
+| [ldbc-snb-sf30-comparison.md](ldbc-snb-sf30-comparison.md) | SF30：complex-10/11/14 同二进制 A/B、优化后 Neo4j 对照、计划/CPU/IO 瓶颈归因；附全 21 条探索性性能表 |
+| [ldbc-snb-sf10-comparison.md](ldbc-snb-sf10-comparison.md) | SF10：eugraph vs Neo4j 全 21 条读查询；含 c5 scale-guard 回退与 c9 早停结果 |
 | [ldbc-snb-sf1-comparison.md](ldbc-snb-sf1-comparison.md) | SF1：EuGraph vs Neo4j 同机交错 A/B、21 条读查询、RSS/计划注释 |
 | [ldbc-snb-sf0.1-comparison.md](ldbc-snb-sf0.1-comparison.md) | SF0.1：同口径 A/B、并发 QPS、慢查询/能力缺口 |
 | [methodology/storage-operation-costs.md](methodology/storage-operation-costs.md) | WT seek / IO dispatch 单次成本与语句级归因 |
@@ -21,4 +23,4 @@
 
 复现脚本：`scripts/bench_ldbc_ab.py`、`scripts/bench_ldbc_interactive.py`、
 `scripts/dump_ldbc_rows.py`、`scripts/verify_ldbc_results.py`；
-协议/数据准备见两份 comparison 的“口径/复现”章节。
+协议/数据准备见各 comparison 的“口径/复现”章节。

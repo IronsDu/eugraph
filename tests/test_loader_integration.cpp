@@ -26,6 +26,7 @@
 #include "storage/meta/async_graph_meta_store.hpp"
 #include "storage/meta/sync_graph_meta_store.hpp"
 #include "storage/session/session_test_hooks.hpp"
+#include "storage/wt_table_ops_test_hooks.hpp"
 
 #include "test_platform.hpp"
 
@@ -96,6 +97,7 @@ protected:
     void TearDown() override {
         index_hooks::clear();
         session_hooks::clear();
+        wt_table_hooks::clear();
         client_.reset();
         // 这里刻意用 release() 而非 reset()：本夹具把 ThriftServer 的 thread manager
         // 换成了它自己的 IO 线程池，「析构」与「先 stop() 再析构」两种写法实测都会卡在
@@ -1562,6 +1564,42 @@ TEST_F(LoaderE2ETest, BatchInsertReturnsRetryableErrorWithoutServerRetry) {
     }
     EXPECT_EQ(*attempts, 1) << "服务端只做单次事务尝试，不再内部重试";
     session_hooks::clear();
+
+    auto edge_count = querySingle("MATCH (:person)-[:knows]->(:person) RETURN count(*)");
+    ASSERT_TRUE(edge_count.has_value());
+    EXPECT_EQ(*edge_count, "1") << "失败批次不得留下部分写入";
+}
+
+TEST_F(LoaderE2ETest, BatchInsertPreservesAdjacencyWtError) {
+    writeFile("person.csv", "id|name\n1|alice\n2|bob\n");
+    writeFile("knows.csv", "Person.id|Person.id\n1|2\n");
+    writeSchema(R"({
+      "nodes": { "person": [ { "file": "person.csv", "pk": "id",
+                                "columns": { "id": "INT64", "name": "STRING" } } ] },
+      "relationships": { "knows": [ { "file": "knows.csv",
+                                      "src": { "index": 0 }, "dst": { "index": 1 },
+                                      "src_label": "person", "dst_label": "person" } ] }
+    })");
+    runLoad();
+
+    int remaining = 1;
+    wt_table_hooks::install([&](std::string_view table, std::string_view operation) {
+        if (operation == "put" && table == TABLE_EDGE_INDEX && remaining-- > 0)
+            return WT_ROLLBACK;
+        return 0;
+    });
+    service::GraphService::BatchEdgeEntry edge;
+    edge.src = {"person", {PropertyValue{int64_t(2)}}};
+    edge.dst = {"person", {PropertyValue{int64_t(1)}}};
+    try {
+        blockingWait(graph_service_->batchInsertEdges("knows", {edge}, "default"));
+        FAIL() << "adjacency 写入失败必须让整个批次失败";
+    } catch (const service::BatchImportException& e) {
+        EXPECT_TRUE(e.retryable()) << "首个 WT_ROLLBACK 必须保持可重试，而不是 Unknown/22";
+        EXPECT_EQ(e.error_class(), "Rollback");
+        EXPECT_EQ(e.wt_error(), WT_ROLLBACK);
+    }
+    wt_table_hooks::clear();
 
     auto edge_count = querySingle("MATCH (:person)-[:knows]->(:person) RETURN count(*)");
     ASSERT_TRUE(edge_count.has_value());

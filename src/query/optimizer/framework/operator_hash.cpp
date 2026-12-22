@@ -337,6 +337,8 @@ uint64_t hashIndexProbe(uint64_t seed, const binder::BoundIndexProbeOp& p) {
     if (p.upper)
         seed = hashPropertyValue(seed, *p.upper);
     seed = combine(seed, (p.lower_inclusive ? 1u : 0u) | (p.upper_inclusive ? 2u : 0u));
+    seed = combine(seed, p.reverse_scan ? 1u : 0u);
+    seed = combine(seed, p.require_probe_stream ? 1u : 0u);
     return seed;
 }
 
@@ -372,6 +374,7 @@ uint64_t hashBoundLogicalOperator(const binder::BoundLogicalOperator& op) {
                 for (const auto& n : val.label_names)
                     seed = hashBytes(seed, n);
                 seed = combine(seed, val.index_scan ? 1 : 0);
+                seed = combine(seed, val.reverse_scan ? 1 : 0);
                 seed = combine(seed, val.index_prefix ? 1 : 0);
                 seed = combine(seed, val.index_id);
                 seed = combine(seed, static_cast<uint64_t>(std::hash<double>{}(val.cost_cardinality_hint)));
@@ -437,6 +440,8 @@ uint64_t hashBoundLogicalOperator(const binder::BoundLogicalOperator& op) {
                     seed = combine(seed, val->top_n->offset);
                 }
                 seed = combine(seed, val->input_ordered ? 1u : 0u);
+                seed = combine(seed, val->input_ordered_prefix ? 1u : 0u);
+                seed = combine(seed, val->ordered_probe_verified ? 1u : 0u);
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundSkipOp>>) {
                 if (!val)
                     return;
@@ -638,6 +643,7 @@ uint64_t hashBoundLogicalOperator(const binder::BoundLogicalOperator& op) {
                     return;
                 seed = combine(seed, static_cast<uint64_t>(val->join_type));
                 seed = hashBytes(seed, val->endpoint_probe_edge_var);
+                seed = combine(seed, val->allow_build_spill ? 1u : 0u);
                 for (const auto& cond : val->join_conditions)
                     seed = combine(seed, hashBoundExpression(cond));
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundLeftJoinOp>>) {

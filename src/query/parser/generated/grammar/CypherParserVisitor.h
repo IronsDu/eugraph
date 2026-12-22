@@ -163,6 +163,8 @@ public:
 
     virtual std::any visitSubqueryExist(CypherParser::SubqueryExistContext *context) = 0;
 
+    virtual std::any visitPatternExists(CypherParser::PatternExistsContext *context) = 0;
+
     virtual std::any visitInvocationName(CypherParser::InvocationNameContext *context) = 0;
 
     virtual std::any visitFunctionInvocation(CypherParser::FunctionInvocationContext *context) = 0;

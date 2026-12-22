@@ -152,5 +152,51 @@ bool Catalog::hasIndex(LabelId lid, uint16_t prop_id) const {
     return false;
 }
 
+const LabelDef::IndexDef* Catalog::lookupIndexById(uint32_t index_id) const {
+    if (!schema_ || index_id == 0)
+        return nullptr;
+    for (const auto& [_, label] : schema_->labels)
+        for (const auto& idx : label.indexes)
+            if (idx.index_id == index_id)
+                return &idx;
+    for (const auto& [_, label] : schema_->edge_labels)
+        for (const auto& idx : label.indexes)
+            if (idx.index_id == index_id)
+                return &idx;
+    return nullptr;
+}
+
+bool Catalog::hasIndexOnProperty(LabelId lid, const std::string& property_name) const {
+    if (!schema_)
+        return false;
+    auto lit = schema_->labels.find(lid);
+    if (lit == schema_->labels.end())
+        return false;
+    for (const auto& idx : lit->second.indexes) {
+        if (idx.index_id == 0 || idx.state != IndexState::PUBLIC || !indexEncodingSupported(idx))
+            continue;
+        for (const auto& accessor : idx.accessors)
+            if (accessor.property_name == property_name)
+                return true;
+    }
+    return false;
+}
+
+bool Catalog::hasUniqueIndexOnProperty(LabelId lid, const std::string& property_name) const {
+    if (!schema_)
+        return false;
+    auto lit = schema_->labels.find(lid);
+    if (lit == schema_->labels.end())
+        return false;
+    for (const auto& idx : lit->second.indexes) {
+        if (idx.index_id == 0 || !idx.unique || idx.state != IndexState::PUBLIC || !indexEncodingSupported(idx) ||
+            idx.accessors.size() != 1)
+            continue;
+        if (idx.accessors.front().property_name == property_name)
+            return true;
+    }
+    return false;
+}
+
 } // namespace catalog
 } // namespace eugraph

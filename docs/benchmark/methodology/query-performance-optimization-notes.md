@@ -720,3 +720,70 @@ unwind/match-where）**1278 scenarios / 5024 steps 全部通过**。全量 TCK�
 **边界**：GROUP BY 仍逐行 update + `Row` hash；collect 的 `ListValue` 元素 vector 仍按
 几何增长（没有可靠基数 hint）；`range()` 的中间 ListValue 仍物化；`WITH DISTINCT` 与
 聚合 DISTINCT 的混合数值 hash 一致性尚未统一（后者本轮已修）。
+
+## 七、SF30 complex-10/11/14 案例（2026-12）：先分计划、执行器、存储
+
+完整数据、计划树和 A/B 表见
+[ldbc-snb-sf30-comparison.md](../ldbc-snb-sf30-comparison.md)。这里只记录可复用的判断方法。
+
+### 7.1 基线要分 warm/cold，A/B 要同一二进制
+
+- 新数据 `sf30`（88,789,833 顶点 / 540,915,383 边 / 17 索引 PUBLIC）在旧二进制、
+  2 GiB WT cache 下，warm c10 min 2.87s；刚重启的第一次 bench run 是 5.48s，
+  `verify` 的首次冷查询甚至 28.8s。**不要拿冷启动数字做基线**。
+- 同二进制 A/B：两个 server、各自 reflink 数据副本/独立 WT cache；旧行为用
+  `EUGRAPH_LABEL_MEMBERSHIP_PATH=summary` + `EUGRAPH_CBO_STATS_FIX_OFF=1` +
+  `EUGRAPH_CVP_LEGACY_FALLBACK=1` 复现。两台 server 同机驻留会放大 c10 p50
+  （B 侧 5.98s vs min 3.21s），因此优化结论以 min 为主，并如实报告波动。
+
+### 7.2 complex-10：先修存储访问路径，再看剩余 CPU
+
+- 旧 profile 的 `Expand(friend<-HAS_CREATOR-post, dstLabels=[Post])` self ≈2.4s；
+  433,561 个候选 message 都要读一次 **12 GiB `vertex_summary`**，再构造
+  `LabelIdSet`。gdb 采样落在 WT block read/checksum。
+- 改成 `matchVertexLabelsBatch`：按 required label 精确探测 **215 MB
+  `label_fwd_Post`**，不取全标签集合。Expand self 降到 0.21–0.24s；c10 min 从
+  3.21s 降到 0.77s。
+- 优化后进程 CPU/wall≈1.0、warm read_bytes≈73 KB，**不再是 I/O-bound**；剩余
+  是 433k 次 label_fwd 点查（CPU）与 LeftJoin/内层 pattern 的执行器成本。
+  计划形状已与 Neo4j 基本同形，不要继续误判为“join 没选对”。
+
+### 7.3 complex-11：计划修好后，差距转到物化边界
+
+- 旧计划选 `IndexProbeJoin/HashJoin`，probe 侧 `IS_LOCATED_IN` 反查 683,065 行；
+  修正唯一索引等值选择性、label 传播、probe 反查度数和 dst-label 基数上限后，
+  forward plan 胜出，c11 min 0.65s→0.078s（同二进制 A/B）。
+- 优化后与 Neo4j 的计划顺序相同。差距来自执行/物化：Neo4j `VarLengthExpand
+  (Pruning,BFS,All)` 直接返回 5,061 个唯一 friend；我们枚举 6,101 条路径再
+  Distinct；并且 `ProjectionExtract(materialize=[friend])` 在 Distinct/中间 Expand
+  之前提前物化（29ms/10,122 次查找），Neo4j 把 friend 名称属性延迟到 Top 后
+  （10 行/20 dbHits）。
+- **结论**：c11 剩余问题不是“计划选错”或“存储慢”，而是 VLE 路径重复/物化边界；
+  先与 Neo4j 对齐计划，再用 profile 找过早物化。
+
+### 7.4 complex-14：迭代扫描修完后，主因是计划/物化边界
+
+- 旧 CVP 在右子计划超过 64K 缓存后，对每个 left row 重扫 165,430 行 Person；
+  改成 left-chunk fallback 后，右扫描 397,420→231,990 行（仍含 66,560 行
+  doomed cache 预扫描），c14 min 0.259s→0.166s。
+- 进一步对比 Neo4j：outer plan 的 `COLLECT` 子查询按实际路径端点参数化后，
+  Neo4j 的 inner pattern 会从 `NodeUniqueIndexSeek b:Person(id) WHERE id IN
+  [三个端点 id]` 开始向外 Expand；我们仍用 CVP 对整张 Person 标签做 LabelScan，
+  并对 231,990 行提前加载 `a.id`，最后只匹配 4 行。
+- **结论**：这一步要打到计划/物化边界（端点 id 等值下推到 anchor），而不是继续
+  调 CVP 缓存上限或把问题归为存储IO。优化后 c14 的 warm read_bytes≈1.2 KB。
+
+### 7.5 CPU/IO 判据
+
+对 warm 查询，用 `/proc/<pid>/stat` 的 utime+stime 与 `/proc/<pid>/io` 的
+read_bytes 做进程级采样，并在同 duration 减 idle 基线：
+
+| 查询 | eugraph CPU/wall | eugraph read_bytes | Neo4j CPU/wall |
+|---|---:|---:|---:|
+| c10 | 1.00 | ~73 KB | 1.08 |
+| c11 | 0.99 | ~0.4 KB | 1.31 |
+| c14 | 1.01 | ~1.2 KB | 1.55 |
+
+三条目标查询及 Neo4j 都是 CPU-bound；Neo4j 的 CPU/wall>1 含 JVM/后台/并行线程。
+如果 profile 的 `self` 很大但 CPU 远小于 wall，才优先怀疑 IO/阻塞；这轮优化后的
+c10/c11/c14 不是这种情况。

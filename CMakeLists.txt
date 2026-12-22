@@ -305,6 +305,7 @@ target_include_directories(eugraph_metadata PUBLIC
 target_link_libraries(eugraph_metadata PUBLIC
     eugraph_lib
     Folly::folly
+    nlohmann_json::nlohmann_json
     spdlog::spdlog
 )
 
@@ -445,6 +446,7 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/analysis/expand_predicate_pushdown.cpp
     src/query/optimizer/analysis/varlen_or_conditions.cpp
     src/query/optimizer/analysis/varlen_direction.cpp
+    src/query/optimizer/analysis/fixed_chain_direction.cpp
     src/query/optimizer/analysis/topn_boundary.cpp
     src/query/optimizer/analysis/topn_boundary_capability.cpp
     src/query/optimizer/analysis/endpoint_hoist.cpp
@@ -454,6 +456,9 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/rules/logical/filter_pushdown.cpp
     src/query/optimizer/rules/logical/generate_index_scan.cpp
     src/query/optimizer/rules/logical/generate_index_join.cpp
+    src/query/optimizer/rules/logical/generate_bound_dst_join.cpp
+    src/query/optimizer/rules/logical/generate_shared_anchor_expand.cpp
+    src/query/optimizer/rules/logical/generate_fixed_chain_destination_anchor.cpp
     src/query/optimizer/rules/logical/generate_index_probe.cpp
     src/query/optimizer/rules/logical/generate_ordered_probe.cpp
     src/query/optimizer/rules/logical/resolve_index_probe.cpp
@@ -462,6 +467,7 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/rules/logical/split_varlen_or_by_index.cpp
     src/query/optimizer/rules/logical/generate_reverse_varlen.cpp
     src/query/optimizer/rules/logical/edge_uniqueness_pushdown.cpp
+    src/query/optimizer/rules/logical/decorrelate_left_join_count.cpp
     src/query/optimizer/rules/logical/path_count_fusion.cpp
     src/query/optimizer/rules/logical/join_commute.cpp
     src/query/optimizer/rules/logical/pattern_comprehension_shared_prefix.cpp

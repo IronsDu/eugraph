@@ -3,6 +3,7 @@
 #include "common/types/graph_types.hpp"
 #include "query/planner/slot_id.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -51,30 +52,41 @@ struct OrderKey {
     }
 };
 
-/// `provided` satisfies `required` when its prefix has the same keys/directions.
-inline bool orderCovers(const std::vector<OrderKey>& provided, const std::vector<OrderKey>& required) {
-    if (required.empty() || provided.size() < required.size())
+inline bool orderKeyMatches(const OrderKey& provided, const OrderKey& required) {
+    if (provided.slot_id != required.slot_id || provided.ascending != required.ascending)
         return false;
-    for (size_t i = 0; i < required.size(); ++i) {
-        if (provided[i].slot_id != required[i].slot_id || provided[i].ascending != required[i].ascending)
-            return false;
-        // Property identity is only comparable when both sides carry it. A
-        // bare column/alias key must not be treated as the same property key
-        // just because it has the same slot.
-        if (provided[i].has_property != required[i].has_property)
-            return false;
-        if (required[i].has_property) {
-            if (!required[i].property_name.empty()) {
-                // Weak property expression: label/property ids may differ per
-                // candidate label; the stable identity is the property name.
-                if (provided[i].property_name.empty() || provided[i].property_name != required[i].property_name)
-                    return false;
-            } else if (provided[i].label_id != required[i].label_id || provided[i].prop_id != required[i].prop_id) {
+    // Property identity is only comparable when both sides carry it. A
+    // bare column/alias key must not be treated as the same property key
+    // just because it has the same slot.
+    if (provided.has_property != required.has_property)
+        return false;
+    if (required.has_property) {
+        if (!required.property_name.empty()) {
+            // Weak property expression: label/property ids may differ per
+            // candidate label; the stable identity is the property name.
+            if (provided.property_name.empty() || provided.property_name != required.property_name)
                 return false;
-            }
+        } else if (provided.label_id != required.label_id || provided.prop_id != required.prop_id) {
+            return false;
         }
     }
     return true;
+}
+
+/// Number of leading keys `provided` covers in `required`.
+inline size_t orderCoveredPrefix(const std::vector<OrderKey>& provided, const std::vector<OrderKey>& required) {
+    const size_t n = std::min(provided.size(), required.size());
+    for (size_t i = 0; i < n; ++i) {
+        if (!orderKeyMatches(provided[i], required[i]))
+            return i;
+    }
+    return n;
+}
+
+/// `provided` satisfies `required` when its prefix has the same keys/directions.
+inline bool orderCovers(const std::vector<OrderKey>& provided, const std::vector<OrderKey>& required) {
+    return !required.empty() && provided.size() >= required.size() &&
+           orderCoveredPrefix(provided, required) == required.size();
 }
 
 } // namespace optimizer

@@ -29,6 +29,9 @@ struct BoundLabelScanOp {
     // Optimizer-selected ordinary index access path. Set by the access-path
     // pass on a direct Filter(LabelScan); physical lowering only instantiates it.
     bool index_scan = false;
+    /// True when the range cursor walks the index backwards. Set by the
+    /// ordered-probe optimizer candidate, consumed by lowering/storage.
+    bool reverse_scan = false;
     /// Prefix scan: the last provided equality value is a string prefix. The
     /// scan stops at that index component; `Filter` may be dropped only when
     /// every predicate was consumed by the index (see GenerateIndexScanRule).

@@ -1,6 +1,6 @@
 # LDBC SNB Interactive SF1 对照（最终版）
 
-> 状态：当前。最后核验：2026-12-13，main `07c82af9`。
+> 状态：当前。最新后续：2026-12-20（scale guard 后 c3/c5/c9 重测见文末）；主体表最后核验：2026-12-13，main `07c82af9`。
 
 > 最新测量：2026-12-12（测量分支 `feature/c9-order-driven-join`，已合并入 main；release 构建：PR #377 的方向感知选路
 > + Phase 3 ordered probe join 与流式早停；两引擎同轮交错重测，5 轮全量预热 +
@@ -11,10 +11,24 @@
 > （8 个 unique id + `City.id`/`Country.id`/`Message(id)` 非 unique + `Message(creationDate)`、
 > `Person.firstName`、`Country.name`、`Post.creationDate`、`Tag.name`、`TagClass.name`）；
 > neo4j-sf1 为 15 个命名索引 + 2 个内部 LOOKUP。**`Message(creationDate DESC, id ASC)`
-> 联合索引不随 benchmark schema 创建**（显式创建可显著提升 c9，见 §2 注）；因此标准表
-> 的 c9 仍是旧计划，其余查询按同数据/同轮对照解读。
+> 联合索引不随 benchmark schema 创建**（显式创建可显著提升 c9，见 §2 注）；因此在
+> 2026-12-12 口径下标准表 c9 为旧计划；2026-12-20 后续的 ordered-prefix TopN 早停
+> 已让 c9 在现有单列索引上走新计划，2026-12-20 复测见文末。
 > 本轮 eugraph WT cache 为 **2GB**（本机内存限制；历史 4GB 轮的绝对值不可直接比），
 > neo4j 为 2GB heap / 2GB pagecache。跨轮绝对值不可直接比，只看同轮比值与同二进制 A/B。
+
+> **2026-12-18 后续**：旧 `eugraph-data-direction-sf1` 的 unique index encoding 为 v2，
+> 当前 main 只接受 v3，启动会把 8 个 unique 索引标 ERROR；已重导到
+> `/home/dodo/eugraph-sf1-opt-data`（3,181,724 vertices / 17,256,038 edges /
+> 17 indexes PUBLIC）。复测 21/21 语义 MATCH；目标 3 与全 21 结果见文末。
+
+> **2026-12-20 后续（c3/c5/c9，移除 label 探针 + scale guard）**：同一
+> `/home/dodo/eugraph-sf1-opt-data`、8 compute / 4 storage IO、2 GiB WT cache，
+> 两引擎同轮交错（warmup 5 + 15 轮）重测 complex-3/5/9；`verify_ldbc_results.py`
+> 对 Neo4j SF1 全 21 条为 **21/21 MATCH**。c3/c5/c9 eugraph/Neo4j min 为
+> 674.35/485.08、1736.74/1038.48、412.35/505.46 ms。count-left-join 去相关的小
+> 输入回退由 scale guard 回退到原 LeftJoin；c9 仍使用 ordered-prefix TopN 早停
+> （720.77 → 412.35 ms）。更新后的全 21 表与说明见文末。
 
 ## 1. 口径
 
@@ -404,3 +418,125 @@ p50 **8.06 ms**。该 query 不在官方 21 条文件里，属于本设计的回
   904.3 MB 处于同一测量噪声带。
 - 设计/预算档位/回退见
   [expand.md](../query/engine/operators/expand.md)。
+
+## 2026-12-18 迟物化后续（complex-10/11/14）
+
+分支 `perf/ldbc-sf30-c10-c11-c14`（HEAD `88f2e31b` + 未提交工作树）；含首轮
+label_fwd/CBO/CVP-fallback 优化、本轮迟物化，以及代码评审发现的 LIMIT
+forwarding-demand 回归修复、CVP 成本 guard 与状态局部化。最终二进制于
+2026-12-18 20:30 重新构建。
+
+### 数据与重导
+
+- 旧 SF1 eugraph 数据目录 `eugraph-data-direction-sf1` 的 8 个 unique 主键索引是
+  encoding v2；当前 main 只接受 unique v3（`kUniqueIndexEncodingVersion=3`），
+  启动会把这些索引标为 ERROR（已有 `sf1-probe-server.log` 证据）。因此本轮做了
+  **全量重导**，旧目录未改动。
+- 重导目标：`/home/dodo/eugraph-sf1-opt-data`，graph `default`，17 个索引全部
+  PUBLIC；3,181,724 顶点 / 17,256,038 边；用时 125s。
+  源数据：`/home/dodo/code/fuck/social_network-sf1-CsvComposite-LongDateFormatter`；
+  schema：`docs/program/design/ldbc-sf01-composite.schema.json`。
+- Neo4j SF1 参考库仍为 `/home/dodo/code/fuck/neo4j-sf1`（Bolt 8688，auth disabled），
+  无需重导；Person 9,892 / Message 3,055,774 / Post 1,003,605 / Comment 2,052,169
+  与 eugraph 一致。
+- 从旧数据完整计数/索引可读但不能干净跑 benchmark 的原因不是数据缺失，而是
+  unique index 编码升级；因此“是否重导”的答案是：**需要**。
+
+### 语义
+
+`verify_ldbc_results.py` 对 Neo4j 8688 跑全量 SF1：**21/21 MATCH**
+（c4 两边 0 行；c14 两侧 12 行）。证据：
+`/home/dodo/sf1-opt-artifacts/verify_all21_review_fix.txt`。
+
+### 目标 3（warmup 5 + 15 rounds，同机交错）
+
+| 查询 | 2026-12-12 eg min / neo min (ms) | 2026-12-18 eg min / neo min (ms) | 2026-12-18 eg/Neo4j min |
+|---|---|---|---|
+| complex-10 | 239.69 / 96.80 | **136.07 / 95.00** | **1.43×** |
+| complex-11 | 41.72 / 12.49 | **15.16 / 12.88** | **1.18×** |
+| complex-14 | 375.06 / 268.20 | **326.79 / 250.46** | **1.30×** |
+
+这是最终二进制与当轮 Neo4j 的同轮对照，不是本轮的同二进制 A/B；2026-12-12
+列来自不同轮次/不同 Neo4j JVM 状态，只能看方向。目标行 rows 与 Neo4j 一致
+（10/10、10/10、12/12）。
+
+### 全 21
+
+同轮 warmup 5 + 15 rounds，min（ms；`eg/neo` 为 eugraph min / Neo4j min）：
+
+| query | rows | eugraph | Neo4j | eg/neo |
+|---|---:|---:|---:|---:|
+| complex-1 | 20 | 28.77 | 9.88 | 2.91× |
+| complex-10 | 10 | 136.07 | 95.00 | 1.43× |
+| complex-11 | 10 | 15.16 | 12.88 | 1.18× |
+| complex-12 | 4 | 106.51 | 188.09 | 0.57× |
+| complex-13 | 1 | 1.50 | 2.17 | 0.69× |
+| complex-14 | 12 | 326.79 | 250.46 | 1.30× |
+| complex-2 | 20 | 28.81 | 14.81 | 1.95× |
+| complex-3 | 1 | 674.35 | 485.08 | 1.39× |
+| complex-4 | 0 | 34.48 | 16.17 | 2.13× |
+| complex-5 | 20 | 1736.74 | 1038.48 | 1.67× |
+| complex-6 | 10 | 20.05 | 405.70 | 0.05× |
+| complex-7 | 5 | 4.41 | 2.92 | 1.51× |
+| complex-8 | 20 | 2.85 | 2.66 | 1.07× |
+| complex-9 | 20 | 412.35 | 505.46 | 0.82× |
+| short-1 | 1 | 0.91 | 1.44 | 0.63× |
+| short-2 | 10 | 2.76 | 2.45 | 1.13× |
+| short-3 | 5 | 1.06 | 1.43 | 0.74× |
+| short-4 | 1 | 0.73 | 1.29 | 0.56× |
+| short-5 | 1 | 0.69 | 1.00 | 0.69× |
+| short-6 | 1 | 0.96 | 1.13 | 0.85× |
+| short-7 | 0 | 0.98 | 1.09 | 0.90× |
+
+> **2026-12-20 后续（c3/c5/c9 + scale guard）**：上表 complex-3/5/9 三行为本分支
+> 在同机、同数据、两引擎同轮交错（warmup 5 + 15 轮）下的结果；Neo4j 三列也取
+> 本轮值，其余 18 行仍为 2026-12-18 轮次。`verify_ldbc_results.py` 对 Neo4j SF1
+> 全 21 条为 **21/21 MATCH**。
+>
+> count-left-join 去相关在失去 `CONTAINER_OF` endpoint label 过滤后，小输入会
+> 选全局 friend-message scan 而回退；因此加入通用规模门槛
+> `kMinLargeInputRows = 131,072`（一个默认算子输出 chunk）：只有左输入估计达到
+> 门槛才生成去相关候选。SF1 c5 因此回到原 LeftJoin，本轮 1736.74 ms，与
+> 2026-12-18 基线 1732.72 ms 持平（同一二进制关闭规则时为 1764.10 ms）；SF30 左
+> 输入 882k 行仍走去相关（256.9s）。c9 的 412.35 ms 使用标准 SF1 索引集中的
+> 单列 `idx_Message_creationDate`（无联合索引），来自 ordered-prefix TopN 早停；
+> 其候选同样受 scale guard 保护（SF0.1 c9 回退到原动态边界计划），SF1 输入仍
+> 超过门槛。
+
+complex 合计 **3528.83 vs 3029.77 ms（eg/neo 1.16×）**；2026-12-18 轮为
+3823.50 vs 3023.09（1.27×），2026-12-12 发布轮为 4491.75 vs 3165.25（1.42×）。
+short 合计 8.10 vs 9.84 ms；sub-5ms 查询受
+JVM 状态影响大，不作逐条结论。
+
+### 计划与剩余瓶颈
+
+- c11：最终 SF1 计划在 LIMIT 上方保留 `LateMaterialize`（`friend.firstName/lastName`
+  只给 10 行加载），`friend.id` 在 Filter 链上方给 50 行加载；VLE 2,572 行、
+  Distinct 2,089 行。与 SF30 同一迟物化路径。主要剩余成本是
+  `Expand(friend→company, WORK_AT)`（约 5.9ms self）。
+- c14：SF1 走 `PatternComprehensionFork`，内层 CVP 只有 72 行；真正的大项仍是
+  Expand 后 `a.id` PE 的 152,440 行（约 139ms self）。Person label 只有 9,892 行，
+  CVP 成本 guard 不满足“label 基数 > CVP cache 预算”，因此内层 CVP 右侧保留
+  `a.id` 加载（9,892 行）。下一步仍需要端点 id 索引种子/上移端点 Filter。
+- c10：136.07 ms vs Neo4j 95.00 ms；该差距不属于本轮迟物化边界，仍含标签成员
+  点查与执行器成本。
+
+### 代码评审与证据
+
+代码评审发现的 LIMIT(Project) forwarding-demand 回归已按最终方案修复：在 lifted
+树上计算 LIMIT demand，只把 direct Limit Project 自己的 lifted items 加回输出，
+更深层 forwarding items 保持透明；否则 SF1 c11 的 firstName/lastName 会重新在
+LIMIT 前物化。新增 `LimitKeepsForwardedPropertyDemand` 与
+`LimitSeesThroughDeeperForwardingItems`；最终 `optimizer_tests` 252/252、
+`query_executor_tests` 819/819。CVP 右锚点迟物化增加了 cache-fit label 基数
+guard（小 anchor 不再 defer，SF1 c14 因此保留右侧属性加载）；设计说明和残余
+风险见 [SF30 报告](ldbc-snb-sf30-comparison.md) §7.4。
+
+TCK 受影响子集（comparison/pattern/match/with/return-skip-limit +
+features-eugraph）为 714/723；9 个失败均为既有 index 状态/属性所有权基线
+（`show-indexes` 1 个、`property-ownership/03-index` 8 个），用未含本改动的
+`eugraph-server-88f2e31b` 复跑同样失败。
+
+证据：`/home/dodo/sf1-opt-artifacts/{verify_all21_review_fix.txt,
+bench_all21_review_fix.json,bench_all21_review_fix.txt,
+profile_c{10,11,14}_review_fix.txt,import.log,review_fix_tck.log}`。

@@ -431,6 +431,7 @@ std::optional<BoundStatement> Binder::bind(const cypher::Statement& stmt) {
     errors_.clear();
     ctx_ = BindContext{};
     union_var_slots_.clear();
+    quantifier_pattern_lists_.clear();
 
     auto bound_result = std::visit(
         [this](const auto& ptr) -> std::optional<BoundStatement> {
@@ -985,6 +986,8 @@ std::optional<BoundLogicalOperator> Binder::bindWhere(const cypher::Expression& 
         // Bind remaining (non-EXISTS) WHERE conditions as a Filter above the SemiJoin chain.
         auto remaining = removeExistsFromWhere(pred);
         if (remaining) {
+            if (!hoistQuantifierPatternPredicates(*remaining, current))
+                return std::nullopt;
             auto bound_rem = bindExpression(*remaining);
             if (!bound_rem)
                 return std::nullopt;
@@ -999,6 +1002,8 @@ std::optional<BoundLogicalOperator> Binder::bindWhere(const cypher::Expression& 
     // No EXISTS: original behavior, with one extension — bare pattern
     // predicates inside a mixed OR are hoisted as PatternComprehension list
     // columns and bind as size(list) > 0.
+    if (!hoistQuantifierPatternPredicates(pred, child))
+        return std::nullopt;
     {
         std::vector<const cypher::ExistsExpr*> exists_exprs;
         collectExistsExprs(pred, exists_exprs);

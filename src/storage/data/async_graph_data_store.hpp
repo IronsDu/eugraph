@@ -199,6 +199,16 @@ public:
         co_return std::move(result);
     }
 
+    folly::coro::Task<std::vector<uint8_t>>
+    matchVertexLabelsBatch(const std::vector<VertexId>& vids, const std::vector<LabelId>& required_labels) override {
+        auto ids = vids;
+        auto required = required_labels;
+        auto result = co_await dispatch([this, ids = std::move(ids), required = std::move(required)]() {
+            return store_.matchVertexLabelsBatch(session_, ids, required);
+        });
+        co_return std::move(result);
+    }
+
     folly::coro::Task<std::vector<ISyncGraphDataStore::VertexDataBatchEntry>>
     batchGetVertexData(const std::vector<VertexId>& vids) override {
         auto ids = vids;
@@ -806,7 +816,7 @@ public:
     scanVerticesByIndexIdRange(uint32_t index_id, const std::optional<std::vector<PropertyValue>>& start,
                                const std::optional<std::vector<PropertyValue>>& end, std::vector<VertexId>& out,
                                bool start_inclusive = false, bool end_inclusive = false,
-                               const IndexAccessorDirections& directions = {}) override {
+                               const IndexAccessorDirections& directions = {}, bool reverse = false) override {
         std::string table = vidxTableById(index_id);
         const bool unique = indexIsUnique(index_id);
         auto s = start;
@@ -814,9 +824,9 @@ public:
         auto dirs = directions;
         return scanIndexCursor<VertexId>(
             out,
-            [this, table, s, e, start_inclusive, end_inclusive, dirs = std::move(dirs), unique]() {
+            [this, table, s, e, start_inclusive, end_inclusive, dirs = std::move(dirs), unique, reverse]() {
                 return store_.createIndexRangeCursor(session_, table, s, e, start_inclusive, end_inclusive, dirs,
-                                                     unique);
+                                                     unique, reverse);
             },
             [](const ISyncGraphDataStore::IIndexScanCursor& c) { return static_cast<VertexId>(c.entityId()); });
     }

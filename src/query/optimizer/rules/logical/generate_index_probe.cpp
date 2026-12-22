@@ -24,6 +24,7 @@ struct ExploreStep {
     std::vector<EdgeLabelId> edge_label_ids;
     cypher::RelationshipDirection direction = cypher::RelationshipDirection::UNDIRECTED;
     std::vector<LabelId> target_label_ids;
+    binder::SlotId target_slot = binder::INVALID_SLOT_ID;
     GroupId anchor_group = INVALID_GROUP_ID;
     bool found = false;
 };
@@ -55,6 +56,7 @@ bool findExpandStep(Memo& memo, GroupId gid, ExploreStep& out) {
         out.edge_label_ids = (*expand)->edge_label_ids;
         out.direction = (*expand)->direction;
         out.target_label_ids = (*expand)->dst_label_ids;
+        out.target_slot = (*expand)->dst_slot_id;
         out.anchor_group = expand_expr.child_groups[0];
         found = true;
     }
@@ -163,6 +165,7 @@ std::vector<std::unique_ptr<GroupExpr>> GenerateIndexProbeRule::substitute(Group
     probe.edge_label_ids = step.edge_label_ids;
     probe.direction = step.direction;
     probe.target_label_ids = step.target_label_ids;
+    probe.target_slot_id = step.target_slot;
     probe.index_property_name = property_name;
     probe.equality = equality;
     if (range.lower) {

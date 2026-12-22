@@ -5,9 +5,11 @@
 namespace eugraph {
 namespace optimizer {
 
-/// 语义规范化：给 Filter 下的 Cross/Inner Join 填等值 join 条件（`join_conditions`），
-/// 保留 Filter 残差。**不做选择**：不选 join 算法/tag、不比成本；`join_conditions` 是
-/// CBO 的事实输入，算法/tag 由 Impl 规则产出、成本模型选 winner（B1/B2 契约）。
+/// 语义规范化：给连续 Filter 链下的 Cross/Inner Join 填等值 join 条件
+/// （`join_conditions`），保留全部 Filter 残差。binder 在 Expand 下可能把同一 WHERE
+/// 拆成嵌套 Filter，链上所有等值 conjunct 都进入同一 descriptor。**不做选择**：不选
+/// join 算法/tag、不比成本；`join_conditions` 是 CBO 的事实输入，算法/tag 由 Impl 规则
+/// 产出、成本模型选 winner（B1/B2 契约）。
 class JoinConditionNormalization final : public NormalizationPass {
 public:
     std::string name() const override {

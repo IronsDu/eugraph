@@ -71,6 +71,30 @@ public:
 
     virtual LabelIdSet getVertexLabels(GraphSession& session, VertexId vid) = 0;
     virtual std::vector<LabelIdSet> getVertexLabelsBatch(GraphSession& session, const std::vector<VertexId>& vids) = 0;
+    /// Whether each vertex has every label in `required_labels`.
+    ///
+    /// This is the membership-only counterpart of getVertexLabelsBatch: the
+    /// query engine uses it for destination-label filters, VLE label preload
+    /// and EXISTS probes, which never need the full LabelIdSet. The default
+    /// implementation keeps the old full-label fetch so existing stores/mocks
+    /// remain source-compatible; the WT store overrides it with direct probes
+    /// of the per-label forward tables.
+    virtual std::vector<uint8_t> matchVertexLabelsBatch(GraphSession& session, const std::vector<VertexId>& vids,
+                                                        const std::vector<LabelId>& required_labels) {
+        auto labels = getVertexLabelsBatch(session, vids);
+        std::vector<uint8_t> out(vids.size(), 0);
+        for (size_t i = 0; i < vids.size() && i < labels.size(); ++i) {
+            bool matches = true;
+            for (LabelId need : required_labels) {
+                if (labels[i].find(need) == labels[i].end()) {
+                    matches = false;
+                    break;
+                }
+            }
+            out[i] = matches ? 1 : 0;
+        }
+        return out;
+    }
     struct VertexDataBatchEntry {
         LabelIdSet labels;
         std::unordered_map<LabelId, Properties> properties;
@@ -367,7 +391,7 @@ public:
     virtual std::unique_ptr<IIndexScanCursor> createIndexRangeCursor(
         GraphSession& session, const std::string& table, const std::optional<std::vector<PropertyValue>>& start,
         const std::optional<std::vector<PropertyValue>>& end, bool start_inclusive = false, bool end_inclusive = false,
-        const IndexAccessorDirections& directions = {}, bool unique = false) = 0;
+        const IndexAccessorDirections& directions = {}, bool unique = false, bool reverse = false) = 0;
 
     // Index scan that also returns the stored value (for edge indexes with adjacency info)
     virtual void scanIndexEqualityWithValue(GraphSession& session, const std::string& table, const PropertyValue& value,

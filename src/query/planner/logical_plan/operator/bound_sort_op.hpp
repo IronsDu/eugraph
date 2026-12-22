@@ -44,6 +44,17 @@ struct BoundSortOp {
     /// window/pass-through instead of a heap or full sort. The RBO fallback
     /// keeps it false.
     bool input_ordered = false;
+    /// Set by ChosenPlan materialization when the child provides a prefix of
+    /// the sort keys and this is a TopN: lowering may stop the ordered child
+    /// once the heap boundary is strictly worse than the incoming row's first
+    /// key. The heap still performs the complete sort within that boundary.
+    bool input_ordered_prefix = false;
+    /// Optimizer descriptor set by GenerateOrderedProbeJoinRule: the Sort's
+    /// child is the ordered probe-join candidate, whose probe stream is forced
+    /// to provide the index order. This lets the verified prefix-streaming
+    /// candidate use the child's normal winner without re-establishing the
+    /// order context; lowering still performs the full in-heap sort.
+    bool ordered_probe_verified = false;
 };
 
 } // namespace binder

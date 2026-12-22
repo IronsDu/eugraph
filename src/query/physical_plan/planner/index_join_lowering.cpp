@@ -210,6 +210,7 @@ PhysicalPlanner::planIndexProbeJoin(binder::BoundIndexProbeJoinOp& probe_join, I
     index_scan.index_upper = probe.upper;
     index_scan.index_lower_inclusive = probe.lower_inclusive;
     index_scan.index_upper_inclusive = probe.upper_inclusive;
+    index_scan.reverse_scan = probe.reverse_scan;
 
     // The probe stream re-derives the join variable; give it a private column
     // name so the join output does not contain two columns for one SlotId.

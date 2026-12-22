@@ -23,7 +23,12 @@ std::vector<OrderKey> sortKeysOfSource(const binder::BoundLogicalOperator& sourc
 
 std::vector<OrderKey> indexOrderOfSource(const binder::BoundLogicalOperator& source, const Memo& memo) {
     const auto* scan = std::get_if<binder::BoundLabelScanOp>(&source);
-    return scan != nullptr ? indexProvidedOrder(*scan, memo.getCatalog()) : std::vector<OrderKey>{};
+    auto order = scan != nullptr ? indexProvidedOrder(*scan, memo.getCatalog()) : std::vector<OrderKey>{};
+    if (scan != nullptr && scan->reverse_scan) {
+        for (auto& key : order)
+            key.ascending = !key.ascending;
+    }
+    return order;
 }
 
 std::optional<OrderKey> directKeyOf(const binder::BoundExpression& expr, const Memo& memo, bool ascending) {
@@ -126,13 +131,17 @@ InputPropResult PhysicalProperties::inputReqdProp(const PhysicalExpr& phys, cons
     const auto required_order = required.order();
 
     if (phys.tag == PhysicalOpTag::Sort) {
-        if (!phys.sort_streaming)
+        if (!phys.sort_streaming && !phys.sort_prefix_streaming)
             return result; // normal Sort accepts any child order
+        if (phys.sort_prefix_streaming && phys.sort_prefix_unchecked)
+            return result; // rule-verified probe order; no second order search
         auto keys = sortKeysOfSource(phys.source, memo);
         if (keys.empty()) {
             result.possible = false;
             return result;
         }
+        if (phys.sort_prefix_streaming)
+            keys.resize(1);
         if (input_no != 0 || !orderKeysInSchema(keys, input_lp, memo.getSlotSemantics())) {
             result.possible = false;
             return result;
@@ -208,8 +217,11 @@ PhysProp PhysicalProperties::findPhysProp(const PhysicalExpr& phys, const std::v
         // The join streams the probe side, so its provided order is the probe
         // index scan's order. The descriptor pins the leading component with an
         // equality/range; later components are the order it provides.
+        // The probe stream is only the HashJoin's streaming input when the
+        // anchor (left) is the build side. With the probe as build, the join
+        // output follows the anchor and must not claim the probe order.
         const auto* probe_join = std::get_if<std::unique_ptr<binder::BoundIndexProbeJoinOp>>(&phys.source);
-        if (probe_join != nullptr && *probe_join && memo.getCatalog() != nullptr) {
+        if (phys.build_left && probe_join != nullptr && *probe_join && memo.getCatalog() != nullptr) {
             const auto& probe = (*probe_join)->probe;
             if (probe.index_id != 0 && probe.target_slot_id != binder::INVALID_SLOT_ID &&
                 probe.target_label_ids.size() == 1 && !probe.index_property_name.empty()) {
@@ -224,6 +236,10 @@ PhysProp PhysicalProperties::findPhysProp(const PhysicalExpr& phys, const std::v
                             continue;
                         const size_t start = probe.equality.has_value() ? 1 : 0;
                         order = indexAccessorOrder(label_it->second, index, probe.target_slot_id, start);
+                        if (probe.reverse_scan) {
+                            for (auto& key : order)
+                                key.ascending = !key.ascending;
+                        }
                         break;
                     }
                 }

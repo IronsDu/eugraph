@@ -1113,6 +1113,32 @@ static void collectAllVariables(const cypher::Expression& expr, std::set<std::st
                     collectAllVariables(arg, vars);
             } else if constexpr (std::is_same_v<Elem, cypher::ParenExpr>) {
                 collectAllVariables(ptr->inner, vars);
+            } else if constexpr (std::is_same_v<Elem, cypher::LabelCastExpr>) {
+                collectAllVariables(ptr->object, vars);
+            } else if constexpr (std::is_same_v<Elem, cypher::ListExpr>) {
+                for (const auto& elem : ptr->elements)
+                    collectAllVariables(elem, vars);
+            } else if constexpr (std::is_same_v<Elem, cypher::MapExpr>) {
+                for (const auto& [_, value] : ptr->entries)
+                    collectAllVariables(value, vars);
+            } else if constexpr (std::is_same_v<Elem, cypher::CaseExpr>) {
+                if (ptr->subject)
+                    collectAllVariables(*ptr->subject, vars);
+                for (const auto& [when, then] : ptr->when_thens) {
+                    collectAllVariables(when, vars);
+                    collectAllVariables(then, vars);
+                }
+                if (ptr->else_expr)
+                    collectAllVariables(*ptr->else_expr, vars);
+            } else if constexpr (std::is_same_v<Elem, cypher::SubscriptExpr>) {
+                collectAllVariables(ptr->list, vars);
+                collectAllVariables(ptr->index, vars);
+            } else if constexpr (std::is_same_v<Elem, cypher::SliceExpr>) {
+                collectAllVariables(ptr->list, vars);
+                if (ptr->from)
+                    collectAllVariables(*ptr->from, vars);
+                if (ptr->to)
+                    collectAllVariables(*ptr->to, vars);
             } else if constexpr (std::is_same_v<Elem, cypher::ExistsExpr>) {
                 collectPatternVariables(ptr->patterns, vars);
                 if (ptr->where_pred)
@@ -1672,6 +1698,126 @@ bool Binder::lowerListComprehensionWithPatternComprehension(const cypher::ListCo
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
+
+namespace {
+
+/// True for boolean expressions made only of pattern-existence predicates and
+/// boolean connectives. Such predicates are always true/false (never null), so
+/// filtering a list with them preserves ALL/ANY/NONE/SINGLE semantics.
+bool isPatternBooleanPredicate(const cypher::Expression& expr) {
+    return std::visit(
+        [](const auto& ptr) -> bool {
+            using Elem = typename std::decay_t<decltype(ptr)>::element_type;
+            if (!ptr)
+                return false;
+            if constexpr (std::is_same_v<Elem, cypher::ExistsExpr>) {
+                return true;
+            } else if constexpr (std::is_same_v<Elem, cypher::ParenExpr>) {
+                return isPatternBooleanPredicate(ptr->inner);
+            } else if constexpr (std::is_same_v<Elem, cypher::UnaryOp>) {
+                return ptr->op == cypher::UnaryOperator::NOT && isPatternBooleanPredicate(ptr->operand);
+            } else if constexpr (std::is_same_v<Elem, cypher::BinaryOp>) {
+                return (ptr->op == cypher::BinaryOperator::AND || ptr->op == cypher::BinaryOperator::OR) &&
+                       isPatternBooleanPredicate(ptr->left) && isPatternBooleanPredicate(ptr->right);
+            } else {
+                return false;
+            }
+        },
+        expr);
+}
+
+} // namespace
+
+bool Binder::hoistQuantifierPatternPredicates(const cypher::Expression& pred, BoundLogicalOperator& child) {
+    auto walk = [&](auto&& self, const cypher::Expression& expr) -> bool {
+        return std::visit(
+            [&](const auto& ptr) -> bool {
+                using Elem = typename std::decay_t<decltype(ptr)>::element_type;
+                if (!ptr)
+                    return true;
+                if constexpr (std::is_same_v<Elem, cypher::AllExpr> || std::is_same_v<Elem, cypher::AnyExpr> ||
+                              std::is_same_v<Elem, cypher::NoneExpr> || std::is_same_v<Elem, cypher::SingleExpr>) {
+                    if (ptr->where_pred && isPatternBooleanPredicate(*ptr->where_pred)) {
+                        cypher::ListComprehension lc;
+                        lc.variable = ptr->variable;
+                        lc.list_expr = cloneAstExpression(ptr->list_expr);
+                        lc.where_pred = cloneAstExpression(*ptr->where_pred);
+                        lc.projection = std::make_unique<cypher::Literal>(cypher::Literal{true});
+                        SlotId out_slot = INVALID_SLOT_ID;
+                        std::string out_name;
+                        BoundType elem_type;
+                        if (!lowerListComprehensionWithPatternComprehension(lc, child, out_slot, out_name, elem_type,
+                                                                            false))
+                            return false;
+                        QuantifierPatternList info;
+                        info.slot = out_slot;
+                        info.name = std::move(out_name);
+                        info.list_type = BoundType::List(std::move(elem_type));
+                        quantifier_pattern_lists_[ptr.get()] = std::move(info);
+                    }
+                    return true;
+                } else if constexpr (std::is_same_v<Elem, cypher::BinaryOp>) {
+                    return self(self, ptr->left) && self(self, ptr->right);
+                } else if constexpr (std::is_same_v<Elem, cypher::UnaryOp>) {
+                    return self(self, ptr->operand);
+                } else if constexpr (std::is_same_v<Elem, cypher::ParenExpr>) {
+                    return self(self, ptr->inner);
+                } else if constexpr (std::is_same_v<Elem, cypher::FunctionCall>) {
+                    for (const auto& arg : ptr->args)
+                        if (!self(self, arg))
+                            return false;
+                    return true;
+                } else if constexpr (std::is_same_v<Elem, cypher::PropertyAccess>) {
+                    return self(self, ptr->object);
+                } else if constexpr (std::is_same_v<Elem, cypher::LabelCastExpr>) {
+                    return self(self, ptr->object);
+                } else if constexpr (std::is_same_v<Elem, cypher::ListExpr>) {
+                    for (const auto& elem : ptr->elements)
+                        if (!self(self, elem))
+                            return false;
+                    return true;
+                } else if constexpr (std::is_same_v<Elem, cypher::MapExpr>) {
+                    for (const auto& [_, value] : ptr->entries)
+                        if (!self(self, value))
+                            return false;
+                    return true;
+                } else if constexpr (std::is_same_v<Elem, cypher::CaseExpr>) {
+                    if (ptr->subject && !self(self, *ptr->subject))
+                        return false;
+                    for (const auto& [when, then] : ptr->when_thens) {
+                        if (!self(self, when) || !self(self, then))
+                            return false;
+                    }
+                    return !ptr->else_expr || self(self, *ptr->else_expr);
+                } else if constexpr (std::is_same_v<Elem, cypher::SubscriptExpr>) {
+                    return self(self, ptr->list) && self(self, ptr->index);
+                } else if constexpr (std::is_same_v<Elem, cypher::SliceExpr>) {
+                    if (!self(self, ptr->list))
+                        return false;
+                    if (ptr->from && !self(self, *ptr->from))
+                        return false;
+                    return !ptr->to || self(self, *ptr->to);
+                } else if constexpr (std::is_same_v<Elem, cypher::ReduceExpr>) {
+                    return self(self, ptr->init) && self(self, ptr->list_expr) && self(self, ptr->expr);
+                } else if constexpr (std::is_same_v<Elem, cypher::ListComprehension>) {
+                    if (!self(self, ptr->list_expr))
+                        return false;
+                    if (ptr->where_pred && !self(self, *ptr->where_pred))
+                        return false;
+                    return !ptr->projection || self(self, *ptr->projection);
+                } else if constexpr (std::is_same_v<Elem, cypher::ExistsExpr>) {
+                    return !ptr->where_pred || self(self, *ptr->where_pred);
+                } else if constexpr (std::is_same_v<Elem, cypher::PatternComprehension>) {
+                    if (ptr->where_pred && !self(self, *ptr->where_pred))
+                        return false;
+                    return !ptr->projection || self(self, *ptr->projection);
+                }
+                return true;
+            },
+            expr);
+    };
+    return walk(walk, pred);
+}
 
 // Collect variables from expressions OUTSIDE aggregate function calls.
 // Variables inside aggregate calls (e.g. `n` in `collect(n)`) are skipped

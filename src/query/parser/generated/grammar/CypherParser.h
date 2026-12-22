@@ -53,14 +53,14 @@ public:
     RuleAllShortestPathsPattern = 60, RulePatternElem = 61, RulePatternElemChain = 62, 
     RuleProperties = 63, RuleNodePattern = 64, RuleAtom = 65, RuleLhs = 66, 
     RuleRelationshipPattern = 67, RuleRelationDetail = 68, RuleRelationshipTypes = 69, 
-    RuleUnionSt = 70, RuleSubqueryExist = 71, RuleInvocationName = 72, RuleFunctionInvocation = 73, 
-    RuleParenthesizedExpression = 74, RuleFilterWith = 75, RulePatternComprehension = 76, 
-    RuleRelationshipsChainPattern = 77, RuleListComprehension = 78, RuleReduceExpression = 79, 
-    RuleFilterExpression = 80, RuleCountAll = 81, RuleExpressionChain = 82, 
-    RuleCaseExpression = 83, RuleParameter = 84, RuleLiteral = 85, RuleRangeLit = 86, 
-    RuleBoolLit = 87, RuleNumLit = 88, RuleStringLit = 89, RuleCharLit = 90, 
-    RuleListLit = 91, RuleMapLit = 92, RuleMapPair = 93, RuleName = 94, 
-    RuleSymbol = 95, RuleReservedWord = 96
+    RuleUnionSt = 70, RuleSubqueryExist = 71, RulePatternExists = 72, RuleInvocationName = 73, 
+    RuleFunctionInvocation = 74, RuleParenthesizedExpression = 75, RuleFilterWith = 76, 
+    RulePatternComprehension = 77, RuleRelationshipsChainPattern = 78, RuleListComprehension = 79, 
+    RuleReduceExpression = 80, RuleFilterExpression = 81, RuleCountAll = 82, 
+    RuleExpressionChain = 83, RuleCaseExpression = 84, RuleParameter = 85, 
+    RuleLiteral = 86, RuleRangeLit = 87, RuleBoolLit = 88, RuleNumLit = 89, 
+    RuleStringLit = 90, RuleCharLit = 91, RuleListLit = 92, RuleMapLit = 93, 
+    RuleMapPair = 94, RuleName = 95, RuleSymbol = 96, RuleReservedWord = 97
   };
 
   explicit CypherParser(antlr4::TokenStream *input);
@@ -152,6 +152,7 @@ public:
   class RelationshipTypesContext;
   class UnionStContext;
   class SubqueryExistContext;
+  class PatternExistsContext;
   class InvocationNameContext;
   class FunctionInvocationContext;
   class ParenthesizedExpressionContext;
@@ -1234,6 +1235,7 @@ public:
     FunctionInvocationContext *functionInvocation();
     SymbolContext *symbol();
     SubqueryExistContext *subqueryExist();
+    PatternExistsContext *patternExists();
 
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
@@ -1340,6 +1342,22 @@ public:
   };
 
   SubqueryExistContext* subqueryExist();
+
+  class  PatternExistsContext : public antlr4::ParserRuleContext {
+  public:
+    PatternExistsContext(antlr4::ParserRuleContext *parent, size_t invokingState);
+    virtual size_t getRuleIndex() const override;
+    antlr4::tree::TerminalNode *EXISTS();
+    antlr4::tree::TerminalNode *LPAREN();
+    PatternContext *pattern();
+    antlr4::tree::TerminalNode *RPAREN();
+
+
+    virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
+   
+  };
+
+  PatternExistsContext* patternExists();
 
   class  InvocationNameContext : public antlr4::ParserRuleContext {
   public:

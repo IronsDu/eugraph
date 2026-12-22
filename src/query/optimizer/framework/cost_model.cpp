@@ -4,6 +4,7 @@
 
 #include "query/optimizer/framework/log_prop.hpp"
 #include "query/optimizer/framework/physical_expr.hpp"
+#include "query/planner/logical_plan/operator/bound_binary_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_label_scan_op.hpp"
 
 #include <algorithm>
@@ -12,6 +13,29 @@
 
 namespace eugraph {
 namespace optimizer {
+
+namespace {
+
+/// Expand accesses the source adjacency once per input row (batched, but still
+/// a WT search_near per distinct source). The row cost model previously charged
+/// only output rows, which underprices expanding from a large label and hides
+/// the difference between a 65K-source chain and a 1K-source chain. The factor
+/// is the measured search_near/row-scan ratio (≈0.41 µs / ≈0.08 µs); keep it
+/// conservative because the physical operator batches sources per chunk.
+constexpr double kExpandSourceAccessRowCost = 5.0;
+
+/// `allow_build_spill` is an optimizer descriptor on the logical join: the
+/// candidate is explicitly allowed to exceed the fail-fast build-row budget
+/// and let the physical HashJoin rely on query memory/spill. It does not change
+/// the per-row cost model; spill pricing is a separate memory-aware CBO step.
+bool joinAllowsBuildSpill(const PhysicalExpr* phys) {
+    if (phys == nullptr)
+        return false;
+    const auto* join = std::get_if<std::unique_ptr<binder::BoundBinaryJoinOp>>(&phys->source);
+    return join != nullptr && *join != nullptr && (*join)->allow_build_spill;
+}
+
+} // namespace
 
 Cost findLocalCost(PhysicalOpTag tag, const LogProp& group_lp, const std::vector<LogProp>& input_lps,
                    const PhysicalExpr* phys) {
@@ -53,8 +77,14 @@ Cost findLocalCost(PhysicalOpTag tag, const LogProp& group_lp, const std::vector
     case PhysicalOpTag::Aggregate:
         return Cost(input0Card());
 
-    // Expand: output is input × degree, cost is output size
+    // Expand: output is input × degree; also pay for one adjacency access per
+    // input row, otherwise a large-label source looks cheaper than a small
+    // destination-anchored chain even though it performs far more seeks.
     case PhysicalOpTag::Expand:
+        return Cost(group_lp.cardinality + input0Card() * kExpandSourceAccessRowCost);
+
+    // VLE/MultiExpand keep their output-cardinality pricing; their expansion
+    // strategies have separate candidate rules and cost refinements.
     case PhysicalOpTag::VarLenExpand:
     case PhysicalOpTag::MultiExpand:
         return Cost(group_lp.cardinality);
@@ -74,7 +104,12 @@ Cost findLocalCost(PhysicalOpTag tag, const LogProp& group_lp, const std::vector
         // infeasible so the optimizer never picks HashJoin on unknown estimates.
         if (build <= 0.0 || probe <= 0.0)
             return Cost::infinity();
-        if (build > static_cast<double>(joinBuildRowBudget()))
+        const size_t budget = joinBuildRowBudget();
+        // A zero budget is the explicit "disable HashJoin" switch; keep it
+        // authoritative even for spill-capable candidates.
+        if (budget == 0)
+            return Cost::infinity();
+        if (build > static_cast<double>(budget) && !joinAllowsBuildSpill(phys))
             return Cost::infinity();
         return Cost(kBuildMemoryPremium * build + probe);
     }
@@ -158,7 +193,7 @@ Cost findLocalCost(PhysicalOpTag tag, const LogProp& group_lp, const std::vector
 
     // Sort: n log n
     case PhysicalOpTag::Sort: {
-        if (phys != nullptr && phys->sort_streaming)
+        if (phys != nullptr && (phys->sort_streaming || phys->sort_prefix_streaming))
             return Cost(0.0);
         double n = input0Card();
         if (n <= 1.0)

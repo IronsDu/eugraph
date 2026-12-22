@@ -2,6 +2,7 @@
 #include <folly/Function.h>
 
 #include "storage/session/graph_session.hpp"
+#include "storage/wt_table_ops_test_hooks.hpp"
 
 #include <cstring>
 #include <spdlog/spdlog.h>
@@ -55,6 +56,9 @@ int getKeyFromCursor(WT_CURSOR* cursor, std::string& out) {
 
 /// 在给定 cursor 上做一次 point put（调用方保证 cursor 有效 ✓）
 int putWithCursor(WT_CURSOR* cursor, const std::string& table, std::string_view key, std::string_view value) {
+    const int injected = wt_table_hooks::point(table, "put");
+    if (injected != 0)
+        return injected;
     setItem(cursor, key);
     setValueItem(cursor, value);
     const int ret = cursor->insert(cursor);
@@ -74,6 +78,9 @@ int getWithCursor(WT_CURSOR* cursor, std::string_view key, std::string& out) {
 
 /// WT_NOTFOUND 视为删除成功 ✓（幂等删除语义）
 int delWithCursor(WT_CURSOR* cursor, const std::string& table, std::string_view key) {
+    const int injected = wt_table_hooks::point(table, "delete");
+    if (injected != 0)
+        return injected;
     setItem(cursor, key);
     const int ret = cursor->remove(cursor);
     if (ret != 0 && ret != WT_NOTFOUND) {

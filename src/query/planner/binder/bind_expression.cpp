@@ -575,6 +575,57 @@ std::optional<BoundExpression> Binder::bindExpression(const cypher::Expression& 
                 return BoundExpression(BoundLiteral{});
             } else if constexpr (std::is_same_v<Elem, cypher::AllExpr> || std::is_same_v<Elem, cypher::AnyExpr> ||
                                  std::is_same_v<Elem, cypher::NoneExpr> || std::is_same_v<Elem, cypher::SingleExpr>) {
+                auto hoisted = quantifier_pattern_lists_.find(ptr.get());
+                if (hoisted != quantifier_pattern_lists_.end()) {
+                    QuantifierPatternList info = std::move(hoisted->second);
+                    quantifier_pattern_lists_.erase(hoisted);
+                    auto make_size_call = [&](BoundExpression arg,
+                                              const BoundType& arg_type) -> std::optional<BoundExpression> {
+                        const function::FunctionDef* size_def = func_registry_.lookup("size", {arg_type});
+                        if (!size_def)
+                            size_def = func_registry_.lookup("size", {BoundType::Any()});
+                        if (!size_def) {
+                            error("UndefinedFunction: size(list) is not available for pattern predicate");
+                            return std::nullopt;
+                        }
+                        auto call = std::make_unique<BoundFunctionCall>();
+                        call->func_def = size_def;
+                        call->args.push_back(std::move(arg));
+                        call->return_type = BoundType::Int64();
+                        return BoundExpression(std::move(call));
+                    };
+                    auto size_filtered = make_size_call(
+                        BoundExpression(BoundColumnRef(0, info.list_type, info.name, info.slot)), info.list_type);
+                    if (!size_filtered)
+                        return std::nullopt;
+                    cypher::BinaryOperator cmp_op = cypher::BinaryOperator::EQ;
+                    BoundExpression rhs;
+                    if constexpr (std::is_same_v<Elem, cypher::AllExpr>) {
+                        auto original_list = bindExpression(ptr->list_expr);
+                        if (!original_list)
+                            return std::nullopt;
+                        BoundType original_type = getBoundExprType(*original_list);
+                        auto size_original = make_size_call(std::move(*original_list), original_type);
+                        if (!size_original)
+                            return std::nullopt;
+                        rhs = std::move(*size_original);
+                    } else if constexpr (std::is_same_v<Elem, cypher::AnyExpr>) {
+                        cmp_op = cypher::BinaryOperator::GT;
+                        rhs = BoundExpression(BoundLiteral(int64_t{0}));
+                    } else if constexpr (std::is_same_v<Elem, cypher::NoneExpr>) {
+                        rhs = BoundExpression(BoundLiteral(int64_t{0}));
+                    } else {
+                        rhs = BoundExpression(BoundLiteral(int64_t{1}));
+                    }
+                    auto cmp = std::make_unique<BoundBinaryOp>();
+                    cmp->op = cmp_op;
+                    cmp->left = std::move(*size_filtered);
+                    cmp->right = std::move(rhs);
+                    cmp->result_type = BoundType::Bool();
+                    cmp->fallback_fn = resolveBinaryFallbackFn(cmp_op, BoundTypeKind::INT64, BoundTypeKind::INT64);
+                    return BoundExpression(std::move(cmp));
+                }
+
                 auto list_expr = bindExpression(ptr->list_expr);
                 if (!list_expr)
                     return std::nullopt;

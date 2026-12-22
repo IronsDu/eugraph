@@ -643,6 +643,34 @@ complex-3 的这一步约 5.8 万邻居，实测旧实现约 60.6ms。
 验证以“标签过滤结果与逐邻居 `getVertexLabelsBatch` 逐行一致”为准；性能回归按同机
 A/B 与 benchmark 文档记录，不在本文重复原始测量表。
 
+### 4.1 2026-12：membership-only 点查改走 `label_fwd`
+
+§2/§3 记录的是更早的 “fetch 全标签 vs 全量 scan memo” 实现；当前是否 fetch
+仍由 optimizer/analysis 的 `ExpandStrategy.dst_label_fetch_budget` 决定。本次
+只改 **fetch 分支内部** 的存储访问：
+
+- 新的 `matchVertexLabelsBatch(vids, required_labels)` 对每个 required label
+  在 `label_fwd_{label}` 上做精确成员探测，返回与输入对齐的 `uint8_t` 结果；
+  不读 `vertex_summary`/`vertex_data` 的全标签前缀，不构造每顶点 `LabelIdSet`；
+- Expand fetch 分支使用该 API，并用一个 `vid -> 邻居位置` 的 map 同时承担
+  去重和结果对齐；旧的全标签读取路径可用
+  `EUGRAPH_LABEL_MEMBERSHIP_PATH=summary` 在同一二进制上复现；
+- VLE 的邻居标签预加载、SemiJoin 的 EXISTS 标签检查同样只做 membership，
+  复用该 API；需要完整 label 集合的 `ProjectionExtract`/`Call` 仍走
+  `getVertexLabelsBatch`；
+- **可观测性**：PROFILE 中 label_fwd 成员探测计入 `wtS`（精确 search），旧的
+  summary 路径计入 `wtN`（`search_near`）；结果语义由
+  `WTGraphStoreTest.MatchVertexLabelsBatchMatchesFullFetch` 覆盖；
+- **多 required label**：逐 label 探测并短路；不按查询/标签名分支。
+  是否所有多标签形状都优于一次 summary 读取，需要在全量 21 条查询 A/B 中继续
+  验证；开关保留旧路径作为回退。
+
+SF30 c10 的 `Expand(friend<-HAS_CREATOR-post, dstLabels=[Post])` 在 433,561 个
+候选 message 上做标签检查：旧 summary 路径 warm profile 约 2.4s，label_fwd
+路径约 0.21–0.24s；同二进制 A/B 的 c10 min 从 3.21s 降到 0.77s，结果行一致。
+存储背景（`vertex_summary` 12GB vs `label_fwd_Post` 215MB）和 Neo4j 计划/CPU
+对照见 [ldbc-snb-sf30-comparison.md](../../../benchmark/ldbc-snb-sf30-comparison.md)。
+
 ### 5. 无类型 Expand 的单次邻接扫描与计划显示
 
 无类型的 `-[]->` 在 binder 阶段仍会把所有 edge label 放入 `BoundExpandOp.edge_label_ids`，
@@ -736,3 +764,118 @@ Country 4,551→111），wall 35.8 → 29.9ms。
 注意：c11 剩余时间仍在 2,572 行 `friend` 的属性/顶点点读（9.3ms，实测换成 3 个扁平
 属性同样价）与 WORK_AT/IS_LOCATED_IN 两跳的逐源点查上；那部分属于「单次点读成本 +
 单 IO 线程串行」问题，不在本 memo 的覆盖范围。
+
+## Bound-dst Expand 的独立边扫描 HashJoin 候选
+
+`optimizer/rules/logical/generate_bound_dst_join.cpp` 对满足条件的
+**destination-bound Expand** 生成等价计划候选：
+
+```text
+Project(原 child 列 + edge)
+└─ HashJoin(左 = 原 child, 右 = 独立边扫描)
+   on (src = right.src AND dst = right.dst)
+```
+
+- 只在只读/commute-safe 计划、catalog 可用、Expand 有向、边类型显式（非
+  `all_edge_labels`）、destination 已由左 child 绑定、edge 未绑定时生成；
+  至少一端有已知 label。左 child 的输出 schema 必须能由当前支持的基本只读链
+  （scan/label scan/expand/project/filter/sort/limit/skip/distinct）推导，否则
+  不生成候选，保留原精确 seek Expand。
+- 右分支是从一端 label 开始的 `LabelScan -> Expand`：可同时生成从 source label
+  正向扫描和从 destination label 反向扫描两个候选，由 CBO 选择。原 edge label、
+  方向、edge 变量/slot 以及原 child 列顺序/类型/slot 都由根 Project 保持；
+  临时变量使用高位保留 slot，只存在于 helper group 中。
+- 若某一端有单一已知 label，规则会把该已知 label 作为冗余 label 约束传给右分支
+  目的端（左端已经通过 join/绑定保证该约束）。这既降低执行端不必要的 label 检查，
+  也让现有 label-aware CBO 估计能看到右分支的真实限制。
+- 两个 join key 由规则直接构造，不依赖跨 Filter 链的 join-condition 提取（#414 已让通用提取覆盖连续 Filter 链）。
+  规则只产出逻辑候选；实现规则/CBO 选择 HashJoin，physical 只 lowering。
+  `EUGRAPH_BOUND_DST_JOIN_OFF` 可关闭候选做同二进制 A/B。
+- 估计器仍使用现有 CBO 统计；尤其是 #415 的 Expand destination-label 行数上限
+  尚未修复（移除它会让 SF30 c11 的 forward plan 退化到 reverse IndexProbe），
+  因此本候选的计划选择目前仍受该 label-aware 估计影响。
+
+SF10 #33 验证（`MATCH (p:Person)-[:HAS_INTEREST]->(t:Tag) WITH p,t MATCH
+(p)-[:KNOWS]-(friend:Person)-[:HAS_INTEREST]->(t) RETURN count(*)`）：
+
+- CBO 选择 `HashJoin(build=right, keys=[friend, t])` 的计划，结果仍为
+  `3,535,566`；初始 PROFILE wall 约 **47s**（此前精确 seek 基线 109–115s）。
+- 初始 PROFILE：HashJoin self **40.0s**（89,347,772 probe rows、3,535,566 输出），
+  query memory peak **589,636,448 bytes**，无 spill。
+- #417 的 HashJoin 执行优化（探测 key 复用、<=2 key 内联存储）后，profile 中
+  HashJoin self 降至 **31.2–31.5s**，query memory peak 约 601.9MB；热态单次查询约
+  **38.6s**，冷态 profile 约 49.6s。与 Neo4j（约 21s）仍有差距。
+- 当前 HashJoin 的主要剩余成本仍是哈希表探测（perf 采样约 73% 在
+  `std::_Hashtable` 相关路径），不是 key 分配本身；计划形状已经消除 bound-dst
+  的 89M 次逐行存储 seek，后续应继续优化 HashJoin 表结构/列裁剪，而不是回到
+  runtime cache。上述为 profile 级证据，正式同二进制交错 A/B 留待交付验证。
+
+## Shared-anchor Expand 链重排候选（#409）
+
+`GenerateSharedAnchorExpand` 识别同一已绑定锚点 `s` 上的连续固定长度 Expand：
+
+```text
+Expand1(s -> v) -> Expand2(s -> w) -> Expand3(w -> v, v already bound)
+```
+
+其中 `s` 已在 Expand1 的 child 中存在，且 Expand2 只依赖 `s`。原计划会把
+Expand2 在每个 Expand1 行上重复执行，并把 Expand3 变成逐行精确 seek；规则在
+`rules/logical` 生成两个等价 CBO 候选，由成本模型决定，不强制替换：
+
+1. 重排链：`Expand2(s -> w) -> Expand3(w -> v) -> Expand1(s -> v, bound)`，根
+   Project 恢复原输出列顺序/slot；
+2. 共享锚点分支 HashJoin：`HashJoin(Expand1(s -> v), Expand2 -> Expand3)`，join
+   key 通过内部 helper slot 复制，并保留一个等价残差 Filter 保证 RBO fallback
+   （CrossProduct + Filter）语义正确。
+
+规则只处理只读/commuteSafe 计划、固定长度有向且显式边类型的 Expand；join
+候选还要求锚点子树不含 `rand()` 等 volatile 函数（锚点会在两个分支各执行一次）。
+不按查询文本、label 或 ID 特判，也不改物理算子。
+`EUGRAPH_SHARED_ANCHOR_EXPAND_OFF` 可关闭该候选做同二进制 A/B。
+
+SF10 #25（`MATCH (p1:Person {id:8599})-[:KNOWS]->(p2:Person) MATCH
+(p1)-[:LIKES]->(c:Comment)<-[:LIKES]-(p2) RETURN count(*)`）同二进制交错 A/B
+（warmup 1 + 3 轮，结果均为 `30,778`）：关闭候选 min **1742.1 ms** / p50
+**1743.8 ms**，开启候选 min **94.4 ms** / p50 **98.0 ms**。修复前最终
+bound-dst Expand 的 `wtSearchNear` 为 **4,466,850**（self 约 1.65 s），修复后
+为 **3,074**，执行时间约 **93 ms**。
+
+## Fixed-chain 目的端锚定候选（#408）
+
+`GenerateFixedChainDestinationAnchor` 处理至少两跳的线性固定长度 Expand 链：
+起点必须是单一 plain `LabelScan`，每条 Expand 都是有向、显式边类型、单一目的
+标签且绑定/slot 唯一；目的标签顶点数必须小于源标签顶点数。规则只生成等价
+CBO 候选，不强制替换：
+
+```text
+LabelScan(Person) -> Expand(Person -> City) -> Expand(City -> Country)
+  ==>
+Project(恢复原输出列序/slot)
+  -> Expand(City <- Country) -> Expand(Person <- City)
+  -> LabelScan(Country)
+```
+
+反向链的每条 Expand 交换 src/dst、翻转方向，并把原 source 端标签作为新的
+`dst_label_ids`；根 `Project` 恢复 binder 输出列顺序和 slot，保证父组与 RBO
+fallback 的位置不变。访问路径（LabelScan/IndexScan）仍由新锚点组内既有规则
+独立选择；physical 不重新判断。`EUGRAPH_FIXED_CHAIN_ANCHOR_OFF` 可关闭该候选
+做同二进制 A/B。
+
+为让 CBO 看见“大标签驱动的逐行邻接 seek”和“小标签锚点”的成本差异，
+`CostModel` 的 Expand local cost 在输出行数之外增加输入行数的源邻接访问项
+（系数 5；对应 0.4–0.6 µs WT `search_near` 与约 0.1 µs 行扫描的实测比值
+量级，保持保守）。VLE/MultiExpand 的成本公式不在本次改动范围。
+
+SF10 #32（`MATCH (p:Person)-[:IS_LOCATED_IN]->(city:City)-[:IS_PART_OF]->(country:Country)
+RETURN country.name AS country, count(p) AS personCount ORDER BY personCount DESC LIMIT 10`）
+同二进制交错 A/B（同机、同一份 SF10 数据的两个只读副本，8 compute / 4 IO、
+2048MB WT cache、`--wt-txn-sync none`，关闭/开启候选；warmup 5 轮 + 实测 10 轮，
+结果均为 10 行且一致）：
+
+- 关闭候选（forward `Person` 驱动）：min **210.6 ms** / p50 **215.6 ms**
+- 开启候选（`Country` 驱动）：min **74.2 ms** / p50 **75.6 ms**
+- PROFILE 热点：`Expand(p -> city)` self 约 **146.8 ms**、`wtSearchNear=65,645`；
+  开启后两个反向 Expand 的 `wtSearchNear` 分别为 **111 + 1,343**。
+
+第一阶段目标（≤100 ms）达成；剩余时间主要在 `ProjectionExtract` 的属性读取，
+不继续用特化/缓存解决。

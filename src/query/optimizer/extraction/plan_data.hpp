@@ -20,6 +20,7 @@ namespace binder {
 // data contracts below never dereference them. Keeping them incomplete avoids
 // pulling the logical-operator headers into every plan-data consumer.
 struct BoundAggregateOp;
+struct BoundBinaryJoinOp;
 struct BoundFilterOp;
 struct BoundLeftJoinOp;
 struct BoundLimitOp;
@@ -162,6 +163,13 @@ struct SplitPEPlans {
     /// repeats the outer PE once per right row (c5: forum.title/id on 832k post
     /// rows).
     std::unordered_map<const binder::BoundLeftJoinOp*, std::unordered_set<binder::SlotId>> left_join_suppressed_pe;
+    /// CorrelatedVertexProbe right-side anchor: flat/coalesced property PE
+    /// columns that the probe does not consume for matching, but a Filter above
+    /// the probe needs. Lowering passes them to the right sub-plan as deferred
+    /// and materialises them immediately above the CVP. This is the extraction
+    /// decision for late `a.id`-style loads; the physical planner only looks it
+    /// up and does not decide the boundary.
+    std::unordered_map<const binder::BoundBinaryJoinOp*, std::unordered_set<binder::SlotId>> endpoint_probe_deferrals;
 };
 
 } // namespace optimizer

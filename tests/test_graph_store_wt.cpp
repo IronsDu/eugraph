@@ -1,15 +1,45 @@
 #include <gtest/gtest.h>
 
+#include "common/config/env_vars.hpp"
 #include "storage/data/sync_graph_data_store.hpp"
+#include "storage/wt_table_ops_test_hooks.hpp"
 #include "test_platform.hpp"
 #include "test_sync_store.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <vector>
 
 using namespace eugraph;
+
+namespace {
+class ScopedEnv {
+public:
+    ScopedEnv(const char* name, const char* value) : name_(name) {
+        const char* old = std::getenv(name);
+        if (old != nullptr) {
+            had_old_ = true;
+            old_ = old;
+        }
+        setenv(name, value, 1);
+    }
+    ~ScopedEnv() {
+        if (had_old_)
+            setenv(name_.c_str(), old_.c_str(), 1);
+        else
+            unsetenv(name_.c_str());
+    }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+private:
+    std::string name_;
+    std::string old_;
+    bool had_old_ = false;
+};
+} // namespace
 
 class WTGraphStoreTest : public ::testing::Test {
 protected:
@@ -17,7 +47,7 @@ protected:
     std::unique_ptr<test::TestSyncGraphDataStore> store_;
 
     void SetUp() override {
-        db_path_ = eugraph::test::tempPath("eugraph_wt_graph_test_") + "_" +
+        db_path_ = "/tmp/eugraph_wt_graph_test_" + std::to_string(::getpid()) + "_" +
                    ::testing::UnitTest::GetInstance()->current_test_info()->name();
         store_ = makeStore();
         ASSERT_TRUE(store_->open(db_path_));
@@ -32,6 +62,7 @@ protected:
     }
 
     void TearDown() override {
+        wt_table_hooks::clear();
         store_.reset();
         std::filesystem::remove_all(db_path_);
     }
@@ -147,6 +178,61 @@ TEST_F(WTGraphStoreTest, CreateAndDropEdgeLabel) {
     // Edge properties and type index should be gone
     auto props = store_->getEdgeProperties(store_->autoSession(), elabel_id, 2000);
     EXPECT_FALSE(props.has_value());
+}
+
+TEST_F(WTGraphStoreTest, InsertEdgeAdjacencyWtErrorSticksToSession) {
+    EdgeLabelId elabel_id = 100;
+    ASSERT_TRUE(store_->createEdgeLabel(elabel_id));
+    auto txn = writeTxn();
+
+    int remaining = 1;
+    wt_table_hooks::install([&](std::string_view table, std::string_view operation) {
+        if (operation == "put" && table == TABLE_EDGE_INDEX && remaining-- > 0)
+            return WT_ROLLBACK;
+        return 0;
+    });
+    EXPECT_FALSE(store_->insertEdge(txn.get(), 2000, 1, 2, elabel_id, Properties{}));
+    EXPECT_TRUE(txn.get().transaction_failed()) << "adjacency 写入的 WT_ROLLBACK 必须粘到 GraphSession";
+    EXPECT_EQ(txn.get().error().error_class(), TxnErrorClass::Rollback);
+    EXPECT_EQ(txn.get().error().outcome().wt_error, WT_ROLLBACK);
+
+    const auto out = txn.get().commit();
+    EXPECT_FALSE(out.committed());
+    EXPECT_EQ(out.wt_error, WT_ROLLBACK);
+    EXPECT_EQ(out.error_class, TxnErrorClass::Rollback);
+    EXPECT_TRUE(out.retryable_on_new_session());
+    store_->rollbackTransaction(txn);
+    wt_table_hooks::clear();
+}
+
+TEST_F(WTGraphStoreTest, DeleteEdgeAdjacencyWtErrorSticksToSession) {
+    EdgeLabelId elabel_id = 100;
+    ASSERT_TRUE(store_->createEdgeLabel(elabel_id));
+    auto setup = writeTxn();
+    ASSERT_TRUE(store_->insertEdge(setup.get(), 2000, 1, 2, elabel_id, Properties{}));
+    ASSERT_TRUE(store_->commitTransaction(setup));
+
+    auto txn = writeTxn();
+    int remaining = 1;
+    wt_table_hooks::install([&](std::string_view table, std::string_view operation) {
+        if (operation == "delete" && table == TABLE_EDGE_INDEX && remaining-- > 0)
+            return WT_ROLLBACK;
+        return 0;
+    });
+    EXPECT_FALSE(store_->deleteEdge(txn.get(), 2000, elabel_id, 1, 2)) << "adjacency 删除失败不得被吞掉";
+    EXPECT_TRUE(txn.get().transaction_failed()) << "adjacency 删除的 WT_ROLLBACK 必须粘到 GraphSession";
+    EXPECT_EQ(txn.get().error().error_class(), TxnErrorClass::Rollback);
+    EXPECT_EQ(txn.get().error().outcome().wt_error, WT_ROLLBACK);
+
+    const auto out = txn.get().commit();
+    EXPECT_FALSE(out.committed());
+    EXPECT_EQ(out.wt_error, WT_ROLLBACK);
+    EXPECT_EQ(out.error_class, TxnErrorClass::Rollback);
+    store_->rollbackTransaction(txn);
+    wt_table_hooks::clear();
+
+    EXPECT_EQ(store_->countDegree(store_->autoSession(), 1, Direction::OUT, std::nullopt), 1u)
+        << "失败事务不得留下部分删除";
 }
 
 TEST_F(WTGraphStoreTest, InsertFailsWithoutLabelCreation) {
@@ -887,6 +973,67 @@ TEST_F(WTGraphStoreTest, BatchVertexLabelsStopsCleanlyAtNextVertex) {
     ASSERT_EQ(labels.size(), 2u);
     EXPECT_EQ(labels[0].size(), 2u) << "跨 vid 边界不得误判失败";
     EXPECT_EQ(labels[1].size(), 1u);
+}
+
+TEST_F(WTGraphStoreTest, MatchVertexLabelsBatchMatchesFullFetch) {
+    auto txn = writeTxn();
+    ASSERT_TRUE(store_->insertVertex(
+        txn, 820, std::vector<std::pair<LabelId, Properties>>{{1, Properties{}}, {2, Properties{}}}));
+    ASSERT_TRUE(store_->insertVertex(txn, 821, std::vector<std::pair<LabelId, Properties>>{{1, Properties{}}}));
+    ASSERT_TRUE(store_->insertVertex(txn, 822, {}));
+    commit(txn);
+
+    GraphSession& session = store_->autoSession().get();
+    std::vector<VertexId> vids{820, 821, 822, 999, 821};
+    auto labels = store_->getVertexLabelsBatch(session, vids);
+    auto expect_matches = [&](const std::vector<LabelId>& required, const std::vector<uint8_t>& got) {
+        ASSERT_EQ(got.size(), vids.size());
+        for (size_t i = 0; i < vids.size(); ++i) {
+            bool all = true;
+            for (LabelId need : required)
+                if (labels[i].find(need) == labels[i].end())
+                    all = false;
+            EXPECT_EQ(got[i] != 0, all) << "vid=" << vids[i] << " index=" << i;
+        }
+    };
+
+    {
+        ScopedEnv path(config::kEnvLabelMembershipPath, "label_fwd");
+        expect_matches({1}, store_->matchVertexLabelsBatch(session, vids, {1}));
+        expect_matches({2}, store_->matchVertexLabelsBatch(session, vids, {2}));
+        expect_matches({1, 2}, store_->matchVertexLabelsBatch(session, vids, {1, 2}));
+        expect_matches({10}, store_->matchVertexLabelsBatch(session, vids, {10}));
+        auto all = store_->matchVertexLabelsBatch(session, vids, {});
+        ASSERT_EQ(all.size(), vids.size());
+        for (uint8_t match : all)
+            EXPECT_EQ(match, 1);
+    }
+    {
+        ScopedEnv path(config::kEnvLabelMembershipPath, "summary");
+        expect_matches({1}, store_->matchVertexLabelsBatch(session, vids, {1}));
+        expect_matches({2}, store_->matchVertexLabelsBatch(session, vids, {2}));
+        expect_matches({1, 2}, store_->matchVertexLabelsBatch(session, vids, {1, 2}));
+        expect_matches({10}, store_->matchVertexLabelsBatch(session, vids, {10}));
+    }
+
+    // Label changes are visible to the membership probe via label_fwd, exactly
+    // like the full fetch. Recompute the ground truth after each commit.
+    auto add = writeTxn();
+    ASSERT_TRUE(store_->addVertexLabel(add, 821, 10));
+    commit(add);
+    labels = store_->getVertexLabelsBatch(session, vids);
+    {
+        ScopedEnv path(config::kEnvLabelMembershipPath, "label_fwd");
+        expect_matches({1, 10}, store_->matchVertexLabelsBatch(session, vids, {1, 10}));
+    }
+    auto remove = writeTxn();
+    ASSERT_TRUE(store_->removeVertexLabel(remove, 821, 10));
+    commit(remove);
+    labels = store_->getVertexLabelsBatch(session, vids);
+    {
+        ScopedEnv path(config::kEnvLabelMembershipPath, "label_fwd");
+        expect_matches({1, 10}, store_->matchVertexLabelsBatch(session, vids, {1, 10}));
+    }
 }
 
 // ★ 回归：批量属性前缀扫描同上 ✓

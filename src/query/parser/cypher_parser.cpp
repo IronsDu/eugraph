@@ -790,6 +790,8 @@ private:
             return buildFuncInvocation(ctx->functionInvocation());
         if (ctx->subqueryExist())
             return buildExistsExpr(ctx->subqueryExist());
+        if (ctx->patternExists())
+            return buildPatternExists(ctx->patternExists());
         if (ctx->relationshipsChainPattern()) {
             if (disallow_bare_pattern_)
                 throw std::invalid_argument("UnexpectedSyntax: pattern expression is not allowed in this context");
@@ -1023,6 +1025,13 @@ private:
             // EXISTS only needs the first single query; UNION inside EXISTS is invalid.
             ex->full_query = std::make_unique<SingleQuery>(std::move(rq->first));
         }
+        return Expression(std::move(ex));
+    }
+
+    Expression buildPatternExists(AP::PatternExistsContext* ctx) {
+        auto ex = std::make_unique<ExistsExpr>();
+        ex->patterns = buildPattern(ctx->pattern());
+        ex->is_bare_predicate = true;
         return Expression(std::move(ex));
     }
 
