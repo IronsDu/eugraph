@@ -211,7 +211,13 @@ CI 使用 `windows-release`（命令相同，替换 preset 名即可）；`windo
 - `DynamicIndexJoin` spill 转换在 `std::move(key_row)` 前先计算分区，避免参数求值顺序导致的
   空行下标越界（MSVC 从右向左求值，原写法在 Debug/Release 都可能触发）。
 - Aggregate 全局聚合在消费子算子前向共享 spill 内存管理器发布 `group_fixed_bytes` 最小预留，
-  避免 `HashJoin + count(*)` 在紧凑预算下因哈希分片分布差异被 HashJoin 占满预算。
+  避免 `HashJoin + count(*)` 在紧凑预算下因哈希分片分布差异被 HashJoin 占满预算；回归测试
+  `GlobalAggregatePublishesMinimumBeforeChildSpill` 用精确构建内存预算在移除预发布时确定性失败。
+- `generate_shared_anchor_expand.cpp` 的表达式递归改为 `std::function`，规避 MSVC 对递归泛型
+  lambda + `std::visit` 触发的 C1001 内部编译器错误（Linux/macOS 行为不变）。
+- 回归测试：WiredTiger 补丁幂等/迁移、Int128 手写/Native 算术、跨 IO worker 的 spill 交错读写、
+  跨平台 Bolt TCP/WebSocket 分包与拒绝、Windows Bolt 超时停机与真实进程优雅停机均纳入普通
+  CTest（不再保留实验性 `windows-repro` workflow / `tests/windows` 源码探针）。
 
 ## 4. Sanitizer 构建
 
