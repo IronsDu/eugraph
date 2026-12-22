@@ -1,7 +1,7 @@
-# VLE 方向/锚点与 c9 早停
+# VLE 方向/锚点、length-only 路径物化与 c9 早停
 
 > 状态：当前设计。
-> 本文内容：VLE 方向/锚点的 Cascades 规则化、c9 order-driven early stop（case study）。
+> 本文内容：VLE 方向/锚点的 Cascades 规则化、length-only 命名路径的拓扑化、c9 order-driven early stop（case study）。
 
 ## VLE 方向/锚点的 Cascades 规则化
 
@@ -198,6 +198,29 @@ Probe 规则额外要求：Filter 的 top-level AND 合取中至少有一个
 - [module-responsibilities.md](../module-responsibilities.md)：方向/锚点归属 optimizer，
   physical 只 lowering；
 - 反向重写被移除的历史决策：见 Git 历史。
+
+## length-only 命名路径的拓扑化
+
+`MATCH p = ...` 的命名路径变量如果只被 `length(p)` 观察，完整 `PathValue`
+（逐路径加载每个顶点/边对象及其属性）是不必要的。normalization
+`AnnotateVarlenPathTopologyNormalization` 在完整遍历计划后，当且仅当该路径变量的
+**全部直接表达式引用**都是 `length(p)` 的参数、且没有被相关子计划通过
+`CorrelatedSource`/correlation 注入时，写 optimizer-owned
+`BoundVarLenExpandOp.path_topology_only = true`；字段参与 clone/eq/hash。
+
+- physical lowering 据此把 path 列类型从 `PATH` 改为 `PATH_TOPOLOGY`，并把
+  descriptor 传给 `VarLenExpandPhysicalOp`；
+- VLE 直接从 DFS 栈构造 `PathTopology`（只含 id/edges，不调用 `loadEdge`/
+  `loadVertex`），`length()` 同时接受 `PathValue` 与 `PathTopology`；
+- 路径被返回、`nodes(p)`/`relationships(p)`、排序键或相关子计划观察时保持
+  完整 `PathValue`，不改变语义；
+- named path 在单 VLE 上由 VLE 自己组装路径；binder 为路径生成的匿名
+  `__anon_edge_*` 列表列带有 `edge_variable_internal=true`，如果没有表达式/
+  相关子计划/`__edge_unique` 观察，也置 `edge_list_unused=true`，physical 跳过
+  逐边加载并保留未使用列，EXPLAIN 显示 `edgeList=skipped`；
+- EXPLAIN/PROFILE 显示 `pathTopology=1`；`EUGRAPH_VLE_PATH_TOPOLOGY_OFF`
+  （非空）可关闭该优化做同二进制 A/B；
+- 计划遍历不完整（写算子/CALL 等未枚举字段）时保守回退完整 `PathValue`。
 
 ## c9 order-driven early stop（case study）
 

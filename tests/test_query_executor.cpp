@@ -5921,6 +5921,48 @@ TEST_F(QueryExecutorTest, VarLenExpandPathLength) {
     }
 }
 
+TEST_F(QueryExecutorTest, VarLenExpandLengthOnlyUsesPathTopology) {
+    insertMultiHopEdges();
+
+    const std::string query = "MATCH p = (a:Person)-[:KNOWS*2]->(b) RETURN length(p) AS n";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    EXPECT_NE(plan.find("pathTopology=1"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("edgeList=skipped"), std::string::npos) << plan;
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 2u);
+    for (const auto& row : result.rows) {
+        ASSERT_EQ(row.size(), 1u);
+        ASSERT_TRUE(std::holds_alternative<int64_t>(row[0]));
+        EXPECT_EQ(std::get<int64_t>(row[0]), 2);
+    }
+
+    const std::string path_plan = getExplainPlanText(*executor_, "MATCH p = (a:Person)-[:KNOWS*2]->(b) RETURN p");
+    EXPECT_EQ(path_plan.find("pathTopology=1"), std::string::npos) << path_plan;
+    const std::string nodes_plan =
+        getExplainPlanText(*executor_, "MATCH p = (a:Person)-[:KNOWS*2]->(b) RETURN nodes(p)");
+    EXPECT_EQ(nodes_plan.find("pathTopology=1"), std::string::npos) << nodes_plan;
+    const std::string mixed_plan =
+        getExplainPlanText(*executor_, "MATCH p = (a:Person)-[:KNOWS*2]->(b) RETURN p, length(p)");
+    EXPECT_EQ(mixed_plan.find("pathTopology=1"), std::string::npos) << mixed_plan;
+
+    {
+        ScopedEnvVar off("EUGRAPH_VLE_PATH_TOPOLOGY_OFF", "1");
+        const std::string off_plan = getExplainPlanText(*executor_, query);
+        EXPECT_EQ(off_plan.find("pathTopology=1"), std::string::npos) << off_plan;
+        EXPECT_EQ(off_plan.find("edgeList=skipped"), std::string::npos) << off_plan;
+        auto off_result = execSync(*executor_, query);
+        ASSERT_TRUE(off_result.error.empty()) << off_result.error;
+        ASSERT_EQ(off_result.rows.size(), 2u);
+        for (const auto& row : off_result.rows) {
+            ASSERT_EQ(row.size(), 1u);
+            ASSERT_TRUE(std::holds_alternative<int64_t>(row[0]));
+            EXPECT_EQ(std::get<int64_t>(row[0]), 2);
+        }
+    }
+}
+
 TEST_F(QueryExecutorTest, VarLenExpandPathWithRange) {
     insertMultiHopEdges();
 

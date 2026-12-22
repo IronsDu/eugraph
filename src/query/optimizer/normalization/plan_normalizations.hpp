@@ -77,5 +77,18 @@ public:
     void apply(binder::BoundLogicalOperator& root, NormalizationContext& ctx) const override;
 };
 
+/// 标注 VLE 命名路径的消费者需求：当 path 变量在整个计划中的直接表达式引用
+/// 全部都是 `length(path)` 的参数，且没有被相关子计划注入/观察时，置
+/// `path_topology_only=true`。physical VLE 据此输出 PathTopology（length() 同时
+/// 接受 PathValue/PathTopology），跳过逐路径加载完整 VertexValue/EdgeValue。
+/// 任一其他用途或计划遍历不完整时保持 false，回退到完整 PathValue。
+class AnnotateVarlenPathTopologyNormalization final : public NormalizationPass {
+public:
+    std::string name() const override {
+        return "AnnotateVarlenPathTopology";
+    }
+    void apply(binder::BoundLogicalOperator& root, NormalizationContext& ctx) const override;
+};
+
 } // namespace optimizer
 } // namespace eugraph

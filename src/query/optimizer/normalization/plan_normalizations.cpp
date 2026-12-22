@@ -1,5 +1,6 @@
 #include "query/optimizer/normalization/plan_normalizations.hpp"
 
+#include "common/config/env_vars.hpp"
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
 #include "query/optimizer/analysis/plan_refs.hpp"
 #include "query/optimizer/framework/memo.hpp"
@@ -438,6 +439,48 @@ void AnnotateTopNNormalization::apply(binder::BoundLogicalOperator& root, Normal
     if (std::getenv("EUGRAPH_TOPN_OFF") != nullptr)
         return;
     annotateTopN(root);
+}
+
+namespace {
+
+void annotateVarlenPathTopology(binder::BoundLogicalOperator& node, const PlanRefIndex& refs) {
+    if (auto* vle = std::get_if<std::unique_ptr<binder::BoundVarLenExpandOp>>(&node); vle && *vle) {
+        auto& op = **vle;
+        if (!op.path_variable.empty() && op.path_handled_by_varlen && !op.shortest_path && !op.all_shortest_paths &&
+            !op.anchor_at_destination) {
+            const auto total_it = refs.expr_refs.find(op.path_variable);
+            const int total_refs = total_it == refs.expr_refs.end() ? 0 : total_it->second;
+            const auto length_it = refs.length_arg_refs.find(op.path_variable);
+            const int length_refs = length_it == refs.length_arg_refs.end() ? 0 : length_it->second;
+            // Any other expression use (return, nodes(), order key, ...) or a
+            // correlated sub-plan reference means the path may be observed as
+            // a whole object; keep full PathValue materialization.
+            if (total_refs == length_refs && refs.correlation_refs.count(op.path_variable) == 0)
+                op.path_topology_only = true;
+        }
+        // A named path on a single VLE already builds its edges inside the
+        // VLE; the binder's anonymous edge-list column is only needed when a
+        // PathBuild or a hidden uniqueness filter observes it.
+        if (!op.edge_variable.empty() && !op.path_variable.empty() && op.path_handled_by_varlen &&
+            !op.bound_edge_list && op.edge_variable_internal && refs.correlation_refs.count(op.edge_variable) == 0) {
+            const auto ref_it = refs.expr_refs.find(op.edge_variable);
+            if (ref_it == refs.expr_refs.end() || ref_it->second == 0)
+                op.edge_list_unused = true;
+        }
+    }
+    forEachLogicalChild(node, [&](binder::BoundLogicalOperator& child) { annotateVarlenPathTopology(child, refs); });
+}
+
+} // namespace
+
+void AnnotateVarlenPathTopologyNormalization::apply(binder::BoundLogicalOperator& root,
+                                                    NormalizationContext& /*ctx*/) const {
+    if (std::getenv(config::kEnvVlePathTopologyOff) != nullptr)
+        return;
+    const PlanRefIndex refs = collectPlanRefs(root);
+    if (!refs.complete)
+        return;
+    annotateVarlenPathTopology(root, refs);
 }
 
 } // namespace optimizer
