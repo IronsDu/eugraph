@@ -24,6 +24,11 @@ struct PlanRefIndex {
     /// References that are a direct `size(<ref>)` argument: they observe only
     /// the list length, never an element.
     std::unordered_map<std::string, int> size_arg_refs;
+    /// References that are the direct argument of `length(<ref>)`.
+    std::unordered_map<std::string, int> length_arg_refs;
+    /// Outer variable names injected into correlated sub-plans. These are
+    /// references that do not appear inside an expression of the outer plan.
+    std::unordered_set<std::string> correlation_refs;
     std::unordered_set<std::string> path_elements;
     bool complete = true;
 };

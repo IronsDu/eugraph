@@ -499,6 +499,10 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                     return false;
                 if (av->path_handled_by_varlen != bv->path_handled_by_varlen)
                     return false;
+                if (av->path_topology_only != bv->path_topology_only)
+                    return false;
+                if (av->edge_list_unused != bv->edge_list_unused)
+                    return false;
                 if (av->shortest_path != bv->shortest_path || av->all_shortest_paths != bv->all_shortest_paths)
                     return false;
                 if (av->edge_variable != bv->edge_variable)
@@ -506,6 +510,8 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                 if (av->edge_column_index != bv->edge_column_index)
                     return false;
                 if (av->edge_slot_id != bv->edge_slot_id)
+                    return false;
+                if (av->edge_variable_internal != bv->edge_variable_internal)
                     return false;
                 if (av->bound_edge_list != bv->bound_edge_list)
                     return false;

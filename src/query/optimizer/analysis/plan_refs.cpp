@@ -54,6 +54,30 @@ void countExprRefs(const binder::BoundExpression& expr, std::unordered_map<std::
     binder::forEachSubExpr(expr, [&](const binder::BoundExpression& child) { countExprRefs(child, refs); });
 }
 
+void countLengthArgRefs(const binder::BoundExpression& expr, std::unordered_map<std::string, int>& refs) {
+    std::visit(
+        [&](const auto& value) {
+            using T = std::decay_t<decltype(value)>;
+            if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundFunctionCall>>) {
+                if (value && value->func_def && value->func_def->name == "length" && value->args.size() == 1) {
+                    const auto& arg = value->args.front();
+                    if (const auto* ref = exprRef(arg))
+                        ++refs[ref->name];
+                    else if (const auto* ref = exprVarRef(arg))
+                        ++refs[ref->name];
+                }
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPropertyRef>>) {
+                if (value)
+                    countLengthArgRefs(value->object, refs);
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundDynamicPropertyRef>>) {
+                if (value)
+                    countLengthArgRefs(value->object, refs);
+            }
+        },
+        expr);
+    binder::forEachSubExpr(expr, [&](const binder::BoundExpression& child) { countLengthArgRefs(child, refs); });
+}
+
 } // namespace
 
 const binder::BoundColumnRef* exprRef(const binder::BoundExpression& expr) {
@@ -105,6 +129,7 @@ PlanRefIndex collectPlanRefs(const binder::BoundLogicalOperator& root) {
             }
         }
         countExprRefs(e, index.expr_refs);
+        countLengthArgRefs(e, index.length_arg_refs);
     };
     auto recurse = [&](const binder::BoundLogicalOperator& child) {
         PlanRefIndex sub = collectPlanRefs(child);
@@ -113,6 +138,9 @@ PlanRefIndex collectPlanRefs(const binder::BoundLogicalOperator& root) {
             index.expr_refs[name] += count;
         for (const auto& [name, count] : sub.size_arg_refs)
             index.size_arg_refs[name] += count;
+        for (const auto& [name, count] : sub.length_arg_refs)
+            index.length_arg_refs[name] += count;
+        index.correlation_refs.insert(sub.correlation_refs.begin(), sub.correlation_refs.end());
         index.path_elements.insert(sub.path_elements.begin(), sub.path_elements.end());
     };
     std::visit(
@@ -171,16 +199,34 @@ PlanRefIndex collectPlanRefs(const binder::BoundLogicalOperator& root) {
                     index.path_elements.insert(v->path_variable);
                 recurse(v->child);
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundBinaryJoinOp>> ||
-                                 std::is_same_v<T, std::unique_ptr<binder::BoundLeftJoinOp>> ||
                                  std::is_same_v<T, std::unique_ptr<binder::BoundSemiJoinOp>> ||
                                  std::is_same_v<T, std::unique_ptr<binder::BoundUnionOp>> ||
                                  std::is_same_v<T, std::unique_ptr<binder::BoundPatternComprehensionApplyOp>>) {
                 if (!v)
                     return;
+                if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPatternComprehensionApplyOp>>) {
+                    for (const auto& corr : v->correlation) {
+                        if (!corr.left_var.empty())
+                            index.correlation_refs.insert(corr.left_var);
+                    }
+                }
+                recurse(v->left);
+                recurse(v->right);
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundLeftJoinOp>>) {
+                if (!v)
+                    return;
+                for (const auto& corr : v->correlation) {
+                    if (!corr.left_var.empty())
+                        index.correlation_refs.insert(corr.left_var);
+                }
                 recurse(v->left);
                 recurse(v->right);
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPatternComprehensionForkOp>>) {
                 if (v) {
+                    for (const auto& corr : v->correlation) {
+                        if (!corr.left_var.empty())
+                            index.correlation_refs.insert(corr.left_var);
+                    }
                     recurse(v->left);
                     recurse(v->anchor);
                     for (const auto& branch : v->branches)
@@ -189,8 +235,10 @@ PlanRefIndex collectPlanRefs(const binder::BoundLogicalOperator& root) {
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundIndexProbeJoinOp>>) {
                 if (v)
                     recurse(v->anchor);
-            } else if constexpr (std::is_same_v<T, binder::BoundCorrelatedSourceOp> ||
-                                 std::is_same_v<T, binder::BoundScanOp> ||
+            } else if constexpr (std::is_same_v<T, binder::BoundCorrelatedSourceOp>) {
+                for (const auto& name : v.variables)
+                    index.correlation_refs.insert(name);
+            } else if constexpr (std::is_same_v<T, binder::BoundScanOp> ||
                                  std::is_same_v<T, binder::BoundLabelScanOp> ||
                                  std::is_same_v<T, binder::BoundSingletonOp>) {
                 // leaves: no expressions

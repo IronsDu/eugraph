@@ -717,10 +717,12 @@ std::optional<BoundLogicalOperator> Binder::bindMatch(const cypher::MatchClause&
                 // still need an internal column when a named path must be
                 // assembled later by PathBuildPhysicalOp.
                 std::optional<std::string> edge_var;
+                bool edge_var_internal = false;
                 if (rel_pat.variable.has_value()) {
                     edge_var = *rel_pat.variable;
                 } else if (pp.variable.has_value()) {
                     edge_var = "__anon_edge_" + std::to_string(nextAnonId());
+                    edge_var_internal = true;
                 }
                 // P3: edge property filters (resolved after edge type binding below)
                 std::unordered_map<EdgeLabelId, std::vector<std::pair<uint16_t, PropertyValue>>> edge_prop_filters;
@@ -876,6 +878,7 @@ std::optional<BoundLogicalOperator> Binder::bindMatch(const cypher::MatchClause&
                         return std::nullopt;
                     }
                     varlen->edge_variable = *edge_var;
+                    varlen->edge_variable_internal = edge_var_internal;
                     if (edge_existing) {
                         // Bound edge list: use the existing child column as a
                         // path filter and do not append a new output column.

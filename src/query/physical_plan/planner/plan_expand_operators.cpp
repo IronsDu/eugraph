@@ -266,7 +266,8 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                 // P1: add PATH column if path variable is set
                 if (!v.path_variable.empty()) {
                     output_schema.push_back(v.path_variable);
-                    output_types.push_back(binder::BoundType::Path());
+                    output_types.push_back(v.path_topology_only ? binder::BoundType::PathTopology()
+                                                                : binder::BoundType::Path());
                 }
                 // P2: add LIST<EDGE> column unless the edge variable is a
                 // bound input list (already present in child schema).
@@ -347,7 +348,7 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                     v.edge_prop_filters, v.edge_prop_filter_exprs, v.dst_label_ids, dst_bound, dst_existing,
                     v.bound_edge_list, edge_list_existing, v.prev_edge_var, prev_edge_existing, v.dst_label_missing,
                     v.src_filter_index_id, v.src_filter_value, v.dst_filter_index_id, v.dst_filter_value,
-                    /*anchored_output=*/false, ctx.schema);
+                    /*anchored_output=*/false, ctx.schema, v.path_topology_only, v.edge_list_unused);
                 result->setEvalContext(ctx.eval_ctx);
                 auto plan_result = PlanOperatorResult{std::move(result), std::move(output_schema),
                                                       std::move(output_types), std::move(vle_layout)};

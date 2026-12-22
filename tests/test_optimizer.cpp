@@ -6884,6 +6884,104 @@ TEST(VarLenDirectionDescriptorTest, CloneAndEqualityCarryDescriptor) {
     EXPECT_TRUE((*anchored_clone_vle)->anchor_at_destination) << "clone must not drop the descriptor (AGENTS §5.3)";
 }
 
+TEST(VarLenPathTopologyDescriptorTest, CloneAndEqualityCarryDescriptor) {
+    auto vle = std::make_unique<BoundVarLenExpandOp>();
+    vle->path_variable = "p";
+    vle->path_handled_by_varlen = true;
+    vle->path_topology_only = true;
+    vle->edge_variable_internal = true;
+    BoundLogicalOperator forward(std::move(vle));
+
+    BoundLogicalOperator clone = cloneBoundLogicalOperator(forward);
+    const auto* clone_vle = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&clone);
+    ASSERT_TRUE(clone_vle != nullptr && *clone_vle);
+    EXPECT_TRUE((*clone_vle)->path_topology_only);
+    EXPECT_TRUE((*clone_vle)->edge_variable_internal);
+    EXPECT_TRUE(equalBoundLogicalOperator(forward, clone));
+
+    (*clone_vle)->path_topology_only = false;
+    EXPECT_FALSE(equalBoundLogicalOperator(forward, clone));
+    (*clone_vle)->path_topology_only = true;
+    (*clone_vle)->edge_variable_internal = false;
+    EXPECT_FALSE(equalBoundLogicalOperator(forward, clone));
+}
+
+TEST(NormalizationTest, MarksLengthOnlyVarlenPathAsTopologyOnly) {
+    static const function::FunctionDef length_def = [] {
+        function::FunctionDef def;
+        def.name = "length";
+        def.return_type = BoundType::Int64();
+        return def;
+    }();
+
+    auto make_vle = [] {
+        auto vle = std::make_unique<BoundVarLenExpandOp>();
+        vle->src_variable = "a";
+        vle->src_slot_id = SlotId{1};
+        vle->dst_variable = "b";
+        vle->dst_slot_id = SlotId{2};
+        vle->path_variable = "p";
+        vle->path_slot_id = SlotId{3};
+        vle->path_handled_by_varlen = true;
+        vle->edge_variable = "__anon_edge_7";
+        vle->edge_variable_internal = true;
+        vle->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+        vle->min_hops = 1;
+        vle->max_hops = 2;
+        vle->child = makeLabelScanWithLabel("a", 0, LabelId{1});
+        return vle;
+    };
+
+    {
+        auto call = std::make_unique<BoundFunctionCall>();
+        call->func_def = &length_def;
+        call->args.push_back(BoundColumnRef(0, BoundType::Path(), "p", SlotId{3}));
+        auto project = std::make_unique<BoundProjectOp>();
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundExpression(std::move(call));
+        item.alias = "n";
+        item.result_type = BoundType::Int64();
+        item.slot = SlotId{4};
+        project->items.push_back(std::move(item));
+        project->child = BoundLogicalOperator(make_vle());
+        BoundLogicalOperator root(std::move(project));
+
+        NormalizationContext ctx;
+        AnnotateVarlenPathTopologyNormalization pass;
+        pass.apply(root, ctx);
+
+        auto& out_project = std::get<std::unique_ptr<BoundProjectOp>>(root);
+        ASSERT_TRUE(out_project != nullptr);
+        auto* vle = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&out_project->child);
+        ASSERT_TRUE(vle != nullptr && *vle);
+        EXPECT_TRUE((*vle)->path_topology_only);
+        EXPECT_TRUE((*vle)->edge_list_unused);
+    }
+
+    {
+        auto project = std::make_unique<BoundProjectOp>();
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundExpression(BoundColumnRef(0, BoundType::Path(), "p", SlotId{3}));
+        item.alias = "p";
+        item.result_type = BoundType::Path();
+        item.slot = SlotId{4};
+        project->items.push_back(std::move(item));
+        project->child = BoundLogicalOperator(make_vle());
+        BoundLogicalOperator root(std::move(project));
+
+        NormalizationContext ctx;
+        AnnotateVarlenPathTopologyNormalization pass;
+        pass.apply(root, ctx);
+
+        auto& out_project = std::get<std::unique_ptr<BoundProjectOp>>(root);
+        ASSERT_TRUE(out_project != nullptr);
+        auto* vle = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&out_project->child);
+        ASSERT_TRUE(vle != nullptr && *vle);
+        EXPECT_FALSE((*vle)->path_topology_only);
+        EXPECT_TRUE((*vle)->edge_list_unused);
+    }
+}
+
 // ==================== TopN dynamic boundary analysis (P9a v1) ====================
 
 namespace {

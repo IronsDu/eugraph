@@ -75,6 +75,10 @@ std::string VarLenExpandPhysicalOp::toString() const {
     s += ", direction=" + dir;
     if (anchored_output_)
         s += ", anchor=dst";
+    if (path_topology_only_)
+        s += ", pathTopology=1";
+    if (edge_list_unused_)
+        s += ", edgeList=skipped";
     s += ")";
     return s;
 }
@@ -357,6 +361,7 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
             size_t src_row;
             VertexId dst_id;
             PathValue path;
+            PathTopologyPtr path_topology;
             ListValue edge_list;
         };
         std::vector<OutputEntry> output_buffer;
@@ -488,16 +493,23 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
                     identity_entry.src_row = src_row;
                     identity_entry.dst_id = src_id;
                     if (!path_var_.empty()) {
-                        PathValue pv;
-                        const Value& src_val = chunk->columns[src_col_idx_].getValue(src_row);
-                        if (std::holds_alternative<VertexValuePtr>(src_val)) {
-                            pv.elements.push_back(ValueStorage{src_val});
+                        if (path_topology_only_) {
+                            auto topology = mk<PathTopology>();
+                            topology->vertex_ids.push_back(src_id);
+                            identity_entry.path_topology = std::move(topology);
                         } else {
-                            pv.elements.push_back(ValueStorage{Value(mk<VertexValue>(co_await loadVertex(src_id)))});
+                            PathValue pv;
+                            const Value& src_val = chunk->columns[src_col_idx_].getValue(src_row);
+                            if (std::holds_alternative<VertexValuePtr>(src_val)) {
+                                pv.elements.push_back(ValueStorage{src_val});
+                            } else {
+                                pv.elements.push_back(
+                                    ValueStorage{Value(mk<VertexValue>(co_await loadVertex(src_id)))});
+                            }
+                            identity_entry.path = std::move(pv);
                         }
-                        identity_entry.path = std::move(pv);
                     }
-                    if (!edge_var_.empty() && !edge_list_bound_) {
+                    if (!edge_var_.empty() && !edge_list_bound_ && !edge_list_unused_) {
                         identity_entry.edge_list = ListValue{};
                     }
                     output_buffer.push_back(std::move(identity_entry));
@@ -608,32 +620,62 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
                     entry.src_row = src_row;
                     entry.dst_id = edge.neighbor_id;
                     if (!path_var_.empty()) {
-                        // Build path: stack vertices/edges + current edge + destination
-                        PathValue pv;
-                        const Value& src_val = chunk->columns[src_col_idx_].getValue(src_row);
-                        if (std::holds_alternative<VertexValuePtr>(src_val)) {
-                            pv.elements.push_back(ValueStorage{src_val});
+                        if (path_topology_only_) {
+                            // The optimizer proved that only length(path) observes
+                            // this path: keep topology ids and skip loading every
+                            // vertex/edge object (and its properties) per path.
+                            auto topology = mk<PathTopology>();
+                            const size_t edge_count = stack.size();
+                            topology->vertex_ids.reserve(edge_count + 1);
+                            topology->edge_ids.reserve(edge_count);
+                            topology->edge_label_ids.reserve(edge_count);
+                            topology->edge_src_ids.reserve(edge_count);
+                            topology->edge_dst_ids.reserve(edge_count);
+                            topology->vertex_ids.push_back(src_id);
+                            for (size_t si = 1; si < stack.size(); ++si) {
+                                topology->edge_ids.push_back(stack[si].incoming_edge_id);
+                                topology->edge_label_ids.push_back(stack[si].incoming_edge_label_id);
+                                topology->edge_src_ids.push_back(stack[si].incoming_physical_src);
+                                topology->edge_dst_ids.push_back(stack[si].incoming_physical_dst);
+                                topology->vertex_ids.push_back(stack[si].vertex);
+                            }
+                            VertexId cur_phys_src = edge.physical_out ? frame.vertex : edge.neighbor_id;
+                            VertexId cur_phys_dst = edge.physical_out ? edge.neighbor_id : frame.vertex;
+                            topology->edge_ids.push_back(edge.edge_id);
+                            topology->edge_label_ids.push_back(edge.edge_label_id);
+                            topology->edge_src_ids.push_back(cur_phys_src);
+                            topology->edge_dst_ids.push_back(cur_phys_dst);
+                            topology->vertex_ids.push_back(edge.neighbor_id);
+                            entry.path_topology = std::move(topology);
                         } else {
-                            pv.elements.push_back(ValueStorage{Value(mk<VertexValue>(co_await loadVertex(src_id)))});
-                        }
-                        for (size_t si = 1; si < stack.size(); ++si) {
+                            // Build path: stack vertices/edges + current edge + destination
+                            PathValue pv;
+                            const Value& src_val = chunk->columns[src_col_idx_].getValue(src_row);
+                            if (std::holds_alternative<VertexValuePtr>(src_val)) {
+                                pv.elements.push_back(ValueStorage{src_val});
+                            } else {
+                                pv.elements.push_back(
+                                    ValueStorage{Value(mk<VertexValue>(co_await loadVertex(src_id)))});
+                            }
+                            for (size_t si = 1; si < stack.size(); ++si) {
+                                pv.elements.push_back(ValueStorage{Value(mk<EdgeValue>(co_await loadEdge(
+                                    stack[si].incoming_edge_id, stack[si].incoming_edge_label_id,
+                                    stack[si].incoming_physical_src, stack[si].incoming_physical_dst)))});
+                                pv.elements.push_back(
+                                    ValueStorage{Value(mk<VertexValue>(co_await loadVertex(stack[si].vertex)))});
+                            }
+                            // Add current edge and destination vertex
+                            VertexId cur_phys_src = edge.physical_out ? frame.vertex : edge.neighbor_id;
+                            VertexId cur_phys_dst = edge.physical_out ? edge.neighbor_id : frame.vertex;
                             pv.elements.push_back(ValueStorage{Value(mk<EdgeValue>(
-                                co_await loadEdge(stack[si].incoming_edge_id, stack[si].incoming_edge_label_id,
-                                                  stack[si].incoming_physical_src, stack[si].incoming_physical_dst)))});
-                            pv.elements.push_back(
-                                ValueStorage{Value(mk<VertexValue>(co_await loadVertex(stack[si].vertex)))});
+                                co_await loadEdge(edge.edge_id, edge.edge_label_id, cur_phys_src, cur_phys_dst)))});
+                            VertexValue dst_vv = co_await loadVertex(edge.neighbor_id);
+                            pv.elements.push_back(ValueStorage{Value(mk<VertexValue>(std::move(dst_vv)))});
+                            entry.path = std::move(pv);
                         }
-                        // Add current edge and destination vertex
-                        VertexId cur_phys_src = edge.physical_out ? frame.vertex : edge.neighbor_id;
-                        VertexId cur_phys_dst = edge.physical_out ? edge.neighbor_id : frame.vertex;
-                        pv.elements.push_back(ValueStorage{Value(mk<EdgeValue>(
-                            co_await loadEdge(edge.edge_id, edge.edge_label_id, cur_phys_src, cur_phys_dst)))});
-                        VertexValue dst_vv = co_await loadVertex(edge.neighbor_id);
-                        pv.elements.push_back(ValueStorage{Value(mk<VertexValue>(std::move(dst_vv)))});
-                        entry.path = std::move(pv);
                     }
                     // P2: build edge list for named edge variable
-                    if (!edge_var_.empty() && !edge_list_bound_) {
+                    if (!edge_var_.empty() && !edge_list_bound_ && !edge_list_unused_) {
                         ListValue lv;
                         for (size_t si = 1; si < stack.size(); ++si) {
                             lv.elements.push_back(ValueStorage{Value(mk<EdgeValue>(
@@ -721,12 +763,17 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
                             if (!path_var_.empty()) {
                                 size_t path_col_idx = input_cols + (dst_bound_ ? 0 : 1);
                                 for (size_t i = 0; i < output_buffer.size(); ++i) {
-                                    output.setValue(path_col_idx, i,
-                                                    Value(mk<PathValue>(std::move(output_buffer[i].path))));
+                                    if (path_topology_only_) {
+                                        output.setValue(path_col_idx, i,
+                                                        Value(std::move(output_buffer[i].path_topology)));
+                                    } else {
+                                        output.setValue(path_col_idx, i,
+                                                        Value(mk<PathValue>(std::move(output_buffer[i].path))));
+                                    }
                                 }
                             }
                             // Fill edge list column if present
-                            if (!edge_var_.empty() && !edge_list_bound_) {
+                            if (!edge_var_.empty() && !edge_list_bound_ && !edge_list_unused_) {
                                 size_t edge_col_idx = input_cols + (dst_bound_ ? 0 : 1) + (path_var_.empty() ? 0 : 1);
                                 for (size_t i = 0; i < output_buffer.size(); ++i) {
                                     output.setValue(edge_col_idx, i,
@@ -820,11 +867,15 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
                 if (!path_var_.empty()) {
                     size_t path_col_idx = input_cols + (dst_bound_ ? 0 : 1);
                     for (size_t i = 0; i < output_buffer.size(); ++i) {
-                        output.setValue(path_col_idx, i, Value(mk<PathValue>(std::move(output_buffer[i].path))));
+                        if (path_topology_only_) {
+                            output.setValue(path_col_idx, i, Value(std::move(output_buffer[i].path_topology)));
+                        } else {
+                            output.setValue(path_col_idx, i, Value(mk<PathValue>(std::move(output_buffer[i].path))));
+                        }
                     }
                 }
                 // Fill edge list column if present
-                if (!edge_var_.empty() && !edge_list_bound_) {
+                if (!edge_var_.empty() && !edge_list_bound_ && !edge_list_unused_) {
                     size_t edge_col_idx = input_cols + (dst_bound_ ? 0 : 1) + (path_var_.empty() ? 0 : 1);
                     for (size_t i = 0; i < output_buffer.size(); ++i) {
                         output.setValue(edge_col_idx, i, Value(mk<ListValue>(std::move(output_buffer[i].edge_list))));
@@ -862,6 +913,10 @@ void VarLenExpandPhysicalOp::explain(ExplainNode& node, const ExplainContext& ct
     node.details.push_back(std::string("direction=") + dir);
     if (anchored_output_)
         node.details.push_back("anchor=dst");
+    if (path_topology_only_)
+        node.details.push_back("pathTopology=1");
+    if (edge_list_unused_)
+        node.details.push_back("edgeList=skipped");
     if (!dst_label_ids_.empty())
         node.details.push_back("dstLabels=[" + explainLabelList(dst_label_ids_, ctx) + "]");
 }
