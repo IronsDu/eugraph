@@ -434,3 +434,12 @@ plan-independent 的标签基数，access-path 专属选择性放在 candidate c
 `ChoosesProbeJoinForLabelledDestination` 的无统计行为）。
 SF30 c11 实测与 Neo4j 计划对照见
 [ldbc-snb-sf30-comparison.md](../../../benchmark/ldbc-snb-sf30-comparison.md)。
+
+#### 6.7 Expand 输入侧邻接访问成本（#408）
+
+`CostModel` 的 `Expand` local cost 原先只等于输出基数，因而从大标签驱动、
+每行都做一次邻接访问的链会被严重低估。现在 `Expand` 的成本为
+`output_card + input_card * 5`；系数对应实测 WT `search_near`（约 0.4–0.6 µs）
+与标签/行扫描（约 0.1 µs/行）的比例量级，并保持保守。该通用成本项用于让
+固定链目的端锚定候选与 binder 原方向被 CBO 公平比较；不改变结果，也不替代
+`#415` 的 endpoint-label 统计（后者仍是更精确的度数事实来源）。

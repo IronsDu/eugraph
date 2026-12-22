@@ -16,6 +16,14 @@ namespace optimizer {
 
 namespace {
 
+/// Expand accesses the source adjacency once per input row (batched, but still
+/// a WT search_near per distinct source). The row cost model previously charged
+/// only output rows, which underprices expanding from a large label and hides
+/// the difference between a 65K-source chain and a 1K-source chain. The factor
+/// is the measured search_near/row-scan ratio (≈0.41 µs / ≈0.08 µs); keep it
+/// conservative because the physical operator batches sources per chunk.
+constexpr double kExpandSourceAccessRowCost = 5.0;
+
 /// `allow_build_spill` is an optimizer descriptor on the logical join: the
 /// candidate is explicitly allowed to exceed the fail-fast build-row budget
 /// and let the physical HashJoin rely on query memory/spill. It does not change
@@ -69,8 +77,14 @@ Cost findLocalCost(PhysicalOpTag tag, const LogProp& group_lp, const std::vector
     case PhysicalOpTag::Aggregate:
         return Cost(input0Card());
 
-    // Expand: output is input × degree, cost is output size
+    // Expand: output is input × degree; also pay for one adjacency access per
+    // input row, otherwise a large-label source looks cheaper than a small
+    // destination-anchored chain even though it performs far more seeks.
     case PhysicalOpTag::Expand:
+        return Cost(group_lp.cardinality + input0Card() * kExpandSourceAccessRowCost);
+
+    // VLE/MultiExpand keep their output-cardinality pricing; their expansion
+    // strategies have separate candidate rules and cost refinements.
     case PhysicalOpTag::VarLenExpand:
     case PhysicalOpTag::MultiExpand:
         return Cost(group_lp.cardinality);

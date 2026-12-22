@@ -9,6 +9,7 @@
 #include "query/optimizer/rules/logical/edge_uniqueness_pushdown.hpp"
 #include "query/optimizer/rules/logical/filter_pushdown.hpp"
 #include "query/optimizer/rules/logical/generate_bound_dst_join.hpp"
+#include "query/optimizer/rules/logical/generate_fixed_chain_destination_anchor.hpp"
 #include "query/optimizer/rules/logical/generate_index_join.hpp"
 #include "query/optimizer/rules/logical/generate_index_probe.hpp"
 #include "query/optimizer/rules/logical/generate_index_scan.hpp"
@@ -130,6 +131,7 @@ void QueryOptimizer::initRules() {
     rules_.addRule(std::make_unique<GenerateIndexJoinRule>());
     rules_.addRule(std::make_unique<GenerateBoundDstJoinRule>());
     rules_.addRule(std::make_unique<GenerateSharedAnchorExpandRule>());
+    rules_.addRule(std::make_unique<GenerateFixedChainDestinationAnchorRule>());
     // Access-path candidate group switch. Kept as an explicit fallback: setting
     // EUGRAPH_DISABLE_PROBE_RULES=1 restores the pre-ProbeJoin search space
     // (useful for plan A/B and for regressions without a rebuild).

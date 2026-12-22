@@ -28,6 +28,7 @@
 | `EUGRAPH_OPTIMIZER_FORCE_RBO` | 关闭 | 优化器 | 值为 `1` 时跳过 CBO，强制 RBO 计划 | A/B 诊断用 |
 | `EUGRAPH_SHARED_PREFIX_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 pattern-comprehension shared-prefix fork 候选 | 同二进制交错 A/B 用；结果不变，只影响计划选择 |
 | `EUGRAPH_SHARED_ANCHOR_EXPAND_OFF` | 关闭 | optimizer/rules | 值为非空时禁用共享锚点 Expand 链重排候选（`GenerateSharedAnchorExpand`） | 同二进制交错 A/B 用；结果不变，只影响计划形状 |
+| `EUGRAPH_FIXED_CHAIN_ANCHOR_OFF` | 关闭 | optimizer/rules | 值为非空时禁用固定长度 Expand 链的目的端锚定反向候选（`GenerateFixedChainDestinationAnchor`） | 同二进制交错 A/B 用；结果不变，只影响计划形状 |
 | `EUGRAPH_SHARED_PREFIX_DEBUG` | 关闭 | 优化器 | 值为任意非空时输出 shared-prefix 规则的候选/放弃原因 | 诊断用；只影响日志 |
 | `EUGRAPH_ENDPOINT_HOIST_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 `startNode(r).id`/`endNode(r).id` 的 post-CBO 提升 | A/B 诊断；结果不变 |
 | `EUGRAPH_ENDPOINT_REF_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 `startNode(r).p`/`endNode(r).p` 的 `Project(EndpointRef)` + `ProjectionExtract` 显式加载路径，回退旧 prefetch | A/B 诊断；结果不变 |

@@ -32,6 +32,7 @@
 #include "query/optimizer/rules/logical/decorrelate_left_join_count.hpp"
 #include "query/optimizer/rules/logical/edge_uniqueness_pushdown.hpp"
 #include "query/optimizer/rules/logical/filter_pushdown.hpp"
+#include "query/optimizer/rules/logical/generate_fixed_chain_destination_anchor.hpp"
 #include "query/optimizer/rules/logical/generate_index_join.hpp"
 #include "query/optimizer/rules/logical/generate_index_probe.hpp"
 #include "query/optimizer/rules/logical/generate_ordered_probe.hpp"
@@ -1412,6 +1413,16 @@ TEST(CostModelTest, ScanCost) {
     lp.cardinality = 5000.0;
     auto cost = findLocalCost(PhysicalOpTag::LabelScan, lp, {});
     EXPECT_DOUBLE_EQ(cost.value(), 5000.0);
+}
+
+TEST(CostModelTest, ExpandCostIncludesSourceAdjacencyAccess) {
+    LogProp out;
+    out.cardinality = 1000.0;
+    LogProp in;
+    in.cardinality = 200.0;
+    auto cost = findLocalCost(PhysicalOpTag::Expand, out, {in});
+    // Output rows plus the per-input-source adjacency access term.
+    EXPECT_DOUBLE_EQ(cost.value(), 2000.0);
 }
 
 TEST(CostModelTest, FilterCost) {
@@ -8637,4 +8648,196 @@ TEST(BoundDstJoinTest, DoesNotRewriteFreshDestinationExpand) {
     auto chosen = optimizer.optimize(plan, &catalog, &semantics);
     ASSERT_TRUE(chosen);
     EXPECT_EQ(chosen->tag, PhysicalOpTag::Expand);
+}
+
+namespace {
+
+std::shared_ptr<GraphSchema> makeFixedChainSchema() {
+    auto schema = std::make_shared<GraphSchema>();
+    const std::pair<LabelId, const char*> labels[] = {
+        {LabelId{1}, "Person"}, {LabelId{2}, "City"}, {LabelId{3}, "Country"}};
+    for (const auto& [id, name] : labels) {
+        LabelDef label;
+        label.id = id;
+        label.name = name;
+        schema->labels[id] = label;
+    }
+    const std::pair<EdgeLabelId, const char*> edge_labels[] = {{EdgeLabelId{7}, "IS_LOCATED_IN"},
+                                                               {EdgeLabelId{8}, "IS_PART_OF"}};
+    for (const auto& [id, name] : edge_labels) {
+        EdgeLabelDef label;
+        label.id = id;
+        label.name = name;
+        schema->edge_labels[id] = label;
+    }
+    return schema;
+}
+
+/// person(p) -[:IS_LOCATED_IN]-> city(city) -[:IS_PART_OF]-> country(country)
+BoundLogicalOperator makeFixedChainPlan(bool undirected = false, bool index_source = false, bool single_hop = false) {
+    auto scan = makeLabelScanWithLabel("p", 0, LabelId{1});
+    auto& scan_op = std::get<BoundLabelScanOp>(scan);
+    scan_op.slot_id = SlotId{1};
+    scan_op.index_scan = index_source;
+
+    auto inner = std::make_unique<BoundExpandOp>();
+    inner->src_variable = "p";
+    inner->src_column_index = 0;
+    inner->src_slot_id = SlotId{1};
+    inner->edge_variable = "e0";
+    inner->edge_column_index = 1;
+    inner->edge_slot_id = SlotId{2};
+    inner->dst_variable = "city";
+    inner->dst_column_index = 2;
+    inner->dst_slot_id = SlotId{3};
+    inner->edge_label_ids = {EdgeLabelId{7}};
+    inner->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    inner->dst_label_ids = {LabelId{2}};
+    inner->child = std::move(scan);
+    if (single_hop)
+        return inner;
+
+    auto outer = std::make_unique<BoundExpandOp>();
+    outer->src_variable = "city";
+    outer->src_column_index = 2;
+    outer->src_slot_id = SlotId{3};
+    outer->edge_variable = "e1";
+    outer->edge_column_index = 3;
+    outer->edge_slot_id = SlotId{4};
+    outer->dst_variable = "country";
+    outer->dst_column_index = 4;
+    outer->dst_slot_id = SlotId{5};
+    outer->edge_label_ids = {EdgeLabelId{8}};
+    outer->direction =
+        undirected ? cypher::RelationshipDirection::UNDIRECTED : cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    outer->dst_label_ids = {LabelId{3}};
+    outer->child = std::move(inner);
+    return outer;
+}
+
+} // namespace
+
+TEST(GenerateFixedChainDestinationAnchorTest, ProducesReverseChainAndRestoresSchema) {
+    auto schema = makeFixedChainSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{1}, 1000);
+    catalog.setLabelStats(LabelId{2}, 100);
+    catalog.setLabelStats(LabelId{3}, 10);
+
+    Memo memo;
+    memo.setCatalog(&catalog);
+    memo.setCommuteSafe(true);
+    BoundLogicalOperator root = makeFixedChainPlan();
+    GroupId gid = memo.copyIn(root);
+    GroupExpr& outer = memo.getExpr(memo.getGroup(gid).logical_exprs.front());
+
+    GenerateFixedChainDestinationAnchorRule rule;
+    auto produced = rule.substitute(outer, memo);
+    ASSERT_EQ(produced.size(), 1u);
+    ASSERT_EQ(produced[0]->group_id, gid);
+
+    const auto* project = std::get_if<std::unique_ptr<BoundProjectOp>>(&produced[0]->op);
+    ASSERT_TRUE(project && *project);
+    ASSERT_EQ((*project)->items.size(), 5u);
+    const char* aliases[] = {"p", "e0", "city", "e1", "country"};
+    for (size_t i = 0; i < 5; ++i)
+        EXPECT_EQ((*project)->items[i].alias, aliases[i]) << i;
+    EXPECT_EQ((*project)->items[0].slot, SlotId{1});
+    EXPECT_EQ((*project)->items[4].slot, SlotId{5});
+
+    ASSERT_EQ(produced[0]->child_groups.size(), 1u);
+    GroupExpr& reverse_inner = memo.getExpr(memo.getGroup(produced[0]->child_groups[0]).logical_exprs.back());
+    const auto* inner = std::get_if<std::unique_ptr<BoundExpandOp>>(&reverse_inner.op);
+    ASSERT_TRUE(inner && *inner);
+    EXPECT_EQ((*inner)->src_variable, "city");
+    EXPECT_EQ((*inner)->dst_variable, "p");
+    EXPECT_EQ((*inner)->direction, cypher::RelationshipDirection::RIGHT_TO_LEFT);
+    EXPECT_EQ((*inner)->edge_label_ids, (std::vector<EdgeLabelId>{EdgeLabelId{7}}));
+    EXPECT_EQ((*inner)->dst_label_ids, (std::vector<LabelId>{LabelId{1}}));
+
+    ASSERT_EQ(reverse_inner.child_groups.size(), 1u);
+    GroupExpr& reverse_outer = memo.getExpr(memo.getGroup(reverse_inner.child_groups[0]).logical_exprs.back());
+    const auto* outer_reverse = std::get_if<std::unique_ptr<BoundExpandOp>>(&reverse_outer.op);
+    ASSERT_TRUE(outer_reverse && *outer_reverse);
+    EXPECT_EQ((*outer_reverse)->src_variable, "country");
+    EXPECT_EQ((*outer_reverse)->dst_variable, "city");
+    EXPECT_EQ((*outer_reverse)->direction, cypher::RelationshipDirection::RIGHT_TO_LEFT);
+    EXPECT_EQ((*outer_reverse)->edge_label_ids, (std::vector<EdgeLabelId>{EdgeLabelId{8}}));
+    EXPECT_EQ((*outer_reverse)->dst_label_ids, (std::vector<LabelId>{LabelId{2}}));
+
+    ASSERT_EQ(reverse_outer.child_groups.size(), 1u);
+    Group& anchor_group = memo.getGroup(reverse_outer.child_groups[0]);
+    ASSERT_EQ(anchor_group.logical_exprs.size(), 1u);
+    const auto* anchor = std::get_if<BoundLabelScanOp>(&memo.getExpr(anchor_group.logical_exprs.back()).op);
+    ASSERT_TRUE(anchor != nullptr);
+    EXPECT_EQ(anchor->variable, "country");
+    EXPECT_EQ(anchor->label_ids, (std::vector<LabelId>{LabelId{3}}));
+    EXPECT_EQ(anchor->slot_id, SlotId{5});
+    EXPECT_FALSE(anchor->index_scan) << "the rule must leave access-path choice to existing rules";
+}
+
+TEST(GenerateFixedChainDestinationAnchorTest, RefusesLargerOrUnknownDestination) {
+    auto schema = makeFixedChainSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{1}, 1000);
+    catalog.setLabelStats(LabelId{2}, 100);
+    catalog.setLabelStats(LabelId{3}, 10);
+    GenerateFixedChainDestinationAnchorRule rule;
+
+    auto refuses = [&](const catalog::Catalog& current, BoundLogicalOperator root) {
+        Memo memo;
+        memo.setCatalog(&current);
+        memo.setCommuteSafe(true);
+        GroupId gid = memo.copyIn(root);
+        GroupExpr& expr = memo.getExpr(memo.getGroup(gid).logical_exprs.front());
+        return rule.substitute(expr, memo).empty();
+    };
+
+    catalog::Catalog larger_destination;
+    larger_destination.load(makeFixedChainSchema());
+    larger_destination.setLabelStats(LabelId{1}, 10);
+    larger_destination.setLabelStats(LabelId{2}, 100);
+    larger_destination.setLabelStats(LabelId{3}, 1000);
+    EXPECT_TRUE(refuses(larger_destination, makeFixedChainPlan()));
+
+    catalog::Catalog unknown;
+    unknown.load(makeFixedChainSchema());
+    EXPECT_TRUE(refuses(unknown, makeFixedChainPlan()));
+    EXPECT_TRUE(refuses(catalog, makeFixedChainPlan(/*undirected=*/true)));
+    EXPECT_TRUE(refuses(catalog, makeFixedChainPlan(false, /*index_source=*/true)));
+    EXPECT_TRUE(refuses(catalog, makeFixedChainPlan(false, false, /*single_hop=*/true)));
+
+    ScopedEnv off(config::kEnvFixedChainAnchorOff, "1");
+    EXPECT_TRUE(refuses(catalog, makeFixedChainPlan()));
+}
+
+TEST(GenerateFixedChainDestinationAnchorTest, CboSelectsTheDestinationAnchoredChain) {
+    auto schema = makeFixedChainSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{1}, 65645);
+    catalog.setLabelStats(LabelId{2}, 1343);
+    catalog.setLabelStats(LabelId{3}, 111);
+    catalog.setEdgeLabelStats(EdgeLabelId{7}, 29374771, 0.0);
+    catalog.setEdgeLabelStats(EdgeLabelId{8}, 1454, 0.0);
+
+    BoundLogicalPlan plan;
+    plan.root = makeFixedChainPlan();
+    binder::SlotSemanticMap semantics;
+    QueryOptimizer optimizer;
+    auto chosen = optimizer.optimize(plan, &catalog, &semantics);
+    ASSERT_TRUE(chosen);
+    EXPECT_EQ(chosen->tag, PhysicalOpTag::Project)
+        << "the destination-anchored chain candidate must win when the destination label is smaller";
+
+    // With the candidate disabled the original Person-anchored chain remains.
+    ScopedEnv off(config::kEnvFixedChainAnchorOff, "1");
+    BoundLogicalPlan fallback_plan;
+    fallback_plan.root = makeFixedChainPlan();
+    QueryOptimizer fallback_optimizer;
+    auto fallback = fallback_optimizer.optimize(fallback_plan, &catalog, &semantics);
+    ASSERT_TRUE(fallback);
+    EXPECT_EQ(fallback->tag, PhysicalOpTag::Expand);
 }

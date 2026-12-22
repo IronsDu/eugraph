@@ -839,3 +839,43 @@ SF10 #25（`MATCH (p1:Person {id:8599})-[:KNOWS]->(p2:Person) MATCH
 **1743.8 ms**，开启候选 min **94.4 ms** / p50 **98.0 ms**。修复前最终
 bound-dst Expand 的 `wtSearchNear` 为 **4,466,850**（self 约 1.65 s），修复后
 为 **3,074**，执行时间约 **93 ms**。
+
+## Fixed-chain 目的端锚定候选（#408）
+
+`GenerateFixedChainDestinationAnchor` 处理至少两跳的线性固定长度 Expand 链：
+起点必须是单一 plain `LabelScan`，每条 Expand 都是有向、显式边类型、单一目的
+标签且绑定/slot 唯一；目的标签顶点数必须小于源标签顶点数。规则只生成等价
+CBO 候选，不强制替换：
+
+```text
+LabelScan(Person) -> Expand(Person -> City) -> Expand(City -> Country)
+  ==>
+Project(恢复原输出列序/slot)
+  -> Expand(City <- Country) -> Expand(Person <- City)
+  -> LabelScan(Country)
+```
+
+反向链的每条 Expand 交换 src/dst、翻转方向，并把原 source 端标签作为新的
+`dst_label_ids`；根 `Project` 恢复 binder 输出列顺序和 slot，保证父组与 RBO
+fallback 的位置不变。访问路径（LabelScan/IndexScan）仍由新锚点组内既有规则
+独立选择；physical 不重新判断。`EUGRAPH_FIXED_CHAIN_ANCHOR_OFF` 可关闭该候选
+做同二进制 A/B。
+
+为让 CBO 看见“大标签驱动的逐行邻接 seek”和“小标签锚点”的成本差异，
+`CostModel` 的 Expand local cost 在输出行数之外增加输入行数的源邻接访问项
+（系数 5；对应 0.4–0.6 µs WT `search_near` 与约 0.1 µs 行扫描的实测比值
+量级，保持保守）。VLE/MultiExpand 的成本公式不在本次改动范围。
+
+SF10 #32（`MATCH (p:Person)-[:IS_LOCATED_IN]->(city:City)-[:IS_PART_OF]->(country:Country)
+RETURN country.name AS country, count(p) AS personCount ORDER BY personCount DESC LIMIT 10`）
+同二进制交错 A/B（同机、同一份 SF10 数据的两个只读副本，8 compute / 4 IO、
+2048MB WT cache、`--wt-txn-sync none`，关闭/开启候选；warmup 5 轮 + 实测 10 轮，
+结果均为 10 行且一致）：
+
+- 关闭候选（forward `Person` 驱动）：min **210.6 ms** / p50 **215.6 ms**
+- 开启候选（`Country` 驱动）：min **74.2 ms** / p50 **75.6 ms**
+- PROFILE 热点：`Expand(p -> city)` self 约 **146.8 ms**、`wtSearchNear=65,645`；
+  开启后两个反向 Expand 的 `wtSearchNear` 分别为 **111 + 1,343**。
+
+第一阶段目标（≤100 ms）达成；剩余时间主要在 `ProjectionExtract` 的属性读取，
+不继续用特化/缓存解决。
