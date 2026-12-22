@@ -3769,9 +3769,9 @@ TEST(GenerateSharedAnchorExpandRuleTest, ProducesReorderAndJoinCandidates) {
     ASSERT_NE(*join, nullptr);
     EXPECT_EQ((*join)->join_conditions.size(), 2u);
 
-    setenv(config::kEnvSharedAnchorExpandOff, "1", 1);
+    eugraph::test::setEnv(config::kEnvSharedAnchorExpandOff, "1", 1);
     EXPECT_TRUE(rule.substitute(outer, memo).empty());
-    unsetenv(config::kEnvSharedAnchorExpandOff);
+    eugraph::test::unsetEnv(config::kEnvSharedAnchorExpandOff);
 }
 
 TEST(ImplRuleTest, HashJoinCandidateRequiresEqualityConditions) {
@@ -5382,11 +5382,11 @@ TEST(CostModelTest, HashJoinAllowBuildSpillBypassesPositiveBudget) {
     std::string old_value = old ? old : "";
     auto restore_budget = [&]() {
         if (old)
-            setenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", old_value.c_str(), 1);
+            eugraph::test::setEnv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", old_value.c_str(), 1);
         else
-            unsetenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS");
+            eugraph::test::unsetEnv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS");
     };
-    setenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", "1", 1);
+    eugraph::test::setEnv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", "1", 1);
 
     EXPECT_TRUE(findLocalCost(PhysicalOpTag::HashJoin, group_lp, {small, large}, &plain).isInfinity());
     const Cost spill_cost = findLocalCost(PhysicalOpTag::HashJoin, group_lp, {small, large}, &spillable);
@@ -5394,7 +5394,7 @@ TEST(CostModelTest, HashJoinAllowBuildSpillBypassesPositiveBudget) {
     EXPECT_DOUBLE_EQ(spill_cost.value(), 1.1 * 20.0 + 2.0);
 
     // 0 is the explicit "disable HashJoin" switch, not a tiny budget.
-    setenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", "0", 1);
+    eugraph::test::setEnv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", "0", 1);
     EXPECT_TRUE(findLocalCost(PhysicalOpTag::HashJoin, group_lp, {small, large}, &spillable).isInfinity());
     restore_budget();
 }
@@ -7435,13 +7435,13 @@ public:
             had_old_ = true;
             old_ = old;
         }
-        setenv(name_.c_str(), "1", 1);
+        eugraph::test::setEnv(name_.c_str(), "1", 1);
     }
     ~ScopedCboOff() {
         if (had_old_)
-            setenv(name_.c_str(), old_.c_str(), 1);
+            eugraph::test::setEnv(name_.c_str(), old_.c_str(), 1);
         else
-            unsetenv(name_.c_str());
+            eugraph::test::unsetEnv(name_.c_str());
     }
     ScopedCboOff(const ScopedCboOff&) = delete;
     ScopedCboOff& operator=(const ScopedCboOff&) = delete;
@@ -8530,13 +8530,13 @@ struct ScopedEnv {
     ScopedEnv(std::string n, const char* value) : name(std::move(n)) {
         if (const char* old = std::getenv(name.c_str()))
             old_value = old;
-        setenv(name.c_str(), value, 1);
+        eugraph::test::setEnv(name.c_str(), value, 1);
     }
     ~ScopedEnv() {
         if (old_value)
-            setenv(name.c_str(), old_value->c_str(), 1);
+            eugraph::test::setEnv(name.c_str(), old_value->c_str(), 1);
         else
-            unsetenv(name.c_str());
+            eugraph::test::unsetEnv(name.c_str());
     }
 };
 
