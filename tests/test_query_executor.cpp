@@ -14391,6 +14391,53 @@ TEST_F(QueryExecutorTest, GenericHashJoinThreeKeysExercisesOverflowKeyStorage) {
     EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
 }
 
+TEST_F(QueryExecutorTest, HashJoinF14FallbackMatchesLegacyResults) {
+    ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name:'same'}), (b:Person {name:'same'}), "
+                                     "(c:Person {name:'other'}), (d:Person)")
+                    .error.empty());
+    async_meta_->setLabelVertexCount(PERSON_LABEL, 4);
+
+    const std::string query = "MATCH (a:Person), (b:Person) WHERE a.name = b.name RETURN count(*) AS c";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+
+    auto run_profiled = [&](const char* table_mode) {
+        auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+        ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+        ASSERT_TRUE(ctx->profile_requested);
+        ctx->startProfileExecution();
+        int64_t count = -1;
+        blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+            while (auto chunk = co_await ctx->gen.next()) {
+                for (auto& row : eugraph::test::chunkToRows(*chunk)) {
+                    if (!row.empty() && std::holds_alternative<int64_t>(row[0]))
+                        count = std::get<int64_t>(row[0]);
+                }
+            }
+        }));
+        EXPECT_EQ(count, 5);
+        const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+        bool saw_hash_join = false;
+        std::function<void(const ProfileNode&)> walk = [&](const ProfileNode& node) {
+            if (node.operator_type == "HashJoin") {
+                saw_hash_join = true;
+                EXPECT_NE(node.details.find(std::string("table=") + table_mode), std::string::npos) << node.details;
+            }
+            for (const auto& child : node.children)
+                walk(*child);
+        };
+        for (const auto& root : profile.roots)
+            walk(*root);
+        EXPECT_TRUE(saw_hash_join);
+    };
+
+    {
+        ScopedEnvVar off("EUGRAPH_HASH_JOIN_FLAT_OFF", "1");
+        run_profiled("chained");
+    }
+    run_profiled("f14");
+}
+
 TEST_F(QueryExecutorTest, CrossWithMultiKeyEquiJoinExtractsAllKeys) {
     ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name:'a'}), (b:Person {name:'b'}), "
                                      "(c:Person {name:'c'}), "

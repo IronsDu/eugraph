@@ -1,13 +1,18 @@
 #include "query/physical_plan/operator/hash_join_physical_op.hpp"
 
+#include "common/config/env_vars.hpp"
 #include "common/types/query_error.hpp"
 #include "query/dataset/memory_size.hpp"
 #include "query/physical_plan/spill/spill_memory_manager.hpp"
 #include "query/physical_plan/spill/spillable_row_store.hpp"
 
+#include <folly/container/F14Map.h>
+
 #include <array>
+#include <cstdlib>
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -180,9 +185,36 @@ std::vector<Value> rowFromChunk(const DataChunk& chunk, size_t row) {
     return values;
 }
 
+using Rows = std::vector<std::vector<Value>>;
+using FlatHashTable = folly::F14FastMap<Key, Rows, KeyHash, KeyEq>;
+using LegacyHashTable = std::unordered_map<Key, Rows, KeyHash, KeyEq>;
+
+/// Grow the F14 table by roughly 1.25x instead of letting it pick a larger
+/// capacity step. The value vector carries the full Key/Rows pair, so F14's
+/// default growth can leave a large untracked capacity slack and a large
+/// old+new copy peak. Bounded growth keeps the retained table within the
+/// per-key memory charge while keeping the rehash copy volume small.
+template <typename HashTable> void ensureInsertCapacity(HashTable& table) {
+    if constexpr (std::is_same_v<HashTable, FlatHashTable>) {
+        if (table.size() + 1 > table.bucket_count()) {
+            const size_t current = table.bucket_count();
+            const size_t growth = current / 4 > 8 ? current / 4 : 8;
+            table.reserve(current + growth);
+        }
+    }
+}
+
+/// Release the table's retained capacity, not only its entries. F14's clear()
+/// keeps its chunk storage, which would leave memory untracked between Grace
+/// partitions after memory.reset().
+template <typename HashTable> void releaseHashTable(HashTable& table) {
+    HashTable empty;
+    empty.swap(table);
+}
+
 } // namespace
 
-folly::coro::AsyncGenerator<DataChunk> HashJoinPhysicalOp::executeChunk() {
+template <typename HashTable> folly::coro::AsyncGenerator<DataChunk> HashJoinPhysicalOp::executeChunkWithTable() {
     // The build side is materialized; the other side is streamed. The planner
     // chooses the smaller side as build and passes an upper bound so a bad
     // estimate cannot silently consume all memory.
@@ -191,7 +223,6 @@ folly::coro::AsyncGenerator<DataChunk> HashJoinPhysicalOp::executeChunk() {
     const auto& build_key_cols = build_left_ ? left_key_cols_ : right_key_cols_;
     const auto& probe_key_cols = build_left_ ? right_key_cols_ : left_key_cols_;
 
-    using HashTable = std::unordered_map<Key, std::vector<std::vector<Value>>, KeyHash, KeyEq>;
     HashTable hash_table;
     MemoryReservation memory(memoryTracker(), 0, MemoryClass::OperatorState);
     constexpr uint64_t kHashMapKeyOverhead = 64;
@@ -273,6 +304,7 @@ folly::coro::AsyncGenerator<DataChunk> HashJoinPhysicalOp::executeChunk() {
                 break;
             }
             if (new_key) {
+                ensureInsertCapacity(hash_table);
                 auto [it, inserted] = hash_table.try_emplace(std::move(key));
                 it->second.push_back(std::move(vals));
             } else {
@@ -303,7 +335,7 @@ folly::coro::AsyncGenerator<DataChunk> HashJoinPhysicalOp::executeChunk() {
             for (auto& values : rows)
                 co_await build_store->appendRow(partition, std::move(values));
         }
-        hash_table.clear();
+        releaseHashTable(hash_table);
         memory.reset();
         if (spill_state) {
             spill_state->setActual(0);
@@ -363,7 +395,7 @@ folly::coro::AsyncGenerator<DataChunk> HashJoinPhysicalOp::executeChunk() {
         while (!jobs.empty()) {
             PartitionJob job = std::move(jobs.back());
             jobs.pop_back();
-            hash_table.clear();
+            releaseHashTable(hash_table);
             memory.reset();
             if (spill_state) {
                 spill_state->setActual(0);
@@ -398,6 +430,7 @@ folly::coro::AsyncGenerator<DataChunk> HashJoinPhysicalOp::executeChunk() {
                         break;
                     }
                     if (new_key) {
+                        ensureInsertCapacity(hash_table);
                         auto [it, inserted] = hash_table.try_emplace(std::move(key));
                         it->second.push_back(std::move(*row));
                     } else {
@@ -409,7 +442,7 @@ folly::coro::AsyncGenerator<DataChunk> HashJoinPhysicalOp::executeChunk() {
             }
 
             if (!fits) {
-                hash_table.clear();
+                releaseHashTable(hash_table);
                 memory.reset();
                 if (spill_state) {
                     spill_state->setActual(0);
@@ -496,7 +529,7 @@ folly::coro::AsyncGenerator<DataChunk> HashJoinPhysicalOp::executeChunk() {
             }
             job.build_store->release(job.partition);
             job.probe_store->release(job.partition);
-            hash_table.clear();
+            releaseHashTable(hash_table);
             memory.reset();
             if (spill_state) {
                 spill_state->setActual(0);
@@ -556,6 +589,18 @@ folly::coro::AsyncGenerator<DataChunk> HashJoinPhysicalOp::executeChunk() {
             co_yield std::move(output);
         }
     }
+}
+
+folly::coro::AsyncGenerator<DataChunk> HashJoinPhysicalOp::executeChunk() {
+    const bool use_flat = std::getenv(config::kEnvHashJoinFlatOff) == nullptr;
+    flat_table_ = use_flat;
+    if (use_flat)
+        return executeChunkWithTable<FlatHashTable>();
+    return executeChunkWithTable<LegacyHashTable>();
+}
+
+std::string HashJoinPhysicalOp::profileDetails() const {
+    return std::string("HashJoin(table=") + (flat_table_ ? "f14" : "chained") + ")";
 }
 
 } // namespace compute

@@ -805,10 +805,23 @@ SF10 #33 验证（`MATCH (p:Person)-[:HAS_INTEREST]->(t:Tag) WITH p,t MATCH
 - #417 的 HashJoin 执行优化（探测 key 复用、<=2 key 内联存储）后，profile 中
   HashJoin self 降至 **31.2–31.5s**，query memory peak 约 601.9MB；热态单次查询约
   **38.6s**，冷态 profile 约 49.6s。与 Neo4j（约 21s）仍有差距。
-- 当前 HashJoin 的主要剩余成本仍是哈希表探测（perf 采样约 73% 在
-  `std::_Hashtable` 相关路径），不是 key 分配本身；计划形状已经消除 bound-dst
-  的 89M 次逐行存储 seek，后续应继续优化 HashJoin 表结构/列裁剪，而不是回到
-  runtime cache。上述为 profile 级证据，正式同二进制交错 A/B 留待交付验证。
+- HashJoin build/probe 默认后端改为 `folly::F14FastMap<Key, Rows>`（`#413`）；
+  `EUGRAPH_HASH_JOIN_FLAT_OFF=1` 可切回旧 `std::unordered_map` 做同二进制 A/B，
+  PROFILE 以 `HashJoin(table=f14|chained)` 标识。F14 表在插入前按约 1.25× 显式
+  `reserve`，避免默认大步扩容留下的容量余量；#33 实测保留表分配约 280.9MB，
+  低于现有每-key 计费（约 294.8MB）。
+- 同一 release 二进制、两份只读 reflink SF10 数据副本、warmup 1 + 3 轮交错
+  PROFILE 测量（min / p50）：
+
+  | 后端 | HashJoin self | wall | 结果 | queryMemPeak | spill |
+  |---|---:|---:|---:|---:|---:|
+  | chained（旧） | 33.49 / 33.83s | 41.83 / 43.33s | 3,535,566 | 601.9MB | 0 |
+  | f14（新） | **19.04 / 19.04s** | **27.87 / 28.51s** | 3,535,566 | 601.9MB | 0 |
+
+  两种后端都执行了 89,347,772 行 probe 输入，结果与计划不变。F14 扩容时旧/新表
+  短暂并存，进程 VmHWM 比 chained 高约 0.3GB（未计入 queryMemPeak）；账本与
+  spill 判断仍按保留容量/行数据计费。当前剩余差距主要仍需重新采样确认热点，
+  下一步候选是 build 行紧凑化/列裁剪，而不是回到 runtime cache。
 
 ## Shared-anchor Expand 链重排候选（#409）
 

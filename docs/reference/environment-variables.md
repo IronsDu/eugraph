@@ -62,6 +62,7 @@
 | `EUGRAPH_INDEX_BACKFILL_BATCH` | 20000 | 索引回填 | 索引回填事务的行数；上限 1,000,000 | 0 或非法值回退默认 |
 | `EUGRAPH_INDEX_PIN_WAIT_TIMEOUT_MS` | 0 | 索引构建 | SCAN 前等待旧 schema pin 的上限；0=无限等待 | 超时索引置 ERROR，不扫描数据 |
 | `EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS` | 1000000 | 查询规划 | 通用 HashJoin 构建侧最大估算行数；0=禁用 HashJoin | 超限回退 CrossProduct+Filter；运行期超限报错避免 OOM。去相关 count-left-join 与 bound-dst 候选可由 optimizer descriptor（`allow_build_spill`）在正预算下绕过该行数上限并走运行期 spill；0 仍为硬禁用。见 #419 |
+| `EUGRAPH_HASH_JOIN_FLAT_OFF` | 关闭 | HashJoin 执行 | 值非空时改用旧的 chained `std::unordered_map` 后端；默认使用 `folly::F14FastMap` | 同二进制 A/B/回退用；结果不变，只影响执行实现；PROFILE 以 `table=f14` / `table=chained` 标识实际后端 |
 | `EUGRAPH_QUERY_MEMORY_BYTES` | 1073741824（1 GiB） | 启动时（server 配置，覆盖 JSON `query.memory.limit`） | 单语句已接入算子工作集的硬上限；整数字节或 size 字符串（如 `1GiB`）；0=不限 | 阶段 0 已接入 Sort/Aggregate/Distinct/HashJoin/DynamicIndexJoin；超限报 `MemoryLimitExceeded` |
 | `EUGRAPH_GLOBAL_QUERY_MEMORY_BYTES` | 4294967296（4 GiB） | 启动时（server 配置，覆盖 JSON `query.memory.global_limit`） | 进程内全部语句合计的工作集硬上限；0=不限 | 多图共享；超限报 `MemoryLimitExceeded` |
 | `EUGRAPH_SPILL_DIR` | `<data_dir>/spill` | 启动时（server 配置，覆盖 JSON `query.spill.dir`） | spill 临时文件根目录 | Sort / HashJoin / DynamicIndexJoin / Distinct / Aggregate 已使用；临时文件按语句清理 |

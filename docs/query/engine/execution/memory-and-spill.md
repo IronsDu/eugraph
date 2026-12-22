@@ -565,6 +565,15 @@ Spill 不是 OS 换页/swap，也不是把整条查询 dump 到磁盘：算子�
 
 ### 6.2 HashJoin
 
+- **当前实现（执行层）**：build hash table 默认使用 `folly::F14FastMap<Key, Rows>`；
+  `EUGRAPH_HASH_JOIN_FLAT_OFF`（非空）切回旧的 `std::unordered_map` 后端，用于同二进制
+  A/B。两条后端共享同一份 build/probe/Grace 代码，`PROFILE` 用
+  `HashJoin(table=f14|chained)` 标记实际后端。F14 的 `clear()` 保留容量，Grace 分区
+  结束时以空表 `swap` 释放容量并同步归还内存账本；扩容前按约 1.25× 显式
+  `reserve`，避免 F14 默认大步扩容留下预算之外的容量余量。保留容量仍按现有
+  每-key 估算计入内存账本，内存预算与 spill 触发逻辑不变，默认预算下 #33 不触发
+  spill。已知限制：重哈希时旧/新表会短暂并存，进程 VmHWM 可高于账本峰值
+  （#33 约 +0.3GB），该瞬时峰值当前未单独记账。
 - **当前实现**：build 在预算内保持内存 hash table 快路径；预算/grant 不足时切换到
   Grace Hash Join：build/probe 按 join key hash 写入 16 个 `SpillableRowStore` 分区
   （null key 在分区前过滤，两侧输入各消费一次），逐分区加载 build hash table 并探测

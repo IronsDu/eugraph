@@ -128,6 +128,9 @@ inline constexpr const char* kEnvIndexBackfillBatch = "EUGRAPH_INDEX_BACKFILL_BA
 inline constexpr const char* kEnvIndexPinWaitTimeoutMs = "EUGRAPH_INDEX_PIN_WAIT_TIMEOUT_MS";
 /// 通用 HashJoin 构建侧行数上限；0 表示由 planner 关闭 HashJoin（保守回退）。
 inline constexpr const char* kEnvHashJoinMaxBuildRows = "EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS";
+/// A/B diagnostic: when set, disable the F14 HashJoin index and use the
+/// legacy node-based std::unordered_map backend instead. Unset uses F14.
+inline constexpr const char* kEnvHashJoinFlatOff = "EUGRAPH_HASH_JOIN_FLAT_OFF";
 /// Server-level memory/spill configuration overrides (read at startup by
 /// server_config.cpp; see docs/reference/environment-variables.md).
 inline constexpr const char* kEnvQueryMemoryBytes = "EUGRAPH_QUERY_MEMORY_BYTES";
