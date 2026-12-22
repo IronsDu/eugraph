@@ -303,6 +303,10 @@ public:
     return visitChildren(ctx);
   }
 
+  virtual std::any visitPatternExists(CypherParser::PatternExistsContext *ctx) override {
+    return visitChildren(ctx);
+  }
+
   virtual std::any visitInvocationName(CypherParser::InvocationNameContext *ctx) override {
     return visitChildren(ctx);
   }

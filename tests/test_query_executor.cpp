@@ -6756,6 +6756,74 @@ TEST_F(QueryExecutorTest, ExistsFullSubqueryInReturnError) {
     EXPECT_FALSE(result.error.empty());
 }
 
+TEST_F(QueryExecutorTest, ExistsPatternPredicateSyntaxTopLevel) {
+    insertExistsTestGraph(*sync_data_, PERSON_LABEL, KNOWS_LABEL);
+    auto out = execSync(*executor_, "MATCH (n:Person) WHERE EXISTS((n)-[:KNOWS]->(:Person)) "
+                                    "RETURN n.name AS name ORDER BY name");
+    ASSERT_TRUE(out.error.empty()) << out.error;
+    ASSERT_EQ(out.rows.size(), 3u);
+    EXPECT_EQ(std::get<std::string>(out.rows[0][0]), "name1");
+    EXPECT_EQ(std::get<std::string>(out.rows[1][0]), "name2");
+    EXPECT_EQ(std::get<std::string>(out.rows[2][0]), "name3");
+
+    auto not_out = execSync(*executor_, "MATCH (n:Person) WHERE NOT EXISTS((n)-[:KNOWS]->(:Person)) "
+                                        "RETURN n.name AS name ORDER BY name");
+    ASSERT_TRUE(not_out.error.empty()) << not_out.error;
+    ASSERT_EQ(not_out.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(not_out.rows[0][0]), "name4");
+    EXPECT_EQ(std::get<std::string>(not_out.rows[1][0]), "name5");
+
+    auto projected = execSync(*executor_, "MATCH (n:Person) RETURN n.name AS name, "
+                                          "EXISTS((n)-[:KNOWS]->()) AS has_out ORDER BY name");
+    ASSERT_TRUE(projected.error.empty()) << projected.error;
+    ASSERT_EQ(projected.rows.size(), 5u);
+    const bool expected[] = {true, true, true, false, false};
+    for (size_t i = 0; i < projected.rows.size(); ++i) {
+        ASSERT_TRUE(std::holds_alternative<bool>(projected.rows[i][1])) << "row " << i;
+        EXPECT_EQ(std::get<bool>(projected.rows[i][1]), expected[i]) << "row " << i;
+    }
+}
+
+TEST_F(QueryExecutorTest, ExistsPatternPredicateInListQuantifier) {
+    insertExistsTestGraph(*sync_data_, PERSON_LABEL, KNOWS_LABEL);
+    auto all = execSync(*executor_, "MATCH (n:Person) "
+                                    "WHERE ALL(x IN [n] WHERE EXISTS((x)-[:KNOWS]->())) "
+                                    "RETURN n.name AS name ORDER BY name");
+    ASSERT_TRUE(all.error.empty()) << all.error;
+    ASSERT_EQ(all.rows.size(), 3u);
+    EXPECT_EQ(std::get<std::string>(all.rows[0][0]), "name1");
+    EXPECT_EQ(std::get<std::string>(all.rows[1][0]), "name2");
+    EXPECT_EQ(std::get<std::string>(all.rows[2][0]), "name3");
+
+    auto none = execSync(*executor_, "MATCH (n:Person) "
+                                     "WHERE NONE(x IN [n] WHERE EXISTS((x)-[:KNOWS]->())) "
+                                     "RETURN n.name AS name ORDER BY name");
+    ASSERT_TRUE(none.error.empty()) << none.error;
+    ASSERT_EQ(none.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(none.rows[0][0]), "name4");
+    EXPECT_EQ(std::get<std::string>(none.rows[1][0]), "name5");
+
+    auto anything = execSync(*executor_, "MATCH (n:Person) "
+                                         "WHERE ANY(x IN [n] WHERE EXISTS((x)-[:KNOWS]->())) "
+                                         "RETURN n.name AS name ORDER BY name");
+    ASSERT_TRUE(anything.error.empty()) << anything.error;
+    ASSERT_EQ(anything.rows.size(), 3u);
+
+    auto single = execSync(*executor_, "MATCH (n:Person) "
+                                       "WHERE SINGLE(x IN [n] WHERE EXISTS((x)-[:KNOWS]->())) "
+                                       "RETURN n.name AS name ORDER BY name");
+    ASSERT_TRUE(single.error.empty()) << single.error;
+    ASSERT_EQ(single.rows.size(), 3u);
+
+    auto paths = execSync(*executor_, "MATCH path = (p1:Person {name:'name1'})-[:KNOWS*1..3]->(p2:Person) "
+                                      "WHERE ALL(p IN nodes(path) WHERE EXISTS((p)-[:KNOWS]-())) "
+                                      "RETURN count(*) AS cnt");
+    ASSERT_TRUE(paths.error.empty()) << paths.error;
+    ASSERT_EQ(paths.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(paths.rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(paths.rows[0][0]), 4);
+}
+
 // ── Bare pattern predicate with two outer-correlated nodes (Pattern1 [12]) ──
 
 TEST_F(QueryExecutorTest, PatternPredicateTwoNodes) {

@@ -128,6 +128,16 @@ public:
     std::unordered_map<std::string, const cypher::Expression*> order_by_alias_subs_;
     std::unordered_map<const cypher::ExistsExpr*, std::tuple<SlotId, std::string, BoundType>> exists_as_list_;
 
+    /// A quantifier whose WHERE predicate is a pure pattern-boolean expression
+    /// is lowered to a per-row filtered list column. bindExpression resolves
+    /// the quantifier AST through this map into the matching size comparison.
+    struct QuantifierPatternList {
+        SlotId slot = INVALID_SLOT_ID;
+        std::string name;
+        BoundType list_type = BoundType::Any();
+    };
+    std::unordered_map<const void*, QuantifierPatternList> quantifier_pattern_lists_;
+
     /// Output columns of synthetic PatternComprehensions hoisted for bare
     /// pattern expressions in projections, keyed by the synthetic AST node.
     /// bindExpression consults this to turn an ExistsExpr placeholder into a
@@ -164,6 +174,10 @@ public:
     std::optional<BoundLogicalOperator>
     bindWhere(const cypher::Expression& pred, BoundLogicalOperator child,
               std::optional<BoundLogicalOperator> extra_filter_child = std::nullopt);
+    /// Hoist quantifiers whose WHERE is a pure pattern-boolean expression into
+    /// filtered-list columns above `child`; bindExpression then rewrites those
+    /// quantifiers to the corresponding size comparison.
+    bool hoistQuantifierPatternPredicates(const cypher::Expression& pred, BoundLogicalOperator& child);
     std::optional<BoundLogicalOperator> bindWith(const cypher::WithClause& with_clause, BoundLogicalOperator child);
     std::optional<BoundLogicalOperator> bindCreate(const cypher::CreateClause& create,
                                                    std::optional<BoundLogicalOperator> child);
