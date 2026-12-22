@@ -122,7 +122,8 @@ int linenoiseHistorySetMaxLen(int len) {
     if (len < history_max_len && history != NULL) {
         for (int i = len; i < history_len; ++i)
             free(history[i]);
-        history_len = len;
+        if (history_len > len)
+            history_len = len;
         char** shrunk = (char**)realloc(history, sizeof(char*) * (size_t)len);
         if (shrunk != NULL)
             history = shrunk;
