@@ -902,7 +902,11 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
 
     // Publish the minimum global group-state reservation before consuming child
     // chunks so sibling spillable operators sharing the query budget cannot hold
-    // memory that Aggregate needs for its single group.
+    // memory that Aggregate needs for its single group. Only global aggregation
+    // (group_keys_.empty()) needs this: its single non-DISTINCT group cannot be
+    // partitioned when tryReserveGroupMemory() fails, whereas grouped aggregate
+    // can spill groups to partitioned stores (processGroupedSpillRow /
+    // convertToSpillMode) and retry even with almost no resident budget.
     if (spill_state && group_keys_.empty())
         spill_state->setRequested(group_fixed_bytes);
 

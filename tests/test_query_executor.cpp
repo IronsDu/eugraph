@@ -4,6 +4,7 @@
 #include "common/types/graph_types.hpp"
 #include "common/types/query_error.hpp"
 #include "common/types/temporal_value.hpp"
+#include "query/dataset/memory_size.hpp"
 #include "query/dataset/row_identity.hpp"
 
 #include "program/server/server_config.hpp"
@@ -16180,4 +16181,54 @@ TEST_F(QueryExecutorTest, DistinctSpillEarlyLimitCleansFiles) {
     ctx.reset();
     if (std::filesystem::exists(spill_root))
         EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "early LIMIT left Distinct spill files behind";
+}
+
+TEST_F(QueryExecutorTest, GlobalAggregatePublishesMinimumBeforeChildSpill) {
+    constexpr size_t kPeople = 120;
+    constexpr size_t kCities = 200;
+    insertWidePeople(kPeople, 64);
+    insertWideCities(kCities, kPeople, 64, /*first_id=*/1000);
+    async_meta_->setLabelVertexCount(PERSON_LABEL, kPeople);
+    async_meta_->setLabelVertexCount(CITY_LABEL, kCities);
+    const std::string query = "MATCH (a:Person), (b:City) WHERE a.name = b.name RETURN count(*) AS c";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+    ASSERT_NE(plan.find("build=left"), std::string::npos) << plan;
+
+    // Exact HashJoin build footprint for this deterministic dataset: the build
+    // chunk has [a VertexRef, a.name string] and the key is [a.name string].
+    // Setting the budget to total + 1 forces the child to consume the entire
+    // statement budget if Aggregate has not reserved its global group first.
+    // Without the pre-publish reservation, HashJoin yields its first chunk
+    // while retaining all build memory and Aggregate fails with
+    // "Aggregate global state cannot fit under the memory budget".
+    uint64_t build_memory = 0;
+    const std::string suffix(64, 'x');
+    for (size_t i = 1; i <= kPeople; ++i) {
+        const std::string name = "person" + std::to_string(i) + suffix;
+        Row build_row;
+        build_row.reserve(2);
+        build_row.push_back(Value(VertexRef{static_cast<VertexId>(i)}));
+        build_row.push_back(Value(std::string(name)));
+        Row key;
+        key.reserve(1);
+        key.push_back(Value(std::string(name)));
+        build_memory += estimateRowBytes(build_row) + 32 + estimateRowBytes(key) + 64;
+    }
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = build_memory + 1;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-aggregate-hashjoin";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), static_cast<int64_t>(kPeople));
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "Aggregate/HashJoin spill files were not cleaned";
 }
