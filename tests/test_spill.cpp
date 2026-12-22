@@ -235,6 +235,31 @@ TEST(SpillContextTest, AppendAfterPartialReadAcrossChunkBoundary) {
     std::filesystem::remove_all(dir);
 }
 
+TEST(SpillContextTest, InterleavedReadWriteAcrossIoWorkersPreservesFile) {
+    const auto dir = makeTempDir("read-append-workers");
+    {
+        IoScheduler io(4);
+        auto context = std::make_shared<SpillContext>(dir.string(), 256 * 1024, &io);
+        auto file = context->createFile("read-append-workers-test");
+        std::string expected;
+        for (int i = 0; i < 64; ++i) {
+            const std::string piece(1, static_cast<char>('a' + (i % 26)));
+            expected += piece;
+            blockingWait(context->append(*file, piece));
+            if (i % 3 == 0)
+                EXPECT_EQ(blockingWait(context->readAt(*file, 0, 1)), std::string(1, expected.front()));
+            if (i % 7 == 0)
+                EXPECT_EQ(blockingWait(context->readAt(*file, 0, static_cast<size_t>(file->size()))), expected);
+        }
+        EXPECT_EQ(file->size(), expected.size());
+        EXPECT_EQ(context->currentBytes(), expected.size());
+        EXPECT_EQ(context->totalWrittenBytes(), expected.size());
+        EXPECT_EQ(std::filesystem::file_size(file->path()), file->size());
+    }
+    EXPECT_TRUE(std::filesystem::is_empty(dir));
+    std::filesystem::remove_all(dir);
+}
+
 TEST(SpillContextTest, QuotaFailureLeavesExplicitErrorAndNoFile) {
     const auto dir = makeTempDir("quota");
     {

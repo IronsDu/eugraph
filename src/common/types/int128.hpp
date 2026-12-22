@@ -7,6 +7,7 @@
 // two-limb implementation covering exactly the operations used by the query
 // engine (comparison, add/sub/mul, signed division/remainder and casts).
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -87,6 +88,10 @@ public:
         const uint64_t hi = high_product + a.hi_ * b.lo_ + a.lo_ * b.hi_;
         return fromLimbs(low_product, hi);
     }
+    // Division and remainder by zero are preconditions (matching native
+    // __int128 UB). Debug builds assert in udivmod(); release builds return 0
+    // rather than trapping, since every engine caller guarantees a non-zero
+    // divisor (range step is validated, remaining divisors are constants).
     friend Int128 operator/(const Int128& a, const Int128& b) noexcept {
         U128 q{};
         U128 r{};
@@ -174,8 +179,10 @@ private:
     static void udivmod(U128 numerator, U128 denominator, U128& quotient, U128& remainder) noexcept {
         quotient = U128{};
         remainder = U128{};
-        if (denominator.hi == 0 && denominator.lo == 0)
+        if (denominator.hi == 0 && denominator.lo == 0) {
+            assert(false && "Int128 division by zero");
             return;
+        }
         for (int bit_index = 127; bit_index >= 0; --bit_index) {
             const uint64_t bit =
                 bit_index >= 64 ? ((numerator.hi >> (bit_index - 64)) & 1ULL) : ((numerator.lo >> bit_index) & 1ULL);
