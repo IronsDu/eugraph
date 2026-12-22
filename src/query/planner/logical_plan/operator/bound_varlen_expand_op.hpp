@@ -62,6 +62,15 @@ struct BoundVarLenExpandOp {
     /// already carries its edges). Physical VLE may skip materialising it and
     /// leave the (unused) output column null.
     bool edge_list_unused = false;
+    /// Optimizer-owned demand descriptor: every row-consuming parent expression
+    /// is a DISTINCT aggregate over a direct Aggregate child and the VLE's
+    /// path/edge outputs are unobserved. Duplicate traversal rows that differ
+    /// only by their path are therefore unobservable, so physical VLE may emit
+    /// each reachable endpoint once per input row while preserving
+    /// relationship-uniqueness. Set only by
+    /// AnnotateVarlenEndpointPruneNormalization; full enumeration is the
+    /// fallback.
+    bool prune_unique_endpoints = false;
     /// shortestPath / allShortestPaths planner hint. The physical planner
     /// emits ShortestPathPhysicalOp for these; VarLenExpandPhysicalOp only
     /// handles ordinary variable-length enumeration.

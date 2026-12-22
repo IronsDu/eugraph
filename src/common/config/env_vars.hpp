@@ -49,6 +49,9 @@ inline constexpr const char* kEnvVleReverseOff = "EUGRAPH_VLE_REVERSE_OFF";
 /// the same binary can compare full PathValue materialization against the
 /// topology-only path. Results must be identical.
 inline constexpr const char* kEnvVlePathTopologyOff = "EUGRAPH_VLE_PATH_TOPOLOGY_OFF";
+/// A/B diagnostic: disable the VLE unique-endpoint pruning descriptor produced
+/// for duplicate-insensitive DISTINCT aggregates. Results must be identical.
+inline constexpr const char* kEnvVleEndpointPruneOff = "EUGRAPH_VLE_ENDPOINT_PRUNE_OFF";
 /// Diagnostic: log the shared-prefix rule's candidate/bail reasons.
 inline constexpr const char* kEnvSharedPrefixDebug = "EUGRAPH_SHARED_PREFIX_DEBUG";
 /// A/B diagnostic: disable the post-CBO endpoint-id hoisting

@@ -70,6 +70,7 @@ std::unique_ptr<ChosenPlan> QueryOptimizer::optimize(binder::BoundLogicalPlan& p
     // barrier; physical lowering absorbs them via absorbed_by_top_n.
     normalization.add(std::make_unique<AnnotateTopNNormalization>());
     normalization.add(std::make_unique<AnnotateVarlenPathTopologyNormalization>());
+    normalization.add(std::make_unique<AnnotateVarlenEndpointPruneNormalization>());
     NormalizationContext normalization_ctx;
     normalization.run(plan.root, normalization_ctx);
     memo_.setCommuteSafe(normalization_ctx.commute_safe);

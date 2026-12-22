@@ -9,6 +9,10 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+
 namespace eugraph {
 namespace compute {
 
@@ -79,6 +83,8 @@ std::string VarLenExpandPhysicalOp::toString() const {
         s += ", pathTopology=1";
     if (edge_list_unused_)
         s += ", edgeList=skipped";
+    if (prune_unique_endpoints_)
+        s += ", endpointPrune=1";
     s += ")";
     return s;
 }
@@ -185,6 +191,10 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
 
     std::unordered_map<VertexId, std::vector<DirectedEdgeEntry>> adjacency_cache;
     std::unordered_map<VertexId, bool> dst_label_cache;
+    // Endpoint-pruning only: cache that we already preloaded a node's
+    // neighbour adjacency. The cache survives input chunks; the graph is
+    // read-only during this traversal.
+    std::unordered_set<VertexId> prune_preloaded_nodes;
 
     auto scanDirected = [&](VertexId vid, Direction scan_dir) -> folly::coro::Task<std::vector<DirectedEdgeEntry>> {
         std::vector<DirectedEdgeEntry> out;
@@ -255,10 +265,10 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
         }
     };
 
-    auto scanAll = [&](VertexId vid) -> folly::coro::Task<std::vector<DirectedEdgeEntry>> {
+    auto ensureAdjacency = [&](VertexId vid) -> folly::coro::Task<const std::vector<DirectedEdgeEntry>*> {
         auto cache_it = adjacency_cache.find(vid);
         if (cache_it != adjacency_cache.end())
-            co_return cache_it->second;
+            co_return &cache_it->second;
         std::vector<DirectedEdgeEntry> result;
         if (split_undirected) {
             auto out = co_await scanDirected(vid, Direction::OUT);
@@ -273,8 +283,14 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
         for (const auto& edge : result)
             neighbors.push_back(edge.neighbor_id);
         co_await preloadDstLabels(neighbors);
-        adjacency_cache.emplace(vid, result);
-        co_return result;
+        auto [inserted_it, inserted] = adjacency_cache.emplace(vid, std::move(result));
+        (void)inserted;
+        co_return &inserted_it->second;
+    };
+
+    auto scanAll = [&](VertexId vid) -> folly::coro::Task<std::vector<DirectedEdgeEntry>> {
+        const auto* edges = co_await ensureAdjacency(vid);
+        co_return *edges;
     };
 
     // Resolve all children of one frontier vertex with one scanEdgesBatch per
@@ -405,6 +421,67 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
             return output;
         };
 
+        auto build_regular_output = [&]() -> DataChunk {
+            DataChunk output;
+            output.columns.reserve(output_types_.size());
+
+            for (size_t c = 0; c < input_cols; ++c) {
+                auto& src_col = chunk->columns[c];
+                if ((src_col.form == VectorForm::FLAT || src_col.form == VectorForm::DICTIONARY) && src_col.buffer) {
+                    SelectionVector mapped;
+                    mapped.is_identity = false;
+                    mapped.indices.reserve(output_buffer.size());
+                    for (const auto& e : output_buffer) {
+                        uint32_t physical = static_cast<uint32_t>(e.src_row);
+                        if (src_col.form == VectorForm::DICTIONARY) {
+                            mapped.indices.push_back(src_col.dict_sel[physical]);
+                        } else {
+                            mapped.indices.push_back(physical);
+                        }
+                    }
+                    mapped.count = output_buffer.size();
+                    output.columns.push_back(Column::dict(src_col.buffer, mapped));
+                } else if (src_col.form == VectorForm::CONSTANT) {
+                    output.columns.push_back(Column::constant(src_col.constant_value));
+                } else {
+                    output.columns.push_back(Column::flat(src_col.type, output_buffer.size()));
+                }
+            }
+
+            for (size_t c = input_cols; c < output_types_.size(); ++c) {
+                output.columns.push_back(Column::flat(output_types_[c].kind, output_buffer.size()));
+            }
+
+            if (!dst_bound_) {
+                for (size_t i = 0; i < output_buffer.size(); ++i) {
+                    size_t dst_col_idx = input_cols;
+                    output.setValue(dst_col_idx, i, Value(VertexRef{output_buffer[i].dst_id}));
+                }
+            }
+            // Fill path column if present. In endpoint-pruning mode path/edge
+            // outputs are unobserved by the eligibility guard; leave them null
+            // rather than constructing a path for the kept representative row.
+            if (!path_var_.empty() && !prune_unique_endpoints_) {
+                size_t path_col_idx = input_cols + (dst_bound_ ? 0 : 1);
+                for (size_t i = 0; i < output_buffer.size(); ++i) {
+                    if (path_topology_only_) {
+                        output.setValue(path_col_idx, i, Value(std::move(output_buffer[i].path_topology)));
+                    } else {
+                        output.setValue(path_col_idx, i, Value(mk<PathValue>(std::move(output_buffer[i].path))));
+                    }
+                }
+            }
+            // Fill edge list column if present
+            if (!edge_var_.empty() && !edge_list_bound_ && !edge_list_unused_ && !prune_unique_endpoints_) {
+                size_t edge_col_idx = input_cols + (dst_bound_ ? 0 : 1) + (path_var_.empty() ? 0 : 1);
+                for (size_t i = 0; i < output_buffer.size(); ++i) {
+                    output.setValue(edge_col_idx, i, Value(mk<ListValue>(std::move(output_buffer[i].edge_list))));
+                }
+            }
+            output.count = output_buffer.size();
+            return output;
+        };
+
         // DFS stack frame
         struct StackFrame {
             VertexId vertex;
@@ -420,6 +497,177 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
             VertexId incoming_physical_src = INVALID_VERTEX_ID;
             VertexId incoming_physical_dst = INVALID_VERTEX_ID;
         };
+
+        if (prune_unique_endpoints_) {
+            // Full-pruning DFS for an endpoint DISTINCT aggregate. For each
+            // input row we emit every reachable endpoint at most once. A node
+            // may still be revisited through different relationship-disjoint
+            // trails; only the emitted row is unique. Per-node adjacency depths
+            // record how many remaining steps were fully explored, so a
+            // relationship whose subtree is already exhausted is skipped.
+            // This is the same shape as Neo4j's
+            // FullPruningVarLengthExpandPipe and, unlike a node-visited BFS,
+            // preserves Cypher relationship uniqueness.
+            struct PruneNodeState {
+                const std::vector<DirectedEdgeEntry>* edges = nullptr;
+                std::vector<uint32_t> depths;
+                bool emitted = false;
+            };
+            struct PruneFrame {
+                VertexId vertex;
+                int depth;
+                PruneNodeState* state;
+                size_t edge_idx;
+                EdgeId incoming_edge_id;
+                size_t parent_edge_idx;
+            };
+
+            std::unordered_map<VertexId, PruneNodeState> states;
+            auto get_state = [&](VertexId vid, bool need_edges) -> folly::coro::Task<PruneNodeState*> {
+                auto it = states.find(vid);
+                if (it != states.end()) {
+                    if (need_edges && it->second.edges == nullptr) {
+                        const auto* edges = co_await ensureAdjacency(vid);
+                        it->second.edges = edges;
+                        it->second.depths.assign(edges->size(), 0);
+                    }
+                    co_return &it->second;
+                }
+                if (!need_edges) {
+                    auto [inserted_it, inserted] = states.emplace(vid, PruneNodeState{});
+                    (void)inserted;
+                    co_return &inserted_it->second;
+                }
+                const auto* edges = co_await ensureAdjacency(vid);
+                auto [inserted_it, inserted] = states.emplace(vid, PruneNodeState{});
+                (void)inserted;
+                inserted_it->second.edges = edges;
+                inserted_it->second.depths.assign(edges->size(), 0);
+                co_return &inserted_it->second;
+            };
+
+            for (size_t src_row = 0; src_row < input_rows; ++src_row) {
+                if (cancelled())
+                    co_return;
+                VertexId src_id = INVALID_VERTEX_ID;
+                if (src_col_idx_ >= 0 && static_cast<size_t>(src_col_idx_) < input_cols)
+                    src_id = vertexIdFromValue(chunk->columns[src_col_idx_].getValue(src_row));
+                if (src_id == INVALID_VERTEX_ID)
+                    continue;
+
+                VertexId bound_dst = INVALID_VERTEX_ID;
+                if (dst_bound_) {
+                    if (dst_col_idx_ < 0 || static_cast<size_t>(dst_col_idx_) >= input_cols)
+                        continue;
+                    bound_dst = vertexIdFromValue(chunk->columns[dst_col_idx_].getValue(src_row));
+                    if (bound_dst == INVALID_VERTEX_ID)
+                        continue;
+                }
+
+                states.clear();
+                std::unordered_set<EdgeVisitKey, EdgeVisitKeyHash> visited_edges;
+                std::vector<PruneFrame> stack;
+                auto* root_state = co_await get_state(src_id, /*need_edges=*/true);
+                if (max_hops_ > 1 && prune_preloaded_nodes.insert(src_id).second)
+                    co_await preloadAdjacency(*root_state->edges);
+                stack.push_back({src_id, 0, root_state, 0, INVALID_EDGE_ID, 0});
+
+                while (!stack.empty()) {
+                    PruneFrame& frame = stack.back();
+                    PruneNodeState& state = *frame.state;
+                    bool pushed_child = false;
+                    if (frame.depth < max_hops_) {
+                        while (frame.edge_idx < state.edges->size()) {
+                            const size_t edge_idx = frame.edge_idx++;
+                            const DirectedEdgeEntry& edge = (*state.edges)[edge_idx];
+                            if (state.depths[edge_idx] >= static_cast<uint32_t>(max_hops_ - frame.depth))
+                                continue;
+                            const EdgeVisitKey edge_key{edge.edge_id};
+                            if (!visited_edges.insert(edge_key).second)
+                                continue;
+                            const int child_depth = frame.depth + 1;
+                            PruneNodeState* child_state =
+                                co_await get_state(edge.neighbor_id, /*need_edges=*/child_depth < max_hops_);
+                            if (child_depth + 1 < max_hops_ && prune_preloaded_nodes.insert(edge.neighbor_id).second)
+                                co_await preloadAdjacency(*child_state->edges);
+                            stack.push_back({edge.neighbor_id, child_depth, child_state, 0, edge.edge_id, edge_idx});
+                            pushed_child = true;
+                            break;
+                        }
+                    }
+                    if (pushed_child)
+                        continue;
+
+                    const VertexId endpoint = frame.vertex;
+                    const int depth = frame.depth;
+                    const EdgeId incoming_edge_id = frame.incoming_edge_id;
+                    const size_t parent_edge_idx = frame.parent_edge_idx;
+                    const bool has_parent = depth > 0;
+                    if (has_parent) {
+                        const int64_t required_steps_from_prev = std::max<int64_t>(0, min_hops_ - depth + 1);
+                        if (required_steps_from_prev <= 1 || state.emitted) {
+                            uint32_t current_depth = 0;
+                            if (depth < max_hops_) {
+                                uint32_t min_depth = std::numeric_limits<uint32_t>::max();
+                                for (size_t i = 0; i < state.edges->size(); ++i) {
+                                    if ((*state.edges)[i].edge_id == incoming_edge_id)
+                                        continue;
+                                    min_depth = std::min(min_depth, state.depths[i]);
+                                }
+                                current_depth = min_depth;
+                            }
+                            const uint32_t cap = static_cast<uint32_t>(max_hops_ + 1);
+                            const uint32_t new_depth = current_depth >= cap ? cap : current_depth + 1;
+                            auto& parent_state = *stack[stack.size() - 2].state;
+                            uint32_t& parent_depth = parent_state.depths[parent_edge_idx];
+                            parent_depth = std::max(parent_depth, new_depth);
+                        }
+                    }
+
+                    bool emit = false;
+                    if (!state.emitted && depth >= min_hops_) {
+                        bool endpoint_ok = true;
+                        if (dst_bound_ && endpoint != bound_dst)
+                            endpoint_ok = false;
+                        if (endpoint_ok) {
+                            if (auto cached = cachedDstLabels(endpoint); cached.has_value())
+                                endpoint_ok = *cached;
+                            else
+                                endpoint_ok = co_await hasDstLabels(endpoint);
+                        }
+                        if (endpoint_ok) {
+                            state.emitted = true;
+                            emit = true;
+                        }
+                    }
+
+                    if (has_parent)
+                        visited_edges.erase(EdgeVisitKey{incoming_edge_id});
+                    stack.pop_back();
+                    if (emit) {
+                        OutputEntry entry;
+                        entry.src_row = src_row;
+                        entry.dst_id = endpoint;
+                        output_buffer.push_back(std::move(entry));
+                        if (output_buffer.size() >= DataChunk::DEFAULT_CAPACITY) {
+                            if (anchored_output_)
+                                co_yield build_anchored_output();
+                            else
+                                co_yield build_regular_output();
+                            output_buffer.clear();
+                        }
+                    }
+                }
+            }
+            if (!output_buffer.empty()) {
+                if (anchored_output_)
+                    co_yield build_anchored_output();
+                else
+                    co_yield build_regular_output();
+                output_buffer.clear();
+            }
+            continue;
+        }
 
         for (size_t src_row = 0; src_row < input_rows; ++src_row) {
             // Heaviest loop in the engine: a single input row can expand into a whole
@@ -716,74 +964,11 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
                         output_buffer.push_back(std::move(entry));
 
                     if (output_buffer.size() >= DataChunk::DEFAULT_CAPACITY) {
-                        if (anchored_output_) {
-                            DataChunk anchored_chunk = build_anchored_output();
-                            co_yield std::move(anchored_chunk);
-                            output_buffer.clear();
-                        } else {
-                            // Build and yield a full DataChunk
-                            DataChunk output;
-                            output.columns.reserve(output_types_.size());
-
-                            for (size_t c = 0; c < input_cols; ++c) {
-                                auto& src_col = chunk->columns[c];
-                                if ((src_col.form == VectorForm::FLAT || src_col.form == VectorForm::DICTIONARY) &&
-                                    src_col.buffer) {
-                                    SelectionVector mapped;
-                                    mapped.is_identity = false;
-                                    mapped.indices.reserve(output_buffer.size());
-                                    for (const auto& e : output_buffer) {
-                                        uint32_t physical = static_cast<uint32_t>(e.src_row);
-                                        if (src_col.form == VectorForm::DICTIONARY) {
-                                            mapped.indices.push_back(src_col.dict_sel[physical]);
-                                        } else {
-                                            mapped.indices.push_back(physical);
-                                        }
-                                    }
-                                    mapped.count = output_buffer.size();
-                                    output.columns.push_back(Column::dict(src_col.buffer, mapped));
-                                } else if (src_col.form == VectorForm::CONSTANT) {
-                                    output.columns.push_back(Column::constant(src_col.constant_value));
-                                } else {
-                                    output.columns.push_back(Column::flat(src_col.type, output_buffer.size()));
-                                }
-                            }
-
-                            for (size_t c = input_cols; c < output_types_.size(); ++c) {
-                                output.columns.push_back(Column::flat(output_types_[c].kind, output_buffer.size()));
-                            }
-
-                            if (!dst_bound_) {
-                                for (size_t i = 0; i < output_buffer.size(); ++i) {
-                                    size_t dst_col_idx = input_cols;
-                                    output.setValue(dst_col_idx, i, Value(VertexRef{output_buffer[i].dst_id}));
-                                }
-                            }
-                            // Fill path column if present
-                            if (!path_var_.empty()) {
-                                size_t path_col_idx = input_cols + (dst_bound_ ? 0 : 1);
-                                for (size_t i = 0; i < output_buffer.size(); ++i) {
-                                    if (path_topology_only_) {
-                                        output.setValue(path_col_idx, i,
-                                                        Value(std::move(output_buffer[i].path_topology)));
-                                    } else {
-                                        output.setValue(path_col_idx, i,
-                                                        Value(mk<PathValue>(std::move(output_buffer[i].path))));
-                                    }
-                                }
-                            }
-                            // Fill edge list column if present
-                            if (!edge_var_.empty() && !edge_list_bound_ && !edge_list_unused_) {
-                                size_t edge_col_idx = input_cols + (dst_bound_ ? 0 : 1) + (path_var_.empty() ? 0 : 1);
-                                for (size_t i = 0; i < output_buffer.size(); ++i) {
-                                    output.setValue(edge_col_idx, i,
-                                                    Value(mk<ListValue>(std::move(output_buffer[i].edge_list))));
-                                }
-                            }
-                            output.count = output_buffer.size();
-                            co_yield std::move(output);
-                            output_buffer.clear();
-                        }
+                        if (anchored_output_)
+                            co_yield build_anchored_output();
+                        else
+                            co_yield build_regular_output();
+                        output_buffer.clear();
                     }
                 }
 
@@ -822,68 +1007,10 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
 
         // Yield remaining output
         if (!output_buffer.empty()) {
-            if (anchored_output_) {
-                DataChunk anchored_chunk = build_anchored_output();
-                co_yield std::move(anchored_chunk);
-            } else {
-                DataChunk output;
-                output.columns.reserve(output_types_.size());
-
-                for (size_t c = 0; c < input_cols; ++c) {
-                    auto& src_col = chunk->columns[c];
-                    if ((src_col.form == VectorForm::FLAT || src_col.form == VectorForm::DICTIONARY) &&
-                        src_col.buffer) {
-                        SelectionVector mapped;
-                        mapped.is_identity = false;
-                        mapped.indices.reserve(output_buffer.size());
-                        for (const auto& e : output_buffer) {
-                            uint32_t physical = static_cast<uint32_t>(e.src_row);
-                            if (src_col.form == VectorForm::DICTIONARY) {
-                                mapped.indices.push_back(src_col.dict_sel[physical]);
-                            } else {
-                                mapped.indices.push_back(physical);
-                            }
-                        }
-                        mapped.count = output_buffer.size();
-                        output.columns.push_back(Column::dict(src_col.buffer, mapped));
-                    } else if (src_col.form == VectorForm::CONSTANT) {
-                        output.columns.push_back(Column::constant(src_col.constant_value));
-                    } else {
-                        output.columns.push_back(Column::flat(src_col.type, output_buffer.size()));
-                    }
-                }
-
-                for (size_t c = input_cols; c < output_types_.size(); ++c) {
-                    output.columns.push_back(Column::flat(output_types_[c].kind, output_buffer.size()));
-                }
-
-                if (!dst_bound_) {
-                    for (size_t i = 0; i < output_buffer.size(); ++i) {
-                        size_t dst_col_idx = input_cols;
-                        output.setValue(dst_col_idx, i, Value(VertexRef{output_buffer[i].dst_id}));
-                    }
-                }
-                // Fill path column if present
-                if (!path_var_.empty()) {
-                    size_t path_col_idx = input_cols + (dst_bound_ ? 0 : 1);
-                    for (size_t i = 0; i < output_buffer.size(); ++i) {
-                        if (path_topology_only_) {
-                            output.setValue(path_col_idx, i, Value(std::move(output_buffer[i].path_topology)));
-                        } else {
-                            output.setValue(path_col_idx, i, Value(mk<PathValue>(std::move(output_buffer[i].path))));
-                        }
-                    }
-                }
-                // Fill edge list column if present
-                if (!edge_var_.empty() && !edge_list_bound_ && !edge_list_unused_) {
-                    size_t edge_col_idx = input_cols + (dst_bound_ ? 0 : 1) + (path_var_.empty() ? 0 : 1);
-                    for (size_t i = 0; i < output_buffer.size(); ++i) {
-                        output.setValue(edge_col_idx, i, Value(mk<ListValue>(std::move(output_buffer[i].edge_list))));
-                    }
-                }
-                output.count = output_buffer.size();
-                co_yield std::move(output);
-            }
+            if (anchored_output_)
+                co_yield build_anchored_output();
+            else
+                co_yield build_regular_output();
         }
     }
 }
@@ -917,6 +1044,8 @@ void VarLenExpandPhysicalOp::explain(ExplainNode& node, const ExplainContext& ct
         node.details.push_back("pathTopology=1");
     if (edge_list_unused_)
         node.details.push_back("edgeList=skipped");
+    if (prune_unique_endpoints_)
+        node.details.push_back("endpointPrune=1");
     if (!dst_label_ids_.empty())
         node.details.push_back("dstLabels=[" + explainLabelList(dst_label_ids_, ctx) + "]");
 }

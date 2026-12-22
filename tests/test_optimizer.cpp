@@ -48,6 +48,7 @@
 #include "query/physical_plan/explain/explain_symbols.hpp"
 #include "query/planner/bound_expression/bound_dynamic_property_ref.hpp"
 #include "query/planner/bound_logical_plan.hpp"
+#include "query/planner/logical_plan/operator/bound_aggregate_op.hpp"
 #include "query/planner/logical_plan/operator/bound_correlated_source_op.hpp"
 #include "query/planner/logical_plan/operator/bound_create_node_op.hpp"
 #include "query/planner/logical_plan/operator/bound_index_probe_op.hpp"
@@ -6890,6 +6891,7 @@ TEST(VarLenPathTopologyDescriptorTest, CloneAndEqualityCarryDescriptor) {
     vle->path_handled_by_varlen = true;
     vle->path_topology_only = true;
     vle->edge_variable_internal = true;
+    vle->prune_unique_endpoints = true;
     BoundLogicalOperator forward(std::move(vle));
 
     BoundLogicalOperator clone = cloneBoundLogicalOperator(forward);
@@ -6897,12 +6899,16 @@ TEST(VarLenPathTopologyDescriptorTest, CloneAndEqualityCarryDescriptor) {
     ASSERT_TRUE(clone_vle != nullptr && *clone_vle);
     EXPECT_TRUE((*clone_vle)->path_topology_only);
     EXPECT_TRUE((*clone_vle)->edge_variable_internal);
+    EXPECT_TRUE((*clone_vle)->prune_unique_endpoints);
     EXPECT_TRUE(equalBoundLogicalOperator(forward, clone));
 
     (*clone_vle)->path_topology_only = false;
     EXPECT_FALSE(equalBoundLogicalOperator(forward, clone));
     (*clone_vle)->path_topology_only = true;
     (*clone_vle)->edge_variable_internal = false;
+    EXPECT_FALSE(equalBoundLogicalOperator(forward, clone));
+    (*clone_vle)->edge_variable_internal = true;
+    (*clone_vle)->prune_unique_endpoints = false;
     EXPECT_FALSE(equalBoundLogicalOperator(forward, clone));
 }
 
@@ -6979,6 +6985,76 @@ TEST(NormalizationTest, MarksLengthOnlyVarlenPathAsTopologyOnly) {
         ASSERT_TRUE(vle != nullptr && *vle);
         EXPECT_FALSE((*vle)->path_topology_only);
         EXPECT_TRUE((*vle)->edge_list_unused);
+    }
+}
+
+TEST(NormalizationTest, MarksDistinctEndpointVarlenAggregateForPrune) {
+    auto make_vle = [](bool with_path) {
+        auto vle = std::make_unique<BoundVarLenExpandOp>();
+        vle->src_variable = "a";
+        vle->src_slot_id = SlotId{1};
+        vle->dst_variable = "b";
+        vle->dst_slot_id = SlotId{2};
+        if (with_path) {
+            vle->path_variable = "p";
+            vle->path_slot_id = SlotId{3};
+            vle->path_handled_by_varlen = true;
+        }
+        vle->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+        vle->min_hops = 1;
+        vle->max_hops = 2;
+        vle->child = makeLabelScanWithLabel("a", 0, LabelId{1});
+        return vle;
+    };
+
+    auto make_agg = [&](bool distinct, bool observe_path) {
+        auto agg = std::make_unique<BoundAggregateOp>();
+        BoundAggregateOp::AggregateItem item;
+        item.function_name = "count";
+        item.distinct = distinct;
+        item.result_type = BoundType::Int64();
+        item.alias = "c";
+        item.arguments.push_back(BoundColumnRef(1, BoundType::Any(), "b", SlotId{2}));
+        agg->aggregates.push_back(std::move(item));
+        agg->output_names.push_back("c");
+        if (observe_path)
+            agg->group_keys.push_back(BoundColumnRef(2, BoundType::Path(), "p", SlotId{3}));
+        agg->child = BoundLogicalOperator(make_vle(observe_path));
+        return agg;
+    };
+
+    {
+        BoundLogicalOperator root(make_agg(/*distinct=*/true, /*observe_path=*/false));
+        NormalizationContext ctx;
+        AnnotateVarlenEndpointPruneNormalization pass;
+        pass.apply(root, ctx);
+        auto& agg = std::get<std::unique_ptr<BoundAggregateOp>>(root);
+        ASSERT_TRUE(agg != nullptr);
+        auto* vle = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&agg->child);
+        ASSERT_TRUE(vle != nullptr && *vle);
+        EXPECT_TRUE((*vle)->prune_unique_endpoints);
+    }
+    {
+        BoundLogicalOperator root(make_agg(/*distinct=*/false, /*observe_path=*/false));
+        NormalizationContext ctx;
+        AnnotateVarlenEndpointPruneNormalization pass;
+        pass.apply(root, ctx);
+        auto& agg = std::get<std::unique_ptr<BoundAggregateOp>>(root);
+        ASSERT_TRUE(agg != nullptr);
+        auto* vle = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&agg->child);
+        ASSERT_TRUE(vle != nullptr && *vle);
+        EXPECT_FALSE((*vle)->prune_unique_endpoints);
+    }
+    {
+        BoundLogicalOperator root(make_agg(/*distinct=*/true, /*observe_path=*/true));
+        NormalizationContext ctx;
+        AnnotateVarlenEndpointPruneNormalization pass;
+        pass.apply(root, ctx);
+        auto& agg = std::get<std::unique_ptr<BoundAggregateOp>>(root);
+        ASSERT_TRUE(agg != nullptr);
+        auto* vle = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&agg->child);
+        ASSERT_TRUE(vle != nullptr && *vle);
+        EXPECT_FALSE((*vle)->prune_unique_endpoints);
     }
 }
 

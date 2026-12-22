@@ -38,6 +38,7 @@
 #include <folly/coro/BlockingWait.h>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <set>
 #include <sstream>
 
@@ -5743,6 +5744,119 @@ TEST_F(QueryExecutorTest, VarLenExpandMultiEdge) {
     auto result = execSync(*executor_, "MATCH (a:Person)-[:KNOWS*1]->(b) RETURN a, b");
     ASSERT_TRUE(result.error.empty()) << result.error;
     EXPECT_EQ(result.rows.size(), 2u);
+}
+
+TEST_F(QueryExecutorTest, VarLenExpandDistinctEndpointPruneMatchesFullEnumeration) {
+    insertTestVertices();
+    auto txn = sync_data_->beginTransaction();
+    std::vector<std::pair<LabelId, Properties>> city_props = {{CITY_LABEL, Properties{}}};
+    ASSERT_TRUE(sync_data_->insertVertex(txn, 6, city_props));
+    // Cycle + parallel edge + self-loop + a City in the middle of a Person path.
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 1, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 2, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 3, 2, 3, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 4, 3, 1, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 5, 1, 1, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 6, 1, 6, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 7, 6, 4, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->commitTransaction(txn));
+
+    const auto count_distinct = [&](const std::string& query) {
+        auto result = execSync(*executor_, query);
+        EXPECT_TRUE(result.error.empty()) << result.error;
+        EXPECT_EQ(result.rows.size(), 1u);
+        if (result.rows.empty())
+            return int64_t{-1};
+        return std::get<int64_t>(result.rows[0][0]);
+    };
+
+    for (const std::string direction : {"->", "-"}) {
+        const std::string match = "(a:Person {name: 'name1'})-[:KNOWS*1..3]" + direction + "(b:Person)";
+        const std::string full_query = "MATCH " + match + " RETURN b.name AS n";
+        auto full = execSync(*executor_, full_query);
+        ASSERT_TRUE(full.error.empty()) << full.error;
+        std::set<std::string> expected;
+        for (const auto& row : full.rows) {
+            ASSERT_FALSE(row.empty());
+            expected.insert(std::get<std::string>(row[0]));
+        }
+        ASSERT_EQ(expected.size(), 4u) << "fixture must reach 2, 3, 4 (through City) and 1 (cycle/self-loop)";
+
+        const std::string query = "MATCH " + match + " RETURN count(DISTINCT b) AS c";
+        const std::string plan = getExplainPlanText(*executor_, query);
+        ASSERT_NE(plan.find("endpointPrune=1"), std::string::npos) << plan;
+        EXPECT_EQ(count_distinct(query), static_cast<int64_t>(expected.size())) << query;
+
+        {
+            ScopedEnvVar off("EUGRAPH_VLE_ENDPOINT_PRUNE_OFF", "1");
+            const std::string off_plan = getExplainPlanText(*executor_, query);
+            EXPECT_EQ(off_plan.find("endpointPrune=1"), std::string::npos) << off_plan;
+            EXPECT_EQ(count_distinct(query), static_cast<int64_t>(expected.size())) << query;
+        }
+
+        // count(*) observes path multiplicity and must not use endpoint pruning.
+        const std::string all_paths = "MATCH " + match + " RETURN count(*) AS c";
+        const std::string all_plan = getExplainPlanText(*executor_, all_paths);
+        EXPECT_EQ(all_plan.find("endpointPrune=1"), std::string::npos) << all_plan;
+        EXPECT_GT(count_distinct(all_paths), static_cast<int64_t>(expected.size()));
+    }
+}
+
+TEST_F(QueryExecutorTest, VarLenExpandGroupedDistinctEndpointPrune) {
+    insertTestVertices();
+    auto txn = sync_data_->beginTransaction();
+    std::vector<std::pair<LabelId, Properties>> city_props = {{CITY_LABEL, Properties{}}};
+    ASSERT_TRUE(sync_data_->insertVertex(txn, 6, city_props));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 1, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 2, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 3, 2, 3, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 4, 3, 1, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 5, 1, 1, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 6, 1, 6, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 7, 6, 4, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->commitTransaction(txn));
+
+    const std::string full_query = "MATCH (a:Person)-[:KNOWS*2]->(b:Person) RETURN a.name AS g, b.name AS n";
+    auto full = execSync(*executor_, full_query);
+    ASSERT_TRUE(full.error.empty()) << full.error;
+    std::map<std::string, std::set<std::string>> expected;
+    for (const auto& row : full.rows) {
+        expected[std::get<std::string>(row[0])].insert(std::get<std::string>(row[1]));
+    }
+    ASSERT_FALSE(expected.empty());
+
+    const std::string query = "MATCH (a:Person)-[:KNOWS*2]->(b:Person) "
+                              "RETURN a.name AS g, count(DISTINCT b) AS c ORDER BY g";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("endpointPrune=1"), std::string::npos) << plan;
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), expected.size());
+    size_t i = 0;
+    for (const auto& [g, names] : expected) {
+        ASSERT_LT(i, result.rows.size());
+        EXPECT_EQ(std::get<std::string>(result.rows[i][0]), g);
+        EXPECT_EQ(std::get<int64_t>(result.rows[i][1]), static_cast<int64_t>(names.size())) << g;
+        ++i;
+    }
+}
+
+TEST_F(QueryExecutorTest, VarLenExpandDistinctEndpointPruneWithBoundDestination) {
+    insertTestVertices();
+    auto txn = sync_data_->beginTransaction();
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 1, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 2, 2, 3, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 3, 3, 4, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->commitTransaction(txn));
+
+    const std::string query = "MATCH (a:Person {name: 'name1'}), (b:Person {name: 'name4'}) "
+                              "MATCH (a)-[:KNOWS*1..3]->(b) RETURN count(DISTINCT b) AS c";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("endpointPrune=1"), std::string::npos) << plan;
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 1);
 }
 
 TEST_F(QueryExecutorTest, VarLenExpandExplain) {

@@ -90,5 +90,20 @@ public:
     void apply(binder::BoundLogicalOperator& root, NormalizationContext& ctx) const override;
 };
 
+/// 标注 VLE 的唯一 endpoint 需求：当 VLE 是 `BoundAggregateOp` 的直接 child，
+/// Aggregate 的每个聚合都是 DISTINCT 聚合，且 VLE 的 path/edge 输出没有任何
+/// 表达式/相关子计划引用时，重复遍历行只可能在 path/edge 列上不同；这些重复行
+/// 对 DISTINCT 聚合不可见。置 `prune_unique_endpoints=true`，physical VLE 可在
+/// 每个输入行内只输出一次每个可达 endpoint（保留 relationship-uniqueness）。
+/// 任一其他消费者、非 DISTINCT 聚合、path/edge 被观察、或计划遍历不完整时保持
+/// false，回退全路径枚举。
+class AnnotateVarlenEndpointPruneNormalization final : public NormalizationPass {
+public:
+    std::string name() const override {
+        return "AnnotateVarlenEndpointPrune";
+    }
+    void apply(binder::BoundLogicalOperator& root, NormalizationContext& ctx) const override;
+};
+
 } // namespace optimizer
 } // namespace eugraph

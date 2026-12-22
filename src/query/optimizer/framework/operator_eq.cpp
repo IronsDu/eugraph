@@ -503,6 +503,8 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                     return false;
                 if (av->edge_list_unused != bv->edge_list_unused)
                     return false;
+                if (av->prune_unique_endpoints != bv->prune_unique_endpoints)
+                    return false;
                 if (av->shortest_path != bv->shortest_path || av->all_shortest_paths != bv->all_shortest_paths)
                     return false;
                 if (av->edge_variable != bv->edge_variable)

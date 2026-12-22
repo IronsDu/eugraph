@@ -222,6 +222,29 @@ Probe 规则额外要求：Filter 的 top-level AND 合取中至少有一个
   （非空）可关闭该优化做同二进制 A/B；
 - 计划遍历不完整（写算子/CALL 等未枚举字段）时保守回退完整 `PathValue`。
 
+## 唯一 endpoint 需求（DISTINCT 聚合）
+
+`MATCH (p1)-[:KNOWS*2..4]->(p2) RETURN count(DISTINCT p2)` 这类查询只消费
+endpoint 集合，不观察 path/edge；同一输入行内到达同一 endpoint 的多条路径对
+DISTINCT 聚合不可见。normalization
+`AnnotateVarlenEndpointPruneNormalization` 仅当 VLE 是 `BoundAggregateOp` 的直接
+child、Aggregate 的所有聚合都是 DISTINCT、group key/aggregate 参数不含 volatile
+函数、VLE 的 path/edge 输出没有表达式/相关子计划引用，且 VLE 是 bounded
+`min_hops >= 1`、`2 <= max_hops <= 64`、无 shortestPath/bound-edge-list/prev-edge/
+OR-filter/inline edge-property-filter 的普通遍历时，写 optimizer-owned
+`BoundVarLenExpandOp.prune_unique_endpoints = true`；字段参与 clone/eq/hash。
+
+- physical VLE 对每个输入行输出每个可达 endpoint 一次，使用 per-node
+  full-expand-depth 状态保留 relationship-uniqueness（不是节点 visited set）；
+  路径/edge 列虽然仍在 schema 中，但在该需求下不可观察，保持未物化；
+- `max_hops` 有界是该 pruning 状态的前提；`count(*)`、per-hop `length(path)`、
+  group-by path 等会观察路径多重性或路径列的查询保持全路径枚举；
+- EXPLAIN/PROFILE 显示 `endpointPrune=1`；`EUGRAPH_VLE_ENDPOINT_PRUNE_OFF`（非空）
+  可关闭该 descriptor 做同二进制 A/B；
+- 该裁剪只删除“同一输入行、同一 endpoint 的 path-only 重复行”，不跨输入行去重，
+  因此 `MATCH (p1)-[:KNOWS*2]->(p2) RETURN p1.id, count(DISTINCT p2)` 仍按锚点
+  保留 endpoint 唯一性。
+
 ## c9 order-driven early stop（case study）
 
 > #378 ordered probe join / 早停）；阶段 4 的 21 条回归与 benchmark 已在 main 验证。
