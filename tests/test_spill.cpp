@@ -238,6 +238,9 @@ TEST(SpillContextTest, AppendAfterPartialReadAcrossChunkBoundary) {
 TEST(SpillContextTest, InterleavedReadWriteAcrossIoWorkersPreservesFile) {
     const auto dir = makeTempDir("read-append-workers");
     {
+        // Operations are interleaved and each dispatch may land on a different
+        // IO worker; submissions stay sequential because SpillContext quota /
+        // accounting is per-statement serial by contract.
         IoScheduler io(4);
         auto context = std::make_shared<SpillContext>(dir.string(), 256 * 1024, &io);
         auto file = context->createFile("read-append-workers-test");

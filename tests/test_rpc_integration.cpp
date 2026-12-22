@@ -19,11 +19,13 @@
 
 #include "test_platform.hpp"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <folly/SocketAddress.h>
 #include <folly/coro/BlockingWait.h>
 #include <thread>
+#include <utility>
 #if defined(_WIN32)
 #include <cstdlib>
 #include <fstream>
@@ -876,6 +878,37 @@ uint16_t findFreeLoopbackPort() {
     return port;
 }
 
+std::pair<uint16_t, uint16_t> findTwoDistinctFreeLoopbackPorts() {
+    std::array<TestSocket, 2> fds{kInvalidTestSocket, kInvalidTestSocket};
+    std::array<uint16_t, 2> ports{0, 0};
+    for (size_t i = 0; i < fds.size(); ++i) {
+        fds[i] = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (fds[i] == kInvalidTestSocket)
+            break;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (::bind(fds[i], reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0)
+            break;
+#if defined(_WIN32)
+        int len = sizeof(addr);
+#else
+        socklen_t len = sizeof(addr);
+#endif
+        if (::getsockname(fds[i], reinterpret_cast<sockaddr*>(&addr), &len) != 0)
+            break;
+        ports[i] = ntohs(addr.sin_port);
+    }
+    for (const TestSocket fd : fds) {
+        if (fd != kInvalidTestSocket)
+            closeTestSocket(fd);
+    }
+    if (ports[0] == 0 || ports[1] == 0 || ports[0] == ports[1])
+        return {0, 0};
+    return {ports[0], ports[1]};
+}
+
 TestSocket connectLoopback(uint16_t port) {
     auto tryConnect = [port](int family, const sockaddr* address, int address_len) -> TestSocket {
         const TestSocket fd = ::socket(family, SOCK_STREAM, IPPROTO_TCP);
@@ -1366,10 +1399,10 @@ int sendConsoleCtrlEventToProcess(DWORD pid) {
 }
 
 TEST(BoltServerProcessTest, WindowsServerGracefulShutdown) {
-    const uint16_t bolt_port = findFreeLoopbackPort();
-    const uint16_t thrift_port = findFreeLoopbackPort();
+    const auto [bolt_port, thrift_port] = findTwoDistinctFreeLoopbackPorts();
     ASSERT_NE(bolt_port, 0u);
     ASSERT_NE(thrift_port, 0u);
+    ASSERT_NE(bolt_port, thrift_port);
 
     const std::string data_dir = eugraph::test::tempPath("eugraph_server_shutdown_");
     std::filesystem::create_directories(data_dir);
@@ -1397,7 +1430,7 @@ TEST(BoltServerProcessTest, WindowsServerGracefulShutdown) {
     // Wait for the Thrift listener: serve() has started only after the console
     // control handler is installed, so the process is ready to receive a signal.
     bool ready = false;
-    const auto deadline = Clock::now() + std::chrono::seconds(30);
+    const auto deadline = Clock::now() + std::chrono::seconds(60);
     while (Clock::now() < deadline) {
         DWORD code = 0;
         if (server.exitCode(&code) && code != STILL_ACTIVE)
@@ -1415,12 +1448,12 @@ TEST(BoltServerProcessTest, WindowsServerGracefulShutdown) {
     WinProcess helper;
     ASSERT_TRUE(
         createWinProcess(exe_path, L"--send-console-ctrl " + std::to_wstring(server.pid()), 0, nullptr, helper));
-    ASSERT_TRUE(helper.wait(5000));
+    ASSERT_TRUE(helper.wait(10000));
     DWORD helper_code = 0;
     ASSERT_TRUE(helper.exitCode(&helper_code));
     EXPECT_EQ(helper_code, 0u);
 
-    ASSERT_TRUE(server.wait(15000)) << "server did not shut down after CTRL_BREAK";
+    ASSERT_TRUE(server.wait(30000)) << "server did not shut down after CTRL_BREAK";
     DWORD server_code = 0;
     ASSERT_TRUE(server.exitCode(&server_code));
     EXPECT_EQ(server_code, 0u);

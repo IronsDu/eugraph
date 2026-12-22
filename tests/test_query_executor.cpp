@@ -16549,24 +16549,23 @@ TEST_F(QueryExecutorTest, GlobalAggregatePublishesMinimumBeforeChildSpill) {
     ASSERT_NE(plan.find("build=left"), std::string::npos) << plan;
 
     // Exact HashJoin build footprint for this deterministic dataset: the build
-    // chunk has [a VertexRef, a.name string] and the key is [a.name string].
+    // chunk has [a VertexRef, a.name string] and the inline Key stores one
+    // [a.name string] (two inline Value slots + overflow vector + size). The
+    // key Bytes formula mirrors HashJoinPhysicalOp::estimateJoinKeyBytes().
     // Setting the budget to total + 1 forces the child to consume the entire
     // statement budget if Aggregate has not reserved its global group first.
-    // Without the pre-publish reservation, HashJoin yields its first chunk
-    // while retaining all build memory and Aggregate fails with
-    // "Aggregate global state cannot fit under the memory budget".
+    const uint64_t join_key_struct_bytes = 2 * sizeof(Value) + sizeof(std::vector<Value>) + sizeof(size_t);
     uint64_t build_memory = 0;
     const std::string suffix(64, 'x');
     for (size_t i = 1; i <= kPeople; ++i) {
-        const std::string name = "person" + std::to_string(i) + suffix;
+        std::string stored_name = "person" + std::to_string(i) + suffix;
+        const uint64_t name_payload_bytes = stored_name.capacity();
         Row build_row;
         build_row.reserve(2);
         build_row.push_back(Value(VertexRef{static_cast<VertexId>(i)}));
-        build_row.push_back(Value(std::string(name)));
-        Row key;
-        key.reserve(1);
-        key.push_back(Value(std::string(name)));
-        build_memory += estimateRowBytes(build_row) + 32 + estimateRowBytes(key) + 64;
+        build_row.push_back(Value(std::move(stored_name)));
+        const uint64_t key_bytes = join_key_struct_bytes + name_payload_bytes;
+        build_memory += estimateRowBytes(build_row) + 32 + key_bytes + 64;
     }
 
     QueryMemoryConfig memory;
