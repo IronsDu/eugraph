@@ -329,7 +329,8 @@ FamilyResult PhysicalPlanner::planJoinOperator(binder::BoundLogicalOperator& op,
                 }
                 auto result = std::make_unique<SemiJoinPhysicalOp>(
                     std::move(lr.op), std::move(rr.op), correlated, std::move(left_corr_cols),
-                    std::move(right_corr_cols), std::move(right_corr_types), v.anti, &store, exists_probe);
+                    std::move(right_corr_cols), std::move(right_corr_types), v.anti, &store, exists_probe,
+                    ctx.read_only);
                 return PlanOperatorResult{std::move(result), std::move(lr.output_schema), std::move(lr.output_types),
                                           std::move(lr.slot_layout)};
 
