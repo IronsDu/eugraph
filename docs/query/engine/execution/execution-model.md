@@ -160,6 +160,8 @@ OS 线程；需要线程本地状态的地方不能假设“原线程”。
 1. `ExpressionEvaluator::prefetch(exprs, chunk)`（协程）在 `evaluate` 之前运行：
    - 扫描 chunk 的所有列（含 list/map/path 内部）收集裸顶点 id，一次
      `batchGetVertexData` 批量加载；
+   - `PATH_TOPOLOGY` 列只有在该表达式的安全 `nodes(path)` quantifier 确实读取
+     loop vertex 属性时才遍历加载；`length(path)`/identity 使用不触发全路径节点加载；
    - 从数据中收集 label / edge-label id，缺失定义才异步查 meta；
    - 对含 `startNode/endNode` 的表达式做 dry pass：先求值一次并记录“求值过程中新造的
      裸顶点 id”，批量加载后再让真正的求值命中缓存（最多 3 轮）。
@@ -252,7 +254,7 @@ AsyncGenerator<DataChunk>
 | ProjectionExtract | 融合点/边属性抽取 + Project 语义。7 种 ColumnSpec：Passthrough / LoadVertexProp / LoadEdgeProp / LoadVertexLabels / LoadEdgeType / ConstructVertex / ConstructEdge | getVertexLabels / getVertexProperty / getEdgeProperty 等 |
 | PathElementPropertyRead | Column Replacement：PathTopology → PathValue（全量加载元素属性和标签，仅用于 PathBuild 路径） | getVertexLabels / getVertexProperties / getEdgeProperties |
 | Expand | 嵌套循环：对每行输入扫描邻居边，产出 VertexRef / EdgeKey / VertexRef（拓扑） | scanEdges（caller-owned vector，4096/批） |
-| VarLenExpand | DFS + 显式栈 + 边唯一性回溯，产出 VertexRef（dst），PathValue（path；仅 `length(path)` 观察时为 PathTopology），List\<EdgeValue\>（edge list）；`prune_unique_endpoints` 时每个输入行只输出唯一 endpoint，并使用 per-node full-expand-depth 状态 | scanEdges × hop_depth |
+| VarLenExpand | DFS + 显式栈 + 边唯一性回溯，产出 VertexRef（dst），PathValue（path；仅 `length(path)` 或安全 `nodes(path)` quantifier 观察时为 PathTopology），List\<EdgeValue\>（edge list）；`prune_unique_endpoints` 时每个输入行只输出唯一 endpoint，并使用 per-node full-expand-depth 状态；`path_node_predicate` 描述符在遍历中按 distinct 节点检查 `ALL(nodes(path))` 属性谓词并剪枝 | scanEdges × hop_depth |
 | ShortestPath | 独立算子：shortestPath 用双向 BFS（frontier 较小的一侧优先），allShortestPaths 用双向 BFS 到 floor(D/2) 获取两侧距离，再按前驱层枚举等长路径；产出 PathValue | scanEdges（双向 BFS 每层只扫 frontier） |
 | Filter | 纯计算，无 IO | 无 |
 | Project | 纯计算，无 IO | 无。无 RETURN 时空 ProjectOp 输出 0 列 |

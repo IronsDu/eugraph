@@ -26,6 +26,13 @@ struct PlanRefIndex {
     std::unordered_map<std::string, int> size_arg_refs;
     /// References that are the direct argument of `length(<ref>)`.
     std::unordered_map<std::string, int> length_arg_refs;
+    /// `nodes(<path>)` references inside a boolean quantifier (`ALL`/`ANY`/
+    /// `NONE`/`SINGLE`) whose `where` predicate only observes the loop vertex
+    /// through identity-safe operations (property reads or id functions). The
+    /// quantifier result is boolean, so the vertex list cannot escape; such
+    /// references can be served by a PathTopology plus the evaluator's lazy
+    /// vertex-property prefetch and do not force full PathValue materialisation.
+    std::unordered_map<std::string, int> path_nodes_quantifier_refs;
     /// Outer variable names injected into correlated sub-plans. These are
     /// references that do not appear inside an expression of the outer plan.
     std::unordered_set<std::string> correlation_refs;

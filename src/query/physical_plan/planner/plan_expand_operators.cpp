@@ -229,7 +229,8 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                         /*edge_list_col_idx=*/-1, std::string{}, /*prev_edge_col_idx=*/-1,
                         /*dst_label_missing=*/false, /*src_filter_index_id=*/0, PropertyValue{},
                         /*dst_filter_index_id=*/0, PropertyValue{}, /*anchored_output=*/true, ctx.schema,
-                        /*path_topology_only=*/false, /*edge_list_unused=*/false, v.prune_unique_endpoints);
+                        /*path_topology_only=*/false, /*edge_list_unused=*/false, v.prune_unique_endpoints,
+                        v.path_node_predicate, v.path_node_loop_column, v.path_node_intermediate_only);
                     result->setEvalContext(ctx.eval_ctx);
                     auto plan_result = PlanOperatorResult{
                         std::move(result), std::move(anchored_schema),
@@ -350,7 +351,8 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                     v.bound_edge_list, edge_list_existing, v.prev_edge_var, prev_edge_existing, v.dst_label_missing,
                     v.src_filter_index_id, v.src_filter_value, v.dst_filter_index_id, v.dst_filter_value,
                     /*anchored_output=*/false, ctx.schema, v.path_topology_only, v.edge_list_unused,
-                    v.prune_unique_endpoints);
+                    v.prune_unique_endpoints, v.path_node_predicate, v.path_node_loop_column,
+                    v.path_node_intermediate_only);
                 result->setEvalContext(ctx.eval_ctx);
                 auto plan_result = PlanOperatorResult{std::move(result), std::move(output_schema),
                                                       std::move(output_types), std::move(vle_layout)};

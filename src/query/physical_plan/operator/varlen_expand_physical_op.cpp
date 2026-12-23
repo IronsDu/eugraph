@@ -85,6 +85,8 @@ std::string VarLenExpandPhysicalOp::toString() const {
         s += ", edgeList=skipped";
     if (prune_unique_endpoints_)
         s += ", endpointPrune=1";
+    if (path_node_predicate_)
+        s += ", pathFilter=1";
     s += ")";
     return s;
 }
@@ -195,6 +197,35 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
     // neighbour adjacency. The cache survives input chunks; the graph is
     // read-only during this traversal.
     std::unordered_set<VertexId> prune_preloaded_nodes;
+
+    // Path-node predicate descriptor: evaluate the extracted WHERE expression
+    // on each distinct visited vertex (cached for the whole query). The value
+    // has its labels/properties loaded, so evaluation needs no lazy prefetch.
+    std::unordered_map<VertexId, bool> path_node_filter_cache;
+    DataChunk path_node_filter_chunk;
+    std::unique_ptr<ExpressionEvaluator> path_node_filter_evaluator;
+    if (path_node_predicate_) {
+        path_node_filter_chunk.columns.resize(static_cast<size_t>(path_node_loop_column_) + 1);
+        path_node_filter_chunk.columns[path_node_loop_column_] = Column::flat(binder::BoundTypeKind::VERTEX, 1);
+        path_node_filter_chunk.count = 1;
+        path_node_filter_chunk.sel = SelectionVector::identity(1);
+        function::EvalContext filter_eval_ctx = eval_ctx_;
+        filter_eval_ctx.store = nullptr;
+        path_node_filter_evaluator = std::make_unique<ExpressionEvaluator>(filter_eval_ctx);
+    }
+    auto path_node_passes = [&](VertexId vid) -> folly::coro::Task<bool> {
+        auto cached = path_node_filter_cache.find(vid);
+        if (cached != path_node_filter_cache.end())
+            co_return cached->second;
+        VertexValue vertex = co_await loadVertex(vid);
+        path_node_filter_chunk.columns[path_node_loop_column_].setValue(0, Value(mk<VertexValue>(std::move(vertex))));
+        path_node_filter_evaluator->resetForChunk();
+        std::vector<bool> passed;
+        path_node_filter_evaluator->evaluatePredicate(*path_node_predicate_, path_node_filter_chunk, passed);
+        const bool ok = !passed.empty() && passed[0];
+        path_node_filter_cache.emplace(vid, ok);
+        co_return ok;
+    };
 
     auto scanDirected = [&](VertexId vid, Direction scan_dir) -> folly::coro::Task<std::vector<DirectedEdgeEntry>> {
         std::vector<DirectedEdgeEntry> out;
@@ -496,6 +527,9 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
             // correct direction regardless of traversal direction.
             VertexId incoming_physical_src = INVALID_VERTEX_ID;
             VertexId incoming_physical_dst = INVALID_VERTEX_ID;
+            // Intermediate-node path predicate state (pushdown descriptor).
+            bool path_filter_checked = false;
+            bool path_filter_passed = true;
         };
 
         if (prune_unique_endpoints_) {
@@ -709,6 +743,9 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
             if (!src_matches && dst_filter_active && dst_allowed.empty())
                 continue;
 
+            if (path_node_predicate_ && !path_node_intermediate_only_ && !co_await path_node_passes(src_id))
+                continue;
+
             // Collect initial edges from source vertex
             std::vector<DirectedEdgeEntry> start_edges = co_await scanAll(src_id);
             if (max_hops_ < 0 || max_hops_ > 1)
@@ -782,6 +819,15 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
             while (!stack.empty()) {
                 auto& frame = stack.back();
 
+                if (path_node_predicate_ && path_node_intermediate_only_ && frame.depth >= 1) {
+                    if (!frame.path_filter_checked) {
+                        frame.path_filter_checked = true;
+                        frame.path_filter_passed = co_await path_node_passes(frame.vertex);
+                    }
+                    if (!frame.path_filter_passed)
+                        frame.edge_idx = frame.edges.size();
+                }
+
                 if (frame.edge_idx >= frame.edges.size()) {
                     // Backtrack: remove incoming edge from visited set
                     if (frame.has_incoming) {
@@ -851,6 +897,10 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
                             continue;
                     }
                 }
+
+                if (path_node_predicate_ && !path_node_intermediate_only_ &&
+                    !co_await path_node_passes(edge.neighbor_id))
+                    continue;
 
                 int next_depth = frame.depth + 1;
 
@@ -1046,6 +1096,8 @@ void VarLenExpandPhysicalOp::explain(ExplainNode& node, const ExplainContext& ct
         node.details.push_back("edgeList=skipped");
     if (prune_unique_endpoints_)
         node.details.push_back("endpointPrune=1");
+    if (path_node_predicate_)
+        node.details.push_back("pathFilter=1");
     if (!dst_label_ids_.empty())
         node.details.push_back("dstLabels=[" + explainLabelList(dst_label_ids_, ctx) + "]");
 }

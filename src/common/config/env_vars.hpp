@@ -49,6 +49,9 @@ inline constexpr const char* kEnvVleReverseOff = "EUGRAPH_VLE_REVERSE_OFF";
 /// the same binary can compare full PathValue materialization against the
 /// topology-only path. Results must be identical.
 inline constexpr const char* kEnvVlePathTopologyOff = "EUGRAPH_VLE_PATH_TOPOLOGY_OFF";
+/// A/B diagnostic: disable pushing path-node property predicates from a
+/// top-level Filter (ALL over nodes(path)) into VarLenExpand.
+inline constexpr const char* kEnvVlePathNodeFilterOff = "EUGRAPH_VLE_PATH_NODE_FILTER_OFF";
 /// A/B diagnostic: disable the VLE unique-endpoint pruning descriptor produced
 /// for duplicate-insensitive DISTINCT aggregates. Results must be identical.
 inline constexpr const char* kEnvVleEndpointPruneOff = "EUGRAPH_VLE_ENDPOINT_PRUNE_OFF";

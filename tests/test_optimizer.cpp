@@ -6892,14 +6892,22 @@ TEST(VarLenPathTopologyDescriptorTest, CloneAndEqualityCarryDescriptor) {
     vle->path_topology_only = true;
     vle->edge_variable_internal = true;
     vle->prune_unique_endpoints = true;
+    vle->path_node_predicate = std::make_shared<BoundExpression>(BoundLiteral(int64_t{2783}));
+    vle->path_node_loop_column = 7;
+    vle->path_node_intermediate_only = true;
     BoundLogicalOperator forward(std::move(vle));
 
     BoundLogicalOperator clone = cloneBoundLogicalOperator(forward);
     const auto* clone_vle = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&clone);
     ASSERT_TRUE(clone_vle != nullptr && *clone_vle);
+    const auto* forward_vle = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&forward);
+    ASSERT_TRUE(forward_vle != nullptr && *forward_vle);
     EXPECT_TRUE((*clone_vle)->path_topology_only);
     EXPECT_TRUE((*clone_vle)->edge_variable_internal);
     EXPECT_TRUE((*clone_vle)->prune_unique_endpoints);
+    EXPECT_EQ((*clone_vle)->path_node_predicate.get(), (*forward_vle)->path_node_predicate.get());
+    EXPECT_EQ((*clone_vle)->path_node_loop_column, 7u);
+    EXPECT_TRUE((*clone_vle)->path_node_intermediate_only);
     EXPECT_TRUE(equalBoundLogicalOperator(forward, clone));
 
     (*clone_vle)->path_topology_only = false;
@@ -6909,6 +6917,15 @@ TEST(VarLenPathTopologyDescriptorTest, CloneAndEqualityCarryDescriptor) {
     EXPECT_FALSE(equalBoundLogicalOperator(forward, clone));
     (*clone_vle)->edge_variable_internal = true;
     (*clone_vle)->prune_unique_endpoints = false;
+    EXPECT_FALSE(equalBoundLogicalOperator(forward, clone));
+    (*clone_vle)->prune_unique_endpoints = true;
+    (*clone_vle)->path_node_loop_column = 8;
+    EXPECT_FALSE(equalBoundLogicalOperator(forward, clone));
+    (*clone_vle)->path_node_loop_column = 7;
+    (*clone_vle)->path_node_intermediate_only = false;
+    EXPECT_FALSE(equalBoundLogicalOperator(forward, clone));
+    (*clone_vle)->path_node_intermediate_only = true;
+    (*clone_vle)->path_node_predicate = std::make_shared<BoundExpression>(BoundLiteral(int64_t{1}));
     EXPECT_FALSE(equalBoundLogicalOperator(forward, clone));
 }
 

@@ -71,7 +71,11 @@ public:
         /// Optimizer demand descriptor: in each input row emit every reachable
         /// endpoint once (relationship-uniqueness preserved) because the direct
         /// DISTINCT aggregate cannot observe duplicate traversal rows.
-        bool prune_unique_endpoints = false)
+        bool prune_unique_endpoints = false,
+        /// Optimizer descriptor: evaluate a top-level path-node predicate on
+        /// the loop vertex during traversal and prune failing branches.
+        std::shared_ptr<binder::BoundExpression> path_node_predicate = nullptr, uint32_t path_node_loop_column = 0,
+        bool path_node_intermediate_only = false)
         : src_var_(std::move(src_var)), dst_var_(std::move(dst_var)), label_filters_(std::move(label_filters)),
           direction_(direction), min_hops_(min_hops), max_hops_(max_hops), store_(store),
           input_schema_(std::move(input_schema)), output_types_(std::move(output_types)), child_(std::move(child)),
@@ -84,7 +88,8 @@ public:
           src_filter_value_(std::move(src_filter_value)), dst_filter_index_id_(dst_filter_index_id),
           dst_filter_value_(std::move(dst_filter_value)), anchored_output_(anchored_output), schema_(std::move(schema)),
           path_topology_only_(path_topology_only), edge_list_unused_(edge_list_unused),
-          prune_unique_endpoints_(prune_unique_endpoints) {
+          prune_unique_endpoints_(prune_unique_endpoints), path_node_predicate_(std::move(path_node_predicate)),
+          path_node_loop_column_(path_node_loop_column), path_node_intermediate_only_(path_node_intermediate_only) {
         for (size_t i = 0; i < input_schema_.size(); ++i) {
             if (input_schema_[i] == src_var_) {
                 src_col_idx_ = static_cast<int>(i);
@@ -145,6 +150,9 @@ private:
     bool path_topology_only_ = false;
     bool edge_list_unused_ = false;
     bool prune_unique_endpoints_ = false;
+    std::shared_ptr<binder::BoundExpression> path_node_predicate_;
+    uint32_t path_node_loop_column_ = 0;
+    bool path_node_intermediate_only_ = false;
 };
 
 } // namespace compute
