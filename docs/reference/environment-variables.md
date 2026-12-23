@@ -47,6 +47,8 @@
 | `EUGRAPH_FORK_SPOOL_MAX_ROWS` | 8000000 | PatternComprehensionFork 执行 | 单个 outer batch 的 anchor spool 行数上限；超过则 fail-fast 报错 | 防止无界 batch 物化；仅限制单批锚点行数 |
 | `EUGRAPH_LJ_BATCH` | 512 | LeftJoin 执行 | 相关 LeftJoin 的批大小；0 关闭批处理 | 建议 <1024；会受 chunk capacity 影响 |
 | `EUGRAPH_SJ_BATCH` | 512 | SemiJoin 执行 | 相关 SemiJoin 的批大小；0 关闭批处理 | 仅相关列可批处理时生效 |
+| `EUGRAPH_SJ_PROBE_MEMO_OFF` | 关闭 | SemiJoin 执行 | 值为非空时禁用 read-only `EXISTS` probe 的每语句结果 memo，恢复逐行 probe | 同二进制交错 A/B/回退；结果不变；EXPLAIN/PROFILE 的 `probeMemo=1` 标记消失 |
+| `EUGRAPH_SJ_PROBE_MEMO_MAX_ENTRIES` | 65536 | SemiJoin 执行 | 单个 SemiJoin operator 的 EXISTS probe memo 条目上限；超过后新 key 直接 probe、不插入；memo 仅在 read-only 语句启用并计入 query/global MemoryTracker | 0 或非法值回退默认；只影响执行缓存与内存，结果不变 |
 | `EUGRAPH_CACHE_MAX_EDGES_PER_SOURCE` | 16384 | Expand 执行 | 单个 source 的邻接缓存上限；超过则绕过 | 0 或非法值回退默认 |
 | `EUGRAPH_PROBE_MAX_EDGES_PER_SOURCE` | 16384 | Expand 集合探针 | 单个目的端可物化的邻接边上限；超过则回退批量精确 seek | 0 或非法值回退默认；结果不变 |
 | `EUGRAPH_PROBE_MAX_CACHED_EDGES` | 262144 | Expand 集合探针 | 探针缓存的总边预算；超过后未缓存目的端回退批量精确 seek | 0 或非法值回退默认；结果不变 |

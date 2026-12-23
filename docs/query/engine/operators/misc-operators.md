@@ -472,8 +472,8 @@ analysis (facts) → ImplExistsProbeRule (candidate/descriptor)
 | descriptor | `optimizer/framework/physical_expr.hpp`, `chosen_plan.hpp` | `PhysicalExpr`/`ChosenPlan` 携带 `exists_probe` |
 | lowering | `physical_plan/planner/chosen_plan_materialization.cpp` | 把 descriptor 按 materialized SemiJoin 地址写入 `PlanContext::chosen_exists_probes` |
 | lowering | `physical_plan/planner/plan_join_operators.cpp` | **只读** descriptor，转成 `ExistsProbeSpec` |
-| execution | `physical_plan/operator/semi_join_physical_op.*` | 每左行扫描邻接，找到第一条匹配目标 label 的边即返回 |
-| explain | `semi_join_physical_op.hpp` | `probe=exists` 标记 |
+| execution | `physical_plan/operator/semi_join_physical_op.*` | 每左行扫描邻接，找到第一条匹配目标 label 的边即返回；read-only 语句内按 `VertexId` 做 bounded probe memo |
+| explain | `semi_join_physical_op.hpp` | `probe=exists` / `probeMemo=1` 标记 |
 
 ### 4. 守卫（必须全部满足）
 
@@ -497,8 +497,18 @@ analysis (facts) → ImplExistsProbeRule (candidate/descriptor)
 4. 第一条同时满足的边返回 true；没有则扫完返回 false；
 5. anti-semi-join 仍由 `anti_` 反转 matched，语义不变。
 
-没有缓存/预计算/按查询文本特判；edge label 与 destination label 都来自
-binder 的逻辑计划，不是物理层的硬编码。
+只读语句（`PlanContext.read_only`，即 `!planHasWriteOperator`）会在
+`SemiJoinPhysicalOp` 内对 `probeExists(VertexId)` 的结果做**每语句、每 operator
+实例的 memo**：key 是该 operator 固定 `ExistsProbeSpec` 下的 `VertexId`，value 是
+bool；重复的左行 key 复用结果。写计划不启用。memo 有硬条目上限
+（`EUGRAPH_SJ_PROBE_MEMO_MAX_ENTRIES`，默认 65,536），并按保守每 entry 估算通过
+`PhysicalOperator::memoryTracker()` 的 `MemoryReservation`（`MemoryClass::Cache`）
+计入 query/global 预算；`tryGrow` 失败或条目满后不再插入、继续逐行 probe，结果不变。
+`EUGRAPH_SJ_PROBE_MEMO_OFF` 可整体关闭做同二进制 A/B；EXPLAIN/PROFILE 在生效时显示
+`probeMemo=1`，PROFILE 还带 `memoHits`/`memoMisses`/`memoEntries`。
+
+不做跨语句/跨查询缓存或结果预计算；edge label 与 destination label 都来自
+binder 的逻辑计划，不是物理层的硬编码，也不按查询文本/固定 id/标签名特判。
 
 ### 6. 选择与成本
 
@@ -519,12 +529,33 @@ binder 的逻辑计划，不是物理层的硬编码。
 - SF1 Q1：23.6s → 5.4s，20 行逐行一致；Q2 不受影响（1.8ms）；
 - EXPLAIN 旧路径/new 路径都有明确标记，fallback 是原 SemiJoin。
 
+2026-12-23 重复 endpoint probe memo（#429 / #37）补充验证：
+
+- SF1（`eugraph-data-dir-sf1-main` 的 `default` 库，id 8599）同一 binary on/off
+  各 3 warmup + 10 轮交错 plain query：on min/p50 **0.553s / 0.560s**，
+  off（`EUGRAPH_SJ_PROBE_MEMO_OFF=1`）**14.336s / 14.458s**；10 轮 20 行一致。
+  PROFILE：SemiJoin self 14.083s → 0.251s，`wtSearchNear` 317,306 → 7,118，
+  `memoHits=310,188`、`memoMisses=7,118`、`memoEntries=7,118`。
+- SF10 #37 原句（on）3 warmup + 10 轮交错 plain query：min/p50
+  **11.152s / 11.365s**，20 行且 `ORDER BY hops, source, target` 保持；
+  PROFILE：SemiJoin self 4.267s，`wtSearchNear=55,352`、
+  `memoHits=4,956,170`、`memoMisses/memoEntries=55,352`，VLE rows 5,011,522；
+  #429 记录的优化前基线为 >240s cap。SF10 off 未重跑（cap 成本高），
+  同 binary on/off 对照由 SF1 提供。
+- 测量环境：AMD Ryzen 7 5825U，16 逻辑核，powersave；SF1 测量开始 CPU scaling
+  ~57%、load ~1.5，SF10 测量开始 ~73%、load ~2.5；release server，
+  `--compute-threads 8 --storage-io-threads 4 --wt-cache-size-mb 2048 --wt-txn-sync none`。
+- 回归：`optimizer_tests` 288/288、`query_executor_tests` 848/848；受影响 TCK
+  子集（`expressions/existentialSubqueries`、`expressions/pattern`、`clauses/match`、
+  `clauses/match-where`、`tests/tck/features-eugraph`）643 scenarios，
+  634 passed，9 个既有 property-ownership/show-indexes 失败。
+
 ### 8. 未覆盖 / 后续
 
 - 多 edge label、多跳 EXISTS、带 edge property/filter 的 EXISTS 仍走普通
   SemiJoin；
 - 统计信息 后做成本化并评估首命中较晚的数据分布；
-- Q1 后续性能（probe 批量化/目标 label 成员缓存、VLE top-N）记入
-  [优化器路线图](../../../development/optimizer-roadmap.md)；
+- Q1 的重复 endpoint probe memo 已实现（见 §5）；目标 label 成员缓存、VLE top-N
+  等后续性能项记入 [优化器路线图](../../../development/optimizer-roadmap.md)；
 - Q2 的 `__fwd_*` 内部列宽度收敛记入 extraction 拆分（Q2 本身 1.7ms，不是性能问题）；
 - 相关执行细节（批量 probe、label 批查）属于后续性能项，不改变本文的边界。
