@@ -367,8 +367,8 @@ normalization 做同二进制 A/B。
   Aggregate self 1.83s、`queryMemPeak=4.04MB`；off wall 12.13s、Aggregate self
   6.39s、`queryMemPeak=571.32MB`。on 计划 `Aggregate(aggs=[count(p2)])`，off
   计划 `aggs=[count DISTINCT(p2)]`；两侧 VLE 均为 `endpointPrune=1`。
-- SF0.1 21 条 on/off：21/21 结果行数一致；complex-14 26.22/27.27ms vs
-  26.43/27.80ms（噪声内），其余查询差异在噪声/亚毫秒级。
+- SF0.1 21 条 on/off：21/21 结果行数一致；complex-14 25.35/26.94ms vs
+  24.98/27.13ms（噪声内），其余查询差异在噪声/亚毫秒级。
 - SF10 #14 单次 PROFILE on（off 基线见 #431：>600s、2.7GB distinct-set spill）：
   wall **271.17s**，VLE rows **111,805,934**；VLE self 63.15s、
   ProjectionExtract self 127.27s、Aggregate self 80.73s；`queryMemPeak=28.12MB`，
