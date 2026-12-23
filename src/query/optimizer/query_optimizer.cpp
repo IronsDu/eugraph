@@ -70,6 +70,7 @@ std::unique_ptr<ChosenPlan> QueryOptimizer::optimize(binder::BoundLogicalPlan& p
     // LIMIT/SKIP nodes stay for the LateMaterialize boundary and FilterPushdown
     // barrier; physical lowering absorbs them via absorbed_by_top_n.
     normalization.add(std::make_unique<AnnotateTopNNormalization>());
+    normalization.add(std::make_unique<PruneVarlenPathPatternQuantifierNormalization>());
     normalization.add(std::make_unique<AnnotateVarlenPathTopologyNormalization>());
     normalization.add(std::make_unique<AnnotateVarlenEndpointPruneNormalization>());
     NormalizationContext normalization_ctx;

@@ -7092,6 +7092,216 @@ TEST_F(QueryExecutorTest, ExistsPatternPredicateInListQuantifier) {
     EXPECT_EQ(std::get<int64_t>(paths.rows[0][0]), 4);
 }
 
+TEST_F(QueryExecutorTest, VarlenPathPatternQuantifierPrunesTautologicalAllNodes) {
+    insertMultiHopEdges();
+    const std::string query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                              "WHERE ALL(n IN nodes(p) WHERE EXISTS((n)-[:KNOWS]-())) "
+                              "RETURN b.name AS name, length(p) AS hops ORDER BY hops, name";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_EQ(plan.find("PatternComprehensionApply"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("pathTopology=1"), std::string::npos) << plan;
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 3u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "name2");
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][1]), 1);
+    EXPECT_EQ(std::get<std::string>(result.rows[1][0]), "name3");
+    EXPECT_EQ(std::get<int64_t>(result.rows[1][1]), 2);
+    EXPECT_EQ(std::get<std::string>(result.rows[2][0]), "name4");
+    EXPECT_EQ(std::get<int64_t>(result.rows[2][1]), 3);
+}
+
+TEST_F(QueryExecutorTest, VarlenPathPatternQuantifierPrunesIntermediateSlice) {
+    insertMultiHopEdges();
+    for (const std::string& pattern : {"-", "->"}) {
+        const std::string query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                  "WHERE ALL(n IN nodes(p)[1..-1] WHERE EXISTS((n)-[:KNOWS]" +
+                                  pattern +
+                                  "())) "
+                                  "RETURN b.name AS name, length(p) AS hops ORDER BY hops, name";
+        const std::string plan = getExplainPlanText(*executor_, query);
+        ASSERT_FALSE(plan.empty());
+        EXPECT_EQ(plan.find("PatternComprehensionApply"), std::string::npos) << pattern << "\n" << plan;
+        auto result = execSync(*executor_, query);
+        ASSERT_TRUE(result.error.empty()) << result.error;
+        ASSERT_EQ(result.rows.size(), 3u);
+        EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "name2");
+        EXPECT_EQ(std::get<int64_t>(result.rows[0][1]), 1);
+        EXPECT_EQ(std::get<std::string>(result.rows[1][0]), "name3");
+        EXPECT_EQ(std::get<int64_t>(result.rows[1][1]), 2);
+        EXPECT_EQ(std::get<std::string>(result.rows[2][0]), "name4");
+        EXPECT_EQ(std::get<int64_t>(result.rows[2][1]), 3);
+    }
+}
+
+TEST_F(QueryExecutorTest, VarlenPathPatternQuantifierKeepsNonTautologicalPattern) {
+    insertMultiHopEdges();
+
+    const std::string label_query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                    "WHERE ALL(n IN nodes(p) WHERE EXISTS((n)-[:LIVES_IN]-())) "
+                                    "RETURN b.name AS name, length(p) AS hops ORDER BY hops, name";
+    const std::string label_plan = getExplainPlanText(*executor_, label_query);
+    ASSERT_FALSE(label_plan.empty());
+    EXPECT_NE(label_plan.find("PatternComprehensionApply"), std::string::npos) << label_plan;
+    auto label_result = execSync(*executor_, label_query);
+    ASSERT_TRUE(label_result.error.empty()) << label_result.error;
+    ASSERT_EQ(label_result.rows.size(), 1u);
+    EXPECT_EQ(std::get<std::string>(label_result.rows[0][0]), "name2");
+    EXPECT_EQ(std::get<int64_t>(label_result.rows[0][1]), 1);
+
+    const std::string directed_query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                       "WHERE ALL(n IN nodes(p) WHERE EXISTS((n)-[:KNOWS]->())) "
+                                       "RETURN b.name AS name, length(p) AS hops ORDER BY hops, name";
+    const std::string directed_plan = getExplainPlanText(*executor_, directed_query);
+    ASSERT_FALSE(directed_plan.empty());
+    EXPECT_NE(directed_plan.find("PatternComprehensionApply"), std::string::npos) << directed_plan;
+    auto directed_result = execSync(*executor_, directed_query);
+    ASSERT_TRUE(directed_result.error.empty()) << directed_result.error;
+    ASSERT_EQ(directed_result.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(directed_result.rows[0][0]), "name2");
+    EXPECT_EQ(std::get<int64_t>(directed_result.rows[0][1]), 1);
+    EXPECT_EQ(std::get<std::string>(directed_result.rows[1][0]), "name3");
+    EXPECT_EQ(std::get<int64_t>(directed_result.rows[1][1]), 2);
+}
+
+TEST_F(QueryExecutorTest, VarlenPathPatternQuantifierKeepsConstrainedPattern) {
+    insertMultiHopEdges();
+
+    const std::string node_label_query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                         "WHERE ALL(n IN nodes(p) WHERE EXISTS((n:Person)-[:KNOWS]-())) "
+                                         "RETURN count(*) AS cnt";
+    const std::string node_label_plan = getExplainPlanText(*executor_, node_label_query);
+    ASSERT_FALSE(node_label_plan.empty());
+    EXPECT_NE(node_label_plan.find("PatternComprehensionApply"), std::string::npos) << node_label_plan;
+
+    const std::string bound_endpoint_query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                             "WHERE ALL(n IN nodes(p) WHERE EXISTS((n)-[:KNOWS]-(b))) "
+                                             "RETURN count(*) AS cnt";
+    const std::string bound_endpoint_plan = getExplainPlanText(*executor_, bound_endpoint_query);
+    ASSERT_FALSE(bound_endpoint_plan.empty());
+    EXPECT_NE(bound_endpoint_plan.find("PatternComprehensionApply"), std::string::npos) << bound_endpoint_plan;
+    auto bound_endpoint_result = execSync(*executor_, bound_endpoint_query);
+    ASSERT_TRUE(bound_endpoint_result.error.empty()) << bound_endpoint_result.error;
+    ASSERT_EQ(bound_endpoint_result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(bound_endpoint_result.rows[0][0]), 0);
+}
+
+TEST_F(QueryExecutorTest, VarlenPathPatternQuantifierKeepsResidualFilter) {
+    insertMultiHopEdges();
+    const std::string query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                              "WHERE ALL(n IN nodes(p) WHERE EXISTS((n)-[:KNOWS]-())) AND b.name = 'name4' "
+                              "RETURN b.name AS name, length(p) AS hops";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_EQ(plan.find("PatternComprehensionApply"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("Filter"), std::string::npos) << plan;
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "name4");
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][1]), 3);
+}
+
+TEST_F(QueryExecutorTest, VarlenPathPatternQuantifierZeroHopBoundaries) {
+    insertExistsTestGraph(*sync_data_, PERSON_LABEL, KNOWS_LABEL);
+
+    const std::string all_nodes_query = "MATCH p = (a:Person {name: 'name5'})-[:KNOWS*0..2]->(b:Person) "
+                                        "WHERE ALL(n IN nodes(p) WHERE EXISTS((n)-[:KNOWS]-())) "
+                                        "RETURN count(*) AS cnt";
+    const std::string all_nodes_plan = getExplainPlanText(*executor_, all_nodes_query);
+    ASSERT_FALSE(all_nodes_plan.empty());
+    EXPECT_NE(all_nodes_plan.find("PatternComprehensionApply"), std::string::npos) << all_nodes_plan;
+    auto all_nodes_result = execSync(*executor_, all_nodes_query);
+    ASSERT_TRUE(all_nodes_result.error.empty()) << all_nodes_result.error;
+    ASSERT_EQ(all_nodes_result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(all_nodes_result.rows[0][0]), 0);
+
+    const std::string slice_query = "MATCH p = (a:Person {name: 'name5'})-[:KNOWS*0..2]->(b:Person) "
+                                    "WHERE ALL(n IN nodes(p)[1..-1] WHERE EXISTS((n)-[:KNOWS]-())) "
+                                    "RETURN count(*) AS cnt";
+    const std::string slice_plan = getExplainPlanText(*executor_, slice_query);
+    ASSERT_FALSE(slice_plan.empty());
+    EXPECT_EQ(slice_plan.find("PatternComprehensionApply"), std::string::npos) << slice_plan;
+    auto slice_result = execSync(*executor_, slice_query);
+    ASSERT_TRUE(slice_result.error.empty()) << slice_result.error;
+    ASSERT_EQ(slice_result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(slice_result.rows[0][0]), 1);
+}
+
+TEST_F(QueryExecutorTest, VarlenPathPatternQuantifierKeepsWhenListColumnObserved) {
+    insertMultiHopEdges();
+    const std::string query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                              "WHERE ALL(n IN nodes(p) WHERE EXISTS((n)-[:KNOWS]-())) "
+                              "WITH * RETURN count(*) AS cnt";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("PatternComprehensionApply"), std::string::npos) << plan;
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 3);
+}
+
+TEST_F(QueryExecutorTest, VarlenPathPatternQuantifierSelfLoopAndParallelEdges) {
+    insertTestVertices();
+    auto txn = sync_data_->beginTransaction();
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 1, 1, 1, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 2, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 3, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->commitTransaction(txn));
+
+    const std::string filtered = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                 "WHERE ALL(n IN nodes(p) WHERE EXISTS((n)-[:KNOWS]-())) "
+                                 "RETURN count(*) AS cnt";
+    const std::string unfiltered = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                   "RETURN count(*) AS cnt";
+    auto filtered_result = execSync(*executor_, filtered);
+    ASSERT_TRUE(filtered_result.error.empty()) << filtered_result.error;
+    auto unfiltered_result = execSync(*executor_, unfiltered);
+    ASSERT_TRUE(unfiltered_result.error.empty()) << unfiltered_result.error;
+    ASSERT_EQ(filtered_result.rows.size(), 1u);
+    ASSERT_EQ(unfiltered_result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(filtered_result.rows[0][0]), std::get<int64_t>(unfiltered_result.rows[0][0]));
+    EXPECT_GT(std::get<int64_t>(filtered_result.rows[0][0]), 0);
+
+    const std::string plan = getExplainPlanText(*executor_, filtered);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_EQ(plan.find("PatternComprehensionApply"), std::string::npos) << plan;
+}
+
+TEST_F(QueryExecutorTest, VarlenPathPatternQuantifierReturnedPathKeepsFullPath) {
+    insertMultiHopEdges();
+    const std::string query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                              "WHERE ALL(n IN nodes(p) WHERE EXISTS((n)-[:KNOWS]-())) "
+                              "RETURN p";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_EQ(plan.find("PatternComprehensionApply"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("pathTopology=1"), std::string::npos) << plan;
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    EXPECT_EQ(result.rows.size(), 3u);
+}
+
+TEST_F(QueryExecutorTest, VarlenPathPatternQuantifierKillSwitch) {
+    insertMultiHopEdges();
+    const std::string query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                              "WHERE ALL(n IN nodes(p) WHERE EXISTS((n)-[:KNOWS]-())) "
+                              "RETURN b.name AS name, length(p) AS hops ORDER BY hops, name";
+    ScopedEnvVar off("EUGRAPH_VLE_PATH_PATTERN_QUANTIFIER_OFF", "1");
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("PatternComprehensionApply"), std::string::npos) << plan;
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 3u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "name2");
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][1]), 1);
+}
+
 // ── Bare pattern predicate with two outer-correlated nodes (Pattern1 [12]) ──
 
 TEST_F(QueryExecutorTest, PatternPredicateTwoNodes) {

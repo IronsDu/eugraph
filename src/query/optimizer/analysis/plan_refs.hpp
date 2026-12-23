@@ -21,6 +21,11 @@ namespace optimizer {
 /// consumer then refuses to proceed.
 struct PlanRefIndex {
     std::unordered_map<std::string, int> expr_refs;
+    /// References by binder-assigned slot. Used when a rewrite needs to prove
+    /// that an internal produced column has no consumer other than the
+    /// expression being removed. `expr_refs` remains name-keyed for the
+    /// existing consumers.
+    std::unordered_map<binder::SlotId, int> slot_refs;
     /// References that are a direct `size(<ref>)` argument: they observe only
     /// the list length, never an element.
     std::unordered_map<std::string, int> size_arg_refs;

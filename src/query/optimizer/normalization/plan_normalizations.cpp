@@ -3,6 +3,7 @@
 #include "common/config/env_vars.hpp"
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
 #include "query/optimizer/analysis/plan_refs.hpp"
+#include "query/optimizer/analysis/varlen_path_predicate.hpp"
 #include "query/optimizer/framework/memo.hpp"
 #include "query/planner/bound_expression/bound_column_ref.hpp"
 #include "query/planner/bound_expression/bound_dynamic_property_ref.hpp"
@@ -570,6 +571,80 @@ void annotateVarlenEndpointPrune(binder::BoundLogicalOperator& node, const PlanR
     forEachLogicalChild(node, [&](binder::BoundLogicalOperator& child) { annotateVarlenEndpointPrune(child, refs); });
 }
 
+struct RemoveConjunctResult {
+    bool removed = false;
+    std::optional<binder::BoundExpression> residual;
+};
+
+binder::BoundExpression combineAnd(binder::BoundExpression left, binder::BoundExpression right,
+                                   const binder::BoundBinaryOp& like) {
+    auto bin = std::make_unique<binder::BoundBinaryOp>();
+    bin->op = cypher::BinaryOperator::AND;
+    bin->left = std::move(left);
+    bin->right = std::move(right);
+    bin->result_type = like.result_type;
+    bin->fallback_fn = like.fallback_fn;
+    return binder::BoundExpression(std::move(bin));
+}
+
+/// Remove the top-level AND conjunct at `target`, cloning the residual
+/// predicate. Returns `removed=false` when `target` is not in the predicate.
+RemoveConjunctResult removeConjunct(const binder::BoundExpression& expr, const binder::BoundExpression* target) {
+    if (&expr == target)
+        return {true, std::nullopt};
+    const auto* bin = std::get_if<std::unique_ptr<binder::BoundBinaryOp>>(&expr);
+    if (bin && *bin && (*bin)->op == cypher::BinaryOperator::AND) {
+        RemoveConjunctResult left = removeConjunct((*bin)->left, target);
+        RemoveConjunctResult right = removeConjunct((*bin)->right, target);
+        if (!left.removed && !right.removed)
+            return {false, cloneBoundExpression(expr)};
+        if (!left.residual)
+            return {true, std::move(right.residual)};
+        if (!right.residual)
+            return {true, std::move(left.residual)};
+        return {true, combineAnd(std::move(*left.residual), std::move(*right.residual), **bin)};
+    }
+    return {false, cloneBoundExpression(expr)};
+}
+
+bool tryPruneTautologicalPathPatternFilter(binder::BoundLogicalOperator& node, const PlanRefIndex& refs) {
+    auto* filter_holder = std::get_if<std::unique_ptr<binder::BoundFilterOp>>(&node);
+    if (filter_holder == nullptr || !*filter_holder)
+        return false;
+    auto& filter = **filter_holder;
+    const auto fact = proveVarlenPathPatternQuantifierTautology(filter, filter.child);
+    if (!fact)
+        return false;
+    if (refs.correlation_refs.count(fact->list_column) != 0)
+        return false;
+    const auto slot_it = refs.slot_refs.find(fact->list_slot);
+    if (slot_it == refs.slot_refs.end() || slot_it->second != 1)
+        return false;
+    const auto name_it = refs.expr_refs.find(fact->list_column);
+    if (name_it == refs.expr_refs.end() || name_it->second != 1)
+        return false;
+    auto* apply_holder = std::get_if<std::unique_ptr<binder::BoundPatternComprehensionApplyOp>>(&filter.child);
+    if (apply_holder == nullptr || !*apply_holder)
+        return false;
+    RemoveConjunctResult removal = removeConjunct(filter.predicate, fact->tautological_conjunct);
+    if (!removal.removed)
+        return false;
+    binder::BoundLogicalOperator replacement = std::move((*apply_holder)->left);
+    if (removal.residual) {
+        filter.predicate = std::move(*removal.residual);
+        filter.child = std::move(replacement);
+    } else {
+        node = std::move(replacement);
+    }
+    return true;
+}
+
+void pruneTautologicalPathPatternFilters(binder::BoundLogicalOperator& node, const PlanRefIndex& refs) {
+    tryPruneTautologicalPathPatternFilter(node, refs);
+    forEachLogicalChild(node,
+                        [&](binder::BoundLogicalOperator& child) { pruneTautologicalPathPatternFilters(child, refs); });
+}
+
 } // namespace
 
 void AnnotateVarlenPathTopologyNormalization::apply(binder::BoundLogicalOperator& root,
@@ -580,6 +655,16 @@ void AnnotateVarlenPathTopologyNormalization::apply(binder::BoundLogicalOperator
     if (!refs.complete)
         return;
     annotateVarlenPathTopology(root, refs);
+}
+
+void PruneVarlenPathPatternQuantifierNormalization::apply(binder::BoundLogicalOperator& root,
+                                                          NormalizationContext& /*ctx*/) const {
+    if (std::getenv(config::kEnvVlePathPatternQuantifierOff) != nullptr)
+        return;
+    const PlanRefIndex refs = collectPlanRefs(root);
+    if (!refs.complete)
+        return;
+    pruneTautologicalPathPatternFilters(root, refs);
 }
 
 void AnnotateVarlenEndpointPruneNormalization::apply(binder::BoundLogicalOperator& root,
