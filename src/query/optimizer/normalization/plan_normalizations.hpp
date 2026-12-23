@@ -78,10 +78,12 @@ public:
 };
 
 /// 标注 VLE 命名路径的消费者需求：当 path 变量在整个计划中的直接表达式引用
-/// 全部都是 `length(path)` 的参数，且没有被相关子计划注入/观察时，置
-/// `path_topology_only=true`。physical VLE 据此输出 PathTopology（length() 同时
-/// 接受 PathValue/PathTopology），跳过逐路径加载完整 VertexValue/EdgeValue。
-/// 任一其他用途或计划遍历不完整时保持 false，回退到完整 PathValue。
+/// 都是 `length(path)` 的参数，或安全布尔 quantifier 的 `nodes(path)` 列表
+/// （其中 loop vertex 只读属性/identity，结果 Boolean 不让 vertex 逃逸），且没有
+/// 被相关子计划注入/观察时，置 `path_topology_only=true`。physical VLE 据此输出
+/// PathTopology（length() 同时接受 PathValue/PathTopology），跳过逐路径加载完整
+/// VertexValue/EdgeValue；quantifier 的属性读取由 evaluator 的按需 vertex-data
+/// prefetch 提供。任一其他用途或计划遍历不完整时保持 false，回退完整 PathValue。
 class AnnotateVarlenPathTopologyNormalization final : public NormalizationPass {
 public:
     std::string name() const override {

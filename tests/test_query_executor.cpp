@@ -6035,6 +6035,118 @@ TEST_F(QueryExecutorTest, VarLenExpandPathLength) {
     }
 }
 
+TEST_F(QueryExecutorTest, VarLenExpandPathNodesQuantifierUsesTopologyPrefetch) {
+    insertMultiHopEdges();
+
+    const std::string all_pass_query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                       "WHERE ALL(n IN nodes(p)[1..-1] WHERE n.name <> 'name99') "
+                                       "RETURN b.name AS n, length(p) AS hops ORDER BY hops";
+    const std::string all_pass_plan = getExplainPlanText(*executor_, all_pass_query);
+    ASSERT_NE(all_pass_plan.find("pathTopology=1"), std::string::npos) << all_pass_plan;
+    ASSERT_NE(all_pass_plan.find("pathFilter=1"), std::string::npos) << all_pass_plan;
+    ExpressionEvaluator::resetMissingPrefetchCount();
+    auto all_pass = execSync(*executor_, all_pass_query);
+    ASSERT_TRUE(all_pass.error.empty()) << all_pass.error;
+    ASSERT_EQ(all_pass.rows.size(), 3u);
+    EXPECT_EQ(std::get<std::string>(all_pass.rows[0][0]), "name2");
+    EXPECT_EQ(std::get<int64_t>(all_pass.rows[0][1]), 1);
+    EXPECT_EQ(std::get<std::string>(all_pass.rows[1][0]), "name3");
+    EXPECT_EQ(std::get<int64_t>(all_pass.rows[1][1]), 2);
+    EXPECT_EQ(std::get<std::string>(all_pass.rows[2][0]), "name4");
+    EXPECT_EQ(std::get<int64_t>(all_pass.rows[2][1]), 3);
+    EXPECT_EQ(ExpressionEvaluator::missingPrefetchCount(), 0u);
+
+    const std::string all_nodes_query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                        "WHERE ALL(n IN nodes(p) WHERE n.name <> 'name4') "
+                                        "RETURN b.name AS n, length(p) AS hops ORDER BY hops";
+    const std::string all_nodes_plan = getExplainPlanText(*executor_, all_nodes_query);
+    ASSERT_NE(all_nodes_plan.find("pathFilter=1"), std::string::npos) << all_nodes_plan;
+    auto all_nodes = execSync(*executor_, all_nodes_query);
+    ASSERT_TRUE(all_nodes.error.empty()) << all_nodes.error;
+    ASSERT_EQ(all_nodes.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(all_nodes.rows[0][0]), "name2");
+    EXPECT_EQ(std::get<int64_t>(all_nodes.rows[0][1]), 1);
+    EXPECT_EQ(std::get<std::string>(all_nodes.rows[1][0]), "name3");
+    EXPECT_EQ(std::get<int64_t>(all_nodes.rows[1][1]), 2);
+
+    const std::string start_fails_query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                          "WHERE ALL(n IN nodes(p) WHERE n.name <> 'name1') "
+                                          "RETURN b.name AS n, length(p) AS hops ORDER BY hops";
+    const std::string start_fails_plan = getExplainPlanText(*executor_, start_fails_query);
+    ASSERT_NE(start_fails_plan.find("pathFilter=1"), std::string::npos) << start_fails_plan;
+    auto start_fails = execSync(*executor_, start_fails_query);
+    ASSERT_TRUE(start_fails.error.empty()) << start_fails.error;
+    EXPECT_TRUE(start_fails.rows.empty());
+
+    const std::string filtered_query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                       "WHERE ALL(n IN nodes(p)[1..-1] WHERE n.name <> 'name3') "
+                                       "RETURN b.name AS n, length(p) AS hops ORDER BY hops";
+    const std::string filtered_plan = getExplainPlanText(*executor_, filtered_query);
+    ASSERT_NE(filtered_plan.find("pathTopology=1"), std::string::npos) << filtered_plan;
+    ASSERT_NE(filtered_plan.find("pathFilter=1"), std::string::npos) << filtered_plan;
+    auto filtered = execSync(*executor_, filtered_query);
+    ASSERT_TRUE(filtered.error.empty()) << filtered.error;
+    ASSERT_EQ(filtered.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(filtered.rows[0][0]), "name2");
+    EXPECT_EQ(std::get<int64_t>(filtered.rows[0][1]), 1);
+    EXPECT_EQ(std::get<std::string>(filtered.rows[1][0]), "name3");
+    EXPECT_EQ(std::get<int64_t>(filtered.rows[1][1]), 2);
+
+    const std::string any_query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                  "WHERE ANY(n IN nodes(p)[1..-1] WHERE n.name = 'name2') "
+                                  "RETURN b.name AS n, length(p) AS hops ORDER BY hops";
+    const std::string any_plan = getExplainPlanText(*executor_, any_query);
+    ASSERT_NE(any_plan.find("pathTopology=1"), std::string::npos) << any_plan;
+    EXPECT_EQ(any_plan.find("pathFilter=1"), std::string::npos) << any_plan;
+    auto any = execSync(*executor_, any_query);
+    ASSERT_TRUE(any.error.empty()) << any.error;
+    ASSERT_EQ(any.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(any.rows[0][0]), "name3");
+    EXPECT_EQ(std::get<int64_t>(any.rows[0][1]), 2);
+    EXPECT_EQ(std::get<std::string>(any.rows[1][0]), "name4");
+    EXPECT_EQ(std::get<int64_t>(any.rows[1][1]), 3);
+
+    const std::string labels_query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                     "WHERE ALL(n IN nodes(p)[1..-1] WHERE 'Person' IN labels(n)) "
+                                     "RETURN b.name AS n, length(p) AS hops ORDER BY hops";
+    const std::string labels_plan = getExplainPlanText(*executor_, labels_query);
+    EXPECT_EQ(labels_plan.find("pathTopology=1"), std::string::npos) << labels_plan;
+    EXPECT_EQ(labels_plan.find("pathFilter=1"), std::string::npos) << labels_plan;
+    auto labels = execSync(*executor_, labels_query);
+    ASSERT_TRUE(labels.error.empty()) << labels.error;
+    EXPECT_EQ(labels.rows.size(), 3u);
+
+    const std::string outer_ref_query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                        "WHERE ALL(n IN nodes(p)[1..-1] WHERE n.name <> b.name) "
+                                        "RETURN b.name AS n, length(p) AS hops ORDER BY hops";
+    const std::string outer_ref_plan = getExplainPlanText(*executor_, outer_ref_query);
+    EXPECT_EQ(outer_ref_plan.find("pathFilter=1"), std::string::npos) << outer_ref_plan;
+    EXPECT_NE(outer_ref_plan.find("pathTopology=1"), std::string::npos) << outer_ref_plan;
+    ExpressionEvaluator::resetMissingPrefetchCount();
+    auto outer_ref = execSync(*executor_, outer_ref_query);
+    ASSERT_TRUE(outer_ref.error.empty()) << outer_ref.error;
+    ASSERT_EQ(outer_ref.rows.size(), 3u);
+    EXPECT_EQ(std::get<std::string>(outer_ref.rows[0][0]), "name2");
+    EXPECT_EQ(std::get<int64_t>(outer_ref.rows[0][1]), 1);
+    EXPECT_EQ(std::get<std::string>(outer_ref.rows[1][0]), "name3");
+    EXPECT_EQ(std::get<int64_t>(outer_ref.rows[1][1]), 2);
+    EXPECT_EQ(std::get<std::string>(outer_ref.rows[2][0]), "name4");
+    EXPECT_EQ(std::get<int64_t>(outer_ref.rows[2][1]), 3);
+    EXPECT_EQ(ExpressionEvaluator::missingPrefetchCount(), 0u);
+
+    {
+        ScopedEnvVar off("EUGRAPH_VLE_PATH_NODE_FILTER_OFF", "1");
+        const std::string off_plan = getExplainPlanText(*executor_, all_pass_query);
+        EXPECT_EQ(off_plan.find("pathFilter=1"), std::string::npos) << off_plan;
+        EXPECT_NE(off_plan.find("pathTopology=1"), std::string::npos) << off_plan;
+        ExpressionEvaluator::resetMissingPrefetchCount();
+        auto off_result = execSync(*executor_, all_pass_query);
+        ASSERT_TRUE(off_result.error.empty()) << off_result.error;
+        EXPECT_EQ(off_result.rows.size(), 3u);
+        EXPECT_EQ(ExpressionEvaluator::missingPrefetchCount(), 0u);
+    }
+}
+
 TEST_F(QueryExecutorTest, VarLenExpandLengthOnlyUsesPathTopology) {
     insertMultiHopEdges();
 

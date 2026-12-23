@@ -167,10 +167,12 @@ void ExpressionEvaluator::evalPropertyRef(const binder::BoundPropertyRef& ref, c
             // a path) only carry the internal id. The data was loaded by
             // prefetch(); evaluation must never touch storage itself.
             const std::unordered_map<LabelId, Properties>* props = &vertex.properties;
+            const PrefetchedVertexData* prefetched = nullptr;
             if (vertex.properties.empty() && eval_ctx_.store) {
                 auto pit = prefetched_vertex_data_.find(vertex.id);
                 if (pit != prefetched_vertex_data_.end()) {
                     props = &pit->second.properties;
+                    prefetched = &pit->second;
                     recordPrefetchHit(currentCounters(eval_ctx_));
                 } else if (prefetching_) {
                     prefetch_pending_ids_.push_back(vertex.id);
@@ -193,6 +195,8 @@ void ExpressionEvaluator::evalPropertyRef(const binder::BoundPropertyRef& ref, c
                 const LabelIdSet* held = nullptr;
                 if (vertex.labels.has_value()) {
                     held = &*vertex.labels;
+                } else if (prefetched != nullptr) {
+                    held = &prefetched->labels;
                 } else {
                     for (const auto& [lid, _] : *props)
                         derived.insert(lid);

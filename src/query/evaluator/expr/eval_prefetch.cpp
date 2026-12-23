@@ -78,6 +78,86 @@ bool maySynthesizeRec(const binder::BoundExpression& expr) {
     return found;
 }
 
+bool directVariableRef(const binder::BoundExpression& expr, const std::string& variable) {
+    if (const auto* cref = std::get_if<binder::BoundColumnRef>(&expr))
+        return !variable.empty() && cref->name == variable;
+    if (const auto* vref = std::get_if<binder::BoundVariableRef>(&expr))
+        return !variable.empty() && vref->name == variable;
+    return false;
+}
+
+/// True when `expr` reads a property of the loop variable. On a PathTopology
+/// the vertex is topology-only, so the evaluator must prefetch the referenced
+/// path column's vertex data before evaluating the quantifier.
+bool expressionHasPropertyOnVariable(const binder::BoundExpression& expr, const std::string& variable) {
+    auto visit = [&](auto&& self, const binder::BoundExpression& node) -> bool {
+        return std::visit(
+            [&](const auto& value) -> bool {
+                using T = std::decay_t<decltype(value)>;
+                if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPropertyRef>>) {
+                    if (!value)
+                        return false;
+                    if (directVariableRef(value->object, variable))
+                        return true;
+                    return self(self, value->object);
+                } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundDynamicPropertyRef>>) {
+                    return value && self(self, value->object);
+                } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundLabelCast>>) {
+                    return value && self(self, value->object);
+                } else {
+                    bool found = false;
+                    binder::forEachSubExpr(node, [&](const binder::BoundExpression& child) {
+                        if (!found && self(self, child))
+                            found = true;
+                    });
+                    return found;
+                }
+            },
+            node);
+    };
+    return visit(visit, expr);
+}
+
+bool nodesPathColumn(const binder::BoundExpression& expr, uint32_t& column_index) {
+    if (const auto* call = std::get_if<std::unique_ptr<binder::BoundFunctionCall>>(&expr)) {
+        if (!*call || !(*call)->func_def || (*call)->func_def->name != "nodes" || (*call)->args.size() != 1)
+            return false;
+        if (const auto* ref = std::get_if<binder::BoundColumnRef>(&(*call)->args.front())) {
+            column_index = ref->column_index;
+            return true;
+        }
+        return false;
+    }
+    if (const auto* slice = std::get_if<std::unique_ptr<binder::BoundSlice>>(&expr)) {
+        if (slice && *slice)
+            return nodesPathColumn((*slice)->list, column_index);
+    }
+    return false;
+}
+
+/// Collect the path-topology columns whose node properties a predicate/project
+/// expression reads. Other path uses (length, size, identity) must not trigger
+/// loading every path node's vertex data.
+void collectPathPrefetchColumns(const binder::BoundExpression& expr, std::unordered_set<uint32_t>& out) {
+    std::visit(
+        [&](const auto& value) {
+            using T = std::decay_t<decltype(value)>;
+            if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundAllExpr>> ||
+                          std::is_same_v<T, std::unique_ptr<binder::BoundAnyExpr>> ||
+                          std::is_same_v<T, std::unique_ptr<binder::BoundNoneExpr>> ||
+                          std::is_same_v<T, std::unique_ptr<binder::BoundSingleExpr>>) {
+                if (!value)
+                    return;
+                uint32_t column = 0;
+                if (value->where_pred && expressionHasPropertyOnVariable(*value->where_pred, value->variable) &&
+                    nodesPathColumn(value->list_expr, column))
+                    out.insert(column);
+            }
+        },
+        expr);
+    binder::forEachSubExpr(expr, [&](const binder::BoundExpression& child) { collectPathPrefetchColumns(child, out); });
+}
+
 std::string describePrefetchGap(const binder::BoundExpression& expr);
 
 std::string objectLabel(const binder::BoundExpression& expr) {
@@ -312,6 +392,12 @@ folly::coro::Task<void> ExpressionEvaluator::prefetch(const std::vector<const bi
                         for (const auto& elem : alt->elements)
                             self(self, elem.value);
                     }
+                } else if constexpr (std::is_same_v<T, PathTopologyPtr>) {
+                    if (alt) {
+                        for (VertexId vid : alt->vertex_ids)
+                            if (seen.insert(vid).second)
+                                ids.push_back(vid);
+                    }
                 }
             },
             value);
@@ -343,6 +429,15 @@ folly::coro::Task<void> ExpressionEvaluator::prefetch(const std::vector<const bi
             if (expr)
                 collect(*expr);
     }
+
+    // A topology-form path carries only vertex ids. When a quantifier reads a
+    // property of one of its node values, prefetch that path column's vertices
+    // specifically; other path uses (length/size/identity) must not turn into
+    // an every-node data load.
+    std::unordered_set<uint32_t> path_prefetch_columns;
+    for (const auto* expr : exprs)
+        if (expr)
+            collectPathPrefetchColumns(*expr, path_prefetch_columns);
 
     // Scalar columns cannot carry graph entities. Walking them through
     // Value/getValue copies every cell for nothing: complex-6's Filter scanned
@@ -378,8 +473,28 @@ folly::coro::Task<void> ExpressionEvaluator::prefetch(const std::vector<const bi
                 }
             }
             continue;
+        case binder::BoundTypeKind::PATH_TOPOLOGY: {
+            if (path_prefetch_columns.count(static_cast<uint32_t>(c)) == 0)
+                continue;
+            if (col.form == VectorForm::FLAT && col.buffer) {
+                const bool is_nullable = col.buffer->validity.size() > 0;
+                for (size_t r = 0; r < rows; ++r) {
+                    const auto& path = col.buffer->path_topology_data[r];
+                    if (!path || (is_nullable && col.isNull(r)))
+                        continue;
+                    for (VertexId vid : path->vertex_ids)
+                        if (seen.insert(vid).second)
+                            ids.push_back(vid);
+                }
+            } else {
+                for (size_t r = 0; r < rows; ++r) {
+                    Value value = col.getValue(r);
+                    scan(scan, value);
+                }
+            }
+            continue;
+        }
         case binder::BoundTypeKind::EDGE_KEY:
-        case binder::BoundTypeKind::PATH_TOPOLOGY:
             continue;
         default:
             break;

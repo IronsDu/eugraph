@@ -453,10 +453,14 @@ void annotateVarlenPathTopology(binder::BoundLogicalOperator& node, const PlanRe
             const int total_refs = total_it == refs.expr_refs.end() ? 0 : total_it->second;
             const auto length_it = refs.length_arg_refs.find(op.path_variable);
             const int length_refs = length_it == refs.length_arg_refs.end() ? 0 : length_it->second;
-            // Any other expression use (return, nodes(), order key, ...) or a
-            // correlated sub-plan reference means the path may be observed as
-            // a whole object; keep full PathValue materialization.
-            if (total_refs == length_refs && refs.correlation_refs.count(op.path_variable) == 0)
+            const auto nodes_it = refs.path_nodes_quantifier_refs.find(op.path_variable);
+            const int nodes_refs = nodes_it == refs.path_nodes_quantifier_refs.end() ? 0 : nodes_it->second;
+            // `nodes(path)` inside a boolean quantifier can stay topology-only:
+            // the quantifier consumes each vertex only through identity/property
+            // reads that the evaluator's lazy vertex-data prefetch serves. Any
+            // other use (returned path, nodes(p) result, order key, ...) or a
+            // correlated reference still requires full PathValue materialization.
+            if (total_refs == length_refs + nodes_refs && refs.correlation_refs.count(op.path_variable) == 0)
                 op.path_topology_only = true;
         }
         // A named path on a single VLE already builds its edges inside the

@@ -409,6 +409,7 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/analysis/expand_predicate_pushdown.cpp
     src/query/optimizer/analysis/varlen_or_conditions.cpp
     src/query/optimizer/analysis/varlen_direction.cpp
+    src/query/optimizer/analysis/varlen_path_predicate.cpp
     src/query/optimizer/analysis/fixed_chain_direction.cpp
     src/query/optimizer/analysis/topn_boundary.cpp
     src/query/optimizer/analysis/topn_boundary_capability.cpp
@@ -427,6 +428,7 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/rules/logical/resolve_index_probe.cpp
     src/query/optimizer/rules/logical/prune_expand_edge_labels.cpp
     src/query/optimizer/rules/logical/prune_varlen_or_filters.cpp
+    src/query/optimizer/rules/logical/push_varlen_path_node_filter.cpp
     src/query/optimizer/rules/logical/split_varlen_or_by_index.cpp
     src/query/optimizer/rules/logical/generate_reverse_varlen.cpp
     src/query/optimizer/rules/logical/edge_uniqueness_pushdown.cpp

@@ -71,6 +71,15 @@ struct BoundVarLenExpandOp {
     /// AnnotateVarlenEndpointPruneNormalization; full enumeration is the
     /// fallback.
     bool prune_unique_endpoints = false;
+    /// Optimizer-owned descriptor: a top-level path-node predicate pushed from
+    /// a Filter `ALL(v IN nodes(path)[1..-1] WHERE ...)` / `nodes(path)`.
+    /// `path_node_predicate` references the loop variable at
+    /// `path_node_loop_column` and no other columns; physical VLE evaluates it
+    /// on the per-path vertex and prunes the branch. Set only by
+    /// PushVarlenPathNodeFilterRule after the eligibility analysis.
+    std::shared_ptr<BoundExpression> path_node_predicate;
+    uint32_t path_node_loop_column = 0;
+    bool path_node_intermediate_only = false;
     /// shortestPath / allShortestPaths planner hint. The physical planner
     /// emits ShortestPathPhysicalOp for these; VarLenExpandPhysicalOp only
     /// handles ordinary variable-length enumeration.

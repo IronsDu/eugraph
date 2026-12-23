@@ -1,7 +1,7 @@
 # VLE 方向/锚点、length-only 路径物化与 c9 早停
 
 > 状态：当前设计。
-> 本文内容：VLE 方向/锚点的 Cascades 规则化、length-only 命名路径的拓扑化、c9 order-driven early stop（case study）。
+> 本文内容：VLE 方向/锚点的 Cascades 规则化、命名路径的拓扑化与路径节点谓词下推、c9 order-driven early stop（case study）。
 
 ## VLE 方向/锚点的 Cascades 规则化
 
@@ -98,6 +98,7 @@ VLE 的 local cost 保持 `output` 不变：方向差异全部由 anchor child �
 | `ImplVarLenExpand` | 实现 | 按 descriptor 产出物理候选 | 不判断方向 |
 | `SplitVarlenOrByIndex` | 保留在当前实现 | OR 专用 union 候选 | 单表达式门禁改为"定位唯一 forward VLE"；后续能力 重组 |
 | `PruneVarlenOrFilters` | 保留 | allow-set 剪枝候选 | 同上 |
+| `PushVarlenPathNodeFilter` | exploration，Filter group | `VLE(path_node_predicate=..., path_topology_only=true)`，消费顶层 `ALL(nodes(path))` Filter | 资格由 `extractVarlenPathNodeFilter` 判定；不解析执行策略、不直接读存储 |
 
 组合性：
 
@@ -199,21 +200,26 @@ Probe 规则额外要求：Filter 的 top-level AND 合取中至少有一个
   physical 只 lowering；
 - 反向重写被移除的历史决策：见 Git 历史。
 
-## length-only 命名路径的拓扑化
+## 命名路径的拓扑化与路径节点谓词下推
 
-`MATCH p = ...` 的命名路径变量如果只被 `length(p)` 观察，完整 `PathValue`
-（逐路径加载每个顶点/边对象及其属性）是不必要的。normalization
+`MATCH p = ...` 的命名路径变量如果只被 `length(p)`，或只被安全布尔 quantifier 的
+`nodes(p)` 列表观察，完整 `PathValue`（逐路径加载每个顶点/边对象及其属性）是不必要的。normalization
 `AnnotateVarlenPathTopologyNormalization` 在完整遍历计划后，当且仅当该路径变量的
-**全部直接表达式引用**都是 `length(p)` 的参数、且没有被相关子计划通过
-`CorrelatedSource`/correlation 注入时，写 optimizer-owned
+**全部直接表达式引用**都是 `length(p)` 的参数或安全布尔 quantifier over
+`nodes(p)` / `nodes(p)[slice]`（loop var 只通过属性/id 读取；quantifier 结果为
+Boolean，vertex 不逃逸），且没有被相关子计划通过 `CorrelatedSource`/correlation
+注入时，写 optimizer-owned
 `BoundVarLenExpandOp.path_topology_only = true`；字段参与 clone/eq/hash。
 
 - physical lowering 据此把 path 列类型从 `PATH` 改为 `PATH_TOPOLOGY`，并把
   descriptor 传给 `VarLenExpandPhysicalOp`；
 - VLE 直接从 DFS 栈构造 `PathTopology`（只含 id/edges，不调用 `loadEdge`/
   `loadVertex`），`length()` 同时接受 `PathValue` 与 `PathTopology`；
-- 路径被返回、`nodes(p)`/`relationships(p)`、排序键或相关子计划观察时保持
-  完整 `PathValue`，不改变语义；
+- 路径被返回、`nodes(p)`/`relationships(p)` 作为结果逃逸、排序键、labels/label
+  cast、pattern comprehension 或相关子计划观察时保持完整 `PathValue`，不改变语义；
+- 安全 quantifier 的 loop var 属性访问由 evaluator 的按需 vertex-data prefetch
+  提供：`ExpressionEvaluator::prefetch` 只为确实访问路径节点属性的
+  `PATH_TOPOLOGY` 列加载 vertex data；仅 `length(p)`/identity 使用不触发加载；
 - named path 在单 VLE 上由 VLE 自己组装路径；binder 为路径生成的匿名
   `__anon_edge_*` 列表列带有 `edge_variable_internal=true`，如果没有表达式/
   相关子计划/`__edge_unique` 观察，也置 `edge_list_unused=true`，physical 跳过
@@ -221,6 +227,39 @@ Probe 规则额外要求：Filter 的 top-level AND 合取中至少有一个
 - EXPLAIN/PROFILE 显示 `pathTopology=1`；`EUGRAPH_VLE_PATH_TOPOLOGY_OFF`
   （非空）可关闭该优化做同二进制 A/B；
 - 计划遍历不完整（写算子/CALL 等未枚举字段）时保守回退完整 `PathValue`。
+
+### 路径节点属性谓词下推
+
+`MATCH path = ... WHERE ALL(n IN nodes(path)[1..-1] WHERE n.prop <op> constant)`
+（#36 第一阶段）即使路径满足上述拓扑化条件，让 Filter 在每个 path 上构建
+`nodes(path)` 并预取顶点属性，在 SF10 的 5M 路径级别仍然很贵。该形状按以下
+optimizer 归属实现：
+
+- **optimizer/analysis** `extractVarlenPathNodeFilter` 只读提取事实：VLE 已
+  `path_topology_only`，Filter 谓词恰好是 `ALL`，列表是直接的 `nodes(path)` 或
+  精确 `nodes(path)[1..-1]`，loop var 只读属性/id，且 `where` 不引用其他列；
+  返回 `where` 的独立副本、loop column index 与 scope（all / intermediate）；
+- **optimizer/rules** `PushVarlenPathNodeFilterRule` 在 Filter 的同一个 group 产出
+  等价候选：克隆 VLE，写入 optimizer-owned descriptor
+  `path_node_predicate` / `path_node_loop_column` /
+  `path_node_intermediate_only`，移除 Filter；`cost_cardinality_hint` 取原 Filter
+  group 的 LogProp cardinality，由 CBO 与原 Filter 候选比较，不在 physical 选策略；
+- **physical VLE** 只消费 descriptor：对每个 distinct 节点加载
+  VertexValue（labels/properties）并缓存一次谓词结果，在 DFS 扩展时剪掉不满足
+  `ALL` 的分支；`[1..-1]` 只检查真正的中间节点，`nodes(path)` 还检查起点/终点。
+  EXPLAIN/PROFILE 显示 `pathFilter=1`（配合 `pathTopology=1`）；无 Filter 残留；
+- 规则未选中或 `EUGRAPH_VLE_PATH_NODE_FILTER_OFF`（非空）时，原 Filter 保留，
+  拓扑化 quantifier 继续通过 evaluator 的按需 prefetch 正确执行，只是更慢；
+- 第一阶段的边界：只支持直接 `ALL`、直接 `nodes(path)` / `nodes(path)[1..-1]`、
+  不引用外部列、不含易变（volatile）函数、Filter 无其他残余合取；
+  `prune_unique_endpoints`、anchored/shortest path 形状不产候选。`#38` 的
+  pattern predicate（`EXISTS`）仍走原路径，不在本阶段扩大。
+- SF10 实测（AMD Ryzen 7 5825U，release server，两份 SF10 数据拷贝，
+  `--compute-threads 8 --storage-io-threads 4 --wt-cache-size-mb 2048 --wt-txn-sync none`，
+  3 warmup + 10 轮交替顺序，查询使用 `PROFILE`）：#36 的 `pathFilter` off
+  min/p50 为 **32.47s / 33.44s**，on 为 **7.98s / 8.09s**；两侧结果行一致，
+  `RETURN count(*)` 同为 5,011,522；on 侧冷首查 17.33s。历史完整 `PathValue`
+  基线（#407）为 389.2s。
 
 ## 唯一 endpoint 需求（DISTINCT 聚合）
 
