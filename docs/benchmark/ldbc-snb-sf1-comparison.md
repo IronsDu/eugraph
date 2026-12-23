@@ -2,6 +2,8 @@
 
 > 状态：当前。最新后续：2026-12-20（scale guard 后 c3/c5/c9 重测见文末）；主体表最后核验：2026-12-13，main `07c82af9`。
 
+> **2026-12-23 #430 回归检查**：21 条 on/off/Neo4j 三引擎复测与单源 guard 见文末。
+
 > 最新测量：2026-12-12（测量分支 `feature/c9-order-driven-join`，已合并入 main；release 构建：PR #377 的方向感知选路
 > + Phase 3 ordered probe join 与流式早停；两引擎同轮交错重测，5 轮全量预热 +
 > warmup 3 + 15 轮计时取 min；eugraph/neo4j 均为本轮数据）；
@@ -540,3 +542,45 @@ features-eugraph）为 714/723；9 个失败均为既有 index 状态/属性所�
 证据：`/home/dodo/sf1-opt-artifacts/{verify_all21_review_fix.txt,
 bench_all21_review_fix.json,bench_all21_review_fix.txt,
 profile_c{10,11,14}_review_fix.txt,import.log,review_fix_tck.log}`。
+
+## 2026-12-23 #430 回归检查（21 条，on/off/Neo4j）
+
+> 数据/环境：eugraph 使用 `eugraph-sf1-opt-data` 的两份副本（on/off），Neo4j 使用
+> `neo4j-sf1`；Release 8 compute / 4 storage IO / 2 GiB WT cache / `--wt-txn-sync none`，
+> Neo4j 2 GiB heap / 2 GiB pagecache。on/off 为同一 binary（off 设置
+> `EUGRAPH_VLE_ROOT_PREFETCH_OFF=1`）；三引擎同轮交错，warmup 5 + 15 轮，min/p50（ms）。
+> `on/off` = off min / on min（>1 表示 on 更快），`on/neo` = on min / Neo4j min
+> （<1 表示 eugraph 更快）。21 条 rows 三边全部一致；这是 #430 的回归检查口径，
+> 不与上表历史绝对值逐项比较。
+>
+> SF1 初测曾显示单源 prefetch 的固定成本约 1–3%（c3/c5/c9 等），随后把预取条件收紧为
+> 窗口内有效源行 >1，并重测本表；profile 检查显示本组只有 `short-2` 有 10 个源行，
+> c3/c5/c6/c9/c10/c11/short-6 均为单源窗口并回退逐源点扫描。
+
+| query | rows on/off/neo | on min/p50 (ms) | off min/p50 (ms) | neo min/p50 (ms) | on/off | on/neo |
+|---|---:|---:|---:|---:|---:|---:|
+| interactive-complex-1 | 20/20/20 | 30.40 / 31.28 | 29.59 / 30.73 | 11.40 / 13.74 | 0.97x | 2.67x |
+| interactive-complex-10 | 10/10/10 | 134.20 / 138.21 | 131.72 / 134.59 | 96.93 / 102.84 | 0.98x | 1.38x |
+| interactive-complex-11 | 10/10/10 | 17.58 / 18.25 | 17.24 / 18.09 | 13.21 / 13.85 | 0.98x | 1.33x |
+| interactive-complex-12 | 4/4/4 | 106.73 / 108.74 | 105.61 / 107.12 | 183.17 / 188.12 | 0.99x | 0.58x |
+| interactive-complex-13 | 1/1/1 | 1.32 / 1.76 | 1.10 / 1.73 | 2.50 / 2.93 | 0.83x | 0.53x |
+| interactive-complex-14 | 12/12/12 | 333.95 / 339.10 | 329.26 / 333.59 | 254.12 / 269.43 | 0.99x | 1.31x |
+| interactive-complex-2 | 20/20/20 | 28.07 / 29.65 | 27.58 / 29.15 | 15.11 / 15.66 | 0.98x | 1.86x |
+| interactive-complex-3 | 1/1/1 | 683.61 / 690.09 | 665.23 / 670.07 | 481.32 / 489.48 | 0.97x | 1.42x |
+| interactive-complex-4 | 0/0/0 | 35.23 / 35.79 | 34.63 / 35.76 | 15.90 / 16.53 | 0.98x | 2.22x |
+| interactive-complex-5 | 20/20/20 | 1796.54 / 1812.66 | 1764.39 / 1784.36 | 1053.24 / 1080.98 | 0.98x | 1.71x |
+| interactive-complex-6 | 10/10/10 | 19.45 / 21.11 | 20.14 / 20.99 | 411.86 / 418.48 | 1.04x | 0.05x |
+| interactive-complex-7 | 5/5/5 | 3.74 / 4.76 | 4.02 / 4.74 | 2.87 / 3.09 | 1.08x | 1.30x |
+| interactive-complex-8 | 20/20/20 | 2.41 / 3.24 | 2.69 / 3.34 | 2.62 / 3.41 | 1.12x | 0.92x |
+| interactive-complex-9 | 20/20/20 | 434.91 / 456.22 | 427.57 / 442.28 | 507.31 / 514.02 | 0.98x | 0.86x |
+| interactive-short-1 | 1/1/1 | 0.98 / 1.29 | 1.02 / 1.36 | 1.83 / 2.00 | 1.04x | 0.54x |
+| interactive-short-2 | 10/10/10 | 2.40 / 3.30 | 2.64 / 3.19 | 2.74 / 3.16 | 1.10x | 0.88x |
+| interactive-short-3 | 5/5/5 | 1.10 / 1.56 | 1.17 / 1.48 | 1.50 / 2.19 | 1.07x | 0.73x |
+| interactive-short-4 | 1/1/1 | 0.84 / 1.17 | 0.74 / 1.10 | 1.58 / 2.01 | 0.88x | 0.53x |
+| interactive-short-5 | 1/1/1 | 0.77 / 1.09 | 0.79 / 1.04 | 1.46 / 1.75 | 1.03x | 0.53x |
+| interactive-short-6 | 1/1/1 | 0.96 / 1.34 | 0.98 / 1.32 | 1.43 / 1.86 | 1.03x | 0.67x |
+| interactive-short-7 | 0/0/0 | 1.11 / 1.46 | 1.11 / 1.46 | 1.24 / 1.68 | 1.00x | 0.89x |
+
+- 收紧单源守卫后，on/off 未出现 on 侧超过 5% 且 >5 ms 的差异；在耗时 >5 ms 的查询中，
+  on 侧最大差异为 c3 的 2.8%（18.4 ms），与无 prefetch 的 c1（2.7%）同量级。
+- `verify_ldbc_results.py`：SF1 21/21 语义一致（complex-14 的 ORDER-TIE 按同多重集计）。

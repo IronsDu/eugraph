@@ -1,5 +1,7 @@
 # LDBC SNB Interactive SF0.1 对照（最新状态）
 
+> **2026-12-23 #430 回归检查**：21 条 on/off/Neo4j 三引擎复测见文末。
+
 > 最新测量：2026-12-12，测量分支 `feature/c9-order-driven-join`（PR #377 方向感知选路，已合并入 main；
 > Phase 3 ordered probe join/流式早停），Release；两引擎同轮交错重测（5 轮全量预热 +
 > warmup 3 + 15 轮取 min），neo4j 列为本轮数据。
@@ -694,3 +696,41 @@ Git 历史。
 c7 **0.966/0.983**、c14 0.993/0.990、c1 1.027/1.000、c12 1.011/1.034。其余查询在
 ±8% 噪声内。**结论：稳定收益集中在 c5/c10/c7 的 3–4%，c14 的剩余大头是端点
 prefetch/PC 计划而非 EQ kernel；c12 的轻微正差在噪声内。**
+
+## 2026-12-23 #430 回归检查（21 条，on/off/Neo4j）
+
+> 数据/环境：eugraph 使用 `eugraph-sf01-opt-data` 的两份副本（on/off），Neo4j 使用
+> `neo4j-local`；Release 8 compute / 4 storage IO / 1 GiB WT cache / `--wt-txn-sync none`，
+> Neo4j 1 GiB heap / 512 MiB pagecache。on/off 为同一 binary（off 设置
+> `EUGRAPH_VLE_ROOT_PREFETCH_OFF=1`）；三引擎同轮交错，warmup 5 + 15 轮，min/p50（ms）。
+> `on/off` = off min / on min（>1 表示 on 更快），`on/neo` = on min / Neo4j min
+> （<1 表示 eugraph 更快）。21 条 rows 三边全部一致；这是 #430 的回归检查口径，
+> 不与上表历史绝对值逐项比较。
+
+| query | rows on/off/neo | on min/p50 (ms) | off min/p50 (ms) | neo min/p50 (ms) | on/off | on/neo |
+|---|---:|---:|---:|---:|---:|---:|
+| interactive-complex-1 | 15/15/15 | 6.55 / 7.31 | 6.41 / 6.78 | 7.43 / 10.08 | 0.98x | 0.88x |
+| interactive-complex-10 | 10/10/10 | 8.74 / 10.56 | 9.37 / 10.79 | 10.73 / 14.36 | 1.07x | 0.81x |
+| interactive-complex-11 | 4/4/4 | 3.41 / 4.44 | 3.21 / 3.94 | 4.57 / 5.10 | 0.94x | 0.75x |
+| interactive-complex-12 | 3/3/3 | 9.33 / 10.27 | 9.47 / 10.25 | 95.97 / 98.75 | 1.02x | 0.10x |
+| interactive-complex-13 | 1/1/1 | 0.81 / 1.43 | 1.02 / 1.32 | 2.64 / 3.22 | 1.26x | 0.31x |
+| interactive-complex-14 | 4/4/4 | 27.26 / 28.49 | 27.05 / 28.40 | 16.86 / 18.53 | 0.99x | 1.62x |
+| interactive-complex-2 | 20/20/20 | 3.84 / 4.37 | 3.55 / 4.22 | 4.12 / 4.84 | 0.92x | 0.93x |
+| interactive-complex-3 | 0/0/0 | 44.04 / 45.10 | 44.02 / 45.70 | 26.79 / 27.85 | 1.00x | 1.64x |
+| interactive-complex-4 | 0/0/0 | 4.28 / 4.83 | 4.51 / 4.79 | 3.75 / 4.36 | 1.05x | 1.14x |
+| interactive-complex-5 | 20/20/20 | 157.42 / 160.10 | 156.78 / 160.26 | 88.54 / 90.03 | 1.00x | 1.78x |
+| interactive-complex-6 | 3/3/3 | 1.93 / 2.65 | 2.00 / 2.58 | 28.11 / 28.67 | 1.04x | 0.07x |
+| interactive-complex-7 | 7/7/7 | 3.87 / 4.93 | 4.56 / 4.84 | 2.85 / 3.37 | 1.18x | 1.36x |
+| interactive-complex-8 | 20/20/20 | 2.53 / 3.20 | 2.30 / 3.28 | 3.09 / 3.61 | 0.91x | 0.82x |
+| interactive-complex-9 | 20/20/20 | 49.24 / 50.37 | 49.27 / 50.26 | 28.17 / 28.61 | 1.00x | 1.75x |
+| interactive-short-1 | 1/1/1 | 0.80 / 1.34 | 0.98 / 1.22 | 1.64 / 2.07 | 1.22x | 0.49x |
+| interactive-short-2 | 10/10/10 | 2.10 / 3.01 | 2.13 / 2.97 | 2.49 / 2.92 | 1.01x | 0.84x |
+| interactive-short-3 | 3/3/3 | 0.87 / 1.27 | 0.84 / 1.28 | 1.44 / 2.03 | 0.96x | 0.61x |
+| interactive-short-4 | 1/1/1 | 0.66 / 0.92 | 0.65 / 0.99 | 1.35 / 1.86 | 0.99x | 0.49x |
+| interactive-short-5 | 1/1/1 | 0.74 / 1.15 | 0.74 / 1.03 | 1.77 / 1.95 | 1.00x | 0.42x |
+| interactive-short-6 | 1/1/1 | 0.95 / 1.31 | 0.95 / 1.22 | 1.31 / 1.77 | 1.00x | 0.73x |
+| interactive-short-7 | 0/0/0 | 1.10 / 1.53 | 1.08 / 1.47 | 1.47 / 1.70 | 0.98x | 0.75x |
+
+- SF0.1 on/off 未出现 on 侧超过 5% 且 >5 ms 的差异；`short-2`（profile 显示 10 个源行）
+  及其他单源查询均未出现回退；本次 final binary 在单源窗口回退逐源点扫描。
+- `verify_ldbc_results.py`：SF0.1 21/21 语义一致（complex-14 的 ORDER-TIE 按同多重集计）。
