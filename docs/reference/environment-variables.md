@@ -37,6 +37,7 @@
 | `EUGRAPH_TOPN_BOUNDARY_OFF` | 关闭 | 优化器/执行 | 值为 `1` 时禁用 TopN 动态边界下推（P9a，Expand producer） | 同二进制交错 A/B 用；结果不变，只影响执行路径；设计见 [order-topn.md](../query/engine/operators/order-topn.md) §9 |
 | `EUGRAPH_VLE_REVERSE_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 VLE 目的端反向候选（`GenerateVarLenDestinationAnchor` / `GenerateVarLenDestinationProbe`） | 同二进制交错 A/B 用；结果不变，只影响计划选择；设计见 [vle.md](../query/engine/operators/vle.md) |
 | `EUGRAPH_VLE_PATH_TOPOLOGY_OFF` | 关闭 | optimizer/normalization | 值为非空时禁用只被 `length(path)` 观察的 VLE 命名路径拓扑化及未使用匿名 edge-list 的跳过，回退完整 `PathValue` 物化 | 同二进制交错 A/B/回退；结果不变，只影响执行表示；EXPLAIN/PROFILE 显示 `pathTopology=1` / `edgeList=skipped` |
+| `EUGRAPH_VLE_ENDPOINT_PRUNE_OFF` | 关闭 | optimizer/normalization | 值为非空时禁用 VLE 唯一 endpoint（DISTINCT 聚合）裁剪 descriptor，回退全路径枚举 | 同二进制交错 A/B/回退；结果不变；EXPLAIN/PROFILE 显示 `endpointPrune=1` |
 | `EUGRAPH_AGG_PROP_DEFERRAL_OFF` | 关闭 | optimizer/extraction | 值为 `1` 时禁用 Aggregate 边界的 flat-property 延迟物化 | 同二进制交错 A/B 用；结果不变，只影响物化位置 |
 | `EUGRAPH_INDEX_ORDER_OFF` | 关闭 | optimizer/framework | 值为 `1` 时禁止 `ChosenPlan.provided_order` 让 Sort 走流式 ordered 路径 | 同二进制交错 A/B 用；结果不变，只影响执行路径 |
 | `EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF` | 关闭 | optimizer/analysis | 值为 `1`/`true` 时禁用 Filter 目标属性谓词向 Expand 下推 | A/B 诊断；结果不变，只关闭冗余预过滤 |

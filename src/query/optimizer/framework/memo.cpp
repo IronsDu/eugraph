@@ -1135,6 +1135,7 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
                 c->path_handled_by_varlen = val->path_handled_by_varlen;
                 c->path_topology_only = val->path_topology_only;
                 c->edge_list_unused = val->edge_list_unused;
+                c->prune_unique_endpoints = val->prune_unique_endpoints;
                 c->shortest_path = val->shortest_path;
                 c->all_shortest_paths = val->all_shortest_paths;
                 c->edge_variable = val->edge_variable;
