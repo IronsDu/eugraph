@@ -6818,6 +6818,30 @@ void insertExistsTestGraph(test::TestSyncGraphDataStore& sync_data, LabelId pers
     sync_data.commitTransaction(txn);
 }
 
+// Repeated endpoints for EXISTS-probe memo tests:
+//   name1 -> name2 -> name4, name1 -> name3 -> name4
+//   name1 -> name2 -> name6, name1 -> name3 -> name6
+//   name4 -[:LIVES_IN]-> name5
+// name4 is reached twice and matches the EXISTS; name6 is reached twice and
+// does not. name2/name3 are unique misses.
+void insertExistsProbeMemoGraph(test::TestSyncGraphDataStore& sync_data, LabelId person_label, EdgeLabelId knows_label,
+                                EdgeLabelId lives_label) {
+    auto txn = sync_data.beginTransaction();
+    for (VertexId vid = 1; vid <= 6; ++vid) {
+        std::vector<std::pair<LabelId, Properties>> label_props = {
+            {person_label, Properties{PropertyValue(std::string("name") + std::to_string(vid))}}};
+        sync_data.insertVertex(txn, vid, label_props);
+    }
+    sync_data.insertEdge(txn, 1, 1, 2, knows_label, {});
+    sync_data.insertEdge(txn, 2, 1, 3, knows_label, {});
+    sync_data.insertEdge(txn, 3, 2, 4, knows_label, {});
+    sync_data.insertEdge(txn, 4, 3, 4, knows_label, {});
+    sync_data.insertEdge(txn, 5, 2, 6, knows_label, {});
+    sync_data.insertEdge(txn, 6, 3, 6, knows_label, {});
+    sync_data.insertEdge(txn, 7, 4, 5, lives_label, {});
+    sync_data.commitTransaction(txn);
+}
+
 // ── Basic EXISTS semantics ──
 
 TEST_F(QueryExecutorTest, ExistsSingleHopFound) {
@@ -7300,6 +7324,107 @@ TEST_F(QueryExecutorTest, VarlenPathPatternQuantifierKillSwitch) {
     ASSERT_EQ(result.rows.size(), 3u);
     EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "name2");
     EXPECT_EQ(std::get<int64_t>(result.rows[0][1]), 1);
+}
+
+TEST_F(QueryExecutorTest, ExistsProbeMemoReusesRepeatedKeys) {
+    insertExistsProbeMemoGraph(*sync_data_, PERSON_LABEL, KNOWS_LABEL, LIVES_IN_LABEL);
+    const std::string query = "MATCH path = (p1:Person {name: 'name1'})-[:KNOWS*1..3]->(p2:Person) "
+                              "WHERE EXISTS((p2)-[:LIVES_IN]->(:Person)) "
+                              "RETURN p2.name AS name, length(path) AS hops ORDER BY hops, name";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("probe=exists"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("probeMemo=1"), std::string::npos) << plan;
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 2u);
+    for (const auto& row : result.rows) {
+        EXPECT_EQ(std::get<std::string>(row[0]), "name4");
+        EXPECT_EQ(std::get<int64_t>(row[1]), 2);
+    }
+
+    const std::string anti_query = "MATCH path = (p1:Person {name: 'name1'})-[:KNOWS*1..3]->(p2:Person) "
+                                   "WHERE NOT EXISTS((p2)-[:LIVES_IN]->(:Person)) "
+                                   "RETURN p2.name AS name, length(path) AS hops ORDER BY hops, name";
+    const std::string anti_plan = getExplainPlanText(*executor_, anti_query);
+    ASSERT_FALSE(anti_plan.empty());
+    EXPECT_NE(anti_plan.find("probe=exists"), std::string::npos) << anti_plan;
+    EXPECT_NE(anti_plan.find("probeMemo=1"), std::string::npos) << anti_plan;
+    auto anti_result = execSync(*executor_, anti_query);
+    ASSERT_TRUE(anti_result.error.empty()) << anti_result.error;
+    ASSERT_EQ(anti_result.rows.size(), 4u);
+    EXPECT_EQ(std::get<std::string>(anti_result.rows[0][0]), "name2");
+    EXPECT_EQ(std::get<int64_t>(anti_result.rows[0][1]), 1);
+    EXPECT_EQ(std::get<std::string>(anti_result.rows[1][0]), "name3");
+    EXPECT_EQ(std::get<int64_t>(anti_result.rows[1][1]), 1);
+    EXPECT_EQ(std::get<std::string>(anti_result.rows[2][0]), "name6");
+    EXPECT_EQ(std::get<int64_t>(anti_result.rows[2][1]), 2);
+    EXPECT_EQ(std::get<std::string>(anti_result.rows[3][0]), "name6");
+    EXPECT_EQ(std::get<int64_t>(anti_result.rows[3][1]), 2);
+}
+
+TEST_F(QueryExecutorTest, ExistsProbeMemoKillSwitch) {
+    insertExistsProbeMemoGraph(*sync_data_, PERSON_LABEL, KNOWS_LABEL, LIVES_IN_LABEL);
+    const std::string query = "MATCH path = (p1:Person {name: 'name1'})-[:KNOWS*1..3]->(p2:Person) "
+                              "WHERE EXISTS((p2)-[:LIVES_IN]->(:Person)) "
+                              "RETURN p2.name AS name, length(path) AS hops ORDER BY hops, name";
+    ScopedEnvVar off("EUGRAPH_SJ_PROBE_MEMO_OFF", "1");
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("probe=exists"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("probeMemo=1"), std::string::npos) << plan;
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "name4");
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][1]), 2);
+}
+
+TEST_F(QueryExecutorTest, ExistsProbeMemoDisabledForWritePlan) {
+    insertExistsProbeMemoGraph(*sync_data_, PERSON_LABEL, KNOWS_LABEL, LIVES_IN_LABEL);
+    const std::string query = "MATCH path = (p1:Person {name: 'name1'})-[:KNOWS*1..3]->(p2:Person) "
+                              "WHERE EXISTS((p2)-[:LIVES_IN]->(:Person)) "
+                              "SET p2.name = p2.name";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    // Write plans currently take the RBO SemiJoin path (no ExistsProbe); the
+    // read-only guard is also defense-in-depth for any future ExistsProbe
+    // candidate in a write plan.
+    EXPECT_NE(plan.find("SemiJoin"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("probeMemo=1"), std::string::npos) << plan;
+}
+
+TEST_F(QueryExecutorTest, ExistsProbeMemoBudgetExhaustionKeepsResult) {
+    insertExistsProbeMemoGraph(*sync_data_, PERSON_LABEL, KNOWS_LABEL, LIVES_IN_LABEL);
+    const std::string query = "MATCH path = (p1:Person {name: 'name1'})-[:KNOWS*1..3]->(p2:Person) "
+                              "WHERE EXISTS((p2)-[:LIVES_IN]->(:Person)) "
+                              "RETURN p2.name AS name, length(path) AS hops ORDER BY hops, name";
+    ScopedEnvVar max_entries("EUGRAPH_SJ_PROBE_MEMO_MAX_ENTRIES", "1");
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("probeMemo=1"), std::string::npos) << plan;
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "name4");
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][1]), 2);
+}
+
+TEST_F(QueryExecutorTest, ExistsProbeMemoMemoryLimitFallsBack) {
+    insertExistsProbeMemoGraph(*sync_data_, PERSON_LABEL, KNOWS_LABEL, LIVES_IN_LABEL);
+    recreateExecutorWithQueryMemory(8);
+    // No Sort/Aggregate here: the only operator that can reserve memory is
+    // the EXISTS probe memo. The tiny query budget must make memo insertion
+    // fail without failing the query.
+    const std::string query = "MATCH path = (p1:Person {name: 'name1'})-[:KNOWS*1..3]->(p2:Person) "
+                              "WHERE EXISTS((p2)-[:LIVES_IN]->(:Person)) "
+                              "RETURN p2.name AS name";
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "name4");
+    EXPECT_EQ(std::get<std::string>(result.rows[1][0]), "name4");
 }
 
 // ── Bare pattern predicate with two outer-correlated nodes (Pattern1 [12]) ──

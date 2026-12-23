@@ -13,6 +13,11 @@ namespace compute {
 
 namespace {
 
+/// Conservative accounting estimate for one F14 entry (VertexId + bool +
+/// control bytes/allocator slack). The entry cap is the hard bound; the
+/// MemoryReservation keeps the cache inside the statement/global budget.
+constexpr uint64_t kSemiJoinProbeMemoEntryBytes = 64;
+
 VertexId sjVertexId(const Value& v) {
     if (std::holds_alternative<VertexRef>(v))
         return std::get<VertexRef>(v).id;
@@ -28,6 +33,41 @@ bool sjVertexLike(binder::BoundTypeKind kind) {
 }
 
 } // namespace
+
+SemiJoinPhysicalOp::SemiJoinPhysicalOp(std::unique_ptr<PhysicalOperator> left, std::unique_ptr<PhysicalOperator> right,
+                                       CorrelatedSourcePhysicalOp* correlated_source,
+                                       std::vector<uint32_t> left_correlation_cols,
+                                       std::vector<uint32_t> right_correlation_cols,
+                                       std::vector<binder::BoundType> right_corr_types, bool anti,
+                                       IAsyncGraphDataStore* store, std::optional<ExistsProbeSpec> exists_probe,
+                                       bool read_only)
+    : left_(std::move(left)), right_(std::move(right)), correlated_source_(correlated_source),
+      left_correlation_cols_(std::move(left_correlation_cols)),
+      right_correlation_cols_(std::move(right_correlation_cols)), right_corr_types_(std::move(right_corr_types)),
+      anti_(anti), store_(store), exists_probe_(std::move(exists_probe)) {
+    if (!read_only || !exists_probe_ || store_ == nullptr)
+        return;
+    if (std::getenv(config::kEnvSemiJoinProbeMemoOff) != nullptr)
+        return;
+    probe_memo_max_entries_ =
+        config::envPositiveSize(config::kEnvSemiJoinProbeMemoMaxEntries, config::kDefaultSemiJoinProbeMemoMaxEntries);
+    probe_memo_enabled_ = probe_memo_max_entries_ != 0;
+}
+
+std::string SemiJoinPhysicalOp::profileDetails() const {
+    std::string details = toString();
+    if (exists_probe_) {
+        details += "(probe=exists";
+        if (probe_memo_enabled_) {
+            details += ", probeMemo=1";
+            details += ", memoHits=" + std::to_string(probe_memo_hits_);
+            details += ", memoMisses=" + std::to_string(probe_memo_misses_);
+            details += ", memoEntries=" + std::to_string(probe_memo_.size());
+        }
+        details += ")";
+    }
+    return details;
+}
 
 folly::coro::AsyncGenerator<DataChunk> SemiJoinPhysicalOp::executePerRow() {
     auto left_gen = cancellable(left_->executeChunkTraced());
@@ -101,6 +141,15 @@ folly::coro::Task<bool> SemiJoinPhysicalOp::probeExists(VertexId src) {
     if (store_ == nullptr || !exists_probe_ || src == INVALID_VERTEX_ID)
         co_return false;
 
+    if (probe_memo_enabled_) {
+        auto it = probe_memo_.find(src);
+        if (it != probe_memo_.end()) {
+            ++probe_memo_hits_;
+            co_return it->second != 0;
+        }
+        ++probe_memo_misses_;
+    }
+
     auto scan_dir = [&](Direction dir) -> folly::coro::Task<bool> {
         std::vector<ISyncGraphDataStore::EdgeIndexEntry> scratch;
         auto edge_gen = cancellable(store_->scanEdges(src, dir, exists_probe_->edge_label, scratch));
@@ -116,13 +165,37 @@ folly::coro::Task<bool> SemiJoinPhysicalOp::probeExists(VertexId src) {
         co_return false;
     };
 
+    bool found = false;
     if (exists_probe_->direction == cypher::RelationshipDirection::UNDIRECTED) {
-        if (co_await scan_dir(Direction::OUT))
-            co_return true;
-        co_return co_await scan_dir(Direction::IN);
+        found = co_await scan_dir(Direction::OUT);
+        if (!found)
+            found = co_await scan_dir(Direction::IN);
+    } else {
+        found = co_await scan_dir(
+            exists_probe_->direction == cypher::RelationshipDirection::RIGHT_TO_LEFT ? Direction::IN : Direction::OUT);
     }
-    co_return co_await scan_dir(
-        exists_probe_->direction == cypher::RelationshipDirection::RIGHT_TO_LEFT ? Direction::IN : Direction::OUT);
+
+    if (probe_memo_enabled_)
+        rememberProbeResult(src, found);
+    co_return found;
+}
+
+void SemiJoinPhysicalOp::rememberProbeResult(VertexId src, bool result) {
+    if (!probe_memo_enabled_ || probe_memo_growth_stopped_)
+        return;
+    if (probe_memo_.size() >= probe_memo_max_entries_) {
+        probe_memo_growth_stopped_ = true;
+        return;
+    }
+    if (!probe_memo_memory_ready_) {
+        probe_memo_memory_ = MemoryReservation(memoryTracker(), 0, MemoryClass::Cache);
+        probe_memo_memory_ready_ = true;
+    }
+    if (!probe_memo_memory_.tryGrow(kSemiJoinProbeMemoEntryBytes)) {
+        probe_memo_growth_stopped_ = true;
+        return;
+    }
+    probe_memo_.emplace(src, result ? 1 : 0);
 }
 
 folly::coro::AsyncGenerator<DataChunk> SemiJoinPhysicalOp::executeChunk() {

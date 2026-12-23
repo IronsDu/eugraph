@@ -79,6 +79,11 @@ inline constexpr const char* kEnvForkSpoolMaxRows = "EUGRAPH_FORK_SPOOL_MAX_ROWS
 inline constexpr const char* kEnvCboTrace = "EUGRAPH_CBO_TRACE";
 inline constexpr const char* kEnvLeftJoinBatch = "EUGRAPH_LJ_BATCH";
 inline constexpr const char* kEnvSemiJoinBatch = "EUGRAPH_SJ_BATCH";
+/// A/B diagnostic: disable the per-statement read-only EXISTS probe memo.
+inline constexpr const char* kEnvSemiJoinProbeMemoOff = "EUGRAPH_SJ_PROBE_MEMO_OFF";
+/// Per-operator cap for the EXISTS probe memo; 0/invalid falls back to the default.
+inline constexpr const char* kEnvSemiJoinProbeMemoMaxEntries = "EUGRAPH_SJ_PROBE_MEMO_MAX_ENTRIES";
+inline constexpr std::size_t kDefaultSemiJoinProbeMemoMaxEntries = 65536;
 inline constexpr const char* kEnvCacheMaxEdgesPerSource = "EUGRAPH_CACHE_MAX_EDGES_PER_SOURCE";
 inline constexpr const char* kEnvProbeMaxEdgesPerSource = "EUGRAPH_PROBE_MAX_EDGES_PER_SOURCE";
 inline constexpr const char* kEnvProbeMaxCachedEdges = "EUGRAPH_PROBE_MAX_CACHED_EDGES";

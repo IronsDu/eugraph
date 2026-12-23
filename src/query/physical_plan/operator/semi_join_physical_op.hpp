@@ -2,13 +2,16 @@
 
 #include "query/dataset/data_chunk.hpp"
 #include "query/parser/ast.hpp"
+#include "query/physical_plan/memory/memory_tracker.hpp"
 #include "query/physical_plan/operator/correlated_source_physical_op.hpp"
 #include "query/physical_plan/physical_operator_base.hpp"
 #include "query/planner/bound_type.hpp"
 #include "storage/data/i_async_graph_data_store.hpp"
 
+#include <folly/container/F14Map.h>
 #include <folly/coro/AsyncGenerator.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -38,16 +41,13 @@ public:
                        CorrelatedSourcePhysicalOp* correlated_source, std::vector<uint32_t> left_correlation_cols,
                        std::vector<uint32_t> right_correlation_cols, std::vector<binder::BoundType> right_corr_types,
                        bool anti = false, IAsyncGraphDataStore* store = nullptr,
-                       std::optional<ExistsProbeSpec> exists_probe = std::nullopt)
-        : left_(std::move(left)), right_(std::move(right)), correlated_source_(correlated_source),
-          left_correlation_cols_(std::move(left_correlation_cols)),
-          right_correlation_cols_(std::move(right_correlation_cols)), right_corr_types_(std::move(right_corr_types)),
-          anti_(anti), store_(store), exists_probe_(std::move(exists_probe)) {}
+                       std::optional<ExistsProbeSpec> exists_probe = std::nullopt, bool read_only = false);
 
     folly::coro::AsyncGenerator<DataChunk> executeChunk() override;
     std::string toString() const override {
         return anti_ ? "AntiSemiJoin" : "SemiJoin";
     }
+    std::string profileDetails() const override;
     std::vector<const PhysicalOperator*> children() const override {
         return {left_.get(), right_.get()};
     }
@@ -60,8 +60,11 @@ public:
     void explain(ExplainNode& node, const ExplainContext&) const override {
         node.operator_name = anti_ ? "AntiSemiJoin" : "SemiJoin";
         node.details.push_back("correlation_columns=" + std::to_string(left_correlation_cols_.size()));
-        if (exists_probe_)
+        if (exists_probe_) {
             node.details.push_back("probe=exists");
+            if (probe_memo_enabled_)
+                node.details.push_back("probeMemo=1");
+        }
     }
 
 private:
@@ -69,6 +72,7 @@ private:
     folly::coro::AsyncGenerator<DataChunk> executeBatch(std::vector<Row> left_rows,
                                                         std::vector<binder::BoundTypeKind> left_kinds);
     folly::coro::Task<bool> probeExists(VertexId src);
+    void rememberProbeResult(VertexId src, bool result);
 
     std::unique_ptr<PhysicalOperator> left_;
     std::unique_ptr<PhysicalOperator> right_;
@@ -79,6 +83,14 @@ private:
     bool anti_ = false;
     IAsyncGraphDataStore* store_ = nullptr;
     std::optional<ExistsProbeSpec> exists_probe_;
+    bool probe_memo_enabled_ = false;
+    bool probe_memo_growth_stopped_ = false;
+    bool probe_memo_memory_ready_ = false;
+    std::size_t probe_memo_max_entries_ = 0;
+    folly::F14FastMap<VertexId, uint8_t> probe_memo_;
+    MemoryReservation probe_memo_memory_;
+    uint64_t probe_memo_hits_ = 0;
+    uint64_t probe_memo_misses_ = 0;
 };
 
 } // namespace compute
