@@ -26,7 +26,8 @@ EuGraph 取中间路线：
 
 1. **DML 只写数据，不定义字段**；标签字段只由 DDL 定义。
 2. **自动创建标签只建空标签**（`CREATE (n:Test {a:1})` 不会给 Test 加 `a` 列）。
-3. **非目标**：per-vertex schema、弱键提升为列的 `ALTER`（#316）、边的弱模式（#317）。
+3. **非目标**：per-vertex schema、边的弱模式（#317）。标签/关系类型的 schema DDL 与
+   `ALTER ... ADD/DROP PROPERTY` 已单独设计（[ddl.md](../storage/ddl.md)），当前尚未实现。
 
 ## 2. 多标签：只讲差异
 
@@ -36,9 +37,11 @@ EuGraph 取中间路线：
 - `SET n:L` 增加标签、`REMOVE n:L` 删除标签；标签可以没有属性（纯标记/分类）；
 - `MATCH (n:A:B)` 要求同时具有 A、B。
 
-> 注：引擎目前不把 `CREATE LABEL` 作为 Cypher 语句暴露；它由 loader schema / Thrift
+> 注：当前实现仍不把 `CREATE LABEL` 作为 Cypher 语句暴露；它由 loader schema / Thrift
 > `createLabel`（shell 的 `:create-label`）提供。TCK 用 `Given the schema:` +
-> `CREATE LABEL Name (p TYPE, ...)` 文本封装同一条路径。
+> `CREATE LABEL Name (p TYPE, ...)` 文本封装同一条路径。Cypher 侧的
+> `CREATE LABEL` / `CREATE RELATIONSHIP` / `ALTER ... ADD/DROP PROPERTY` 设计见
+> [ddl.md](../storage/ddl.md)（设计，未实现）。
 
 参考：[Neo4j Cypher Manual — Patterns](https://neo4j.com/docs/cypher-manual/current/patterns/)、
 [Scalar functions（`properties()` / `keys()`）](https://neo4j.com/docs/cypher-manual/current/functions/scalar/)，
@@ -68,7 +71,7 @@ binder 报 `AmbiguousProperty`；无人声明 → 写 `__anon__`。
 | | 强空间 | 弱空间 |
 |---|---|---|
 | 载体 | 标签的声明列（`LabelDef.properties`） | 顶点自有属性（隐藏标签 `__anon__`） |
-| 定义者 | DDL（loader schema / `CREATE LABEL`） | 首次写入（`getOrCreateAnonPropId`），键存在即注册 |
+| 定义者 | DDL（loader schema；规划中的 `CREATE LABEL` / `ALTER ... ADD PROPERTY`） | 首次写入（`getOrCreateAnonPropId`），键存在即注册 |
 | 类型 | 声明类型 | 无类型（`ANY`） |
 | 索引 | 强索引（只看 L 的列） | 弱索引（按「家」解析） |
 | 访问 | `n::L.p`（严格） | `n.p`（便捷读/写） |
@@ -161,8 +164,11 @@ binder 报 `AmbiguousProperty`；无人声明 → 写 `__anon__`。
 
 - **边是纯强模式**：没有弱空间。`CREATE ()-[:NEW {p: 1}]->()` 会创建类型 `NEW` 并把它用到的属性作为该类型的列
   （bootstrap）。类型已存在但属性未声明时仍会扩列，这是尚未统一的遗留行为，单独跟踪（#317）。
-- `ALTER LABEL L ADD PROPERTY p T`（把弱键提升为列）**暂不实现**（#316）。需要新列时先建新标签，
-  或走 loader schema 的增量 merge。
+- `ALTER LABEL L ADD PROPERTY p T`（把弱键提升为列）已纳入 schema DDL 设计
+  （[ddl.md](../storage/ddl.md)），当前未实现。设计要点：异步任务内扫描目标标签的
+  `__anon__.p` 与“其他声明 p 的持有标签”；存在冲突时任务失败、schema 不变（不自动迁移）；
+  需要先清理弱值/冲突标签或另做迁移。
+  已有新列需求仍可走 loader schema 的增量 merge。
 - 自动建标签不记录来源（`origin: DDL|DML`）暂不实现。
 - `RETURN n` 的 Bolt/Thrift 整实体序列化仍是 last-wins（已知遗留）；`properties(n)` 已经按家报错。
 - 弱键存在于弱空间注册表时，弱读走整顶点求值（较慢）；强索引不再服务该键的弱查询。
