@@ -261,6 +261,55 @@ optimizer 归属实现：
   `RETURN count(*)` 同为 5,011,522；on 侧冷首查 17.33s。历史完整 `PathValue`
   基线（#407）为 389.2s。
 
+### 路径节点模式谓词恒真剪枝（#38 第二阶段）
+
+`ALL(p IN nodes(path)[1..-1] WHERE <pattern predicate>)` 里的 pattern predicate
+（`EXISTS((p)-[:R]-())` 等）在 binder 中会被
+`hoistQuantifierPatternPredicates` 提升为相关 `PatternComprehensionApply`：
+Filter 谓词变成 `size(lc) = size(nodes(path))`，右侧是
+`Aggregate(collect(true)) -> Filter(size(inner_lc) > 0) -> Apply(Unwind(nodes(path)), pattern)`。
+该 Apply 把 `path` 作为相关变量注入，导致 VLE 无法 `pathTopology`；同时每个路径节点
+都要执行一次 pattern 检查。
+
+当 VLE 路径本身保证每个被枚举节点都满足该 pattern 时，整个 Filter/Apply 是无条件
+恒真的。该剪枝按以下归属实现：
+
+- **optimizer/analysis** `proveVarlenPathPatternQuantifierTautology` 只读证明：
+  Filter 是顶层合取中的 `size(lc) = size(nodes(path))`，子节点是上述 hoisted shape；
+  VLE 是 forward 单 VLE、`path_handled_by_varlen`、非 shortest/anchored/bound-edge-list；
+  pattern 是单条固定长度 relationship，无节点/边属性或节点 label 约束，另一端点未被
+  外层绑定；VLE 的显式 edge label 集被 pattern 标签集覆盖（pattern 无类型时任意路径边
+  均可）；
+  - `nodes(path)` 全节点要求 `min_hops >= 1`（0-hop 路径只有锚点，不保证有边）；
+  - `nodes(path)[1..-1]` 允许 `min_hops >= 0`（0-hop 时切片为空，`ALL` 为空列表）；
+  - pattern 无向时任意 VLE 方向成立；pattern 有向时仅中间节点切片 + 有向 VLE 成立
+    （中间节点沿路径既有入边也有出边）；全节点或有向 pattern + 无向 VLE 回退；
+  - 所有路径节点/slot/内部 list 列都用 `SlotId` 校验，不按变量名/标签名/查询文本/固定 id
+    判断。
+- **optimizer/normalization** `PruneVarlenPathPatternQuantifierNormalization` 在 memo
+  前做确定性剪枝：用完整 `PlanRefIndex` 的 slot 级引用计数确认被删的内部 list 列只有
+  该合取一个消费者；删除该顶层合取，若没有残余 predicate 则把
+  `Filter(Apply(left,right))` 替换为 `Apply.left`，否则保留
+  `Filter(residual) -> Apply.left`。随后 `AnnotateVarlenPathTopology` 重新计算路径需求，
+  只有剩余引用安全时 VLE 才切到 `PathTopology`；path 被返回或被其他表达式观察时保持
+  完整 `PathValue`。该剪枝是无条件语义等价，不产生 CBO 候选，也不在 physical 判断。
+- **回退**：`WITH *`/`WITH DISTINCT *` 等会显式投影内部 list 列的计划因 slot 引用计数
+  不为 1 而保留原计划；标签不被 VLE 覆盖、全节点 0-hop、有向 pattern + 无向 VLE、
+  pattern 带节点/边约束、另一端点已绑定、PlanRefIndex 不完整等形状全部回退。
+  `EUGRAPH_VLE_PATH_PATTERN_QUANTIFIER_OFF`（非空）可强制关闭该剪枝做同二进制 A/B；
+- 生效计划不再有该 Filter/PatternComprehensionApply，EXPLAIN/PROFILE 显示
+  `pathTopology=1`（`path` 只剩 `length()` 消费者时）。
+- 验证（2026-12-23，AMD Ryzen 7 5825U，16 逻辑核，powersave 模式，release server，
+  `--compute-threads 8 --storage-io-threads 4 --wt-cache-size-mb 2048 --wt-txn-sync none`）：
+  - SF10 #38 原句 vs 等价无过滤句，plain query、3 warmup + 10 轮交错：原句
+    min/p50 **6.296s / 6.429s**，等价句 **6.218s / 6.442s**；两侧 10 行一致，
+    `RETURN count(*)` 同为 5,011,522；#428 记录的优化前原句为 **>180s cap**。
+  - SF1（`default` 库，id 8599）同一 binary 的 on/off 单次对照（off 用
+    `EUGRAPH_VLE_PATH_PATTERN_QUANTIFIER_OFF=1`；off 单次约 90s，未做多轮交错）：
+    on 0.281s（另一次 0.284s）、等价句 0.277s，off 89.734s；10 行一致。
+  - 回归：`optimizer_tests` 288/288、`query_executor_tests` 843/843、受影响 TCK
+    子集 1503 scenarios（1494 passed，9 个既有 property-ownership/show-indexes 失败）。
+
 ## 唯一 endpoint 需求（DISTINCT 聚合）
 
 `MATCH (p1)-[:KNOWS*2..4]->(p2) RETURN count(DISTINCT p2)` 这类查询只消费
