@@ -3,6 +3,8 @@
 > 状态：PR #402 测量记录（2026-12-20，测量提交 `fbcbc724`）。
 > 相关 issue：SF10 complex-5 的 count-left-join 去相关回退 [#403](https://github.com/IronsDu/eugraph/issues/403)。
 
+> **2026-12-23 #430 回归检查**：21 条 on+Neo4j 两引擎复测（on/off 回归另见文末说明）。
+
 > **2026-12-20 后续（移除 import-time property bounds）**：本表使用带属性范围
 > sidecar 的构建测得。随后已删除该统计链路并复核 complex-2/3/5/9：计划完全一致
 > （c9 仍为 ordered-prefix）；eugraph-only（warmup 1 + iters 2）c9 为
@@ -64,3 +66,47 @@ python3 scripts/bench_ldbc_ab.py --queries-dir /home/dodo/code/fuck/ldbc_snb_int
 ```
 
 产物位于 `/home/dodo/sf10-bench-artifacts/`：`verify_sf10_all21.txt`, `bench_sf10_all21.txt`, `bench_sf10_all21.json`, `bench_sf10_c5_decorroff.txt`, `explain_c5_sf10.txt`, `explain_c9_sf10.txt`, `explain_c5_decorroff_sf10.txt`, 导入日志 `import_sf10.log`, `neo4j_import_sf10.log`, `create_indexes_sf10.log`, `relations_sf10.log`。
+
+## 2026-12-23 #430 回归检查（21 条，on+Neo4j）
+
+> 数据/环境：eugraph 使用 `eugraph-sf10-opt-data` 的 on 副本，Neo4j 使用
+> `neo4j-sf10`；Release 8 compute / 4 storage IO / 2 GiB WT cache /
+> `--wt-txn-sync none`，Neo4j 2 GiB heap / 2 GiB pagecache。on/Neo4j 两引擎同轮交错，
+> warmup 1 + 2 轮，min/p50（ms）；`on/neo` = on min / Neo4j min（<1 表示 eugraph 更快）。
+> 21 条 rows 两引擎全部一致。
+>
+> 说明：#430 的 on/off 回归在 SF0.1/SF1 用三引擎（on/off/Neo4j）完成；SF10 在本机
+> 14 GiB 上同时运行两个 eugraph（各 2 GiB WT cache）与 Neo4j 会造成明显内存压力
+> （同一轮 Neo4j c3 曾退化为约 296s，而本表 c3 为约 28s），故 SF10 采用 on+Neo4j
+> 两引擎公平对照。SF10 plan/profile 检查确认本组标准 21 条中只有 `short-2` 有 10 个
+> 源行；`c3/c5/c6/c9/c10/c11/c12/short-6` 的 `rootBatches=0`（单源窗口回退逐源点扫描），
+> `short-2` on/off spot check min/p50 2.27/2.97 vs 2.31/2.58（1.02x）。本轮 Neo4j
+> 绝对值受机器/cache 状态影响（例如 c9 为 274.6s，历史轮约 117s），只合同轮 on/neo
+> 比值一起解读，不可与上表历史绝对值逐项比较。
+
+| query | rows on/neo | on min/p50 (ms) | neo min/p50 (ms) | on/neo |
+|---|---:|---:|---:|---:|
+| interactive-complex-1 | 20/20 | 143.01 / 145.63 | 107.89 / 111.33 | 1.33x |
+| interactive-complex-10 | 10/10 | 816.29 / 822.30 | 710.30 / 715.91 | 1.15x |
+| interactive-complex-11 | 10/10 | 77.25 / 81.58 | 49.02 / 54.23 | 1.58x |
+| interactive-complex-12 | 11/11 | 952.74 / 1723.29 | 323.54 / 331.24 | 2.94x |
+| interactive-complex-13 | 1/1 | 0.92 / 1.17 | 3.36 / 3.64 | 0.27x |
+| interactive-complex-14 | 1/1 | 95.17 / 96.65 | 66.73 / 69.17 | 1.43x |
+| interactive-complex-2 | 20/20 | 118.00 / 158.75 | 55.25 / 57.47 | 2.14x |
+| interactive-complex-3 | 8/8 | 27472.07 / 36289.21 | 27896.15 / 74553.47 | 0.98x |
+| interactive-complex-4 | 0/0 | 181.14 / 209.40 | 67.54 / 68.86 | 2.68x |
+| interactive-complex-5 | 20/20 | 276437.16 / 282608.68 | 71447.12 / 72838.42 | 3.87x |
+| interactive-complex-6 | 10/10 | 2650.36 / 2666.26 | 3026.25 / 3176.37 | 0.88x |
+| interactive-complex-7 | 20/20 | 10.02 / 13.33 | 6.42 / 6.79 | 1.56x |
+| interactive-complex-8 | 20/20 | 4.49 / 4.53 | 4.84 / 5.59 | 0.93x |
+| interactive-complex-9 | 20/20 | 1107.89 / 2171.76 | 274649.66 / 283013.33 | 0.00x |
+| interactive-short-1 | 1/1 | 1.07 / 1.35 | 2.48 / 2.60 | 0.43x |
+| interactive-short-2 | 10/10 | 3.20 / 3.79 | 4.51 / 4.68 | 0.71x |
+| interactive-short-3 | 11/11 | 1.34 / 1.78 | 3.43 / 3.49 | 0.39x |
+| interactive-short-4 | 1/1 | 0.76 / 1.07 | 3.07 / 3.35 | 0.25x |
+| interactive-short-5 | 1/1 | 0.80 / 1.11 | 2.41 / 2.54 | 0.33x |
+| interactive-short-6 | 1/1 | 1.21 / 1.56 | 3.08 / 3.25 | 0.39x |
+| interactive-short-7 | 0/0 | 1.79 / 1.87 | 2.86 / 3.31 | 0.63x |
+
+- 本轮未在 SF10 重跑逐行 `verify_ldbc_results.py`（21 条 benchmark rows 两引擎一致）；
+  SF0.1/SF1 已分别 21/21 语义一致。

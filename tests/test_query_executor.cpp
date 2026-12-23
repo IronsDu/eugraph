@@ -5965,6 +5965,156 @@ TEST_F(QueryExecutorTest, VarLenExpandExplain) {
     EXPECT_NE(plan_text.find("hops=[2..3]"), std::string::npos);
 }
 
+TEST_F(QueryExecutorTest, VarLenExpandRootPrefetchMatchesDisabled) {
+    insertTestVertices();
+    auto txn = sync_data_->beginTransaction();
+    // Multiple source rows, a cycle, parallel edges and a self-loop exercise
+    // path multiplicity and batch boundaries.
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 1, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 2, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 3, 2, 3, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 4, 3, 1, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 5, 1, 1, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 6, 1, 4, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 7, 4, 5, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->commitTransaction(txn));
+
+    const std::string query = "MATCH (a:Person)-[:KNOWS*1..3]->(b:Person) RETURN a.name AS an, b.name AS bn";
+    const auto collect = [&]() {
+        auto result = execSync(*executor_, query);
+        EXPECT_TRUE(result.error.empty()) << result.error;
+        std::vector<std::pair<std::string, std::string>> rows;
+        rows.reserve(result.rows.size());
+        for (const auto& row : result.rows)
+            rows.emplace_back(std::get<std::string>(row[0]), std::get<std::string>(row[1]));
+        return rows;
+    };
+
+    const auto baseline = collect();
+    ASSERT_FALSE(baseline.empty());
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("rootPrefetch=1"), std::string::npos) << plan;
+    {
+        ScopedEnvVar off("EUGRAPH_VLE_ROOT_PREFETCH_OFF", "1");
+        const std::string off_plan = getExplainPlanText(*executor_, query);
+        EXPECT_EQ(off_plan.find("rootPrefetch=1"), std::string::npos) << off_plan;
+        EXPECT_EQ(collect(), baseline);
+    }
+    {
+        ScopedEnvVar rows("EUGRAPH_VLE_ROOT_PREFETCH_ROWS", "2");
+        const std::string batch_plan = getExplainPlanText(*executor_, query);
+        ASSERT_NE(batch_plan.find("rootPrefetch=1"), std::string::npos) << batch_plan;
+        EXPECT_EQ(collect(), baseline);
+    }
+}
+
+TEST_F(QueryExecutorTest, VarLenExpandRootPrefetchProfileCounters) {
+    insertMultiHopEdges();
+    ScopedEnvVar rows("EUGRAPH_VLE_ROOT_PREFETCH_ROWS", "2");
+    const std::string query = "MATCH (a:Person)-[:KNOWS*1..2]->(b:Person) RETURN a.name AS an, b.name AS bn";
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto chunk = co_await ctx->gen.next())
+            (void)chunk;
+    }));
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    std::string vle_details;
+    for (const auto& root : profile.roots) {
+        std::function<void(const ProfileNode&)> walk = [&](const ProfileNode& node) {
+            if (node.operator_type == "VarLenExpand")
+                vle_details = node.details;
+            for (const auto& child : node.children)
+                walk(*child);
+        };
+        walk(*root);
+    }
+    ASSERT_FALSE(vle_details.empty());
+    EXPECT_NE(vle_details.find("rootPrefetch=1"), std::string::npos) << vle_details;
+    EXPECT_NE(vle_details.find("rootBatches=3"), std::string::npos) << vle_details;
+    EXPECT_NE(vle_details.find("rootSources=6"), std::string::npos) << vle_details;
+}
+
+TEST_F(QueryExecutorTest, VarLenExpandRootPrefetchSkipsSingleSource) {
+    auto txn = sync_data_->beginTransaction();
+    std::vector<std::pair<LabelId, Properties>> label_props = {
+        {PERSON_LABEL, Properties{PropertyValue(std::string("only"))}}};
+    ASSERT_TRUE(sync_data_->insertVertex(txn, 1, label_props));
+    ASSERT_TRUE(sync_data_->commitTransaction(txn));
+
+    ScopedEnvVar rows("EUGRAPH_VLE_ROOT_PREFETCH_ROWS", "2");
+    const std::string query = "MATCH (a:Person)-[:KNOWS*1..2]->(b:Person) RETURN b.name AS n";
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto chunk = co_await ctx->gen.next())
+            (void)chunk;
+    }));
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    std::string vle_details;
+    for (const auto& root : profile.roots) {
+        std::function<void(const ProfileNode&)> walk = [&](const ProfileNode& node) {
+            if (node.operator_type == "VarLenExpand")
+                vle_details = node.details;
+            for (const auto& child : node.children)
+                walk(*child);
+        };
+        walk(*root);
+    }
+    ASSERT_FALSE(vle_details.empty());
+    EXPECT_NE(vle_details.find("rootPrefetch=1"), std::string::npos) << vle_details;
+    EXPECT_NE(vle_details.find("rootBatches=0"), std::string::npos) << vle_details;
+    EXPECT_NE(vle_details.find("rootSources=0"), std::string::npos) << vle_details;
+}
+
+TEST_F(QueryExecutorTest, VarLenExpandRootPrefetchSkipsPathNodePredicate) {
+    insertMultiHopEdges();
+    const std::string query = "MATCH p = (a:Person)-[:KNOWS*1..2]->(b:Person) "
+                              "WHERE ALL(n IN nodes(p) WHERE n.name <> 'name99') RETURN b.name AS n";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("pathFilter=1"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("rootPrefetch=1"), std::string::npos) << plan;
+}
+
+TEST_F(QueryExecutorTest, VarLenExpandRootPrefetchSkipsBoundDestination) {
+    insertMultiHopEdges();
+    const std::string query = "MATCH (a:Person {name: 'name1'}), (b:Person {name: 'name4'}) "
+                              "MATCH (a)-[:KNOWS*1..3]->(b) RETURN count(*) AS c";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("VarLenExpand"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("rootPrefetch=1"), std::string::npos) << plan;
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 1);
+}
+
+TEST_F(QueryExecutorTest, VarLenExpandRootPrefetchSkipsEndpointPrune) {
+    insertMultiHopEdges();
+    const std::string query = "MATCH (a:Person)-[:KNOWS*1..2]->(b:Person) RETURN count(DISTINCT b) AS c";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("endpointPrune=1"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("rootPrefetch=1"), std::string::npos) << plan;
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 3);
+}
+
+TEST_F(QueryExecutorTest, VarLenExpandRootPrefetchDisabledForWritePlan) {
+    insertMultiHopEdges();
+    const std::string query = "MATCH (a:Person)-[:KNOWS*1..2]->(b:Person) SET b.name = b.name";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("VarLenExpand"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("rootPrefetch=1"), std::string::npos) << plan;
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+}
+
 TEST_F(QueryExecutorTest, VarLenExpandNamedEdgeVariable) {
     insertMultiHopEdges();
 

@@ -1,5 +1,6 @@
 #include "query/physical_plan/operator/varlen_expand_physical_op.hpp"
 
+#include "common/config/env_vars.hpp"
 #include "common/types/constants.hpp"
 #include "query/dataset/row.hpp"
 #include "query/evaluator/expression_evaluator.hpp"
@@ -52,6 +53,18 @@ std::vector<EdgeId> edgeIdsFromValue(const Value& val) {
 
 VarLenExpandPhysicalOp::~VarLenExpandPhysicalOp() = default;
 
+void VarLenExpandPhysicalOp::configureRootPrefetch() {
+    if (!read_only_ || prune_unique_endpoints_ || anchored_output_ || dst_bound_ || edge_list_bound_ ||
+        prev_edge_col_idx_ >= 0 || src_filter_index_id_ != 0 || dst_filter_index_id_ != 0 || path_node_predicate_ ||
+        src_col_idx_ < 0)
+        return;
+    if (std::getenv(config::kEnvVleRootPrefetchOff) != nullptr)
+        return;
+    root_prefetch_batch_rows_ =
+        config::envPositiveSize(config::kEnvVleRootPrefetchRows, config::kDefaultVleRootPrefetchRows);
+    root_prefetch_enabled_ = root_prefetch_batch_rows_ != 0;
+}
+
 std::string VarLenExpandPhysicalOp::toString() const {
     std::string dir;
     switch (direction_) {
@@ -89,6 +102,16 @@ std::string VarLenExpandPhysicalOp::toString() const {
         s += ", pathFilter=1";
     s += ")";
     return s;
+}
+
+std::string VarLenExpandPhysicalOp::profileDetails() const {
+    std::string details = toString();
+    if (root_prefetch_enabled_) {
+        details += ", rootPrefetch=1";
+        details += ", rootBatches=" + std::to_string(root_prefetch_batches_);
+        details += ", rootSources=" + std::to_string(root_prefetch_sources_);
+    }
+    return details;
 }
 
 void VarLenExpandPhysicalOp::compileExpressions(const TupleSlotLayout& input_layout) {
@@ -324,24 +347,13 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
         co_return *edges;
     };
 
-    // Resolve all children of one frontier vertex with one scanEdgesBatch per
-    // label instead of one scanEdges dispatch per child. The DFS order and the
-    // per-source edge order are unchanged; this only warms adjacency_cache.
-    auto preloadAdjacency = [&](const std::vector<DirectedEdgeEntry>& edges) -> folly::coro::Task<void> {
-        std::vector<VertexId> missing;
-        std::unordered_set<VertexId> seen;
-        missing.reserve(edges.size());
-        seen.reserve(edges.size());
-        for (const auto& edge : edges) {
-            if (adjacency_cache.find(edge.neighbor_id) == adjacency_cache.end() &&
-                seen.insert(edge.neighbor_id).second) {
-                missing.push_back(edge.neighbor_id);
-                adjacency_cache.emplace(edge.neighbor_id, std::vector<DirectedEdgeEntry>{});
-            }
-        }
+    // Warm adjacency_cache for not-yet-cached vertices with one scanEdgesBatch
+    // per label. The per-source edge order matches scanEdges/ensureAdjacency.
+    auto preloadVertices = [&](const std::vector<VertexId>& missing) -> folly::coro::Task<void> {
         if (missing.empty())
             co_return;
-
+        for (VertexId vid : missing)
+            adjacency_cache.emplace(vid, std::vector<DirectedEdgeEntry>{});
         auto scan_into_cache = [&](Direction scan_dir, bool phy_out) -> folly::coro::Task<void> {
             for (const auto& label_filter : scan_filters) {
                 auto batch_gen = cancellable(store_.scanEdgesBatch(missing, scan_dir, label_filter));
@@ -371,6 +383,37 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
                 neighbors.push_back(edge.neighbor_id);
         }
         co_await preloadDstLabels(neighbors);
+    };
+
+    // Resolve all children of one frontier vertex with one scanEdgesBatch per
+    // label instead of one scanEdges dispatch per child. The DFS order and the
+    // per-source edge order are unchanged; this only warms adjacency_cache.
+    auto preloadAdjacency = [&](const std::vector<DirectedEdgeEntry>& edges) -> folly::coro::Task<void> {
+        std::vector<VertexId> missing;
+        std::unordered_set<VertexId> seen;
+        missing.reserve(edges.size());
+        seen.reserve(edges.size());
+        for (const auto& edge : edges) {
+            if (adjacency_cache.find(edge.neighbor_id) == adjacency_cache.end() && seen.insert(edge.neighbor_id).second)
+                missing.push_back(edge.neighbor_id);
+        }
+        co_await preloadVertices(missing);
+    };
+
+    // Read-only root-source prefetch: a label scan can feed many VLE input
+    // rows, and one scanEdges dispatch per source dominates count-only
+    // traversals. Warm the same adjacency_cache in bounded source batches.
+    auto preloadRootSources = [&](const std::vector<VertexId>& source_ids) -> folly::coro::Task<void> {
+        std::vector<VertexId> missing;
+        std::unordered_set<VertexId> seen;
+        missing.reserve(source_ids.size());
+        seen.reserve(source_ids.size());
+        for (VertexId vid : source_ids) {
+            if (vid != INVALID_VERTEX_ID && adjacency_cache.find(vid) == adjacency_cache.end() &&
+                seen.insert(vid).second)
+                missing.push_back(vid);
+        }
+        co_await preloadVertices(missing);
     };
 
     while (auto chunk = co_await child_gen.next()) {
@@ -703,11 +746,41 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
             continue;
         }
 
+        auto sourceIdAt = [&](size_t src_row) -> VertexId {
+            if (src_col_idx_ < 0 || static_cast<size_t>(src_col_idx_) >= input_cols)
+                return INVALID_VERTEX_ID;
+            return vertexIdFromValue(chunk->columns[src_col_idx_].getValue(src_row));
+        };
+        size_t prefetched_source_rows = 0;
+
         for (size_t src_row = 0; src_row < input_rows; ++src_row) {
-            // Heaviest loop in the engine: a single input row can expand into a whole
-            // traversal, so check here as well as at the store batch boundaries.
             if (cancelled())
                 co_return;
+            if (root_prefetch_enabled_ && src_row >= prefetched_source_rows) {
+                // Prefetch a bounded window of root sources so early LIMIT
+                // consumers cannot force a whole label-scan chunk to be read
+                // ahead. The per-source edge order is preserved by
+                // scanEdgesBatch and adjacency_cache.
+                const size_t batch_end = std::min(input_rows, src_row + root_prefetch_batch_rows_);
+                std::vector<VertexId> root_sources;
+                root_sources.reserve(batch_end - src_row);
+                for (size_t prefetch_row = src_row; prefetch_row < batch_end; ++prefetch_row) {
+                    VertexId vid = sourceIdAt(prefetch_row);
+                    if (vid != INVALID_VERTEX_ID)
+                        root_sources.push_back(vid);
+                }
+                prefetched_source_rows = batch_end;
+                // A one-source window cannot amortise a batch dispatch; keep
+                // the direct per-source path so single-anchor LDBC shapes do
+                // not pay the prefetch fixed cost.
+                if (root_sources.size() > 1) {
+                    ++root_prefetch_batches_;
+                    root_prefetch_sources_ += root_sources.size();
+                    co_await preloadRootSources(root_sources);
+                }
+            }
+            // Heaviest loop in the engine: a single input row can expand into a whole
+            // traversal, so check here as well as at the store batch boundaries.
             std::vector<EdgeId> expected_edge_ids;
             if (edge_list_bound_) {
                 if (edge_list_col_idx_ < 0 || static_cast<size_t>(edge_list_col_idx_) >= input_cols)
@@ -715,17 +788,7 @@ folly::coro::AsyncGenerator<DataChunk> VarLenExpandPhysicalOp::executeChunk() {
                 expected_edge_ids = edgeIdsFromValue(chunk->columns[edge_list_col_idx_].getValue(src_row));
             }
 
-            VertexId src_id = INVALID_VERTEX_ID;
-            if (src_col_idx_ >= 0 && static_cast<size_t>(src_col_idx_) < input_cols) {
-                const Value& val = chunk->columns[src_col_idx_].getValue(src_row);
-                if (std::holds_alternative<VertexValuePtr>(val)) {
-                    src_id = (*std::get<VertexValuePtr>(val)).id;
-                } else if (std::holds_alternative<VertexRef>(val)) {
-                    src_id = std::get<VertexRef>(val).id;
-                } else if (std::holds_alternative<int64_t>(val)) {
-                    src_id = static_cast<VertexId>(std::get<int64_t>(val));
-                }
-            }
+            VertexId src_id = sourceIdAt(src_row);
             if (src_id == INVALID_VERTEX_ID)
                 continue;
 
@@ -1100,6 +1163,8 @@ void VarLenExpandPhysicalOp::explain(ExplainNode& node, const ExplainContext& ct
         node.details.push_back("pathFilter=1");
     if (!dst_label_ids_.empty())
         node.details.push_back("dstLabels=[" + explainLabelList(dst_label_ids_, ctx) + "]");
+    if (root_prefetch_enabled_)
+        node.details.push_back("rootPrefetch=1");
 }
 
 } // namespace compute
