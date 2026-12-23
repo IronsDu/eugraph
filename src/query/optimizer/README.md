@@ -29,6 +29,9 @@ analysis/      Read-only passes that inspect the logical tree
   expand_predicate_pushdown.* Filter -> single-hop Expand destination scalar
                            property comparisons: eligibility, candidates,
                            runtime-guard handoff; never mutates the plan
+  varlen_endpoint_distinct.* endpoint-pruned VLE + grouped unique-key facts:
+                           which count(DISTINCT ...) items are redundant;
+                           never mutates the plan
 
 normalization/ Pre-memo invariants/annotations; no Cascades alternatives
   normalization_pass.hpp   NormalizationPass/Pipeline/Context

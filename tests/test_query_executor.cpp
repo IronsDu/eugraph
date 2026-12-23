@@ -5841,6 +5841,98 @@ TEST_F(QueryExecutorTest, VarLenExpandGroupedDistinctEndpointPrune) {
     }
 }
 
+TEST_F(QueryExecutorTest, VarLenExpandGroupedDistinctPrunesUniqueGroupKey) {
+    PropertyDef name_prop;
+    name_prop.id = 0;
+    name_prop.name = "name";
+    name_prop.type = PropertyType::STRING;
+    PropertyDef id_prop;
+    id_prop.id = 1;
+    id_prop.name = "id";
+    id_prop.type = PropertyType::INT64;
+    const LabelId actor_label = blockingWait(async_meta_->createLabel("IdPerson", {name_prop, id_prop}, {"id"}));
+    ASSERT_NE(actor_label, INVALID_LABEL_ID);
+    ASSERT_TRUE(blockingWait(async_data_->createLabel(actor_label)));
+    ASSERT_TRUE(blockingWait(async_meta_->createVertexIndex("idx_IdPerson_id_unique", "IdPerson", {"id"}, true)));
+    ASSERT_TRUE(blockingWait(async_meta_->updateIndexState("idx_IdPerson_id_unique", IndexState::PUBLIC)));
+
+    auto txn = sync_data_->beginTransaction();
+    const std::vector<std::pair<VertexId, std::string>> people = {
+        {1, "alice"}, {2, "alice"}, {3, "bob"}, {4, "carol"}, {5, "dave"}};
+    for (const auto& [vid, name] : people) {
+        std::vector<std::pair<LabelId, Properties>> label_props = {
+            {actor_label, Properties{PropertyValue(name), PropertyValue(static_cast<int64_t>(vid))}}};
+        ASSERT_TRUE(sync_data_->insertVertex(txn, vid, label_props));
+    }
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 1, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 2, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 3, 2, 3, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 4, 3, 1, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 5, 1, 1, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 6, 1, 4, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 7, 4, 5, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->commitTransaction(txn));
+
+    const std::string full_query = "MATCH (a:IdPerson)-[:KNOWS*2]->(b:IdPerson) RETURN a.id AS g, b.id AS b";
+    auto full = execSync(*executor_, full_query);
+    ASSERT_TRUE(full.error.empty()) << full.error;
+    std::map<int64_t, std::set<int64_t>> expected_by_id;
+    std::map<std::string, std::set<int64_t>> expected_by_name;
+    for (const auto& row : full.rows) {
+        ASSERT_EQ(row.size(), 2u);
+        const int64_t a_id = std::get<int64_t>(row[0]);
+        expected_by_id[a_id].insert(std::get<int64_t>(row[1]));
+    }
+    for (const auto& [vid, name] : people) {
+        const auto it = expected_by_id.find(static_cast<int64_t>(vid));
+        if (it == expected_by_id.end())
+            continue;
+        expected_by_name[name].insert(it->second.begin(), it->second.end());
+    }
+
+    const std::string grouped_by_id = "MATCH (a:IdPerson)-[:KNOWS*2]->(b:IdPerson) "
+                                      "RETURN a.id AS g, a.name AS n, count(DISTINCT b) AS c ORDER BY g";
+    const std::string plan = getExplainPlanText(*executor_, grouped_by_id);
+    ASSERT_NE(plan.find("endpointPrune=1"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("count DISTINCT"), std::string::npos) << plan;
+    auto grouped = execSync(*executor_, grouped_by_id);
+    ASSERT_TRUE(grouped.error.empty()) << grouped.error;
+    ASSERT_EQ(grouped.rows.size(), expected_by_id.size());
+    for (size_t i = 0; i < grouped.rows.size(); ++i) {
+        ASSERT_EQ(grouped.rows[i].size(), 3u);
+        const int64_t g = std::get<int64_t>(grouped.rows[i][0]);
+        const auto expected = expected_by_id.find(g);
+        ASSERT_NE(expected, expected_by_id.end());
+        EXPECT_EQ(std::get<int64_t>(grouped.rows[i][2]), static_cast<int64_t>(expected->second.size()));
+    }
+    {
+        ScopedEnvVar off("EUGRAPH_VLE_GROUPED_DISTINCT_OFF", "1");
+        const std::string off_plan = getExplainPlanText(*executor_, grouped_by_id);
+        EXPECT_NE(off_plan.find("count DISTINCT"), std::string::npos) << off_plan;
+        auto off_result = execSync(*executor_, grouped_by_id);
+        ASSERT_TRUE(off_result.error.empty()) << off_result.error;
+        ASSERT_EQ(off_result.rows.size(), grouped.rows.size());
+        for (size_t i = 0; i < off_result.rows.size(); ++i)
+            EXPECT_EQ(off_result.rows[i], grouped.rows[i]);
+    }
+
+    // The same label grouped by a non-unique property must keep DISTINCT.
+    const std::string grouped_by_name = "MATCH (a:IdPerson)-[:KNOWS*2]->(b:IdPerson) "
+                                        "RETURN a.name AS g, count(DISTINCT b) AS c ORDER BY g";
+    const std::string name_plan = getExplainPlanText(*executor_, grouped_by_name);
+    EXPECT_NE(name_plan.find("count DISTINCT"), std::string::npos) << name_plan;
+    auto by_name = execSync(*executor_, grouped_by_name);
+    ASSERT_TRUE(by_name.error.empty()) << by_name.error;
+    ASSERT_EQ(by_name.rows.size(), expected_by_name.size());
+    for (size_t i = 0; i < by_name.rows.size(); ++i) {
+        ASSERT_EQ(by_name.rows[i].size(), 2u);
+        const std::string g = std::get<std::string>(by_name.rows[i][0]);
+        const auto expected = expected_by_name.find(g);
+        ASSERT_NE(expected, expected_by_name.end());
+        EXPECT_EQ(std::get<int64_t>(by_name.rows[i][1]), static_cast<int64_t>(expected->second.size()));
+    }
+}
+
 TEST_F(QueryExecutorTest, VarLenExpandDistinctEndpointPruneWithBoundDestination) {
     insertTestVertices();
     auto txn = sync_data_->beginTransaction();

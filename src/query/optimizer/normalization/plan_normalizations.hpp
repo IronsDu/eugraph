@@ -3,6 +3,9 @@
 #include "query/optimizer/normalization/normalization_pass.hpp"
 
 namespace eugraph {
+namespace catalog {
+class Catalog;
+}
 namespace optimizer {
 
 /// 语义规范化：给连续 Filter 链下的 Cross/Inner Join 填等值 join 条件
@@ -118,6 +121,26 @@ public:
         return "AnnotateVarlenEndpointPrune";
     }
     void apply(binder::BoundLogicalOperator& root, NormalizationContext& ctx) const override;
+};
+
+/// 语义等价化简：endpoint-pruned VLE 的每一对 `(anchor, endpoint)` 已经唯一。
+/// 当一个 `count(DISTINCT v)` 的 `v` 是 VLE 一侧的变量，而 group key 通过
+/// PUBLIC unique index（且索引列非空，或声明为主键）反推出另一侧 VLE 变量时，
+/// 同一 group 内的 `v` 不再可能重复；把该 aggregate item 的 DISTINCT 去掉。
+/// 只读判定由 optimizer/analysis 的 `analyzeVarlenEndpointDistinct` 产出，
+/// 本类只消费 fact 并应用改写。门槛不满足时完全不改计划。
+/// 由 QueryOptimizer 传入 catalog 作为 schema 事实来源。
+class PruneRedundantVarlenEndpointDistinctNormalization final : public NormalizationPass {
+public:
+    explicit PruneRedundantVarlenEndpointDistinctNormalization(const catalog::Catalog* catalog) : catalog_(catalog) {}
+
+    std::string name() const override {
+        return "PruneRedundantVarlenEndpointDistinct";
+    }
+    void apply(binder::BoundLogicalOperator& root, NormalizationContext& ctx) const override;
+
+private:
+    const catalog::Catalog* catalog_ = nullptr;
 };
 
 } // namespace optimizer

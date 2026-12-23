@@ -68,8 +68,10 @@ struct BoundVarLenExpandOp {
     /// only by their path are therefore unobservable, so physical VLE may emit
     /// each reachable endpoint once per input row while preserving
     /// relationship-uniqueness. Set only by
-    /// AnnotateVarlenEndpointPruneNormalization; full enumeration is the
-    /// fallback.
+    /// AnnotateVarlenEndpointPruneNormalization. A later normalization may drop
+    /// DISTINCT from a count over the other side when the group key proves that
+    /// side unique per group; the endpoint pair stays unique under the same
+    /// descriptor. Full enumeration is the fallback.
     bool prune_unique_endpoints = false;
     /// Optimizer-owned descriptor: a top-level path-node predicate pushed from
     /// a Filter `ALL(v IN nodes(path)[1..-1] WHERE ...)` / `nodes(path)`.

@@ -7075,6 +7075,99 @@ TEST(NormalizationTest, MarksDistinctEndpointVarlenAggregateForPrune) {
     }
 }
 
+TEST(NormalizationTest, PrunesRedundantGroupedEndpointDistinct) {
+    auto make_schema = [](bool with_unique_index, bool primary_key) {
+        auto schema = std::make_shared<GraphSchema>();
+        LabelDef person;
+        person.id = LabelId{5};
+        person.name = "Person";
+        PropertyDef id_prop;
+        id_prop.id = 0;
+        id_prop.name = "id";
+        id_prop.type = PropertyType::INT64;
+        person.properties.push_back(id_prop);
+        if (primary_key)
+            person.pk_prop_ids.push_back(0);
+        if (with_unique_index) {
+            LabelDef::IndexDef index;
+            index.index_id = 77;
+            index.name = "idx_Person_id_unique";
+            index.unique = true;
+            index.state = IndexState::PUBLIC;
+            index.encoding_version = 3;
+            IndexAccessorDef accessor;
+            accessor.is_strong = true;
+            accessor.source_label_id = LabelId{5};
+            accessor.property_name = "id";
+            index.accessors.push_back(accessor);
+            person.indexes.push_back(index);
+        }
+        schema->labels[LabelId{5}] = person;
+        schema->label_name_to_id["Person"] = LabelId{5};
+        return schema;
+    };
+
+    const auto run = [&](bool with_unique_index, bool primary_key, const std::string& group_property,
+                         bool prune_endpoint, bool input_scan, bool count_distinct) {
+        auto schema = make_schema(with_unique_index, primary_key);
+        catalog::Catalog catalog;
+        catalog.load(schema);
+
+        auto vle = std::make_unique<BoundVarLenExpandOp>();
+        vle->src_variable = "a";
+        vle->src_slot_id = SlotId{1};
+        vle->dst_variable = "b";
+        vle->dst_slot_id = SlotId{2};
+        vle->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+        vle->min_hops = 1;
+        vle->max_hops = 2;
+        vle->prune_unique_endpoints = prune_endpoint;
+        vle->dst_label_ids = {LabelId{5}};
+        if (input_scan)
+            vle->child = makeLabelScanWithLabel("a", 0, LabelId{5});
+        else
+            vle->child = BoundScanOp{};
+
+        auto agg = std::make_unique<BoundAggregateOp>();
+        auto group_key = std::make_unique<BoundPropertyRef>();
+        group_key->property_name = group_property;
+        group_key->object = BoundVariableRef("a", BoundType::Any());
+        agg->group_keys.emplace_back(std::move(group_key));
+        BoundAggregateOp::AggregateItem item;
+        item.function_name = count_distinct ? "count" : "collect";
+        item.distinct = true;
+        item.func_def = nullptr;
+        item.result_type = BoundType::Int64();
+        item.alias = "c";
+        item.arguments.push_back(BoundColumnRef(1, BoundType::Any(), "b", SlotId{2}));
+        agg->aggregates.push_back(std::move(item));
+        agg->output_names.push_back("c");
+        agg->child = std::move(vle);
+
+        BoundLogicalOperator root(std::move(agg));
+        NormalizationContext ctx;
+        PruneRedundantVarlenEndpointDistinctNormalization pass(&catalog);
+        pass.apply(root, ctx);
+        auto& out_agg = std::get<std::unique_ptr<BoundAggregateOp>>(root);
+        return out_agg->aggregates[0].distinct;
+    };
+
+    // Non-null unique key in the group key makes the endpoint count unique.
+    EXPECT_FALSE(run(/*with_unique_index=*/true, /*primary_key=*/true, "id", true, true, true));
+    // The same unique index without non-null coverage must not be assumed unique.
+    EXPECT_TRUE(run(/*with_unique_index=*/true, /*primary_key=*/false, "id", true, true, true));
+    // No PUBLIC unique index means no functional dependency is available.
+    EXPECT_TRUE(run(/*with_unique_index=*/false, /*primary_key=*/true, "id", true, true, true));
+    // Grouping by a non-key property does not determine the vertex.
+    EXPECT_TRUE(run(/*with_unique_index=*/true, /*primary_key=*/true, "name", true, true, true));
+    // A non-row-unique VLE input cannot use endpoint-pair uniqueness.
+    EXPECT_TRUE(run(/*with_unique_index=*/true, /*primary_key=*/true, "id", true, false, true));
+    // The endpoint-prune proof is required.
+    EXPECT_TRUE(run(/*with_unique_index=*/true, /*primary_key=*/true, "id", false, true, true));
+    // Only count(DISTINCT ...) is covered by this normalization.
+    EXPECT_TRUE(run(/*with_unique_index=*/true, /*primary_key=*/true, "id", true, true, false));
+}
+
 // ==================== TopN dynamic boundary analysis (P9a v1) ====================
 
 namespace {

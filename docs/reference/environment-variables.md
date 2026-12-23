@@ -42,6 +42,7 @@
 | `EUGRAPH_VLE_ENDPOINT_PRUNE_OFF` | 关闭 | optimizer/normalization | 值为非空时禁用 VLE 唯一 endpoint（DISTINCT 聚合）裁剪 descriptor，回退全路径枚举 | 同二进制交错 A/B/回退；结果不变；EXPLAIN/PROFILE 显示 `endpointPrune=1` |
 | `EUGRAPH_VLE_ROOT_PREFETCH_OFF` | 关闭 | physical_plan：VLE 执行 | 值为非空时禁用 read-only VLE 根输入源点的邻接批量预取，回退逐源点扫描 | 同二进制交错 A/B/回退；结果不变；EXPLAIN/PROFILE 的 `rootPrefetch=1` 消失 |
 | `EUGRAPH_VLE_ROOT_PREFETCH_ROWS` | 256 | physical_plan：VLE 执行 | 单个根源点邻接预取批次的输入行窗口；只影响执行批量/预取窗口，不改变输出顺序和路径多重性 | 0/非法值回退默认；同二进制交错 A/B 可调；PROFILE 显示 `rootPrefetch=1, rootBatches=..., rootSources=...` |
+| `EUGRAPH_VLE_GROUPED_DISTINCT_OFF` | 关闭 | optimizer/normalization | 值为非空时禁用“group key 唯一确定一侧且 endpoint pair 唯一”时的冗余 `count(DISTINCT)` 消除 | 同二进制交错 A/B/回退；结果不变；EXPLAIN 中 `count DISTINCT(...)` 恢复出现 |
 | `EUGRAPH_AGG_PROP_DEFERRAL_OFF` | 关闭 | optimizer/extraction | 值为 `1` 时禁用 Aggregate 边界的 flat-property 延迟物化 | 同二进制交错 A/B 用；结果不变，只影响物化位置 |
 | `EUGRAPH_INDEX_ORDER_OFF` | 关闭 | optimizer/framework | 值为 `1` 时禁止 `ChosenPlan.provided_order` 让 Sort 走流式 ordered 路径 | 同二进制交错 A/B 用；结果不变，只影响执行路径 |
 | `EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF` | 关闭 | optimizer/analysis | 值为 `1`/`true` 时禁用 Filter 目标属性谓词向 Expand 下推 | A/B 诊断；结果不变，只关闭冗余预过滤 |

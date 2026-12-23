@@ -374,6 +374,55 @@ OR-filter/inline edge-property-filter 的普通遍历时，写 optimizer-owned
   [SF10](../../../benchmark/ldbc-snb-sf10-comparison.md)；单源守卫后该 21 条只有
   `short-2` 实际执行预取（SF10 profile `rootSources=10`），其余 VLE 查询
   `rootBatches=0`，on/off 差异在噪声内。
+### 分组 endpoint DISTINCT 的冗余消除（#431）
+
+endpoint-pruned VLE 的每个 `(anchor, endpoint)` 对已经唯一；若 Aggregate 的 group
+key 通过 PUBLIC unique index 唯一确定一侧 VLE 变量，并且该 unique index 的列由
+`required` 属性或声明的主键保证非空，则同一组内另一侧变量也不再重复，
+`count(DISTINCT other_side)` 等价于 `count(other_side)`。
+只读判定由 `optimizer/analysis/varlen_endpoint_distinct.*` 的
+`analyzeVarlenEndpointDistinct` 产出 `VarlenEndpointDistinctFact`（哪些 aggregate
+item 可以去 DISTINCT）；normalization
+`PruneRedundantVarlenEndpointDistinctNormalization` 只消费该 fact 并应用改写，
+在 `AnnotateVarlenEndpointPruneNormalization` 之后执行，只处理：
+
+- endpoint-pruned VLE 的直接 Aggregate child；
+- VLE 输入是 **plain label scan**（普通 label scan 每个顶点只输出一次；带
+  index-value 的 scan 可能因重复值放大输入，不作为唯一性事实）；
+- group key 覆盖了源端或目的端标签上某个 PUBLIC unique index 的全部列，且这些列
+  非空。这里的 unique index 事实来自 catalog，不按标签名/属性名/固定 id 特判；
+- 聚合是 `count(DISTINCT x)`，`x` 是 VLE 的另一侧变量、不是 `internal` 聚合。
+
+不满足任一条件（无唯一索引、索引列可为空且不是主键、group key 未覆盖索引列、
+VLE 输入不是 plain label scan、其它聚合/表达式）时完全不改计划。`DISTINCT`
+不是被跳过，而是由上述函数依赖 + endpoint pair 唯一性证明为冗余；因此结果保持
+相同。EXPLAIN 上可见 Aggregate 从 `count DISTINCT(...)` 变为 `count(...)`，VLE
+仍显示 `endpointPrune=1`；`EUGRAPH_VLE_GROUPED_DISTINCT_OFF`（非空）可关闭该
+normalization 做同二进制 A/B。
+
+### 验证（#431）
+
+- SF1 #14 同二进制 on/off（`EUGRAPH_VLE_GROUPED_DISTINCT_OFF` 切换；3 warmup +
+  5 轮交错）：on min/p50 **7.417s / 7.455s**、off min/p50 **13.052s / 13.237s**，
+  on/off 为 **1.76× / 1.78×**；两侧 10 行完全一致。单次 PROFILE：on wall 8.89s、
+  Aggregate self 1.83s、`queryMemPeak=4.04MB`；off wall 12.13s、Aggregate self
+  6.39s、`queryMemPeak=571.32MB`。on 计划 `Aggregate(aggs=[count(p2)])`，off
+  计划 `aggs=[count DISTINCT(p2)]`；两侧 VLE 均为 `endpointPrune=1`。
+- SF0.1 21 条 on/off：21/21 结果行数一致；complex-14 25.35/26.94ms vs
+  24.98/27.13ms（噪声内），其余查询差异在噪声/亚毫秒级。
+- SF10 #14 单次 PROFILE on（off 基线见 #431：>600s、2.7GB distinct-set spill）：
+  wall **271.17s**，VLE rows **111,805,934**；VLE self 63.15s、
+  ProjectionExtract self 127.27s、Aggregate self 80.73s；`queryMemPeak=28.12MB`，
+  `spillPeakBytes=0`。>600s DNF 已消除，但 VLE/PE/Aggregate 仍是后续优化对象。
+- 定向回归：`VarLenExpandGroupedDistinctPrunesUniqueGroupKey` 覆盖重复同名顶点
+  （group by `id` 必须触发，group by `name` 不得触发）、VLE endpoint prune、
+  on/off 结果逐行一致；normalization 单测覆盖无索引/非主键/非唯一输入/非 count
+  等回退。
+- 全量回归：`optimizer_tests` **289/289**、`query_executor_tests` **856/856**
+  （2026-12-23）。
+- 受影响 TCK 子集（`clauses/match`、`expressions/aggregation`、
+  `useCases/countingSubgraphMatches`、`tests/tck/features-eugraph`）595 scenarios：
+  **586 passed**，9 个既有 property-ownership/show-indexes 失败。
 
 ## c9 order-driven early stop（case study）
 

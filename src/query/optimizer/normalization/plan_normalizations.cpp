@@ -3,6 +3,7 @@
 #include "common/config/env_vars.hpp"
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
 #include "query/optimizer/analysis/plan_refs.hpp"
+#include "query/optimizer/analysis/varlen_endpoint_distinct.hpp"
 #include "query/optimizer/analysis/varlen_path_predicate.hpp"
 #include "query/optimizer/framework/memo.hpp"
 #include "query/planner/bound_expression/bound_column_ref.hpp"
@@ -560,6 +561,21 @@ bool varlenCanPruneUniqueEndpoints(const binder::BoundVarLenExpandOp& op, const 
     return true;
 }
 
+void pruneRedundantEndpointDistinctNormalization(binder::BoundLogicalOperator& node, const catalog::Catalog& catalog) {
+    if (auto* agg = std::get_if<std::unique_ptr<binder::BoundAggregateOp>>(&node); agg && *agg) {
+        const auto fact = analyzeVarlenEndpointDistinct(**agg, catalog);
+        if (fact) {
+            for (const size_t index : fact->redundant_aggregate_indices) {
+                if (index < (*agg)->aggregates.size())
+                    (*agg)->aggregates[index].distinct = false;
+            }
+        }
+    }
+    forEachLogicalChild(node, [&](binder::BoundLogicalOperator& child) {
+        pruneRedundantEndpointDistinctNormalization(child, catalog);
+    });
+}
+
 void annotateVarlenEndpointPrune(binder::BoundLogicalOperator& node, const PlanRefIndex& refs) {
     if (auto* agg = std::get_if<std::unique_ptr<binder::BoundAggregateOp>>(&node); agg && *agg) {
         if (aggregateAllowsVarlenEndpointPrune(**agg)) {
@@ -675,6 +691,13 @@ void AnnotateVarlenEndpointPruneNormalization::apply(binder::BoundLogicalOperato
     if (!refs.complete)
         return;
     annotateVarlenEndpointPrune(root, refs);
+}
+
+void PruneRedundantVarlenEndpointDistinctNormalization::apply(binder::BoundLogicalOperator& root,
+                                                              NormalizationContext& /*ctx*/) const {
+    if (catalog_ == nullptr || std::getenv(config::kEnvVleGroupedDistinctOff) != nullptr)
+        return;
+    pruneRedundantEndpointDistinctNormalization(root, *catalog_);
 }
 
 } // namespace optimizer

@@ -65,6 +65,10 @@ inline constexpr const char* kEnvVleRootPrefetchOff = "EUGRAPH_VLE_ROOT_PREFETCH
 /// Source-row window per VLE root-adjacency prefetch batch.
 inline constexpr const char* kEnvVleRootPrefetchRows = "EUGRAPH_VLE_ROOT_PREFETCH_ROWS";
 inline constexpr std::size_t kDefaultVleRootPrefetchRows = 256;
+/// A/B diagnostic: disable the normalization that removes a redundant DISTINCT
+/// from count(DISTINCT endpoint) when an endpoint-pruned VLE and a grouped
+/// unique key already prove the counted values unique per group.
+inline constexpr const char* kEnvVleGroupedDistinctOff = "EUGRAPH_VLE_GROUPED_DISTINCT_OFF";
 /// Diagnostic: log the shared-prefix rule's candidate/bail reasons.
 inline constexpr const char* kEnvSharedPrefixDebug = "EUGRAPH_SHARED_PREFIX_DEBUG";
 /// A/B diagnostic: disable the post-CBO endpoint-id hoisting
