@@ -75,7 +75,11 @@ public:
         /// Optimizer descriptor: evaluate a top-level path-node predicate on
         /// the loop vertex during traversal and prune failing branches.
         std::shared_ptr<binder::BoundExpression> path_node_predicate = nullptr, uint32_t path_node_loop_column = 0,
-        bool path_node_intermediate_only = false)
+        bool path_node_intermediate_only = false,
+        /// Statement-level fact (PlanContext::read_only). Root-source adjacency
+        /// prefetch may read adjacency ahead of the current row, so it is only
+        /// enabled when the whole statement keeps one read-only snapshot.
+        bool read_only = false)
         : src_var_(std::move(src_var)), dst_var_(std::move(dst_var)), label_filters_(std::move(label_filters)),
           direction_(direction), min_hops_(min_hops), max_hops_(max_hops), store_(store),
           input_schema_(std::move(input_schema)), output_types_(std::move(output_types)), child_(std::move(child)),
@@ -89,7 +93,8 @@ public:
           dst_filter_value_(std::move(dst_filter_value)), anchored_output_(anchored_output), schema_(std::move(schema)),
           path_topology_only_(path_topology_only), edge_list_unused_(edge_list_unused),
           prune_unique_endpoints_(prune_unique_endpoints), path_node_predicate_(std::move(path_node_predicate)),
-          path_node_loop_column_(path_node_loop_column), path_node_intermediate_only_(path_node_intermediate_only) {
+          path_node_loop_column_(path_node_loop_column), path_node_intermediate_only_(path_node_intermediate_only),
+          read_only_(read_only) {
         for (size_t i = 0; i < input_schema_.size(); ++i) {
             if (input_schema_[i] == src_var_) {
                 src_col_idx_ = static_cast<int>(i);
@@ -104,11 +109,13 @@ public:
                 }
             }
         }
+        configureRootPrefetch();
     }
 
     folly::coro::AsyncGenerator<DataChunk> executeChunk() override;
     void compileExpressions(const TupleSlotLayout& input_layout) override;
     std::string toString() const override;
+    std::string profileDetails() const override;
     std::vector<const PhysicalOperator*> children() const override {
         return {child_.get()};
     }
@@ -116,6 +123,8 @@ public:
     void explain(ExplainNode& node, const ExplainContext& ctx) const override;
 
 private:
+    void configureRootPrefetch();
+
     std::string src_var_;
     std::string dst_var_;
     std::optional<std::vector<EdgeLabelId>> label_filters_;
@@ -153,6 +162,11 @@ private:
     std::shared_ptr<binder::BoundExpression> path_node_predicate_;
     uint32_t path_node_loop_column_ = 0;
     bool path_node_intermediate_only_ = false;
+    bool read_only_ = false;
+    bool root_prefetch_enabled_ = false;
+    size_t root_prefetch_batch_rows_ = 0;
+    uint64_t root_prefetch_batches_ = 0;
+    uint64_t root_prefetch_sources_ = 0;
 };
 
 } // namespace compute

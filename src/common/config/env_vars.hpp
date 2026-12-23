@@ -59,6 +59,12 @@ inline constexpr const char* kEnvVlePathPatternQuantifierOff = "EUGRAPH_VLE_PATH
 /// A/B diagnostic: disable the VLE unique-endpoint pruning descriptor produced
 /// for duplicate-insensitive DISTINCT aggregates. Results must be identical.
 inline constexpr const char* kEnvVleEndpointPruneOff = "EUGRAPH_VLE_ENDPOINT_PRUNE_OFF";
+/// A/B diagnostic: disable read-only batched adjacency prefetch for VLE root
+/// source rows. Results must be identical.
+inline constexpr const char* kEnvVleRootPrefetchOff = "EUGRAPH_VLE_ROOT_PREFETCH_OFF";
+/// Source-row window per VLE root-adjacency prefetch batch.
+inline constexpr const char* kEnvVleRootPrefetchRows = "EUGRAPH_VLE_ROOT_PREFETCH_ROWS";
+inline constexpr std::size_t kDefaultVleRootPrefetchRows = 256;
 /// Diagnostic: log the shared-prefix rule's candidate/bail reasons.
 inline constexpr const char* kEnvSharedPrefixDebug = "EUGRAPH_SHARED_PREFIX_DEBUG";
 /// A/B diagnostic: disable the post-CBO endpoint-id hoisting

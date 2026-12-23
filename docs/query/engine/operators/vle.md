@@ -333,6 +333,48 @@ OR-filter/inline edge-property-filter 的普通遍历时，写 optimizer-owned
   因此 `MATCH (p1)-[:KNOWS*2]->(p2) RETURN p1.id, count(DISTINCT p2)` 仍按锚点
   保留 endpoint 唯一性。
 
+## 根输入源点邻接批量预取（#430）
+
+`MATCH (c1:Comment)-[:REPLY_OF*1..5]->(c2:Comment) RETURN count(*)` 这类普通 VLE
+枚举从 label scan 接收大量根输入行；旧执行路径对每个根 source 单独调用一次
+`scanEdges`（cursor/IO dispatch 固定成本随源点数线性增长），而子节点邻接已经有
+`scanEdgesBatch` 预取。VLE 现在对 read-only 语句的普通枚举路径增加根源点邻接
+批量预取：
+
+- 仅当语句 `PlanContext::read_only` 为真、存在 source 列、且不是
+  `prune_unique_endpoints`/anchored/`dst_bound`/`edge_list_bound`/prev-edge/
+  source/destination OR-filter/`path_node_predicate` 等复杂形状时启用；写计划
+  保持逐源点扫描，避免提前预取跨越写语句的读窗口；
+- 按输入行窗口收集唯一、有效的根 `VertexId`（默认窗口
+  `EUGRAPH_VLE_ROOT_PREFETCH_ROWS=256`），用现有 `scanEdgesBatch` 按原 label/
+  direction 填充 `adjacency_cache`，并批量 `preloadDstLabels`；仅当窗口内有效源行
+  多于 1 时才执行批量预取，单源窗口回退逐源点扫描以避免批处理固定成本；随后逐行
+  DFS 从同一 cache 取邻接，保持每个源点的边顺序、路径多重性和输出顺序；
+- 预取窗口有界，避免下游早停（例如 LIMIT）迫使整个 label-scan chunk 提前读取；
+  批量扫描只改变访问调度，不改变计划形状、访问路径选择、join 或物化边界，也不做
+  跨语句/跨查询缓存或结果预计算；`adjacency_cache` 仍随 VLE operator/语句销毁；
+- `EUGRAPH_VLE_ROOT_PREFETCH_OFF`（非空）强制回退逐源点 `scanEdges` 做同二进制
+  A/B；EXPLAIN/PROFILE 显示 `rootPrefetch=1`，PROFILE 附带
+  `rootBatches`/`rootSources` 计数；
+- 验证（2026-12-23，AMD Ryzen 7 5825U，powersave，release server，8 compute /
+  4 storage IO / 2 GiB WT cache / `--wt-txn-sync none`；测量开始时 CPU scaling
+  ~65%、load ~2.6）：
+  - SF10 #29 同二进制 on/off：warmup 各一次 `PROFILE`，随后 plain 实测
+    **on 89.478s / off 193.972s**（约 2.17×），两边结果都是
+    `count(*)=15,736,278`；
+  - PROFILE（warmup）on：VLE self **87.292s**，`wtSearchNear=23,949,473`、
+    `wtSearch=6,787,648`、`ioDispatches=2,256,745`，`rootPrefetch=1`、
+    `rootBatches=85,413`、`rootSources=21,865,475`；off：VLE self **199.009s**、
+    `ioDispatches=30,737,121`，`wtSearchNear`/`wtSearch` 不变；
+  - 回归：`optimizer_tests` 288/288、`query_executor_tests` 855/855；受影响 TCK
+    子集 643 scenarios（634 passed，9 个既有 property-ownership/show-indexes 失败）。
+- 标准 LDBC SNB Interactive 21 条的 SF0.1/SF1（on/off/Neo4j）与 SF10（on/Neo4j）
+  回归检查见 [SF0.1](../../../benchmark/ldbc-snb-sf0.1-comparison.md)、
+  [SF1](../../../benchmark/ldbc-snb-sf1-comparison.md)、
+  [SF10](../../../benchmark/ldbc-snb-sf10-comparison.md)；单源守卫后该 21 条只有
+  `short-2` 实际执行预取（SF10 profile `rootSources=10`），其余 VLE 查询
+  `rootBatches=0`，on/off 差异在噪声内。
+
 ## c9 order-driven early stop（case study）
 
 > #378 ordered probe join / 早停）；阶段 4 的 21 条回归与 benchmark 已在 main 验证。
