@@ -59,6 +59,10 @@ inline constexpr const char* kEnvVlePathPatternQuantifierOff = "EUGRAPH_VLE_PATH
 /// A/B diagnostic: disable the VLE unique-endpoint pruning descriptor produced
 /// for duplicate-insensitive DISTINCT aggregates. Results must be identical.
 inline constexpr const char* kEnvVleEndpointPruneOff = "EUGRAPH_VLE_ENDPOINT_PRUNE_OFF";
+/// A/B diagnostic: disable the normalization that removes a redundant DISTINCT
+/// from count(DISTINCT endpoint) when an endpoint-pruned VLE and a grouped
+/// unique key already prove the counted values unique per group.
+inline constexpr const char* kEnvVleGroupedDistinctOff = "EUGRAPH_VLE_GROUPED_DISTINCT_OFF";
 /// Diagnostic: log the shared-prefix rule's candidate/bail reasons.
 inline constexpr const char* kEnvSharedPrefixDebug = "EUGRAPH_SHARED_PREFIX_DEBUG";
 /// A/B diagnostic: disable the post-CBO endpoint-id hoisting

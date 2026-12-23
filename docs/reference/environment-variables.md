@@ -40,6 +40,7 @@
 | `EUGRAPH_VLE_PATH_NODE_FILTER_OFF` | 关闭 | optimizer/rules | 值为非空时禁用 `ALL(n IN nodes(path)[1..-1]/nodes(path) WHERE 属性谓词)` 的 VLE 路径节点谓词下推候选，保留 Filter 与按需 prefetch | 同二进制交错 A/B/回退；结果不变，只影响计划选择；EXPLAIN/PROFILE 显示 `pathFilter=1`；设计见 [vle.md](../query/engine/operators/vle.md) |
 | `EUGRAPH_VLE_PATH_PATTERN_QUANTIFIER_OFF` | 关闭 | optimizer/normalization | 值为非空时禁用路径节点 pattern quantifier（`ALL(p IN nodes(path)/nodes(path)[1..-1] WHERE EXISTS(...))`）的恒真剪枝，保留 Filter 与 PatternComprehensionApply | 同二进制交错 A/B/回退；结果不变，只影响计划形状；生效时 EXPLAIN/PROFILE 显示 `pathTopology=1`（path 仅剩 length 消费者时）；设计见 [vle.md](../query/engine/operators/vle.md) |
 | `EUGRAPH_VLE_ENDPOINT_PRUNE_OFF` | 关闭 | optimizer/normalization | 值为非空时禁用 VLE 唯一 endpoint（DISTINCT 聚合）裁剪 descriptor，回退全路径枚举 | 同二进制交错 A/B/回退；结果不变；EXPLAIN/PROFILE 显示 `endpointPrune=1` |
+| `EUGRAPH_VLE_GROUPED_DISTINCT_OFF` | 关闭 | optimizer/normalization | 值为非空时禁用“group key 唯一确定一侧且 endpoint pair 唯一”时的冗余 `count(DISTINCT)` 消除 | 同二进制交错 A/B/回退；结果不变；EXPLAIN 中 `count DISTINCT(...)` 恢复出现 |
 | `EUGRAPH_AGG_PROP_DEFERRAL_OFF` | 关闭 | optimizer/extraction | 值为 `1` 时禁用 Aggregate 边界的 flat-property 延迟物化 | 同二进制交错 A/B 用；结果不变，只影响物化位置 |
 | `EUGRAPH_INDEX_ORDER_OFF` | 关闭 | optimizer/framework | 值为 `1` 时禁止 `ChosenPlan.provided_order` 让 Sort 走流式 ordered 路径 | 同二进制交错 A/B 用；结果不变，只影响执行路径 |
 | `EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF` | 关闭 | optimizer/analysis | 值为 `1`/`true` 时禁用 Filter 目标属性谓词向 Expand 下推 | A/B 诊断；结果不变，只关闭冗余预过滤 |
