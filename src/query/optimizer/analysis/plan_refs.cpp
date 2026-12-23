@@ -37,22 +37,27 @@ namespace optimizer {
 
 namespace {
 
-void countExprRefs(const binder::BoundExpression& expr, std::unordered_map<std::string, int>& refs) {
+void countExprRefs(const binder::BoundExpression& expr, std::unordered_map<std::string, int>& refs,
+                   std::unordered_map<binder::SlotId, int>& slot_refs) {
     std::visit(
         [&](const auto& value) {
             using T = std::decay_t<decltype(value)>;
-            if constexpr (std::is_same_v<T, binder::BoundVariableRef> || std::is_same_v<T, binder::BoundColumnRef>) {
+            if constexpr (std::is_same_v<T, binder::BoundColumnRef>) {
+                ++refs[value.name];
+                if (value.slot_id != binder::INVALID_SLOT_ID)
+                    ++slot_refs[value.slot_id];
+            } else if constexpr (std::is_same_v<T, binder::BoundVariableRef>) {
                 ++refs[value.name];
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPropertyRef>>) {
                 if (value)
-                    countExprRefs(value->object, refs);
+                    countExprRefs(value->object, refs, slot_refs);
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundDynamicPropertyRef>>) {
                 if (value)
-                    countExprRefs(value->object, refs);
+                    countExprRefs(value->object, refs, slot_refs);
             }
         },
         expr);
-    binder::forEachSubExpr(expr, [&](const binder::BoundExpression& child) { countExprRefs(child, refs); });
+    binder::forEachSubExpr(expr, [&](const binder::BoundExpression& child) { countExprRefs(child, refs, slot_refs); });
 }
 
 void countLengthArgRefs(const binder::BoundExpression& expr, std::unordered_map<std::string, int>& refs) {
@@ -156,7 +161,7 @@ PlanRefIndex collectPlanRefs(const binder::BoundLogicalOperator& root) {
                 }
             }
         }
-        countExprRefs(e, index.expr_refs);
+        countExprRefs(e, index.expr_refs, index.slot_refs);
         countLengthArgRefs(e, index.length_arg_refs);
         countPathNodesQuantifierRefs(e, index.path_nodes_quantifier_refs);
     };
@@ -165,6 +170,8 @@ PlanRefIndex collectPlanRefs(const binder::BoundLogicalOperator& root) {
         index.complete = index.complete && sub.complete;
         for (const auto& [name, count] : sub.expr_refs)
             index.expr_refs[name] += count;
+        for (const auto& [slot, count] : sub.slot_refs)
+            index.slot_refs[slot] += count;
         for (const auto& [name, count] : sub.size_arg_refs)
             index.size_arg_refs[name] += count;
         for (const auto& [name, count] : sub.length_arg_refs)

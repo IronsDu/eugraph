@@ -92,6 +92,19 @@ public:
     void apply(binder::BoundLogicalOperator& root, NormalizationContext& ctx) const override;
 };
 
+/// 语义剪枝：当 Filter 中 binder hoist 出的路径节点 pattern quantifier
+/// （`size(lc)=size(nodes(path))` + PatternComprehensionApply）可以由 VLE
+/// 的 edge label / direction / min_hops 证明恒真，且内部 list 列没有其他消费者
+/// 时，删除该合取与 Apply。无条件等价剪枝，不参与 CBO；随后由
+/// AnnotateVarlenPathTopology 重新判断 path 是否只剩 length 消费者。
+class PruneVarlenPathPatternQuantifierNormalization final : public NormalizationPass {
+public:
+    std::string name() const override {
+        return "PruneVarlenPathPatternQuantifier";
+    }
+    void apply(binder::BoundLogicalOperator& root, NormalizationContext& ctx) const override;
+};
+
 /// 标注 VLE 的唯一 endpoint 需求：当 VLE 是 `BoundAggregateOp` 的直接 child，
 /// Aggregate 的每个聚合都是 DISTINCT 聚合，且 VLE 的 path/edge 输出没有任何
 /// 表达式/相关子计划引用时，重复遍历行只可能在 path/edge 列上不同；这些重复行

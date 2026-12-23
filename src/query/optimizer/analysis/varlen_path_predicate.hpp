@@ -39,5 +39,41 @@ struct VarlenPathNodeFilter {
 std::optional<VarlenPathNodeFilter> extractVarlenPathNodeFilter(const binder::BoundFilterOp& filter,
                                                                 const binder::BoundVarLenExpandOp& vle);
 
+/// Fact proving that a Filter conjunct over a VLE-hosted named path is a
+/// tautology:
+///
+///   size(hoisted_list) = size(nodes(path))
+///   hoisted_list = [p IN nodes(path)[1..-1] WHERE <existence pattern> | true]
+///
+/// The binder hoists a pattern predicate inside a boolean quantifier into a
+/// correlated PatternComprehensionApply list comprehension. This fact is
+/// produced only when the relationship pattern is a single fixed-length
+/// unconstrained hop whose type is covered by the VLE's edge labels, and the
+/// selected path nodes are guaranteed to be incident to a matching edge.
+///
+/// The returned pointer refers into `filter.predicate`; the rewrite removes
+/// that top-level conjunct and then the Apply whose only consumer it was.
+/// Callers must also verify (via PlanRefIndex) that the internal list column
+/// has exactly one consumer; this function deliberately does not inspect the
+/// rest of the plan.
+struct VarlenPathPatternQuantifierTautology {
+    /// The `size(list) = size(nodes(path))` top-level conjunct that is true.
+    const binder::BoundExpression* tautological_conjunct = nullptr;
+    /// Internal list column emitted by the PatternComprehensionApply.
+    std::string list_column;
+    binder::SlotId list_slot = binder::INVALID_SLOT_ID;
+    std::string path_variable;
+    binder::SlotId path_slot = binder::INVALID_SLOT_ID;
+    /// `nodes(path)[1..-1]` rather than all of `nodes(path)`.
+    bool intermediate_nodes = false;
+};
+
+/// Read-only proof for the binder-hoisted
+/// `ALL(p IN nodes(path)[...] WHERE <existence pattern>)` shape directly above
+/// a VLE. Returns nullopt for every shape not proven tautological.
+std::optional<VarlenPathPatternQuantifierTautology>
+proveVarlenPathPatternQuantifierTautology(const binder::BoundFilterOp& filter,
+                                          const binder::BoundLogicalOperator& child);
+
 } // namespace optimizer
 } // namespace eugraph

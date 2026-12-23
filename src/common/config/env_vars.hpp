@@ -52,6 +52,10 @@ inline constexpr const char* kEnvVlePathTopologyOff = "EUGRAPH_VLE_PATH_TOPOLOGY
 /// A/B diagnostic: disable pushing path-node property predicates from a
 /// top-level Filter (ALL over nodes(path)) into VarLenExpand.
 inline constexpr const char* kEnvVlePathNodeFilterOff = "EUGRAPH_VLE_PATH_NODE_FILTER_OFF";
+/// A/B diagnostic: disable pruning of a provably tautological path-node
+/// pattern quantifier (`ALL(p IN nodes(path)/nodes(path)[1..-1] WHERE
+/// EXISTS((p)-[:R]-()))`) above a VarLenExpand.
+inline constexpr const char* kEnvVlePathPatternQuantifierOff = "EUGRAPH_VLE_PATH_PATTERN_QUANTIFIER_OFF";
 /// A/B diagnostic: disable the VLE unique-endpoint pruning descriptor produced
 /// for duplicate-insensitive DISTINCT aggregates. Results must be identical.
 inline constexpr const char* kEnvVleEndpointPruneOff = "EUGRAPH_VLE_ENDPOINT_PRUNE_OFF";
