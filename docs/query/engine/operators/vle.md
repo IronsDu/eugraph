@@ -418,7 +418,7 @@ normalization 做同二进制 A/B。
   （group by `id` 必须触发，group by `name` 不得触发）、VLE endpoint prune、
   on/off 结果逐行一致；normalization 单测覆盖无索引/非主键/非唯一输入/非 count
   等回退。
-- 全量回归：`optimizer_tests` **289/289**、`query_executor_tests` **849/849**
+- 全量回归：`optimizer_tests` **289/289**、`query_executor_tests` **856/856**
   （2026-12-23）。
 - 受影响 TCK 子集（`clauses/match`、`expressions/aggregation`、
   `useCases/countingSubgraphMatches`、`tests/tck/features-eugraph`）595 scenarios：
