@@ -5,9 +5,13 @@
 namespace eugraph {
 namespace optimizer {
 
-/// Rewrite a mandatory fixed-length OUT path ending in a non-DISTINCT count
-/// into a logical BoundPathCountOp. The physical implementation then counts
-/// the final edge choices from each N-1-hop prefix row.
+/// Rewrite a mandatory fixed-length path ending in a non-DISTINCT count into a
+/// logical BoundPathCountOp. The original shape is an OUT final hop; a
+/// destination-anchored reversed 2-hop chain may expose an IN final hop. The
+/// physical implementation counts the final edge choices from each N-1-hop
+/// prefix row. A final hop with a destination-label filter is also eligible
+/// when the final edge-label set is explicit and disjoint from every previous
+/// hop's edge-label set; the analysis fact carries that reuse proof.
 class PathCountFusionRule : public OptRule {
 public:
     std::string name() const override {

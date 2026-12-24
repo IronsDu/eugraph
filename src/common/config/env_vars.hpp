@@ -168,5 +168,12 @@ inline constexpr const char* kEnvSpillDir = "EUGRAPH_SPILL_DIR";
 inline constexpr const char* kEnvSpillMaxBytes = "EUGRAPH_SPILL_MAX_BYTES";
 inline constexpr const char* kEnvSpillOff = "EUGRAPH_SPILL_OFF";
 inline constexpr const char* kEnvPathCountCacheMaxEntries = "EUGRAPH_PATH_COUNT_CACHE_MAX_ENTRIES";
+/// Default per-PathCount bounded cache entries for degree and destination-label
+/// membership. Kept in one place so the optimizer's cache-fit eligibility and
+/// the physical operator's default agree.
+inline constexpr std::size_t kDefaultPathCountCacheEntries = 1U << 20U;
+/// A/B diagnostic: disable fusing a destination-label-filtered final hop into
+/// PathCount. The pre-existing unlabeled PathCount fusion is unaffected.
+inline constexpr const char* kEnvPathCountLabeledOff = "EUGRAPH_PATH_COUNT_LABELED_OFF";
 
 } // namespace eugraph::config

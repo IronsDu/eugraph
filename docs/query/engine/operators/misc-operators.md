@@ -7,8 +7,9 @@
 
 ## 固定路径 count 融合
 
-> 适用范围：固定长度 OUT 展开，最终顶点仅被非 DISTINCT `count` 消费；
-> 其他形状回退到通用计划。
+> 适用范围：固定长度路径的最终 hop 计数，最终目的端仅被非 DISTINCT `count`
+> 消费。原有未带 destination label 约束的形状为 OUT 展开；带 destination
+> label 的反向 2-hop 链允许 IN 最终 hop；其他形状回退到通用计划。
 
 ### 1. 动机
 
@@ -52,12 +53,29 @@ N hops: subtract every previous edge whose source is the current vertex.
 - `source_column`: the current vertex column;
 - `previous_edge_columns`: the N-1 previous EDGE/EDGE_KEY columns;
 - optional `edge_labels`: the final Expand's edge-label restriction.
+- `direction`: final-hop traversal direction (`LEFT_TO_RIGHT` for the original
+  shape; `RIGHT_TO_LEFT` for a destination-anchored fixed chain).
 
 For each prefix row it adds the number of valid final edges to a running
 counter, then emits one INT64 row. Degrees are memoised per `VertexId` for the
 duration of the operator.
 
 No final `m`/edge columns are materialised.
+
+When the final hop carries a destination-label filter, the optimizer only fuses
+it into PathCount if the final edge-label set is **explicit and non-empty** and
+**disjoint from every previous hop's edge-label set**. No physical edge can then
+be both a previous edge and the final edge, so relationship uniqueness needs no
+per-prefix previous-edge subtraction; the operator counts destination-labeled
+out/in-degree per distinct source (still memoised in the same bounded cache).
+Destination-label membership is memoised per distinct neighbour for the
+operator lifetime, so a repeated destination label is fetched only once; both
+caches share the `EUGRAPH_PATH_COUNT_CACHE_MAX_ENTRIES` bound. A labeled final
+hop that cannot prove this disjointness keeps the regular
+Expand/Filter/Aggregate plan. `PathCount` EXPLAIN shows `dstLabels=[...]`,
+`direction=IN` when applicable, and `edgeReuse=impossible` for this shape.
+PROFILE additionally reports the same descriptor markers plus
+`cacheLimit`, degree/label cache hit/miss and entry counters.
 
 ### 3. 优化器识别
 
@@ -66,10 +84,27 @@ when all of these hold:
 
 - aggregate has no group keys and exactly one non-DISTINCT, non-internal
   `count`;
-- child is the top relationship-uniqueness Filter over the final Expand;
-- final Expand is `LEFT_TO_RIGHT`, and its destination/edge are not bound;
-- final destination has no label/property pushdown (`dst_label_ids`,
-  `dst_label_prop_ids` empty) and final edge properties are not requested;
+- child is the top relationship-uniqueness Filter over the final Expand; a
+  destination-anchored fixed chain may wrap that Filter in a schema-restoring,
+  column-forwarding Projection (every item is a bare column reference whose
+  alias/slot preserve the source column; the Projection may reorder or drop
+  columns, but preserves one row per input);
+- final Expand is directed and its destination/edge are not bound. The
+  original shape is `LEFT_TO_RIGHT`; the reversed 2-hop chain exposes a
+  `RIGHT_TO_LEFT` final hop and is supported when it carries a destination
+  label filter;
+- final destination has no property pushdown and final edge properties are not
+  requested; a destination label filter is accepted only when the final edge
+  label set is explicit, non-empty and disjoint from every previous hop's edge
+  label set (see above);
+- for a destination-label-filtered final hop, the final hop's source label and
+  destination label cardinalities must be known from catalog statistics and fit
+  the configured bounded PathCount cache (`EUGRAPH_PATH_COUNT_CACHE_MAX_ENTRIES`,
+  default 1,048,576 entries); otherwise the regular Expand plan is kept,
+  because the label-membership cache cannot amortize and the ordinary Expand
+  batches its destination-label filter per chunk. The label cache also stores
+  non-matching neighbours reached through the final edge label, so this is a
+  cache-fit heuristic rather than a guarantee;
 - the aggregate argument is the final destination variable (not
   `count(DISTINCT ...)` / property / expression);
 - for N>2, the final Expand child has the prefix `__edge_unique` filter for
@@ -91,22 +126,33 @@ Everything else keeps the regular Expand/Filter/Aggregate plan.
 
 - Relationship uniqueness: each previous edge whose source equals the current
   vertex is subtracted once; the prefix filter guarantees the previous edges
-  are distinct.
+  are distinct. For the disjoint-edge-label shape no physical edge can be both
+  a previous and the final hop, so no subtraction is needed; the descriptor
+  carries `edge_reuse_impossible` and the physical operator enforces it.
 - Self-loops: source and destination are both the current vertex; outdegree
   counts the self-loop once and the subtraction removes it when reused.
 - Multi-edges: each physical edge contributes one to outdegree.
-- Edge-label restriction: only matching outgoing entries are counted.
+- Edge-label restriction: only matching entries in the final hop's direction
+  are counted; destination-label membership is checked against the reached
+  neighbour.
 - `count(m)` vs `count(*)`: for a mandatory MATCH, `m` is a non-null vertex
   binding, so they are equivalent. Both forms (and `count(1)`) are recognized;
   no textual rewrite is required. OPTIONAL MATCH is not fused because `m` can
   be NULL.
 - `count(m.firstName)` and any DISTINCT/grouped aggregate are not fused.
+- `dst_label_ids` on the final Expand is only fused when the final edge labels
+  are explicit and disjoint from all previous hop edge labels; otherwise the
+  regular plan is kept (relationship-uniqueness subtraction cannot be proven
+  free of label checks).
+- The label-cache fit gate is an optimization eligibility guard, not a semantic
+  condition: falling back to Expand/Filter/Aggregate preserves the exact rows.
 
 ### 5. 内存边界
 
 `PathCountPhysicalOp` is streaming with respect to the prefix and never
-materialises the final rows. Its only growing container is the per-operator
-degree cache (`VertexId -> outdegree`).
+materialises the final rows. Its growing containers are the per-operator degree
+cache (`VertexId -> outdegree`) and, for a destination-labeled final hop, the
+destination-label membership cache (`VertexId -> bool`).
 
 That cache is bounded:
 
@@ -116,8 +162,10 @@ default: 1,048,576 entries
 0: disable caching
 ```
 
-When the bound is reached, new source vertices are counted without inserting
-into the cache; existing entries remain usable and results are unchanged.
+When the bound is reached, new source vertices (for the degree cache) or new
+destination vertices (for the label-membership cache) are counted without
+inserting into that cache; existing entries remain usable and results are
+unchanged.
 The variable is listed in the central
 [environment-variable reference](../../../reference/environment-variables.md).
 The cache is per operator instance and is released when the operator finishes.
@@ -130,6 +178,10 @@ The current cache bound protects the large-graph case where the prefix reaches
 millions of distinct vertices, while leaving normal LDBC-sized working sets
 (about 327k distinct vertices) fully cached.
 
+`EUGRAPH_PATH_COUNT_LABELED_OFF` (set) disables only the
+destination-label-filtered final-hop fusion; the original unlabeled PathCount
+fusion stays enabled. It exists for same-binary A/B and rollback.
+
 ### 6. 验证
 
 - `PathCountMatchesUnfusedAggregate`: compares fused `count(m)`, `count(*)`
@@ -137,6 +189,19 @@ millions of distinct vertices, while leaving normal LDBC-sized working sets
   and 3-hop graphs with self-loops.
 - `RelationshipUniquenessRejectsReusedEdgeBeforeThirdHop`.
 - `ExplainFinalHopCountFusion`: plan contains `PathCount`.
+- `PathCountFusesLabeledFinalHopWithDisjointEdgeLabels`: destination-labeled
+  final hop with disjoint edge labels fuses; overlapping or untyped previous
+  edges stay on the regular plan; the labeled-off switch restores the regular
+  plan with the same result. Also covers a labeled 3-hop forward chain, the
+  source/destination cache-fit gates, a zero cache budget, and that the
+  labeled-off switch leaves unlabeled PathCount fusion enabled.
+- `PathCountFusesReversedLabeledFinalHop`: the destination-anchored reversed
+  2-hop shape fuses into a `direction=IN` PathCount; results match the
+  non-fused plan. Also covers a naturally written left-arrow IN 2-hop chain.
+- `PathCountAnalysisTest.TransparentProjectionRequiresForwardedColumns` and
+  `PathCountAnalysisTest.LabelProofChecksEveryPrefixAlternative`: cover the
+  forwarding-Projection predicate and the per-alternative previous-edge label
+  proof (untyped and overlapping alternatives are rejected).
 - sf0.1:
 
 ```text
@@ -151,6 +216,23 @@ The property variant remains on the normal path:
 count(m.firstName) = 8,819,691, ~26-28s
 ```
 
+- SF10 #412（AMD Ryzen 7 5825U / release server / 8 compute / 4 storage IO /
+  2 GiB WT cache / `--wt-txn-sync none`，同二进制 on/off 交错，两份独立 SF10
+  数据拷贝）：
+  - #27 `Forum→HAS_MEMBER→Person→KNOWS→Person` 全局 `count(*)`：on 侧 2 轮
+    warmup + 3 轮 measured，min **10.828s**、p50 **13.498s**（本机电源状态下
+    measured 单轮 10.8–33.3s）；off 侧（`EUGRAPH_PATH_COUNT_LABELED_OFF=1`）
+    单轮 **561.375s**，min 加速 **51.8×**；两侧结果均为 2151830727；on 计划为
+    `PathCount(direction=IN, dstLabels=[Forum], edgeReuse=impossible)`，off
+    回到普通 Expand 链。Neo4j 旧同机基线为 76.738s。
+  - #28 `Comment→REPLY_OF→Post→HAS_CREATOR→Person` 全局 `count(*)`：其最终
+    hop 的源/目的 label（Post 7.4M / Comment 21.8M）超过 bounded cache 的
+    cache-fit gate，保持普通 Expand/Filter/Aggregate 计划（无 PathCount），
+    结果 10776102 不变；本次 48.506s，处于原基线测量带内，未启用有标签的
+    PathCount 融合以避免标签过滤回归。
+- 回归：`optimizer_tests` **293/293**、`query_executor_tests` **859/859**；
+  受影响 TCK 子集 **595 scenarios / 586 passed / 9 failed**（9 个均为既有
+  property-ownership/show-indexes 失败）。
 - `query_executor_tests` and TCK targeted features must pass; LDBC 21-query
   result verification is the external semantic check.
 

@@ -414,8 +414,15 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                 Schema output_schema{v.output_name};
                 std::vector<binder::BoundType> output_types{binder::BoundType::Int64()};
                 TupleSlotLayout layout = makeSlotLayout(output_schema, ctx);
-                auto op = std::make_unique<PathCountPhysicalOp>(std::move(cr.op), store, static_cast<uint32_t>(src_col),
-                                                                std::move(prev_cols), v.edge_label_ids);
+                std::vector<std::string> dst_label_names;
+                dst_label_names.reserve(v.dst_label_ids.size());
+                for (LabelId label : v.dst_label_ids) {
+                    auto it = ctx.label_defs.find(label);
+                    dst_label_names.push_back(it != ctx.label_defs.end() ? it->second.name : std::to_string(label));
+                }
+                auto op = std::make_unique<PathCountPhysicalOp>(
+                    std::move(cr.op), store, static_cast<uint32_t>(src_col), std::move(prev_cols), v.edge_label_ids,
+                    v.direction, v.dst_label_ids, std::move(dst_label_names), v.edge_reuse_impossible);
                 op->setEvalContext(ctx.eval_ctx);
                 op->setOutputSchema(output_schema, output_types);
                 op->setSlotLayout(layout);

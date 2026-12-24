@@ -4,6 +4,7 @@
 #include "query/catalog/catalog.hpp"
 #include "query/function/function_def.hpp"
 #include "query/optimizer/analysis/expand_strategy.hpp"
+#include "query/optimizer/analysis/fixed_path_count.hpp"
 #include "query/optimizer/analysis/index_condition.hpp"
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
 #include "query/optimizer/analysis/materialization_req.hpp"
@@ -48,13 +49,16 @@
 #include "query/optimizer/rules/logical/split_varlen_or_by_index.hpp"
 #include "query/optimizer/rules/physical/impl_rules.hpp"
 #include "query/physical_plan/explain/explain_symbols.hpp"
+#include "query/planner/bound_expression/bound_column_ref.hpp"
 #include "query/planner/bound_expression/bound_dynamic_property_ref.hpp"
 #include "query/planner/bound_expression/bound_function_call.hpp"
 #include "query/planner/bound_logical_plan.hpp"
 #include "query/planner/logical_plan/operator/bound_aggregate_op.hpp"
 #include "query/planner/logical_plan/operator/bound_correlated_source_op.hpp"
 #include "query/planner/logical_plan/operator/bound_create_node_op.hpp"
+#include "query/planner/logical_plan/operator/bound_expand_op.hpp"
 #include "query/planner/logical_plan/operator/bound_index_probe_op.hpp"
+#include "query/planner/logical_plan/operator/bound_project_op.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -268,6 +272,87 @@ TEST(OperatorEqTest, PatternComprehensionForkDescriptor) {
     b = make_fork();
     fork_of(b).correlation[0].left_slot = 999;
     EXPECT_FALSE(equalBoundLogicalOperator(a, b));
+}
+
+TEST(OperatorEqTest, PathCountLabeledDescriptor) {
+    auto make_op = []() {
+        auto op = std::make_unique<BoundPathCountOp>();
+        op->source_variable = "b";
+        op->dst_variable = "c";
+        op->previous_edge_variables = {"e0"};
+        op->edge_label_ids = {EdgeLabelId{4}};
+        op->dst_label_ids = {LabelId{2}};
+        op->edge_reuse_impossible = true;
+        op->direction = cypher::RelationshipDirection::RIGHT_TO_LEFT;
+        op->output_name = "cnt";
+        return BoundLogicalOperator(std::move(op));
+    };
+    BoundLogicalOperator a = make_op();
+    BoundLogicalOperator b = make_op();
+    EXPECT_TRUE(equalBoundLogicalOperator(a, b));
+    EXPECT_EQ(hashBoundLogicalOperator(a), hashBoundLogicalOperator(b));
+
+    auto cloned = cloneBoundLogicalOperator(a);
+    auto& cloned_op = std::get<std::unique_ptr<BoundPathCountOp>>(cloned);
+    ASSERT_TRUE(cloned_op);
+    EXPECT_EQ(cloned_op->dst_label_ids, (std::vector<LabelId>{LabelId{2}}));
+    EXPECT_TRUE(cloned_op->edge_reuse_impossible);
+    EXPECT_EQ(cloned_op->direction, cypher::RelationshipDirection::RIGHT_TO_LEFT);
+
+    auto c = make_op();
+    std::get<std::unique_ptr<BoundPathCountOp>>(c)->dst_label_ids = {LabelId{3}};
+    EXPECT_FALSE(equalBoundLogicalOperator(a, c));
+    EXPECT_NE(hashBoundLogicalOperator(a), hashBoundLogicalOperator(c));
+
+    auto d = make_op();
+    std::get<std::unique_ptr<BoundPathCountOp>>(d)->edge_reuse_impossible = false;
+    EXPECT_FALSE(equalBoundLogicalOperator(a, d));
+    EXPECT_NE(hashBoundLogicalOperator(a), hashBoundLogicalOperator(d));
+
+    auto e = make_op();
+    std::get<std::unique_ptr<BoundPathCountOp>>(e)->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    EXPECT_FALSE(equalBoundLogicalOperator(a, e));
+    EXPECT_NE(hashBoundLogicalOperator(a), hashBoundLogicalOperator(e));
+}
+
+TEST(PathCountAnalysisTest, TransparentProjectionRequiresForwardedColumns) {
+    auto make_item = [](const char* source, const char* alias, SlotId slot) {
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundColumnRef(0, BoundType::Any(), source, slot);
+        item.alias = alias;
+        item.result_type = BoundType::Any();
+        item.slot = slot;
+        return item;
+    };
+
+    BoundProjectOp transparent;
+    transparent.items.push_back(make_item("a", "a", SlotId{1}));
+    transparent.items.push_back(make_item("b", "b", SlotId{2}));
+    EXPECT_TRUE(isTransparentPathCountProjection(transparent));
+
+    BoundProjectOp reordered;
+    reordered.items.push_back(make_item("b", "b", SlotId{2}));
+    reordered.items.push_back(make_item("a", "a", SlotId{1}));
+    EXPECT_TRUE(isTransparentPathCountProjection(reordered));
+
+    BoundProjectOp renamed;
+    renamed.items.push_back(make_item("a", "b", SlotId{1}));
+    EXPECT_FALSE(isTransparentPathCountProjection(renamed));
+
+    BoundProjectOp slot_changed;
+    auto changed = make_item("a", "a", SlotId{1});
+    changed.slot = SlotId{2};
+    slot_changed.items.push_back(std::move(changed));
+    EXPECT_FALSE(isTransparentPathCountProjection(slot_changed));
+
+    BoundProjectOp non_column;
+    BoundProjectOp::ProjectItem variable;
+    variable.expr = BoundExpression(BoundVariableRef("a", BoundType::Any()));
+    variable.alias = "a";
+    variable.result_type = BoundType::Any();
+    variable.slot = SlotId{1};
+    non_column.items.push_back(std::move(variable));
+    EXPECT_FALSE(isTransparentPathCountProjection(non_column));
 }
 
 // ==================== IndexProbe / ProbeJoin Tests ====================
@@ -9262,6 +9347,51 @@ TEST(GenerateFixedChainDestinationAnchorTest, CboSelectsTheDestinationAnchoredCh
     auto fallback = fallback_optimizer.optimize(fallback_plan, &catalog, &semantics);
     ASSERT_TRUE(fallback);
     EXPECT_EQ(fallback->tag, PhysicalOpTag::Expand);
+}
+
+TEST(PathCountAnalysisTest, LabelProofChecksEveryPrefixAlternative) {
+    auto schema = makeFixedChainSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{1}, 1000);
+    catalog.setLabelStats(LabelId{2}, 100);
+    catalog.setLabelStats(LabelId{3}, 10);
+
+    auto analyze_with_alternative = [&](bool untyped_alternative, bool overlapping_alternative) {
+        Memo memo;
+        memo.setCatalog(&catalog);
+        memo.setCommuteSafe(true);
+        BoundLogicalOperator root = makeFixedChainPlan();
+        GroupId root_group = memo.copyIn(root);
+        GroupExpr& outer = memo.getExpr(memo.getGroup(root_group).logical_exprs.front());
+        auto safe = analyzeFixedPathCount(memo, outer, {"e0", "e1"});
+        if (!untyped_alternative && !overlapping_alternative)
+            return safe;
+
+        GroupId prefix_group = outer.child_groups.front();
+        GroupExpr& inner = memo.getExpr(memo.getGroup(prefix_group).logical_exprs.front());
+        auto copied = cloneBoundLogicalOperator(inner.op);
+        auto* expand = std::get_if<std::unique_ptr<BoundExpandOp>>(&copied);
+        if (expand == nullptr || !*expand)
+            return std::optional<FixedPathCountFact>{};
+        if (untyped_alternative) {
+            (*expand)->all_edge_labels = true;
+            (*expand)->edge_label_ids.clear();
+        } else {
+            (*expand)->all_edge_labels = false;
+            (*expand)->edge_label_ids = {EdgeLabelId{8}}; // overlaps final e1
+        }
+        auto alternative = std::make_unique<GroupExpr>(INVALID_EXPR_ID, prefix_group,
+                                                       BoundLogicalOperator(std::move(copied)), inner.child_groups);
+        memo.insertExpr(std::move(alternative), prefix_group);
+        return analyzeFixedPathCount(memo, outer, {"e0", "e1"});
+    };
+
+    auto safe = analyze_with_alternative(false, false);
+    ASSERT_TRUE(safe.has_value());
+    EXPECT_TRUE(safe->edge_reuse_impossible);
+    EXPECT_FALSE(analyze_with_alternative(true, false).has_value());
+    EXPECT_FALSE(analyze_with_alternative(false, true).has_value());
 }
 
 // ============================================================
