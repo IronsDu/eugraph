@@ -10,6 +10,7 @@
 #include "query/evaluator/expression_evaluator.hpp"
 #include "query/executor/query_executor.hpp"
 #include "query/physical_plan/explain/explain.hpp"
+#include "query/physical_plan/operator/aggregate_distinct_set.hpp"
 #include "query/physical_plan/operator/correlated_source_physical_op.hpp"
 #include "query/physical_plan/operator/correlated_vertex_probe_physical_op.hpp"
 #include "query/physical_plan/operator/expand_physical_op.hpp"
@@ -504,6 +505,149 @@ struct ScopedEnvVar {
 };
 
 } // anonymous namespace
+
+TEST(AggregateDistinctSetTest, EntityKindsDeduplicateByIdentity) {
+    DataChunk ref_chunk;
+    auto& ref_col = ref_chunk.addColumn(binder::BoundTypeKind::VERTEX_REF);
+    ref_col.reserve(4);
+    ref_col.setValue(0, Value(VertexRef{7}));
+    ref_col.setValue(1, Value(VertexRef{7}));
+    ref_col.setValue(2, Value(VertexRef{8}));
+    ref_col.setNull(3);
+    AggregateDistinctSet ref_set(AggregateDistinctSet::Kind::VertexRef);
+    EXPECT_TRUE(ref_set.insert(ref_col, 0));
+    EXPECT_FALSE(ref_set.insert(ref_col, 1));
+    EXPECT_TRUE(ref_set.insert(ref_col, 2));
+    EXPECT_FALSE(ref_set.insert(ref_col, 3));
+    auto ref_keys = ref_set.takeKeys(10);
+    ASSERT_EQ(ref_keys.size(), 2u);
+    std::set<VertexId> ref_ids;
+    for (const auto& key : ref_keys) {
+        const auto* ref = std::get_if<VertexRef>(&key);
+        ASSERT_NE(ref, nullptr);
+        ref_ids.insert(ref->id);
+    }
+    EXPECT_EQ(ref_ids, (std::set<VertexId>{7, 8}));
+
+    DataChunk vertex_chunk;
+    auto& vertex_col = vertex_chunk.addColumn(binder::BoundTypeKind::VERTEX);
+    vertex_col.reserve(3);
+    VertexValue vertex;
+    vertex.id = 42;
+    vertex_col.setValue(0, Value(mk<VertexValue>(vertex)));
+    vertex_col.setValue(1, Value(mk<VertexValue>(vertex)));
+    vertex.id = 43;
+    vertex_col.setValue(2, Value(mk<VertexValue>(vertex)));
+    AggregateDistinctSet vertex_set(AggregateDistinctSet::Kind::Vertex);
+    EXPECT_TRUE(vertex_set.insert(vertex_col, 0));
+    EXPECT_FALSE(vertex_set.insert(vertex_col, 1));
+    EXPECT_TRUE(vertex_set.insert(vertex_col, 2));
+    auto vertex_keys = vertex_set.takeKeys(10);
+    ASSERT_EQ(vertex_keys.size(), 2u);
+    std::set<VertexId> vertex_ids;
+    for (const auto& key : vertex_keys) {
+        const auto* value = std::get_if<VertexValuePtr>(&key);
+        ASSERT_NE(value, nullptr);
+        ASSERT_NE(*value, nullptr);
+        vertex_ids.insert((*value)->id);
+    }
+    EXPECT_EQ(vertex_ids, (std::set<VertexId>{42, 43}));
+
+    DataChunk edge_key_chunk;
+    auto& edge_key_col = edge_key_chunk.addColumn(binder::BoundTypeKind::EDGE_KEY);
+    edge_key_col.reserve(3);
+    edge_key_col.setValue(0, Value(EdgeKey{501, 1, 2, 7}));
+    edge_key_col.setValue(1, Value(EdgeKey{501, 3, 4, 8}));
+    edge_key_col.setValue(2, Value(EdgeKey{502, 1, 2, 7}));
+    AggregateDistinctSet edge_key_set(AggregateDistinctSet::Kind::EdgeKey);
+    EXPECT_TRUE(edge_key_set.insert(edge_key_col, 0));
+    EXPECT_FALSE(edge_key_set.insert(edge_key_col, 1));
+    EXPECT_TRUE(edge_key_set.insert(edge_key_col, 2));
+    auto edge_key_keys = edge_key_set.takeKeys(10);
+    ASSERT_EQ(edge_key_keys.size(), 2u);
+    std::set<EdgeId> edge_key_ids;
+    for (const auto& key : edge_key_keys) {
+        const auto* value = std::get_if<EdgeKey>(&key);
+        ASSERT_NE(value, nullptr);
+        edge_key_ids.insert(value->id);
+    }
+    EXPECT_EQ(edge_key_ids, (std::set<EdgeId>{501, 502}));
+
+    DataChunk edge_chunk;
+    auto& edge_col = edge_chunk.addColumn(binder::BoundTypeKind::EDGE);
+    edge_col.reserve(3);
+    EdgeValue edge;
+    edge.id = 601;
+    edge.src_id = 1;
+    edge.dst_id = 2;
+    edge.label_id = 7;
+    edge_col.setValue(0, Value(mk<EdgeValue>(edge)));
+    edge_col.setValue(1, Value(mk<EdgeValue>(edge)));
+    edge.id = 602;
+    edge_col.setValue(2, Value(mk<EdgeValue>(edge)));
+    AggregateDistinctSet edge_set(AggregateDistinctSet::Kind::Edge);
+    EXPECT_TRUE(edge_set.insert(edge_col, 0));
+    EXPECT_FALSE(edge_set.insert(edge_col, 1));
+    EXPECT_TRUE(edge_set.insert(edge_col, 2));
+    auto edge_keys = edge_set.takeKeys(10);
+    ASSERT_EQ(edge_keys.size(), 2u);
+    std::set<EdgeId> edge_ids;
+    for (const auto& key : edge_keys) {
+        const auto* value = std::get_if<EdgeValuePtr>(&key);
+        ASSERT_NE(value, nullptr);
+        ASSERT_NE(*value, nullptr);
+        edge_ids.insert((*value)->id);
+    }
+    EXPECT_EQ(edge_ids, (std::set<EdgeId>{601, 602}));
+
+    DataChunk any_chunk;
+    auto& any_col = any_chunk.addColumn(binder::BoundTypeKind::ANY);
+    any_col.reserve(3);
+    any_col.setValue(0, Value(VertexRef{42}));
+    VertexValue generic_vertex;
+    generic_vertex.id = 42;
+    any_col.setValue(1, Value(mk<VertexValue>(generic_vertex)));
+    any_col.setValue(2, Value(VertexRef{43}));
+    AggregateDistinctSet generic(AggregateDistinctSet::Kind::Generic);
+    EXPECT_TRUE(generic.insert(any_col, 0));
+    EXPECT_FALSE(generic.insert(any_col, 1));
+    EXPECT_TRUE(generic.insert(any_col, 2));
+
+    // Entity accessors must also handle ANY-typed columns cleanly without
+    // silently dropping payloads or colliding edge keys.
+    DataChunk any_entity_chunk;
+    auto& any_v_col = any_entity_chunk.addColumn(binder::BoundTypeKind::ANY);
+    any_v_col.reserve(3);
+    VertexValue any_v;
+    any_v.id = 77;
+    any_v_col.setValue(0, Value(mk<VertexValue>(any_v)));
+    any_v_col.setNull(1);
+    any_v.id = 78;
+    any_v_col.setValue(2, Value(mk<VertexValue>(any_v)));
+    ASSERT_NE(columnVertexValue(any_v_col, 0), nullptr);
+    EXPECT_EQ(columnVertexValue(any_v_col, 0)->id, 77u);
+    EXPECT_EQ(columnVertexValue(any_v_col, 1), nullptr);
+    ASSERT_NE(columnVertexValue(any_v_col, 2), nullptr);
+    EXPECT_EQ(columnVertexValue(any_v_col, 2)->id, 78u);
+
+    auto& any_e_col = any_entity_chunk.addColumn(binder::BoundTypeKind::ANY);
+    any_e_col.reserve(3);
+    any_e_col.setValue(0, Value(EdgeKey{801, 1, 2, 7}));
+    EdgeValue any_e;
+    any_e.id = 802;
+    any_e.src_id = 3;
+    any_e.dst_id = 4;
+    any_e.label_id = 9;
+    any_e_col.setValue(1, Value(mk<EdgeValue>(any_e)));
+    any_e_col.setNull(2);
+    EXPECT_EQ(columnEdgeKey(any_e_col, 0), (EdgeKey{801, 1, 2, 7}));
+    EXPECT_EQ(columnEdgeKey(any_e_col, 1), (EdgeKey{802, 3, 4, 9}));
+    EXPECT_EQ(columnEdgeKey(any_e_col, 2), EdgeKey{});
+    EXPECT_EQ(columnEdgeValue(any_e_col, 0), nullptr);
+    ASSERT_NE(columnEdgeValue(any_e_col, 1), nullptr);
+    EXPECT_EQ(columnEdgeValue(any_e_col, 1)->id, 802u);
+    EXPECT_EQ(columnEdgeValue(any_e_col, 2), nullptr);
+}
 
 // ==================== Sourceless RETURN Tests ====================
 
@@ -17572,6 +17716,105 @@ TEST_F(QueryExecutorTest, AggregateSpillCountDistinctVertexMatchesInMemoryResult
     const std::filesystem::path spill_root(memory.spill_dir);
     if (std::filesystem::exists(spill_root))
         EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "Aggregate vertex DISTINCT spill files were not cleaned";
+}
+
+TEST_F(QueryExecutorTest, EntityDistinctUsesTypedSetsAndPreservesResult) {
+    insertTestVertices();
+    insertTestEdges();
+
+    const std::string count_vertices = "MATCH (n:Person) RETURN count(DISTINCT n) AS c";
+    const std::string count_edges = "MATCH ()-[r:KNOWS]->() RETURN count(DISTINCT r) AS c";
+    const std::string collect_vertices = "MATCH (n:Person) RETURN size(collect(DISTINCT n)) AS c";
+    const std::string collect_edges = "MATCH ()-[r:KNOWS]->() RETURN size(collect(DISTINCT r)) AS c";
+    const std::string optional_count_distinct = "MATCH (n:Person) OPTIONAL MATCH (n)-[r:KNOWS]->(m:Person) "
+                                                "RETURN count(DISTINCT m) AS cm, count(DISTINCT r) AS cr";
+    const std::string optional_distinct = "MATCH (n:Person) OPTIONAL MATCH (n)-[r:KNOWS]->(m:Person) "
+                                          "RETURN count(DISTINCT m) AS cm, count(DISTINCT r) AS cr, "
+                                          "size(collect(DISTINCT m)) AS sm, size(collect(DISTINCT r)) AS sr";
+    const std::string fallback_vertex = "MATCH ()-[r:KNOWS]->() RETURN count(DISTINCT startNode(r)) AS c";
+
+    auto result_value = [&](const std::string& query) {
+        auto result = execSync(*executor_, query);
+        EXPECT_TRUE(result.error.empty()) << result.error;
+        if (result.rows.empty() || result.rows[0].empty())
+            return int64_t{-1};
+        return std::get<int64_t>(result.rows[0][0]);
+    };
+    EXPECT_EQ(result_value(count_vertices), 5);
+    EXPECT_EQ(result_value(count_edges), 2);
+    EXPECT_EQ(result_value(collect_vertices), 5);
+    EXPECT_EQ(result_value(collect_edges), 2);
+    EXPECT_EQ(result_value(fallback_vertex), 1);
+
+    auto optional_count_res = execSync(*executor_, optional_count_distinct);
+    ASSERT_TRUE(optional_count_res.error.empty()) << optional_count_res.error;
+    ASSERT_EQ(optional_count_res.rows.size(), 1u);
+    ASSERT_EQ(optional_count_res.rows[0].size(), 2u);
+    EXPECT_EQ(std::get<int64_t>(optional_count_res.rows[0][0]), 2);
+    EXPECT_EQ(std::get<int64_t>(optional_count_res.rows[0][1]), 2);
+
+    auto optional_res = execSync(*executor_, optional_distinct);
+    ASSERT_TRUE(optional_res.error.empty()) << optional_res.error;
+    ASSERT_EQ(optional_res.rows.size(), 1u);
+    ASSERT_EQ(optional_res.rows[0].size(), 4u);
+    EXPECT_EQ(std::get<int64_t>(optional_res.rows[0][0]), 2);
+    EXPECT_EQ(std::get<int64_t>(optional_res.rows[0][1]), 2);
+    EXPECT_EQ(std::get<int64_t>(optional_res.rows[0][2]), 2);
+    EXPECT_EQ(std::get<int64_t>(optional_res.rows[0][3]), 2);
+
+    auto aggregate_profile = [&](const std::string& query) {
+        auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+        EXPECT_TRUE(ctx->error.empty()) << ctx->error;
+        if (!ctx->error.empty())
+            return std::string{};
+        EXPECT_TRUE(ctx->profile_requested);
+        ctx->startProfileExecution();
+        blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+            while (auto chunk = co_await ctx->gen.next()) {
+                (void)chunk;
+            }
+        }));
+        const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+        std::string details;
+        std::function<void(const ProfileNode&)> walk = [&](const ProfileNode& node) {
+            if (node.operator_type == "Aggregate")
+                details += node.details + "\n";
+            for (const auto& child : node.children)
+                walk(*child);
+        };
+        for (const auto& root : profile.roots)
+            walk(*root);
+        return details;
+    };
+
+    const std::string vertex_details = aggregate_profile(count_vertices);
+    EXPECT_NE(vertex_details.find("distinctKinds=[VertexRef]"), std::string::npos) << vertex_details;
+    const std::string edge_details = aggregate_profile(count_edges);
+    EXPECT_NE(edge_details.find("distinctKinds=[EdgeKey]"), std::string::npos) << edge_details;
+    const std::string collect_details = aggregate_profile(collect_vertices);
+    EXPECT_NE(collect_details.find("distinctKinds=[Vertex]"), std::string::npos) << collect_details;
+    const std::string collect_edge_details = aggregate_profile(collect_edges);
+    EXPECT_NE(collect_edge_details.find("distinctKinds=[Edge]"), std::string::npos) << collect_edge_details;
+    const std::string optional_count_details = aggregate_profile(optional_count_distinct);
+    EXPECT_NE(optional_count_details.find("distinctKinds=[VertexRef,EdgeKey]"), std::string::npos)
+        << optional_count_details;
+    const std::string optional_details = aggregate_profile(optional_distinct);
+    EXPECT_NE(optional_details.find("distinctKinds=[Vertex,Edge,Vertex,Edge]"), std::string::npos) << optional_details;
+    const std::string fallback_details = aggregate_profile(fallback_vertex);
+    EXPECT_NE(fallback_details.find("distinctKinds=[Generic]"), std::string::npos) << fallback_details;
+
+    {
+        ScopedEnvVar off("EUGRAPH_AGGREGATE_ENTITY_TYPED_OFF", "1");
+        const std::string off_details = aggregate_profile(count_vertices);
+        EXPECT_NE(off_details.find("distinctKinds=[Generic]"), std::string::npos) << off_details;
+        EXPECT_EQ(result_value(count_vertices), 5);
+        auto optional_count_off_res = execSync(*executor_, optional_count_distinct);
+        ASSERT_TRUE(optional_count_off_res.error.empty()) << optional_count_off_res.error;
+        EXPECT_EQ(optional_count_off_res.rows, optional_count_res.rows);
+        auto optional_off_res = execSync(*executor_, optional_distinct);
+        ASSERT_TRUE(optional_off_res.error.empty()) << optional_off_res.error;
+        EXPECT_EQ(optional_off_res.rows, optional_res.rows);
+    }
 }
 
 TEST_F(QueryExecutorTest, AggregateSpillMultiArgumentDistinctMatchesInMemoryResult) {

@@ -3,6 +3,7 @@
 #include "query/dataset/data_chunk.hpp"
 #include "query/function/function_def.hpp"
 #include "query/physical_plan/expression_compiler.hpp"
+#include "query/physical_plan/operator/aggregate_distinct_set.hpp"
 #include "query/physical_plan/physical_operator_base.hpp"
 #include "query/planner/bound_expression/bound_expression.hpp"
 #include "query/planner/bound_expression/bound_expression_walk.hpp"
@@ -31,6 +32,10 @@ public:
         std::string name;
         bool is_internal = false; // accumulated but not output (inner aggregate of complex expression)
         bool keeps_nulls = false;
+        /// Physical planner supplied storage kinds for graph arguments after
+        /// resolving the actual slot representation. Missing entries keep the
+        /// operator's conservative ANY fallback for graph kinds.
+        std::vector<binder::BoundTypeKind> argument_storage_hints;
     };
 
     AggregatePhysicalOp(std::vector<GroupKey> group_keys, std::vector<AggregateExpr> aggregates,
@@ -121,6 +126,7 @@ public:
         node.details.push_back("groupBy=[" + keys + "]");
         node.details.push_back("aggs=[" + aggs + "]");
     }
+    std::string profileDetails() const override;
 
 private:
     std::vector<GroupKey> group_keys_;
@@ -128,6 +134,7 @@ private:
     std::unique_ptr<PhysicalOperator> child_;
     std::vector<binder::BoundTypeKind> output_type_kinds_;
     Schema input_schema_;
+    std::vector<AggregateDistinctSet::Kind> distinct_kinds_;
 };
 
 } // namespace compute

@@ -216,9 +216,10 @@ double  getDouble(size_t i) const;
    是 int，typed 列会把它变成 5.0。
 2. **全局聚合快路径**：无 GROUP BY 时只维护一个 `GroupState`，不再为每行构造 `Row`
    和查 hash map。
-3. **`AggregateDistinctSet`**：按参数列类型选择 `unordered_set<int64_t/double/bool/string>`，
-   只有实体/容器/ANY 才回退 `Value` 集合；generic 集合使用 numeric-aware hash（int64 按
-   `double` 哈希），修复 1 与 1.0 在 DISTINCT 中因 hash 不同而不去重的 old bug，
+3. **`AggregateDistinctSet`**：按参数列类型选择 `unordered_set<int64_t/double/bool/string>`；
+   实体参数在物理 planner 解析出实际列表示后也会使用实体专用集合（见 9.2），
+   容器/ANY/表示未解析的实体才回退 `Value` 集合；generic 集合使用 numeric-aware hash
+   （int64 按 `double` 哈希），修复 1 与 1.0 在 DISTINCT 中因 hash 不同而不去重的 old bug，
    与 `ValueContentEqual`/neo4j 对齐。
 4. **`CollectState` 原地构建**：状态直接持有 `ListValuePtr`，typed 标量直接写
    `ValueStorage`；finalize 返回共享指针，不再复制元素。新增 `AggUpdateBatchFn`
@@ -247,6 +248,45 @@ unwind/match-where）**1278 scenarios / 5024 steps 全部通过**。全量 TCK/A
 **未做**：GROUP BY 的批量 update（需要 per-group selection）；typed group-key hash；
 collect 的元素 vector 仍按几何增长（没有可靠基数 hint）；`WITH DISTINCT` 仍走
 `RowHash`，1 vs 1.0 的去重不一致属于独立待办。
+
+#### 9.2 第三批：实体参数 typed DISTINCT（#444）
+
+**背景**：SF10 #18/#19 的 Aggregate self 约 3.4s/3.6s（`count(DISTINCT c)`）。
+实体的聚合参数此前固定落到 `ANY`，DISTINCT 走 `GenericSet<Value>`，每行仍构造/哈希
+48B `Value`。SF10 #14 的当前计划中，endpoint prune 已经把 `count(DISTINCT p2)`
+归一化为分组的 `count(p2)`（EXPLAIN 中不再有 DISTINCT），因此其约 90s 的 Aggregate
+self 主要属于 group key / grouped count 路径，不由本批实体 DISTINCT 集合覆盖。
+
+**改动**：
+
+- `AggregateDistinctSet` 增加 `VertexRef` / `Vertex` / `EdgeKey` / `Edge` kinds：
+  顶点按 `VertexId`、边按 `EdgeId` 去重；`takeKeys()` 保留原始表示
+  （`VertexRef` / `VertexValuePtr` / `EdgeKey` / `EdgeValuePtr`），spill 后可以按相同
+  表示重建，不改变 DISTINCT 输出语义。
+- 物理 planner 对 direct entity column ref 用 `slot_representations` 解析子计划实际列
+  表示，并通过 `AggregateExpr::argument_storage_hints` 传给 Aggregate；只有 `count`
+  与 `collect` 接受实体 typed 参数。非 direct ref（如函数返回实体）、表示未知的 graph
+  参数、LIST/MAP/PATH/ANY 仍走 `ANY` 与 Generic 回退。
+- `Aggregate` 的 PROFILE `details` 增加 `distinctKinds=[...]`，证明实际走的是 typed
+  set 还是 Generic；`EUGRAPH_AGGREGATE_ENTITY_TYPED_OFF` 可在同二进制 A/B 中强制
+  回退 Generic。
+- 现有 spill 路径继续通过 `takeKeys()` 转换；实体 distinct 的全局/分组 spill 测试与
+  内存结果一致。
+
+**SF10 结果**（AMD Ryzen 7 5825U / release server / 8 compute / 4 storage IO /
+2 GiB WT cache / `--wt-txn-sync none`；同二进制 on/off，`EUGRAPH_AGGREGATE_ENTITY_TYPED_OFF=1`
+为 off；1 warmup + 3 measured 交错，两份独立 SF10 数据拷贝）：
+
+- #18：on min **10.663s** / p50 **10.775s**，off min 12.144s / p50 12.338s
+  （**1.14×**）；结果 537020 不变；PROFILE Aggregate self on **1.827s**，
+  off 3.161s（**-42%**），on/off `distinctKinds` 分别为 `VertexRef` / `Generic`。
+- #19：on min **10.396s** / p50 **10.686s**，off min 11.798s / p50 11.835s
+  （**1.13×**）；结果 535286 不变；PROFILE Aggregate self on **1.889s**，
+  off 3.273s（**-42%**）。
+- #14 当前计划中 endpoint prune 已将 `count(DISTINCT p2)` 归一化为分组的
+  `count(p2)`（EXPLAIN 无 DISTINCT，PROFILE 无 `distinctKinds`），因此不属于本批
+  entity DISTINCT 集合的适用范围；其约 87s 的 Aggregate self 仍主要是 group key /
+  grouped count 成本，留给后续聚合优化。
 
 ---
 
