@@ -5802,6 +5802,71 @@ TEST_F(QueryExecutorTest, VarLenExpandDistinctEndpointPruneMatchesFullEnumeratio
     }
 }
 
+TEST_F(QueryExecutorTest, VarLenExpandChainedDistinctEndpointPruneMatchesFullEnumeration) {
+    insertTestVertices();
+    auto txn = sync_data_->beginTransaction();
+    for (VertexId vid = 6; vid <= 8; ++vid) {
+        std::vector<std::pair<LabelId, Properties>> city_props = {
+            {CITY_LABEL, Properties{PropertyValue(std::string("city") + std::to_string(vid))}}};
+        ASSERT_TRUE(sync_data_->insertVertex(txn, vid, city_props));
+    }
+    // Duplicate 1..2-hop paths to b in {2,3,4}: parallel edges, a diamond and
+    // the direct 1->3 / 1->2->3 overlap.
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 1, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 2, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 3, 1, 3, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 4, 2, 3, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 5, 2, 4, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 6, 3, 4, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 7, 2, 6, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 8, 2, 7, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 9, 3, 7, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 10, 3, 8, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 11, 4, 6, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 12, 4, 8, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->commitTransaction(txn));
+
+    const std::string match = "(a:Person {name: 'name1'})-[:KNOWS*1..2]->(b:Person)-[:LIVES_IN]->(c:City)";
+    auto full = execSync(*executor_, "MATCH " + match + " RETURN c.name AS n");
+    ASSERT_TRUE(full.error.empty()) << full.error;
+    std::set<std::string> expected;
+    for (const auto& row : full.rows)
+        expected.insert(std::get<std::string>(row[0]));
+    ASSERT_EQ(expected.size(), 3u);
+
+    const auto count_distinct = [&](const std::string& query) {
+        auto result = execSync(*executor_, query);
+        EXPECT_TRUE(result.error.empty()) << result.error;
+        EXPECT_EQ(result.rows.size(), 1u);
+        if (result.rows.empty())
+            return int64_t{-1};
+        return std::get<int64_t>(result.rows[0][0]);
+    };
+
+    const std::string query = "MATCH " + match + " RETURN count(DISTINCT c) AS cnt";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("endpointPrune=1"), std::string::npos) << plan;
+    EXPECT_EQ(count_distinct(query), static_cast<int64_t>(expected.size()));
+    {
+        ScopedEnvVar off("EUGRAPH_VLE_ENDPOINT_PRUNE_OFF", "1");
+        const std::string off_plan = getExplainPlanText(*executor_, query);
+        EXPECT_EQ(off_plan.find("endpointPrune=1"), std::string::npos) << off_plan;
+        EXPECT_EQ(count_distinct(query), static_cast<int64_t>(expected.size()));
+    }
+
+    // Without a duplicate-insensitive aggregate the multiplicity is observable.
+    const std::string all_rows = "MATCH " + match + " RETURN count(*) AS cnt";
+    EXPECT_EQ(getExplainPlanText(*executor_, all_rows).find("endpointPrune=1"), std::string::npos);
+    const std::string non_distinct = "MATCH " + match + " RETURN count(c) AS cnt";
+    EXPECT_EQ(getExplainPlanText(*executor_, non_distinct).find("endpointPrune=1"), std::string::npos);
+    const std::string returned = "MATCH " + match + " RETURN c.name AS n";
+    EXPECT_EQ(getExplainPlanText(*executor_, returned).find("endpointPrune=1"), std::string::npos);
+    // A LIMIT can observe row multiplicity before the aggregate.
+    const std::string limited = "MATCH (a:Person {name: 'name1'})-[:KNOWS*1..2]->(b:Person) WITH b LIMIT 2 "
+                                "MATCH (b)-[:LIVES_IN]->(c:City) RETURN count(DISTINCT c) AS cnt";
+    EXPECT_EQ(getExplainPlanText(*executor_, limited).find("endpointPrune=1"), std::string::npos);
+}
+
 TEST_F(QueryExecutorTest, VarLenExpandGroupedDistinctEndpointPrune) {
     insertTestVertices();
     auto txn = sync_data_->beginTransaction();

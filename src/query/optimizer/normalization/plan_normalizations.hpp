@@ -108,13 +108,15 @@ public:
     void apply(binder::BoundLogicalOperator& root, NormalizationContext& ctx) const override;
 };
 
-/// 标注 VLE 的唯一 endpoint 需求：当 VLE 是 `BoundAggregateOp` 的直接 child，
-/// Aggregate 的每个聚合都是 DISTINCT 聚合，且 VLE 的 path/edge 输出没有任何
-/// 表达式/相关子计划引用时，重复遍历行只可能在 path/edge 列上不同；这些重复行
-/// 对 DISTINCT 聚合不可见。置 `prune_unique_endpoints=true`，physical VLE 可在
-/// 每个输入行内只输出一次每个可达 endpoint（保留 relationship-uniqueness）。
-/// 任一其他消费者、非 DISTINCT 聚合、path/edge 被观察、或计划遍历不完整时保持
-/// false，回退全路径枚举。
+/// 标注 VLE 的唯一 endpoint 需求：当 VLE 的 path/edge 输出没有表达式/相关子计划
+/// 引用，且它的重复遍历行（只差 path/edge 列）只经过确定性、保持行数的算子
+/// （Projection / Filter / Expand）到达第一个 Aggregate，而该 Aggregate 的每个
+/// 聚合都是 DISTINCT 聚合、key/参数不含 volatile 函数时，这些重复行对结果不可见。
+/// 置 `prune_unique_endpoints=true`，physical VLE 可在每个输入行内只输出一次每个
+/// 可达 endpoint（保留 relationship-uniqueness）。直接 child 是旧形状，等价于中间
+/// 链为空。资格由 optimizer/analysis 的 `analyzeVarlenEndpointPrune` 产出，本类只
+/// 应用 fact；任一其他消费者、非 DISTINCT 聚合、path/edge 被观察、或计划遍历不完整
+/// 时保持 false，回退全路径枚举。
 class AnnotateVarlenEndpointPruneNormalization final : public NormalizationPass {
 public:
     std::string name() const override {

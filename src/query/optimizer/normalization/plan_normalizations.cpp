@@ -4,6 +4,7 @@
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
 #include "query/optimizer/analysis/plan_refs.hpp"
 #include "query/optimizer/analysis/varlen_endpoint_distinct.hpp"
+#include "query/optimizer/analysis/varlen_endpoint_prune.hpp"
 #include "query/optimizer/analysis/varlen_path_predicate.hpp"
 #include "query/optimizer/framework/memo.hpp"
 #include "query/planner/bound_expression/bound_column_ref.hpp"
@@ -478,89 +479,6 @@ void annotateVarlenPathTopology(binder::BoundLogicalOperator& node, const PlanRe
     forEachLogicalChild(node, [&](binder::BoundLogicalOperator& child) { annotateVarlenPathTopology(child, refs); });
 }
 
-bool expressionHasVolatileFunction(const binder::BoundExpression& expr) {
-    bool found = false;
-    auto walk = [&](auto&& self, const binder::BoundExpression& node) -> void {
-        if (found)
-            return;
-        std::visit(
-            [&](const auto& val) {
-                using T = std::decay_t<decltype(val)>;
-                if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundFunctionCall>>) {
-                    if (!val)
-                        return;
-                    if (val->func_def && val->func_def->is_volatile)
-                        found = true;
-                    for (const auto& arg : val->args)
-                        self(self, arg);
-                } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPropertyRef>>) {
-                    if (val)
-                        self(self, val->object);
-                } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundDynamicPropertyRef>>) {
-                    if (val)
-                        self(self, val->object);
-                } else {
-                    binder::forEachSubExpr(node, [&](const binder::BoundExpression& child) { self(self, child); });
-                }
-            },
-            node);
-    };
-    walk(walk, expr);
-    return found;
-}
-
-/// A direct Aggregate over VLE can ignore duplicates of the same traversal row
-/// only when every aggregate is DISTINCT. Deterministic group keys and
-/// aggregate arguments make the duplicate rows identical on every observed
-/// column once the unobserved path/edge columns are removed.
-bool aggregateAllowsVarlenEndpointPrune(const binder::BoundAggregateOp& agg) {
-    if (agg.aggregates.empty())
-        return false;
-    for (const auto& item : agg.aggregates) {
-        if (!item.distinct)
-            return false;
-        for (const auto& arg : item.arguments) {
-            if (expressionHasVolatileFunction(arg))
-                return false;
-        }
-    }
-    for (const auto& key : agg.group_keys) {
-        if (expressionHasVolatileFunction(key))
-            return false;
-    }
-    return true;
-}
-
-bool varlenCanPruneUniqueEndpoints(const binder::BoundVarLenExpandOp& op, const PlanRefIndex& refs) {
-    // First increment: bounded multi-hop traversals with no path predicate /
-    // bound-edge-list / OR-filter / inline edge-property filter. These are
-    // deliberate guards keeping the pruning DFS semantically equivalent.
-    if (op.min_hops < 1 || op.max_hops < 2 || op.max_hops > 64 || op.min_hops > op.max_hops)
-        return false;
-    if (op.shortest_path || op.all_shortest_paths || op.dst_label_missing || op.bound_edge_list ||
-        !op.edge_prop_filters.empty() || !op.edge_prop_filter_exprs.empty() || !op.prev_edge_var.empty() ||
-        op.src_filter_index_id != 0 || op.dst_filter_index_id != 0)
-        return false;
-    if (op.anchor_at_destination && (!op.path_variable.empty() || !op.edge_variable.empty()))
-        return false;
-
-    const auto refsZero = [&](const std::string& name) {
-        if (name.empty())
-            return true;
-        if (refs.correlation_refs.count(name) != 0)
-            return false;
-        const auto it = refs.expr_refs.find(name);
-        return it == refs.expr_refs.end() || it->second == 0;
-    };
-    if (!op.path_variable.empty()) {
-        if (!op.path_handled_by_varlen || !refsZero(op.path_variable))
-            return false;
-    }
-    if (!op.edge_variable.empty() && !refsZero(op.edge_variable))
-        return false;
-    return true;
-}
-
 void pruneRedundantEndpointDistinctNormalization(binder::BoundLogicalOperator& node, const catalog::Catalog& catalog) {
     if (auto* agg = std::get_if<std::unique_ptr<binder::BoundAggregateOp>>(&node); agg && *agg) {
         const auto fact = analyzeVarlenEndpointDistinct(**agg, catalog);
@@ -576,15 +494,12 @@ void pruneRedundantEndpointDistinctNormalization(binder::BoundLogicalOperator& n
     });
 }
 
-void annotateVarlenEndpointPrune(binder::BoundLogicalOperator& node, const PlanRefIndex& refs) {
-    if (auto* agg = std::get_if<std::unique_ptr<binder::BoundAggregateOp>>(&node); agg && *agg) {
-        if (aggregateAllowsVarlenEndpointPrune(**agg)) {
-            if (auto* vle = std::get_if<std::unique_ptr<binder::BoundVarLenExpandOp>>(&(*agg)->child);
-                vle && *vle && varlenCanPruneUniqueEndpoints(**vle, refs))
-                (*vle)->prune_unique_endpoints = true;
-        }
+void markVarlenEndpointPrune(binder::BoundLogicalOperator& node, const VarlenEndpointPruneFact& fact) {
+    if (auto* holder = std::get_if<std::unique_ptr<binder::BoundVarLenExpandOp>>(&node); holder && *holder) {
+        if (fact.varlens.count(holder->get()) != 0)
+            (*holder)->prune_unique_endpoints = true;
     }
-    forEachLogicalChild(node, [&](binder::BoundLogicalOperator& child) { annotateVarlenEndpointPrune(child, refs); });
+    forEachLogicalChild(node, [&](binder::BoundLogicalOperator& child) { markVarlenEndpointPrune(child, fact); });
 }
 
 struct RemoveConjunctResult {
@@ -688,9 +603,10 @@ void AnnotateVarlenEndpointPruneNormalization::apply(binder::BoundLogicalOperato
     if (std::getenv(config::kEnvVleEndpointPruneOff) != nullptr)
         return;
     const PlanRefIndex refs = collectPlanRefs(root);
-    if (!refs.complete)
+    const VarlenEndpointPruneFact fact = analyzeVarlenEndpointPrune(root, refs);
+    if (fact.varlens.empty())
         return;
-    annotateVarlenEndpointPrune(root, refs);
+    markVarlenEndpointPrune(root, fact);
 }
 
 void PruneRedundantVarlenEndpointDistinctNormalization::apply(binder::BoundLogicalOperator& root,
