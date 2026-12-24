@@ -95,7 +95,10 @@
 ShortestPath 的 1M 边缓存 / 100k 路径上限
 （[shortest_path_physical_op.cpp:62](../../../../src/query/physical_plan/operator/shortest_path_physical_op.cpp#L62)、
 [shortest_path_physical_op.cpp:556](../../../../src/query/physical_plan/operator/shortest_path_physical_op.cpp#L556)）、
-PathCount 的 1M entry 缓存（[path_count_physical_op.cpp:21](../../../../src/query/physical_plan/operator/path_count_physical_op.cpp#L21)）。
+PathCount 的 1M entry 缓存（`EUGRAPH_PATH_COUNT_CACHE_MAX_ENTRIES`；degree 与
+destination-label membership 各自上限，默认值见
+[env_vars.hpp:174](../../../../src/common/config/env_vars.hpp#L174)，解析见
+[path_count_cache.hpp](../../../../src/common/config/path_count_cache.hpp)）。
 
 ### 1.2 为什么只加“行数上限”不够
 

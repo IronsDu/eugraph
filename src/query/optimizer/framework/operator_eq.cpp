@@ -557,7 +557,9 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                     return !av && !bv;
                 return av->source_variable == bv->source_variable && av->dst_variable == bv->dst_variable &&
                        av->previous_edge_variables == bv->previous_edge_variables &&
-                       av->edge_label_ids == bv->edge_label_ids && av->output_name == bv->output_name;
+                       av->edge_label_ids == bv->edge_label_ids && av->dst_label_ids == bv->dst_label_ids &&
+                       av->edge_reuse_impossible == bv->edge_reuse_impossible && av->direction == bv->direction &&
+                       av->output_name == bv->output_name;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPathBuildOp>>) {
                 if (!av || !bv)
                     return !av && !bv;

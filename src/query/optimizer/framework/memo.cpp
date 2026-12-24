@@ -1104,6 +1104,9 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
                 c->dst_variable = val->dst_variable;
                 c->previous_edge_variables = val->previous_edge_variables;
                 c->edge_label_ids = val->edge_label_ids;
+                c->dst_label_ids = val->dst_label_ids;
+                c->edge_reuse_impossible = val->edge_reuse_impossible;
+                c->direction = val->direction;
                 c->output_name = val->output_name;
                 return c;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPathBuildOp>>) {

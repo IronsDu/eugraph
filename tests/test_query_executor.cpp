@@ -2477,6 +2477,165 @@ TEST_F(QueryExecutorTest, PathCountCacheLimitPreservesResult) {
     EXPECT_EQ(std::get<int64_t>(fused.rows[0][0]), std::get<int64_t>(normal.rows[0][0]));
 }
 
+TEST_F(QueryExecutorTest, PathCountFusesLabeledFinalHopWithDisjointEdgeLabels) {
+    insertTestVertices();
+    auto txn = sync_data_->beginTransaction();
+    for (VertexId vid = 6; vid <= 15; ++vid) {
+        std::vector<std::pair<LabelId, Properties>> city_props = {
+            {CITY_LABEL, Properties{PropertyValue(std::string("city") + std::to_string(vid))}}};
+        ASSERT_TRUE(sync_data_->insertVertex(txn, vid, city_props));
+    }
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 1, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 2, 1, 3, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 3, 2, 3, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 4, 2, 6, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 5, 3, 7, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 6, 3, 8, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 7, 1, 9, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->commitTransaction(txn));
+    async_meta_->setLabelVertexCount(PERSON_LABEL, 5);
+    async_meta_->setLabelVertexCount(CITY_LABEL, 10);
+
+    const std::string query = "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:LIVES_IN]->(c:City) "
+                              "RETURN count(*) AS cnt";
+    auto fused = execSync(*executor_, query);
+    ASSERT_TRUE(fused.error.empty()) << fused.error;
+    ASSERT_EQ(fused.rows.size(), 1u);
+    ASSERT_EQ(std::get<int64_t>(fused.rows[0][0]), 5);
+
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("PathCount"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("dstLabels=[City]"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("edgeReuse=impossible"), std::string::npos) << plan;
+
+    // Two aggregates keep the regular plan; the counts must still match.
+    const std::string unfused_query = "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:LIVES_IN]->(c:City) "
+                                      "RETURN count(*) AS c1, count(*) AS c2";
+    auto unfused = execSync(*executor_, unfused_query);
+    ASSERT_TRUE(unfused.error.empty()) << unfused.error;
+    ASSERT_EQ(unfused.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(unfused.rows[0][0]), 5);
+    EXPECT_EQ(std::get<int64_t>(unfused.rows[0][1]), 5);
+    EXPECT_EQ(getExplainPlanText(*executor_, unfused_query).find("PathCount"), std::string::npos);
+
+    {
+        ScopedEnvVar off("EUGRAPH_PATH_COUNT_LABELED_OFF", "1");
+        auto off_result = execSync(*executor_, query);
+        ASSERT_TRUE(off_result.error.empty()) << off_result.error;
+        ASSERT_EQ(off_result.rows.size(), 1u);
+        EXPECT_EQ(std::get<int64_t>(off_result.rows[0][0]), 5);
+        EXPECT_EQ(getExplainPlanText(*executor_, query).find("PathCount"), std::string::npos);
+    }
+
+    // Labeled fusion also applies to a longer forward chain once every
+    // previous hop has an explicit disjoint edge-label set.
+    const std::string multi_hop = "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)-[:LIVES_IN]->(d:City) "
+                                  "RETURN count(*) AS cnt";
+    auto multi_hop_result = execSync(*executor_, multi_hop);
+    ASSERT_TRUE(multi_hop_result.error.empty()) << multi_hop_result.error;
+    ASSERT_EQ(multi_hop_result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(multi_hop_result.rows[0][0]), 2);
+    const std::string multi_hop_plan = getExplainPlanText(*executor_, multi_hop);
+    EXPECT_NE(multi_hop_plan.find("PathCount"), std::string::npos) << multi_hop_plan;
+
+    // The optimizer and physical operator share the configured cache limit:
+    // a zero budget disqualifies the labeled cache-fit shape.
+    {
+        ScopedEnvVar zero("EUGRAPH_PATH_COUNT_CACHE_MAX_ENTRIES", "0");
+        EXPECT_EQ(getExplainPlanText(*executor_, query).find("PathCount"), std::string::npos);
+    }
+
+    // The labeled-off switch must not disable the pre-existing unlabeled
+    // PathCount fusion.
+    {
+        ScopedEnvVar off("EUGRAPH_PATH_COUNT_LABELED_OFF", "1");
+        const std::string unlabeled = "MATCH (n:Person)-[]->()-[]->()-[]->(m) RETURN count(m)";
+        EXPECT_NE(getExplainPlanText(*executor_, unlabeled).find("PathCount"), std::string::npos);
+    }
+
+    // Overlapping final/previous edge labels cannot prove no previous-edge reuse.
+    const std::string overlapping = "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person) "
+                                    "RETURN count(*) AS cnt";
+    EXPECT_EQ(getExplainPlanText(*executor_, overlapping).find("PathCount"), std::string::npos);
+
+    // An untyped previous hop has no explicit edge-label set to prove disjoint.
+    const std::string untyped_previous = "MATCH (a:Person)-[]->(b:Person)-[:LIVES_IN]->(c:City) "
+                                         "RETURN count(*) AS cnt";
+    EXPECT_EQ(getExplainPlanText(*executor_, untyped_previous).find("PathCount"), std::string::npos);
+
+    // A destination label already larger than the bounded label cache cannot
+    // amortize its membership cache; keep the regular chunk-batched plan.
+    async_meta_->setLabelVertexCount(CITY_LABEL, 2'000'000);
+    EXPECT_EQ(getExplainPlanText(*executor_, query).find("PathCount"), std::string::npos);
+
+    // The final hop's source label is part of the same cache-fit gate.
+    async_meta_->setLabelVertexCount(CITY_LABEL, 10);
+    async_meta_->setLabelVertexCount(PERSON_LABEL, 2'000'000);
+    EXPECT_EQ(getExplainPlanText(*executor_, query).find("PathCount"), std::string::npos);
+}
+
+TEST_F(QueryExecutorTest, PathCountFusesReversedLabeledFinalHop) {
+    insertTestVertices();
+    auto txn = sync_data_->beginTransaction();
+    for (VertexId vid = 6; vid <= 7; ++vid) {
+        std::vector<std::pair<LabelId, Properties>> city_props = {
+            {CITY_LABEL, Properties{PropertyValue(std::string("city") + std::to_string(vid))}}};
+        ASSERT_TRUE(sync_data_->insertVertex(txn, vid, city_props));
+    }
+    // Keep the destination label (City) much smaller than the source label
+    // (Person) so the fixed-chain destination anchor actually wins; the extra
+    // isolated people do not add paths.
+    for (VertexId vid = 8; vid <= 27; ++vid) {
+        std::vector<std::pair<LabelId, Properties>> person_props = {{PERSON_LABEL, Properties{}}};
+        ASSERT_TRUE(sync_data_->insertVertex(txn, vid, person_props));
+    }
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 1, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 2, 1, 3, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 3, 2, 3, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 4, 2, 6, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 5, 3, 7, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 6, 3, 6, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->commitTransaction(txn));
+    async_meta_->setLabelVertexCount(PERSON_LABEL, 25);
+    async_meta_->setLabelVertexCount(CITY_LABEL, 2);
+
+    // Count the original source `a`: the reverse final hop reaches `a`, while
+    // the forward final hop reaches `c`, so forward PathCount fusion is
+    // ineligible and the reversed candidate is the only one that can fuse.
+    const std::string query = "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:LIVES_IN]->(c:City) "
+                              "RETURN count(a) AS cnt";
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_EQ(std::get<int64_t>(result.rows[0][0]), 5);
+
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("PathCount"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("direction=IN"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("dstLabels=[Person]"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("edgeReuse=impossible"), std::string::npos) << plan;
+
+    // A naturally written left-arrow pattern also reaches an IN final hop; its
+    // filter argument order puts the final edge at the other list position.
+    const std::string natural_query = "MATCH (c:City)<-[:LIVES_IN]-(b:Person)<-[:KNOWS]-(a:Person) "
+                                      "RETURN count(*) AS cnt";
+    auto natural_result = execSync(*executor_, natural_query);
+    ASSERT_TRUE(natural_result.error.empty()) << natural_result.error;
+    ASSERT_EQ(natural_result.rows.size(), 1u);
+    ASSERT_EQ(std::get<int64_t>(natural_result.rows[0][0]), 5);
+    const std::string natural_plan = getExplainPlanText(*executor_, natural_query);
+    ASSERT_NE(natural_plan.find("PathCount"), std::string::npos) << natural_plan;
+    EXPECT_NE(natural_plan.find("direction=IN"), std::string::npos) << natural_plan;
+
+    const std::string unfused_query = "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:LIVES_IN]->(c:City) "
+                                      "RETURN count(a) AS c1, count(a) AS c2";
+    auto unfused = execSync(*executor_, unfused_query);
+    ASSERT_TRUE(unfused.error.empty()) << unfused.error;
+    ASSERT_EQ(unfused.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(unfused.rows[0][0]), 5);
+    EXPECT_EQ(std::get<int64_t>(unfused.rows[0][1]), 5);
+}
+
 TEST_F(QueryExecutorTest, ExplainFinalHopCountFusion) {
     const std::string plan = getExplainPlanText(*executor_, "MATCH (n:Person)-[]->()-[]->()-[]->(m) RETURN count(m)");
     ASSERT_FALSE(plan.empty());

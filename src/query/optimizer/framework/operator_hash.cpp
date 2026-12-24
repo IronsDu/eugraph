@@ -544,6 +544,10 @@ uint64_t hashBoundLogicalOperator(const binder::BoundLogicalOperator& op) {
                     seed = hashBytes(seed, name);
                 for (auto lid : val->edge_label_ids)
                     seed = combine(seed, static_cast<uint64_t>(lid));
+                for (auto lid : val->dst_label_ids)
+                    seed = combine(seed, static_cast<uint64_t>(lid));
+                seed = combine(seed, val->edge_reuse_impossible ? 1u : 0u);
+                seed = combine(seed, static_cast<uint64_t>(val->direction));
                 seed = hashBytes(seed, val->output_name);
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPathBuildOp>>) {
                 if (!val)
