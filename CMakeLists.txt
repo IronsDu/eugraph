@@ -411,6 +411,7 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/analysis/varlen_direction.cpp
     src/query/optimizer/analysis/varlen_path_predicate.cpp
     src/query/optimizer/analysis/varlen_endpoint_distinct.cpp
+    src/query/optimizer/analysis/varlen_endpoint_prune.cpp
     src/query/optimizer/analysis/fixed_chain_direction.cpp
     src/query/optimizer/analysis/topn_boundary.cpp
     src/query/optimizer/analysis/topn_boundary_capability.cpp

@@ -5,6 +5,7 @@
 #include "query/function/function_def.hpp"
 #include "query/optimizer/analysis/expand_strategy.hpp"
 #include "query/optimizer/analysis/index_condition.hpp"
+#include "query/optimizer/analysis/logical_plan_walk.hpp"
 #include "query/optimizer/analysis/materialization_req.hpp"
 #include "query/optimizer/analysis/order_analysis.hpp"
 #include "query/optimizer/analysis/physical_properties.hpp"
@@ -15,6 +16,7 @@
 #include "query/optimizer/analysis/slot_validation.hpp"
 #include "query/optimizer/analysis/topn_boundary.hpp"
 #include "query/optimizer/analysis/varlen_direction.hpp"
+#include "query/optimizer/analysis/varlen_endpoint_prune.hpp"
 #include "query/optimizer/analysis/varlen_or_conditions.hpp"
 #include "query/optimizer/extraction/materialization_boundary.hpp"
 #include "query/optimizer/extraction/requirement_collection.hpp"
@@ -47,6 +49,7 @@
 #include "query/optimizer/rules/physical/impl_rules.hpp"
 #include "query/physical_plan/explain/explain_symbols.hpp"
 #include "query/planner/bound_expression/bound_dynamic_property_ref.hpp"
+#include "query/planner/bound_expression/bound_function_call.hpp"
 #include "query/planner/bound_logical_plan.hpp"
 #include "query/planner/logical_plan/operator/bound_aggregate_op.hpp"
 #include "query/planner/logical_plan/operator/bound_correlated_source_op.hpp"
@@ -7073,6 +7076,141 @@ TEST(NormalizationTest, MarksDistinctEndpointVarlenAggregateForPrune) {
         ASSERT_TRUE(vle != nullptr && *vle);
         EXPECT_FALSE((*vle)->prune_unique_endpoints);
     }
+}
+
+TEST(NormalizationTest, MarksChainedDistinctEndpointVarlenAggregateForPrune) {
+    auto make_vle = []() {
+        auto vle = std::make_unique<BoundVarLenExpandOp>();
+        vle->src_variable = "a";
+        vle->src_slot_id = SlotId{1};
+        vle->dst_variable = "b";
+        vle->dst_slot_id = SlotId{2};
+        vle->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+        vle->min_hops = 1;
+        vle->max_hops = 2;
+        vle->child = makeLabelScanWithLabel("a", 0, LabelId{1});
+        return vle;
+    };
+    auto make_expand = [](std::unique_ptr<BoundVarLenExpandOp> vle) {
+        auto expand = std::make_unique<BoundExpandOp>();
+        expand->src_variable = "b";
+        expand->src_slot_id = SlotId{2};
+        expand->dst_variable = "c";
+        expand->dst_slot_id = SlotId{4};
+        expand->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+        expand->dst_label_ids = {LabelId{1}};
+        expand->child = BoundLogicalOperator(std::move(vle));
+        return expand;
+    };
+    auto make_agg = [](BoundLogicalOperator child, bool distinct) {
+        auto agg = std::make_unique<BoundAggregateOp>();
+        BoundAggregateOp::AggregateItem item;
+        item.function_name = "count";
+        item.distinct = distinct;
+        item.result_type = BoundType::Int64();
+        item.alias = "c";
+        item.arguments.push_back(BoundColumnRef(2, BoundType::Any(), "c", SlotId{4}));
+        agg->aggregates.push_back(std::move(item));
+        agg->output_names.push_back("c");
+        agg->child = std::move(child);
+        return agg;
+    };
+    auto make_project = [](BoundLogicalOperator child) {
+        auto project = std::make_unique<BoundProjectOp>();
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundColumnRef(2, BoundType::Any(), "c", SlotId{4});
+        item.alias = "c";
+        item.result_type = BoundType::Any();
+        item.slot = SlotId{4};
+        project->items.push_back(std::move(item));
+        project->child = std::move(child);
+        return project;
+    };
+    auto make_filter = [](BoundLogicalOperator child, BoundExpression predicate) {
+        auto filter = std::make_unique<BoundFilterOp>();
+        filter->predicate = std::move(predicate);
+        filter->child = std::move(child);
+        return filter;
+    };
+    auto make_limit = [](BoundLogicalOperator child) {
+        auto limit = std::make_unique<BoundLimitOp>();
+        limit->constant = 1;
+        limit->child = std::move(child);
+        return limit;
+    };
+    auto make_sort = [](BoundLogicalOperator child) {
+        auto sort = std::make_unique<BoundSortOp>();
+        sort->child = std::move(child);
+        return sort;
+    };
+    auto find_vle = [](auto&& self, const BoundLogicalOperator& node) -> const BoundVarLenExpandOp* {
+        if (const auto* holder = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&node); holder && *holder)
+            return holder->get();
+        const BoundVarLenExpandOp* found = nullptr;
+        forEachLogicalChild(node, [&](const BoundLogicalOperator& child) {
+            if (!found)
+                found = self(self, child);
+        });
+        return found;
+    };
+    auto apply_and_get = [&](BoundLogicalOperator root) {
+        NormalizationContext ctx;
+        AnnotateVarlenEndpointPruneNormalization pass;
+        pass.apply(root, ctx);
+        const BoundVarLenExpandOp* vle = find_vle(find_vle, root);
+        EXPECT_NE(vle, nullptr);
+        return vle != nullptr && vle->prune_unique_endpoints;
+    };
+
+    const auto chain = [&](auto&& wrap, bool distinct) {
+        return BoundLogicalOperator(make_agg(wrap(BoundLogicalOperator(make_expand(make_vle()))), distinct));
+    };
+
+    // Positive: VLE -> Expand -> Aggregate(count(DISTINCT c)).
+    EXPECT_TRUE(apply_and_get(chain([&](BoundLogicalOperator child) { return std::move(child); },
+                                    /*distinct=*/true)));
+    // Non-DISTINCT aggregate observes row multiplicity.
+    EXPECT_FALSE(apply_and_get(chain([&](BoundLogicalOperator child) { return std::move(child); },
+                                     /*distinct=*/false)));
+    // Positive: deterministic Projection and Filter preserve the duplicate rows.
+    EXPECT_TRUE(apply_and_get(
+        chain([&](BoundLogicalOperator child) { return BoundLogicalOperator(make_project(std::move(child))); },
+              /*distinct=*/true)));
+    EXPECT_TRUE(apply_and_get(chain(
+        [&](BoundLogicalOperator child) {
+            return BoundLogicalOperator(make_filter(std::move(child), BoundLiteral(true)));
+        },
+        /*distinct=*/true)));
+    // A volatile predicate can drop different duplicate rows and must block prune.
+    function::FunctionDef volatile_def;
+    volatile_def.name = "rand";
+    volatile_def.return_type = BoundType::Double();
+    volatile_def.is_volatile = true;
+    auto volatile_expr = [&]() {
+        auto call = std::make_unique<BoundFunctionCall>();
+        call->func_def = &volatile_def;
+        call->return_type = BoundType::Double();
+        return BoundExpression(std::move(call));
+    };
+    EXPECT_FALSE(apply_and_get(chain(
+        [&](BoundLogicalOperator child) {
+            return BoundLogicalOperator(make_filter(std::move(child), volatile_expr()));
+        },
+        /*distinct=*/true)));
+    // LIMIT and Sort observe or reorder multiplicity before the aggregate.
+    EXPECT_FALSE(apply_and_get(
+        chain([&](BoundLogicalOperator child) { return BoundLogicalOperator(make_limit(std::move(child))); },
+              /*distinct=*/true)));
+    EXPECT_FALSE(apply_and_get(
+        chain([&](BoundLogicalOperator child) { return BoundLogicalOperator(make_sort(std::move(child))); },
+              /*distinct=*/true)));
+
+    // Incomplete plan references cannot prove that path/edge consumers are absent.
+    BoundLogicalOperator root = chain([&](BoundLogicalOperator child) { return std::move(child); },
+                                      /*distinct=*/true);
+    PlanRefIndex incomplete;
+    incomplete.complete = false;
+    EXPECT_TRUE(analyzeVarlenEndpointPrune(root, incomplete).varlens.empty());
 }
 
 TEST(NormalizationTest, PrunesRedundantGroupedEndpointDistinct) {
