@@ -73,11 +73,11 @@ std::optional<FixedChainDirectionFact> analyzeFixedChainDirection(Memo& memo, Gr
         for (ExprId eid : group.logical_exprs) {
             GroupExpr& candidate = memo.getExpr(eid);
             const auto* candidate_scan = std::get_if<binder::BoundLabelScanOp>(&candidate.op);
-            if (candidate_scan == nullptr || candidate.child_groups.size() != 0 ||
-                !isPlainSingleLabelScan(*candidate_scan) || candidate_scan->slot_id == binder::INVALID_SLOT_ID)
-                continue;
-            scan = candidate_scan;
-            break;
+            if (candidate_scan != nullptr && candidate.child_groups.empty() &&
+                isPlainSingleLabelScan(*candidate_scan) && candidate_scan->slot_id != binder::INVALID_SLOT_ID) {
+                scan = candidate_scan;
+                break;
+            }
         }
         if (scan == nullptr)
             return std::nullopt;
@@ -88,25 +88,19 @@ std::optional<FixedChainDirectionFact> analyzeFixedChainDirection(Memo& memo, Gr
         }
         if (expands.back()->src_variable != scan->variable)
             return std::nullopt;
-        // Keep the candidate to multi-hop chains: for a single Expand the
-        // destination-bound and access-path candidates already own the plan
-        // choice, and reversing one step adds a schema-restoring Project for no
-        // general win.
-        if (expands.size() < 2)
-            return std::nullopt;
 
         const catalog::Catalog* catalog = memo.getCatalog();
         if (catalog == nullptr)
             return std::nullopt;
         const LabelId source_label = scan->label_ids.front();
         const LabelId destination_label = top->dst_label_ids.front();
-        const uint64_t source_rows = catalog->getVertexCount(source_label);
         const uint64_t destination_rows = catalog->getVertexCount(destination_label);
+        const uint64_t source_rows = catalog->getVertexCount(source_label);
         if (source_rows == 0 || destination_rows == 0 || destination_rows >= source_rows)
             return std::nullopt;
 
         FixedChainDirectionFact fact;
-        fact.source_scan = scan;
+        fact.source_variable = scan->variable;
         fact.expands = std::move(expands);
         fact.source_label = source_label;
         fact.destination_label = destination_label;

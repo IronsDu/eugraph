@@ -27,11 +27,15 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                     Schema output_schema{v.src_variable, v.edge_variable, v.dst_variable};
                     std::vector<binder::BoundType> output_types{
                         binder::BoundType::VertexRef(), binder::BoundType::EdgeKey(), binder::BoundType::VertexRef()};
+                    uint64_t dst_label_fetch_budget = optimizer::kUnknownDstLabelFetchBudget;
+                    if (auto it = ctx.expand_strategy.dst_label_fetch_budget.find(&v);
+                        it != ctx.expand_strategy.dst_label_fetch_budget.end())
+                        dst_label_fetch_budget = it->second;
                     auto result = std::make_unique<ExpandPhysicalOp>(
                         v.src_variable, v.dst_variable, v.edge_variable, std::nullopt, v.direction, store, Schema{},
                         std::move(output_types), nullptr, std::unordered_map<LabelId, std::vector<uint16_t>>{},
                         std::vector<uint16_t>{}, v.dst_label_ids, false, false, -1, -1, full->second, true, false,
-                        v.all_edge_labels, false, optimizer::kUnknownDstLabelFetchBudget);
+                        v.all_edge_labels, false, dst_label_fetch_budget);
                     result->setEvalContext(ctx.eval_ctx);
                     // Schema is [src, edge, dst]; publish the binder slots that
                     // correspond to those three bindings (the leaf has no child

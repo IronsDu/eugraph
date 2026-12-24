@@ -49,9 +49,11 @@
 #include "query/optimizer/rules/logical/split_varlen_or_by_index.hpp"
 #include "query/optimizer/rules/physical/impl_rules.hpp"
 #include "query/physical_plan/explain/explain_symbols.hpp"
+#include "query/planner/bound_expression/bound_binary_op.hpp"
 #include "query/planner/bound_expression/bound_column_ref.hpp"
 #include "query/planner/bound_expression/bound_dynamic_property_ref.hpp"
 #include "query/planner/bound_expression/bound_function_call.hpp"
+#include "query/planner/bound_expression/bound_literal.hpp"
 #include "query/planner/bound_logical_plan.hpp"
 #include "query/planner/logical_plan/operator/bound_aggregate_op.hpp"
 #include "query/planner/logical_plan/operator/bound_correlated_source_op.hpp"
@@ -95,6 +97,55 @@ static BoundLogicalOperator makeLabelScanWithLabel(const std::string& var, uint3
     scan.label_ids = {lid};
     scan.label_names = {"L" + std::to_string(lid)};
     return scan;
+}
+
+static function::FunctionDef& testLabelsFunction() {
+    static function::FunctionDef def = [] {
+        function::FunctionDef out;
+        out.name = "labels";
+        out.return_type = BoundType::List(BoundType::String());
+        return out;
+    }();
+    return def;
+}
+
+static BoundExpression makeLabelPredicate(const std::string& var, uint32_t col, SlotId slot, const std::string& label) {
+    auto call = std::make_unique<BoundFunctionCall>();
+    call->func_def = &testLabelsFunction();
+    call->args.push_back(BoundExpression(BoundColumnRef(col, BoundType::Vertex(), var, slot)));
+    call->return_type = BoundType::List(BoundType::String());
+
+    auto membership = std::make_unique<BoundBinaryOp>();
+    membership->op = cypher::BinaryOperator::IN;
+    membership->left = BoundExpression(BoundLiteral(label));
+    membership->right = BoundExpression(std::move(call));
+    membership->result_type = BoundType::Bool();
+    return BoundExpression(std::move(membership));
+}
+
+static BoundExpression makeConstantTruePredicate() {
+    auto eq = std::make_unique<BoundBinaryOp>();
+    eq->op = cypher::BinaryOperator::EQ;
+    eq->left = BoundExpression(BoundLiteral(int64_t{1}));
+    eq->right = BoundExpression(BoundLiteral(int64_t{1}));
+    eq->result_type = BoundType::Bool();
+    return BoundExpression(std::move(eq));
+}
+
+static BoundExpression makeAndPredicate(BoundExpression left, BoundExpression right) {
+    auto conjunction = std::make_unique<BoundBinaryOp>();
+    conjunction->op = cypher::BinaryOperator::AND;
+    conjunction->left = std::move(left);
+    conjunction->right = std::move(right);
+    conjunction->result_type = BoundType::Bool();
+    return BoundExpression(std::move(conjunction));
+}
+
+static BoundLogicalOperator makeLabelFilterOver(BoundExpression predicate, BoundLogicalOperator child) {
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = std::move(predicate);
+    filter->child = std::move(child);
+    return BoundLogicalOperator(std::move(filter));
 }
 
 // ==================== Memo Tests ====================
@@ -5648,15 +5699,27 @@ TEST(ExpandStrategyTest, FullEdgeScanEligibilityIsLogicalShape) {
     ASSERT_EQ(strategy.full_edge_scan_labels.count(e->get()), 1u);
     EXPECT_EQ(strategy.full_edge_scan_labels.at(e->get()), (std::vector<EdgeLabelId>{EdgeLabelId{3}}));
 
-    // A destination label filter needs the labelled Expand path.
+    // A directed OUT destination label is enforced by the edge scan's
+    // destination-label filter.
     (*e)->dst_label_ids = {LabelId{7}};
+    EXPECT_EQ(analyzeExpandStrategy(plan, /*read_only=*/true).full_edge_scan_labels.count(e->get()), 1u);
+    // An undirected scan emits reversed copies, so its destination label is
+    // not kept on this generic edge-scan path.
+    (*e)->direction = cypher::RelationshipDirection::UNDIRECTED;
     EXPECT_TRUE(analyzeExpandStrategy(plan, /*read_only=*/true).full_edge_scan_labels.empty());
+    (*e)->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
     (*e)->dst_label_ids.clear();
 
-    // A named source means the child scan is not a bare all-node scan.
+    // A named source is still a bare AllNodeScan; the edge scan supplies it.
     (*e)->src_variable = "n";
-    EXPECT_TRUE(analyzeExpandStrategy(plan, /*read_only=*/true).full_edge_scan_labels.empty());
+    EXPECT_EQ(analyzeExpandStrategy(plan, /*read_only=*/true).full_edge_scan_labels.count(e->get()), 1u);
     (*e)->src_variable = "__anon_0";
+
+    // A directed untyped relationship still keeps the normal Expand path.
+    const std::vector<EdgeLabelId> typed = (*e)->edge_label_ids;
+    (*e)->edge_label_ids.clear();
+    EXPECT_TRUE(analyzeExpandStrategy(plan, /*read_only=*/true).full_edge_scan_labels.empty());
+    (*e)->edge_label_ids = typed;
 
     // A labelled child scan is not the AllNodeScan shape the path replaces.
     (*e)->child = makeLabelScanWithLabel("n", 0, LabelId{2});
@@ -9048,6 +9111,184 @@ struct ScopedEnv {
 
 } // namespace
 
+static std::shared_ptr<GraphSchema> makeLabelPredicateSchema() {
+    auto schema = std::make_shared<GraphSchema>();
+    const std::pair<LabelId, const char*> labels[] = {{LabelId{1}, "Person"}, {LabelId{2}, "Tag"}};
+    for (const auto& [id, name] : labels) {
+        LabelDef label;
+        label.id = id;
+        label.name = name;
+        schema->labels[id] = label;
+        schema->label_name_to_id[name] = id;
+    }
+    EdgeLabelDef edge;
+    edge.id = EdgeLabelId{3};
+    edge.name = "R";
+    schema->edge_labels[EdgeLabelId{3}] = edge;
+    schema->edge_label_name_to_id["R"] = EdgeLabelId{3};
+    return schema;
+}
+
+static std::unique_ptr<BoundExpandOp> makeLabelTestExpand() {
+    BoundScanOp scan;
+    scan.variable = "a";
+    scan.column_index = 0;
+    scan.slot_id = SlotId{1};
+    auto expand = std::make_unique<BoundExpandOp>();
+    expand->src_variable = "a";
+    expand->src_column_index = 0;
+    expand->src_slot_id = SlotId{1};
+    expand->edge_variable = "r";
+    expand->edge_column_index = 1;
+    expand->edge_slot_id = SlotId{2};
+    expand->dst_variable = "b";
+    expand->dst_column_index = 2;
+    expand->dst_slot_id = SlotId{3};
+    expand->edge_label_ids = {EdgeLabelId{3}};
+    expand->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    expand->child = BoundLogicalOperator(scan);
+    return expand;
+}
+
+TEST(PushLabelPredicateNormalizationTest, AbsorbsSourceLabelIntoLabelScan) {
+    auto schema = makeLabelPredicateSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    BoundScanOp scan;
+    scan.variable = "a";
+    scan.column_index = 0;
+    scan.slot_id = SlotId{1};
+    BoundLogicalOperator plan =
+        makeLabelFilterOver(makeLabelPredicate("a", 0, SlotId{1}, "Person"), BoundLogicalOperator(scan));
+
+    PushLabelPredicateNormalization normalization(&catalog);
+    NormalizationContext ctx;
+    normalization.apply(plan, ctx);
+    const auto* label_scan = std::get_if<BoundLabelScanOp>(&plan);
+    ASSERT_NE(label_scan, nullptr);
+    EXPECT_EQ(label_scan->variable, "a");
+    EXPECT_EQ(label_scan->slot_id, SlotId{1});
+    EXPECT_EQ(label_scan->label_ids, (std::vector<LabelId>{LabelId{1}}));
+}
+
+TEST(PushLabelPredicateNormalizationTest, AbsorbsDestinationLabelIntoExpand) {
+    auto schema = makeLabelPredicateSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    BoundLogicalOperator plan =
+        makeLabelFilterOver(makeLabelPredicate("b", 2, SlotId{3}, "Tag"), BoundLogicalOperator(makeLabelTestExpand()));
+
+    PushLabelPredicateNormalization normalization(&catalog);
+    NormalizationContext ctx;
+    normalization.apply(plan, ctx);
+    const auto* expand_out = std::get_if<std::unique_ptr<BoundExpandOp>>(&plan);
+    ASSERT_TRUE(expand_out != nullptr && *expand_out);
+    EXPECT_EQ((*expand_out)->dst_label_ids, (std::vector<LabelId>{LabelId{2}}));
+}
+
+TEST(PushLabelPredicateNormalizationTest, AbsorbsSourceThroughExpandAndDestinationTogether) {
+    auto schema = makeLabelPredicateSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    BoundExpression predicate =
+        makeAndPredicate(makeLabelPredicate("a", 0, SlotId{1}, "Person"), makeLabelPredicate("b", 2, SlotId{3}, "Tag"));
+    BoundLogicalOperator plan = makeLabelFilterOver(std::move(predicate), BoundLogicalOperator(makeLabelTestExpand()));
+
+    PushLabelPredicateNormalization normalization(&catalog);
+    NormalizationContext ctx;
+    normalization.apply(plan, ctx);
+    const auto* expand_out = std::get_if<std::unique_ptr<BoundExpandOp>>(&plan);
+    ASSERT_TRUE(expand_out != nullptr && *expand_out);
+    EXPECT_EQ((*expand_out)->dst_label_ids, (std::vector<LabelId>{LabelId{2}}));
+    const auto* label_scan = std::get_if<BoundLabelScanOp>(&(*expand_out)->child);
+    ASSERT_NE(label_scan, nullptr);
+    EXPECT_EQ(label_scan->variable, "a");
+    EXPECT_EQ(label_scan->label_ids, (std::vector<LabelId>{LabelId{1}}));
+
+    // Binder splits two label conjuncts into nested Filters when an Expand is
+    // below. The bottom-up pass must still fold both into the pattern.
+    BoundLogicalOperator nested =
+        makeLabelFilterOver(makeLabelPredicate("b", 2, SlotId{3}, "Tag"),
+                            makeLabelFilterOver(makeLabelPredicate("a", 0, SlotId{1}, "Person"),
+                                                BoundLogicalOperator(makeLabelTestExpand())));
+    normalization.apply(nested, ctx);
+    const auto* nested_expand = std::get_if<std::unique_ptr<BoundExpandOp>>(&nested);
+    ASSERT_TRUE(nested_expand != nullptr && *nested_expand);
+    EXPECT_EQ((*nested_expand)->dst_label_ids, (std::vector<LabelId>{LabelId{2}}));
+    const auto* nested_scan = std::get_if<BoundLabelScanOp>(&(*nested_expand)->child);
+    ASSERT_NE(nested_scan, nullptr);
+    EXPECT_EQ(nested_scan->label_ids, (std::vector<LabelId>{LabelId{1}}));
+}
+
+TEST(PushLabelPredicateNormalizationTest, KeepsResidualConjunctsAsFilter) {
+    auto schema = makeLabelPredicateSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    BoundScanOp scan;
+    scan.variable = "a";
+    scan.column_index = 0;
+    scan.slot_id = SlotId{1};
+    BoundExpression predicate =
+        makeAndPredicate(makeLabelPredicate("a", 0, SlotId{1}, "Person"), makeConstantTruePredicate());
+    BoundLogicalOperator plan = makeLabelFilterOver(std::move(predicate), BoundLogicalOperator(scan));
+
+    PushLabelPredicateNormalization normalization(&catalog);
+    NormalizationContext ctx;
+    normalization.apply(plan, ctx);
+    const auto* filter_out = std::get_if<std::unique_ptr<BoundFilterOp>>(&plan);
+    ASSERT_TRUE(filter_out != nullptr && *filter_out);
+    const auto* label_scan = std::get_if<BoundLabelScanOp>(&(*filter_out)->child);
+    ASSERT_NE(label_scan, nullptr);
+    EXPECT_EQ(label_scan->label_ids, (std::vector<LabelId>{LabelId{1}}));
+}
+
+TEST(PushLabelPredicateNormalizationTest, RejectsUnknownLabelAndMismatchedSlot) {
+    auto schema = makeLabelPredicateSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    auto run = [&](BoundExpression predicate) {
+        BoundScanOp scan;
+        scan.variable = "a";
+        scan.column_index = 0;
+        scan.slot_id = SlotId{1};
+        BoundLogicalOperator plan = makeLabelFilterOver(std::move(predicate), BoundLogicalOperator(scan));
+        PushLabelPredicateNormalization normalization(&catalog);
+        NormalizationContext ctx;
+        normalization.apply(plan, ctx);
+        return std::holds_alternative<std::unique_ptr<BoundFilterOp>>(plan);
+    };
+
+    EXPECT_TRUE(run(makeLabelPredicate("a", 0, SlotId{1}, "NoSuchLabel")));
+    EXPECT_TRUE(run(makeLabelPredicate("a", 0, SlotId{9}, "Person")));
+}
+
+TEST(PushLabelPredicateNormalizationTest, KillSwitchDisablesNormalization) {
+    auto schema = makeLabelPredicateSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    BoundScanOp scan;
+    scan.variable = "a";
+    scan.column_index = 0;
+    scan.slot_id = SlotId{1};
+    BoundLogicalOperator plan =
+        makeLabelFilterOver(makeLabelPredicate("a", 0, SlotId{1}, "Person"), BoundLogicalOperator(scan));
+
+    PushLabelPredicateNormalization normalization(&catalog);
+    NormalizationContext ctx;
+    {
+        ScopedEnv off(config::kEnvLabelPredicatePushdownOff, "1");
+        normalization.apply(plan, ctx);
+        EXPECT_TRUE(std::holds_alternative<std::unique_ptr<BoundFilterOp>>(plan));
+    }
+    normalization.apply(plan, ctx);
+    EXPECT_TRUE(std::holds_alternative<BoundLabelScanOp>(plan));
+}
+
 TEST(BoundDstJoinTest, CboKeepsHashJoinFeasibleWhenBuildBudgetIsTight) {
     auto schema = makeBoundDstJoinSchema();
     catalog::Catalog catalog;
@@ -9148,6 +9389,9 @@ TEST(BoundDstJoinTest, DoesNotRewriteFreshDestinationExpand) {
     catalog.setLabelStats(LabelId{2}, 16080);
     catalog.setEdgeLabelStats(EdgeLabelId{8}, 1535511, 0.0);
 
+    // Isolate the bound-dst join rule from the new single-hop reverse
+    // candidate (City is smaller than Person here and would otherwise win).
+    ScopedEnv off(config::kEnvFixedChainAnchorOff, "1");
     BoundLogicalPlan plan;
     plan.root = makeFreshDstJoinPlan();
     binder::SlotSemanticMap semantics;
@@ -9314,10 +9558,39 @@ TEST(GenerateFixedChainDestinationAnchorTest, RefusesLargerOrUnknownDestination)
     EXPECT_TRUE(refuses(unknown, makeFixedChainPlan()));
     EXPECT_TRUE(refuses(catalog, makeFixedChainPlan(/*undirected=*/true)));
     EXPECT_TRUE(refuses(catalog, makeFixedChainPlan(false, /*index_source=*/true)));
-    EXPECT_TRUE(refuses(catalog, makeFixedChainPlan(false, false, /*single_hop=*/true)));
 
     ScopedEnv off(config::kEnvFixedChainAnchorOff, "1");
     EXPECT_TRUE(refuses(catalog, makeFixedChainPlan()));
+}
+
+TEST(GenerateFixedChainDestinationAnchorTest, AllowsSingleHopWithLabelledSource) {
+    auto schema = makeFixedChainSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{1}, 1000);
+    catalog.setLabelStats(LabelId{2}, 100);
+    catalog.setLabelStats(LabelId{3}, 10);
+    GenerateFixedChainDestinationAnchorRule rule;
+
+    {
+        Memo memo;
+        memo.setCatalog(&catalog);
+        memo.setCommuteSafe(true);
+        BoundLogicalOperator single_hop_root = makeFixedChainPlan(false, false, true);
+        GroupId gid = memo.copyIn(single_hop_root);
+        GroupExpr& root = memo.getExpr(memo.getGroup(gid).logical_exprs.front());
+        auto produced = rule.substitute(root, memo);
+        ASSERT_EQ(produced.size(), 1u);
+        const auto* project = std::get_if<std::unique_ptr<BoundProjectOp>>(&produced[0]->op);
+        ASSERT_TRUE(project != nullptr && *project);
+        ASSERT_EQ(produced[0]->child_groups.size(), 1u);
+        Group& reverse_group = memo.getGroup(produced[0]->child_groups[0]);
+        ASSERT_FALSE(reverse_group.logical_exprs.empty());
+        const auto* reverse =
+            std::get_if<std::unique_ptr<BoundExpandOp>>(&memo.getExpr(reverse_group.logical_exprs.back()).op);
+        ASSERT_TRUE(reverse != nullptr && *reverse);
+        EXPECT_EQ((*reverse)->dst_label_ids, (std::vector<LabelId>{LabelId{1}}));
+    }
 }
 
 TEST(GenerateFixedChainDestinationAnchorTest, CboSelectsTheDestinationAnchoredChain) {

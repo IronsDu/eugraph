@@ -16,6 +16,8 @@ namespace optimizer {
 /// traverses the chain in reverse. A root Project restores the original output
 /// column order/slots so every parent group keeps binder positions. The rule
 /// only emits an equivalent CBO candidate; CostModel decides whether it wins.
+/// Single-hop chains are included too. Existing catalog label counts guard the
+/// reversal; no new statistics are collected.
 class GenerateFixedChainDestinationAnchorRule : public OptRule {
 public:
     std::string name() const override {

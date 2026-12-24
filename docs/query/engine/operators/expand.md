@@ -1,7 +1,8 @@
 # Expand 算子
 
 > 状态：当前设计。
-> 本文内容：输出行预算、邻居标量属性谓词下推、目标标签过滤。
+> 本文内容：输出行预算、邻居标量属性谓词下推、目标标签过滤、full-edge-scan 与
+> LIMIT/WHERE label 下推。
 
 ## 输出行预算（#354/#379）
 
@@ -853,10 +854,10 @@ SF10 #25（`MATCH (p1:Person {id:8599})-[:KNOWS]->(p2:Person) MATCH
 bound-dst Expand 的 `wtSearchNear` 为 **4,466,850**（self 约 1.65 s），修复后
 为 **3,074**，执行时间约 **93 ms**。
 
-## Fixed-chain 目的端锚定候选（#408）
+## Fixed-chain 目的端锚定候选（#408/#445）
 
-`GenerateFixedChainDestinationAnchor` 处理至少两跳的线性固定长度 Expand 链：
-起点必须是单一 plain `LabelScan`，每条 Expand 都是有向、显式边类型、单一目的
+`GenerateFixedChainDestinationAnchor` 处理线性固定长度 Expand 链（含单跳）：
+起点必须是单一 plain `LabelScan`；每条 Expand 都是有向、显式边类型、单一目的
 标签且绑定/slot 唯一；目的标签顶点数必须小于源标签顶点数。规则只生成等价
 CBO 候选，不强制替换：
 
@@ -892,3 +893,77 @@ RETURN country.name AS country, count(p) AS personCount ORDER BY personCount DES
 
 第一阶段目标（≤100 ms）达成；剩余时间主要在 `ProjectionExtract` 的属性读取，
 不继续用特化/缓存解决。
+
+## 关系模式 LIMIT / edge-scan / WHERE label（#445）
+
+> 关联 [Issue #445](https://github.com/IronsDu/eugraph/issues/445)。目标：关系模式
+> `LIMIT N` 不再退化为 `AllNodeScan + Expand`，也不再先物化约 131k 行输出 chunk。
+> 不新增统计信息；只使用现有 catalog label/edge 计数和逻辑形状。
+
+### full-edge-scan 资格
+
+- `analyzeExpandStrategy` 的 `full_edge_scan_labels` 现在允许命名源端点（子节点仍须
+  是裸 `BoundScanOp`），以及有向 OUT、显式边类型时的 `dst_label_ids`。目标标签在
+  edge scan 输出前复用 `ExpandPhysicalOp::filterDstLabels` 过滤；无向 + 目标标签
+  仍不走该路径（反向副本的目标语义不同），源端 LabelScan/IndexScan、Filter、VLE 或
+  绑定端点仍不走。
+- physical lowering 只消费 descriptor，并将 `dst_label_fetch_budget` 传入算符；
+  EXPLAIN/toString 对有类型的 edge scan 显示实际 `full_scan_labels`，不再显示
+  `labels=<any>`。
+- 无向 full-edge-scan 的 reverse copy 只交换输出 `src`/`dst` 列，`EdgeKey` 保留
+  物理存储方向；路径渲染据此区分 `<-[:T]-` / `-[:T]->`（覆盖命名源端路径，
+  `clauses/match/Match6.feature` 回归）。
+- `EUGRAPH_EXPAND_EDGE_SCAN_EXT_OFF` 恢复旧的资格（匿名源、无目标标签）。
+
+### WHERE label 谓词下推
+
+`PushLabelPredicateNormalization`（`optimizer/normalization`）在 memo 前端规范化
+parser 生成的 `'Label' IN labels(v)`（即 `v:Label`），等价于把它写成 inline label：
+
+- 源端裸 `Scan` 吸收为带该标签的 `LabelScan`（可通过 Expand/Filter 源端链找到）；
+  已有 plain `LabelScan` 只在标签已被覆盖时移除冗余 Filter，避免多标签合并丢失索引扫描；
+- 目标端 `Expand` 吸收为 `dst_label_ids`；
+- 只消费正向 label conjunct；其他 conjunct 保留为 residual Filter；匹配优先使用
+  binder `SlotId`；未知 label、`NOT`/`OR` 形式、带 uniqueness scope 的 Filter 不消费；
+- 这是与 inline label 等价的语义规范化，不参与 CBO 选择；
+  `EUGRAPH_LABEL_PREDICATE_PUSHDOWN_OFF` 关闭。
+
+### 单跳反向 Expand 候选
+
+`GenerateFixedChainDestinationAnchor` 现包含单跳候选（仍要求源端是单一标签
+LabelScan，且目的标签顶点数更小）。未标注源端点不生成反向候选：现有 CBO 对
+`AllNodeScan` 的固定估计会让它无法胜出，同时会放大与 label 谓词下推组合的搜索
+空间；这类形状由 full-edge-scan 覆盖。资格守卫使用现有 `Catalog::getVertexCount`，
+未新增统计；根 `Project` 继续恢复 binder 输出列序/slot。
+`EUGRAPH_FIXED_CHAIN_ANCHOR_OFF` 继续作为 A/B/回退开关。
+
+### 普通 Expand 消费 LIMIT hint
+
+- Limit 仍只对无副作用 child 下发 row bound；普通 Expand 在 budgeted 和 legacy 路径
+  按**输出行数**早停，直到达到 N 行或 child 耗尽。小 LIMIT（≤ input slice）使用有限
+  批处理，避免先展开整个 slice；大 LIMIT 保持正常批处理，仅收缩有效输出预算。
+  无 hint 时走原路径，不改变无 LIMIT 查询的批处理。
+- `ProjectionExtractPhysicalOp` 挂载 `required_labels` 时会丢行，它的
+  `supportsLimitPushdown()` 返回 false，避免 `Limit(n) → PE → Expand` 欠行。
+- PROFILE 中 Expand 的 Rows 从 131,008 降到 1 可直接验证早停（算子被 LIMIT 提前
+  终止时 trace 名称可能仍停在初始 toString，不能用 `profileDetails` 的 rowLimit
+  作为唯一判据）；`EUGRAPH_EXPAND_LIMIT_HINT_OFF` 关闭普通 Expand 消费，
+  full-edge-scan 既有 limit 行为不变。
+
+回归：`tests/tck/features-eugraph/relationship-label-predicates.feature` 覆盖关系模式
+两端 `WHERE` label 谓词与 `LIMIT`/`ORDER BY` 的语义；query_executor 的
+`FullEdgeScanExplainAndExecution`、`WhereLabelPredicatesLowerIntoScanAndExpand`、
+`OrdinaryExpandConsumesLimitHint` 和 `ProjectionExtractStopsLimitPropagationWhenItDropsRows`
+覆盖计划与早停行为。
+
+SF1 定向同二进制 A/B（3 轮 × 3 次测量，warm，16C/14G；同一二进制用三个新 kill
+switch + fixed-chain 开关模拟旧路径）：
+
+- `MATCH (a)-[r:HAS_INTEREST]->(b) RETURN a,r,b LIMIT 1`：p50 **1,414.2 ms → 0.237 ms**；
+  `totalScanRows` 2,293,476 → 1,024；`totalDbHits` 4,450,024 → 1,028；
+  `totalWtSearchNear` 2,156,548 → 4。
+- `... WHERE a:Person AND b:Tag ... LIMIT 1`：p50 **5,210.5 ms → 0.293 ms**；
+  `totalScanRows` 2,300,763 → 1,094；`totalDbHits` 8,698,323 → 1,169；
+  `totalWtSearchNear` 6,397,560 → 5。
+- 两条无 LIMIT 的 `count(r)` 查询两种配置均返回 229,166（语义一致；p50 分别
+  2,164.2 → 21.4 ms、2,136.3 → 54.7 ms）。

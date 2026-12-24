@@ -21,6 +21,29 @@ public:
     void apply(binder::BoundLogicalOperator& root, NormalizationContext& ctx) const override;
 };
 
+/// 语义规范化：把 parser 生成的正标签谓词 `v:Label`（bound 形式为
+/// `'Label' IN labels(v)`）并入它约束的绑定：
+///
+///   Filter(v:Label) -> Scan(v)        => LabelScan(v:Label)
+///   Filter(v:Label) -> Expand(..., v) => Expand(..., dstLabels=[Label])
+///   Filter(a:Label) -> Expand(a -> b) => Expand(child: LabelScan(a))
+///
+/// 等价于把 `WHERE v:Label` 写进模式里的 inline label；不选择访问路径/join
+/// 算法，不做成本比较。只吸收正向 membership，residual conjunct 保留为 Filter；
+/// 未知标签、NOT/OR、uniqueness filter、VLE/Project 等屏障不处理；已有 LabelScan
+/// 只在标签已覆盖时移除冗余 Filter，避免合并成多标签而丢失既有索引扫描。
+class PushLabelPredicateNormalization final : public NormalizationPass {
+public:
+    explicit PushLabelPredicateNormalization(const catalog::Catalog* catalog) : catalog_(catalog) {}
+    std::string name() const override {
+        return "PushLabelPredicate";
+    }
+    void apply(binder::BoundLogicalOperator& root, NormalizationContext& ctx) const override;
+
+private:
+    const catalog::Catalog* catalog_ = nullptr;
+};
+
 /// 语义标注：`Filter(...) -> CrossProduct(CorrelatedSource(edge), LabelScan(v))`，
 /// 若 Filter 谓词蕴含 `v.id ∈ {startNode(edge).id, endNode(edge).id}`，把边变量名
 /// 写到 join 上（`endpoint_probe_edge_var`）。只标注事实，不选算法；`CorrelatedVertexProbe`
