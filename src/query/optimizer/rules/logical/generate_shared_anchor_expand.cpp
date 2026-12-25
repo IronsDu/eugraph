@@ -22,6 +22,7 @@
 #include "query/planner/logical_plan/operator/join_type.hpp"
 
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -107,32 +108,30 @@ binder::BoundProjectOp::ProjectItem projectItem(binder::BoundColumnRef ref, cons
 
 bool expressionHasVolatileFunction(const binder::BoundExpression& expr) {
     bool found = false;
-    auto walk = [&](auto&& self, const binder::BoundExpression& node) -> void {
+    // std::function avoids the MSVC C1001 ICE triggered by the previous
+    // recursive generic lambda combined with std::visit + forEachSubExpr.
+    std::function<void(const binder::BoundExpression&)> walk = [&](const binder::BoundExpression& node) {
         if (found)
             return;
-        std::visit(
-            [&](const auto& val) {
-                using T = std::decay_t<decltype(val)>;
-                if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundFunctionCall>>) {
-                    if (!val)
-                        return;
-                    if (val->func_def && val->func_def->is_volatile)
-                        found = true;
-                    for (const auto& arg : val->args)
-                        self(self, arg);
-                } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPropertyRef>>) {
-                    if (val)
-                        self(self, val->object);
-                } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundDynamicPropertyRef>>) {
-                    if (val)
-                        self(self, val->object);
-                } else {
-                    binder::forEachSubExpr(node, [&](const binder::BoundExpression& child) { self(self, child); });
-                }
-            },
-            node);
+        if (const auto* fn = std::get_if<std::unique_ptr<binder::BoundFunctionCall>>(&node)) {
+            if (fn && *fn && (*fn)->func_def && (*fn)->func_def->is_volatile) {
+                found = true;
+                return;
+            }
+        } else if (const auto* prop = std::get_if<std::unique_ptr<binder::BoundPropertyRef>>(&node)) {
+            if (prop && *prop) {
+                walk((*prop)->object);
+                return;
+            }
+        } else if (const auto* dynamic_prop = std::get_if<std::unique_ptr<binder::BoundDynamicPropertyRef>>(&node)) {
+            if (dynamic_prop && *dynamic_prop) {
+                walk((*dynamic_prop)->object);
+                return;
+            }
+        }
+        binder::forEachSubExpr(node, walk);
     };
-    walk(walk, expr);
+    walk(expr);
     return found;
 }
 

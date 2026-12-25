@@ -22,7 +22,7 @@
 #include <memory>
 #include <string>
 
-#include <unistd.h>
+#include "test_platform.hpp"
 
 namespace eugraph::test {
 
@@ -31,7 +31,7 @@ inline std::string makeTempDir(const std::string& suffix) {
     const std::filesystem::path base = (configured != nullptr && *configured != '\0')
                                            ? std::filesystem::path(configured)
                                            : std::filesystem::temp_directory_path();
-    auto dir = base / ("eugraph_idx_e2e_" + suffix + "_" + std::to_string(::getpid()));
+    auto dir = base / ("eugraph_idx_e2e_" + suffix + "_" + std::to_string(eugraph::test::processId()));
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     std::filesystem::create_directories(dir);
@@ -93,13 +93,13 @@ public:
             had_old_ = true;
             old_ = old;
         }
-        setenv(name, value, 1);
+        eugraph::test::setEnv(name, value, 1);
     }
     ~ScopedEnvVar() {
         if (had_old_)
-            setenv(name_.c_str(), old_.c_str(), 1);
+            eugraph::test::setEnv(name_.c_str(), old_.c_str(), 1);
         else
-            unsetenv(name_.c_str());
+            eugraph::test::unsetEnv(name_.c_str());
     }
     ScopedEnvVar(const ScopedEnvVar&) = delete;
     ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;

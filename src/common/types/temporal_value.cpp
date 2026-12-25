@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <limits>
 #include <sstream>
 
 #if defined(__APPLE__)
@@ -247,13 +249,13 @@ bool DurationValue::operator==(const DurationValue& o) const {
 
 // ==================== Comparable ====================
 
-__int128 temporalToComparable(const DateTimeValue& tv) {
+int128_t temporalToComparable(const DateTimeValue& tv) {
     // 128 位：把日期折成"纪元纳秒"后，int64 只能表示到公元 2262 年
     // （days * 8.64e13 溢出），再往后的 datetime 排序/比较会得出错误结果。
-    const __int128 days = daysFromCivil(tv.year, tv.month, tv.day);
-    __int128 day_ns = (static_cast<__int128>(tv.hour) * 3600 + tv.minute * 60 + tv.second) * 1'000'000'000LL + tv.nanos;
+    const int128_t days = daysFromCivil(tv.year, tv.month, tv.day);
+    int128_t day_ns = (static_cast<int128_t>(tv.hour) * 3600 + tv.minute * 60 + tv.second) * 1'000'000'000LL + tv.nanos;
     if (tv.kind == DateTimeKind::DATETIME)
-        day_ns -= static_cast<__int128>(tv.tz_offset_sec) * 1'000'000'000LL;
+        day_ns -= static_cast<int128_t>(tv.tz_offset_sec) * 1'000'000'000LL;
     return days * 86'400'000'000'000LL + day_ns;
 }
 
@@ -308,8 +310,8 @@ bool temporalLess(const DateTimeValue& a, const DateTimeValue& b) {
         // is TRUE (one instant, the first has the earlier local time), and
         //   datetime('2024-01-01T00:00:00Z') >= datetime('2024-01-01T00:00:00+08:00')
         // is TRUE as well because those two instants are 8h apart.
-        const __int128 a_inst = temporalToComparable(a);
-        const __int128 b_inst = temporalToComparable(b);
+        const int128_t a_inst = temporalToComparable(a);
+        const int128_t b_inst = temporalToComparable(b);
         if (a_inst != b_inst)
             return a_inst < b_inst;
         return localFieldsLess(a, b);
@@ -323,8 +325,8 @@ bool temporalLess(const TimeValue& a, const TimeValue& b) {
     if (a.kind != b.kind)
         return false;
     if (a.kind == TimeKind::TIME) {
-        const __int128 a_inst = temporalToComparable(a);
-        const __int128 b_inst = temporalToComparable(b);
+        const int128_t a_inst = temporalToComparable(a);
+        const int128_t b_inst = temporalToComparable(b);
         if (a_inst != b_inst)
             return a_inst < b_inst;
     }
@@ -388,7 +390,7 @@ DateTimeValue addDuration(const DateTimeValue& temporal, const DurationValue& du
         static constexpr int64_t kDayNanos = 86'400LL * 1'000'000'000LL;
         // 128 位：|seconds| > 9.2e9（约 292 年）时 seconds * 1e9 就溢出 int64，
         // 而 duration 的 seconds 可以到 ±9.2e18（UBSan 之前在这里报 signed integer overflow）。
-        const __int128 total_nanos = static_cast<__int128>(duration.seconds) * 1'000'000'000LL + duration.nanos;
+        const int128_t total_nanos = static_cast<int128_t>(duration.seconds) * 1'000'000'000LL + duration.nanos;
         int64_t extra_days = static_cast<int64_t>(total_nanos / kDayNanos);
         day += extra_days;
         normalizeDate(year, month, day);
@@ -396,7 +398,7 @@ DateTimeValue addDuration(const DateTimeValue& temporal, const DurationValue& du
         return result;
     }
 
-    const __int128 total_nanos = static_cast<__int128>(duration.seconds) * 1'000'000'000LL + duration.nanos;
+    const int128_t total_nanos = static_cast<int128_t>(duration.seconds) * 1'000'000'000LL + duration.nanos;
     int64_t add_seconds = static_cast<int64_t>(total_nanos / 1'000'000'000LL);
     int64_t add_nanos = static_cast<int64_t>(total_nanos % 1'000'000'000LL);
     if (add_nanos < 0) {
@@ -450,7 +452,7 @@ TimeValue addDuration(const TimeValue& temporal, const DurationValue& duration) 
     // Same wide-local rule as the DateTimeValue overload above.
     int64_t hour = result.hour, minute = result.minute, second = result.second, nanos = result.nanos;
 
-    const __int128 total_nanos = static_cast<__int128>(duration.seconds) * 1'000'000'000LL + duration.nanos;
+    const int128_t total_nanos = static_cast<int128_t>(duration.seconds) * 1'000'000'000LL + duration.nanos;
     int64_t add_seconds = static_cast<int64_t>(total_nanos / 1'000'000'000LL);
     int64_t add_nanos = static_cast<int64_t>(total_nanos % 1'000'000'000LL);
     if (add_nanos < 0) {
@@ -534,7 +536,7 @@ void normalizeDuration(DurationValue& dur) {
 
 namespace {
 /// 128 位中间结果收进 int64：越界报错，避免有符号溢出（UB）。
-int64_t checkedNarrow(__int128 value, const char* what) {
+int64_t checkedNarrow(int128_t value, const char* what) {
     if (value > std::numeric_limits<int64_t>::max() || value < std::numeric_limits<int64_t>::min())
         throw QueryException(QueryErrorKind::Argument, std::string(what) + " out of range");
     return static_cast<int64_t>(value);
@@ -580,9 +582,9 @@ DurationValue subtractTimes(const TimeValue& a, const TimeValue& b) {
         a_norm.kind = TimeKind::LOCAL_TIME;
         b_norm.kind = TimeKind::LOCAL_TIME;
     }
-    const __int128 a_ns = temporalToComparable(a_norm);
-    const __int128 b_ns = temporalToComparable(b_norm);
-    const __int128 diff_ns = a_ns - b_ns; // time 只有一天范围，128 位只是为了统一类型
+    const int128_t a_ns = temporalToComparable(a_norm);
+    const int128_t b_ns = temporalToComparable(b_norm);
+    const int128_t diff_ns = a_ns - b_ns; // time 只有一天范围，128 位只是为了统一类型
     result.seconds = static_cast<int64_t>(diff_ns / 1'000'000'000LL);
     result.nanos = static_cast<int64_t>(diff_ns % 1'000'000'000LL);
     normalizeDurationNanos(result);
@@ -593,11 +595,11 @@ DurationValue subtractTimes(const TimeValue& a, const TimeValue& b) {
 
 DurationValue addDurations(const DurationValue& a, const DurationValue& b) {
     DurationValue result;
-    result.months = checkedNarrow(static_cast<__int128>(a.months) + b.months, "duration months");
-    result.days = checkedNarrow(static_cast<__int128>(a.days) + b.days, "duration days");
+    result.months = checkedNarrow(static_cast<int128_t>(a.months) + b.months, "duration months");
+    result.days = checkedNarrow(static_cast<int128_t>(a.days) + b.days, "duration days");
     // 纳秒级累加用 128 位：a.seconds * 1e9 在 |seconds| > 292 年时就溢出 int64。
-    const __int128 total = (static_cast<__int128>(a.seconds) * 1'000'000'000LL + a.nanos) +
-                           (static_cast<__int128>(b.seconds) * 1'000'000'000LL + b.nanos);
+    const int128_t total = (static_cast<int128_t>(a.seconds) * 1'000'000'000LL + a.nanos) +
+                           (static_cast<int128_t>(b.seconds) * 1'000'000'000LL + b.nanos);
     result.seconds = checkedNarrow(total / 1'000'000'000LL, "duration seconds");
     result.nanos = static_cast<int64_t>(total % 1'000'000'000LL);
     normalizeDurationNanos(result);
@@ -615,10 +617,10 @@ DurationValue subDurations(const DurationValue& a, const DurationValue& b) {
 
 DurationValue mulDuration(const DurationValue& dur, int64_t factor) {
     DurationValue result;
-    result.months = checkedNarrow(static_cast<__int128>(dur.months) * factor, "duration months");
-    result.days = checkedNarrow(static_cast<__int128>(dur.days) * factor, "duration days");
-    const __int128 total =
-        (static_cast<__int128>(dur.seconds) * 1'000'000'000LL + dur.nanos) * static_cast<__int128>(factor);
+    result.months = checkedNarrow(static_cast<int128_t>(dur.months) * factor, "duration months");
+    result.days = checkedNarrow(static_cast<int128_t>(dur.days) * factor, "duration days");
+    const int128_t total =
+        (static_cast<int128_t>(dur.seconds) * 1'000'000'000LL + dur.nanos) * static_cast<int128_t>(factor);
     result.seconds = checkedNarrow(total / 1'000'000'000LL, "duration seconds");
     result.nanos = static_cast<int64_t>(total % 1'000'000'000LL);
     normalizeDurationNanos(result);
@@ -641,10 +643,10 @@ DurationValue divDuration(const DurationValue& dur, int64_t divisor) {
 
     // Divide seconds+nanos with integer truncation. The cascaded fractional
     // days (frac_d) are added AFTER division — they are already fractional.
-    const __int128 ns_per_divisor = (static_cast<__int128>(dur.seconds) * 1'000'000'000LL + dur.nanos) / divisor;
-    const __int128 cascade_ns = static_cast<__int128>(std::llround(frac_d * 86400.0 * 1e9));
-    const __int128 total_sec = ns_per_divisor / 1'000'000'000LL + cascade_ns / 1'000'000'000LL;
-    const __int128 total_nanos = (ns_per_divisor % 1'000'000'000LL) + (cascade_ns % 1'000'000'000LL);
+    const int128_t ns_per_divisor = (static_cast<int128_t>(dur.seconds) * 1'000'000'000LL + dur.nanos) / divisor;
+    const int128_t cascade_ns = static_cast<int128_t>(std::llround(frac_d * 86400.0 * 1e9));
+    const int128_t total_sec = ns_per_divisor / 1'000'000'000LL + cascade_ns / 1'000'000'000LL;
+    const int128_t total_nanos = (ns_per_divisor % 1'000'000'000LL) + (cascade_ns % 1'000'000'000LL);
     result.seconds = checkedNarrow(total_sec + total_nanos / 1'000'000'000LL, "duration seconds");
     result.nanos = static_cast<int64_t>(total_nanos % 1'000'000'000LL);
     normalizeDurationNanos(result);
@@ -681,10 +683,10 @@ DurationValue divDuration(const DurationValue& dur, double divisor) {
     return mulDuration(dur, 1.0 / divisor);
 }
 
-__int128 durationOrderNanos(const DurationValue& dur) {
+int128_t durationOrderNanos(const DurationValue& dur) {
     static constexpr int64_t kSecondsPerMonth = 2'629'746; // 365.2425/12 天 = 30 天 + 37'746 秒
-    const __int128 total_seconds =
-        static_cast<__int128>(dur.months) * kSecondsPerMonth + static_cast<__int128>(dur.days) * 86'400 + dur.seconds;
+    const int128_t total_seconds =
+        static_cast<int128_t>(dur.months) * kSecondsPerMonth + static_cast<int128_t>(dur.days) * 86'400 + dur.seconds;
     return total_seconds * 1'000'000'000 + dur.nanos;
 }
 
@@ -714,12 +716,12 @@ DateTimeValue addMonthsClamped(const DateTimeValue& a, int64_t months) {
 /// 只要有一侧是无时区类型（date / localdatetime），整段计算就退化为本地字段之差：
 /// duration.between(date('2015-07-21'), datetime('2015-07-21T21:40:32+0100'))
 /// 是 PT21H40M32S（本地 21:40:32），而不是按 UTC 的 PT20H40M32S。
-__int128 localFieldsNanos(const DateTimeValue& tv) {
+int128_t localFieldsNanos(const DateTimeValue& tv) {
     // 128 位：与 temporalToComparable 同理，days * 8.64e13 在公元 2262 年后溢出 int64
     // （UBSan 会直接报 signed integer overflow）。
-    const __int128 days = daysFromCivil(tv.year, tv.month, tv.day);
-    const __int128 day_ns =
-        (static_cast<__int128>(tv.hour) * 3600 + tv.minute * 60 + tv.second) * 1'000'000'000LL + tv.nanos;
+    const int128_t days = daysFromCivil(tv.year, tv.month, tv.day);
+    const int128_t day_ns =
+        (static_cast<int128_t>(tv.hour) * 3600 + tv.minute * 60 + tv.second) * 1'000'000'000LL + tv.nanos;
     return days * 86'400'000'000'000LL + day_ns;
 }
 
@@ -780,7 +782,7 @@ DurationValue durationBetween(const DateTimeValue& a, const DateTimeValue& b) {
         return both_zoned ? temporalToComparable(v) : localFieldsNanos(v);
     };
     // rem_ns 已经扣掉整月/整日，必然小于一天；但减法用 128 位算，避免跨世纪的中间值溢出。
-    int64_t rem_ns = static_cast<int64_t>(frame(b) - frame(mid) - static_cast<__int128>(days) * kDayNs);
+    int64_t rem_ns = static_cast<int64_t>(frame(b) - frame(mid) - static_cast<int128_t>(days) * kDayNs);
 
     // neo4j hands back a day borrowed from the time part when the two disagree in
     // sign -- duration.between(datetime('2024-01-31T10:00:00Z'),
@@ -821,7 +823,7 @@ DateTimeValue datetimeFromEpoch(int64_t seconds, int64_t nanos) {
 
     // 128 位：seconds * 1e9 在 |seconds| > ~9.2e9（公元 2262 年之后）就溢出 int64，
     // 而 date/datetime 的合法范围一直开到 ±999'999'999 年（约 ±3.2e16 秒）。
-    const __int128 total_nanos = static_cast<__int128>(seconds) * NANOS_PER_SEC + nanos;
+    const int128_t total_nanos = static_cast<int128_t>(seconds) * NANOS_PER_SEC + nanos;
 
     // Split into days and day-nanos（|days| ≤ 3.7e11，收窄回 int64 安全）
     int64_t days = static_cast<int64_t>(total_nanos / NANOS_PER_DAY);

@@ -10,6 +10,7 @@
 #include <folly/synchronization/Baton.h>
 
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -18,6 +19,7 @@
 #include <thread>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace eugraph {
 namespace service {
@@ -79,6 +81,9 @@ private:
     void processWsFrame();
 
     folly::AsyncSocket::UniquePtr socket_;
+#if defined(_WIN32)
+    folly::EventBase* connection_event_base_ = nullptr;
+#endif
     service::GraphService& service_;
     BoltSession session_;
     /// Set once the socket goes away; shared with the session so a running PULL
@@ -99,13 +104,19 @@ private:
     // one BoltSession coroutine at a time per connection.
     std::deque<std::vector<uint8_t>> pending_messages_;
     bool message_processing_ = false;
+#if defined(_WIN32)
+    /// Shared in-flight message counter owned by BoltServer, used to drain
+    /// message callbacks during graceful shutdown.
+    std::shared_ptr<std::atomic<size_t>> pending_messages_counter_;
+#endif
 };
 
 /// Bolt protocol TCP server.
 /// Listens on the given port and accepts Neo4j driver connections.
 class BoltServer {
 public:
-    BoltServer(service::GraphService& service, uint16_t port, size_t io_threads = 1);
+    BoltServer(service::GraphService& service, uint16_t port, size_t io_threads = 1,
+               std::chrono::milliseconds accept_stopped_timeout = std::chrono::milliseconds{5000});
     ~BoltServer();
 
     BoltServer(const BoltServer&) = delete;
@@ -119,6 +130,18 @@ public:
 
     uint16_t port() const {
         return port_;
+    }
+
+    /// True when the last stop() timed out waiting for acceptStopped() on
+    /// Windows; the affected listener state is deliberately retained.
+    bool stopTimedOut() const noexcept {
+        return stop_timed_out_;
+    }
+
+    /// Test hook: delay acceptStopped() notification so the stop() timeout
+    /// path can be exercised deterministically.
+    void setAcceptStoppedDelayForTest(std::chrono::milliseconds delay) noexcept {
+        accept_stopped_delay_ = delay < std::chrono::milliseconds::zero() ? std::chrono::milliseconds::zero() : delay;
     }
 
     void removeConnection(BoltConnection* conn);
@@ -147,14 +170,20 @@ private:
     service::GraphService& service_;
     uint16_t port_;
     size_t io_threads_ = 1;
+    std::chrono::milliseconds accept_stopped_timeout_{5000};
+    std::chrono::milliseconds accept_stopped_delay_{0};
 
     std::vector<std::unique_ptr<ListenerState>> listeners_;
     std::atomic<bool> running_{false};
+    bool stop_timed_out_ = false;
     std::atomic<uint64_t> bookmark_counter_{0};
     OriginValidator origin_validator_;
 
     std::mutex connections_mu_;
     std::unordered_set<std::shared_ptr<BoltConnection>> active_connections_;
+#if defined(_WIN32)
+    std::shared_ptr<std::atomic<size_t>> pending_messages_counter_;
+#endif
 };
 
 class ListenerAcceptCallback : public folly::AsyncServerSocket::AcceptCallback {
@@ -167,6 +196,8 @@ public:
     }
     void acceptError(const std::exception& ex) noexcept override;
     void acceptStopped() noexcept override {
+        if (server_ != nullptr && server_->accept_stopped_delay_.count() > 0)
+            std::this_thread::sleep_for(server_->accept_stopped_delay_);
         stopped_.post();
     }
 

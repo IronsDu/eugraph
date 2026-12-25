@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/types/int128.hpp"
 #include "query/dataset/data_chunk.hpp"
 #include "query/dataset/row.hpp"
 #include "query/function/function_def.hpp"
@@ -197,10 +198,10 @@ struct RangeLength {
 };
 
 inline RangeLength rangeLength(int64_t start, int64_t end, int64_t step) {
-    const __int128 a = start;
-    const __int128 b = end;
-    const __int128 s = step;
-    __int128 n = 0;
+    const int128_t a = start;
+    const int128_t b = end;
+    const int128_t s = step;
+    int128_t n = 0;
     if (s > 0) {
         if (a > b)
             return {0, true};
@@ -212,7 +213,7 @@ inline RangeLength rangeLength(int64_t start, int64_t end, int64_t step) {
     }
     if (n <= 0)
         return {0, true};
-    if (n > static_cast<__int128>(std::numeric_limits<size_t>::max()))
+    if (n > static_cast<int128_t>(std::numeric_limits<size_t>::max()))
         return {0, false};
     return {static_cast<size_t>(n), true};
 }

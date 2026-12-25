@@ -6,7 +6,7 @@
 
 #include "program/loader/csv_reader.hpp"
 
-#include <unistd.h>
+#include "test_platform.hpp"
 
 #include <cstdio>
 #include <filesystem>
@@ -20,8 +20,8 @@ protected:
     std::filesystem::path path_;
 
     void SetUp() override {
-        path_ =
-            std::filesystem::temp_directory_path() / ("eugraph_csv_reader_test_" + std::to_string(::getpid()) + ".csv");
+        path_ = std::filesystem::temp_directory_path() /
+                ("eugraph_csv_reader_test_" + std::to_string(eugraph::test::processId()) + ".csv");
     }
 
     void TearDown() override {

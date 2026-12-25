@@ -8,6 +8,9 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#if defined(_WIN32)
+#include <mutex>
+#endif
 
 namespace eugraph {
 namespace compute {
@@ -42,6 +45,11 @@ private:
     std::string path_;
     int fd_ = -1;
     uint64_t size_ = 0;
+#if defined(_WIN32)
+    // CRT file descriptors share one file pointer; serialize append/readAt so
+    // positioned reads cannot race with writes on Windows.
+    mutable std::mutex io_mutex_;
+#endif
 };
 
 struct SpillCleanupStats {
