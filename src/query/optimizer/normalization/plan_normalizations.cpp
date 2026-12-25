@@ -1,6 +1,8 @@
 #include "query/optimizer/normalization/plan_normalizations.hpp"
 
 #include "common/config/env_vars.hpp"
+#include "query/catalog/catalog.hpp"
+#include "query/optimizer/analysis/label_predicate.hpp"
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
 #include "query/optimizer/analysis/plan_refs.hpp"
 #include "query/optimizer/analysis/varlen_endpoint_distinct.hpp"
@@ -19,6 +21,7 @@
 #include "query/planner/logical_plan/operator/bound_create_edge_op.hpp"
 #include "query/planner/logical_plan/operator/bound_create_node_op.hpp"
 #include "query/planner/logical_plan/operator/bound_delete_op.hpp"
+#include "query/planner/logical_plan/operator/bound_expand_op.hpp"
 #include "query/planner/logical_plan/operator/bound_filter_op.hpp"
 #include "query/planner/logical_plan/operator/bound_foreach_op.hpp"
 #include "query/planner/logical_plan/operator/bound_label_scan_op.hpp"
@@ -35,6 +38,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <cstdlib>
@@ -91,6 +95,122 @@ void collectOpVars(const BoundLogicalOperator& op, std::unordered_set<std::strin
         },
         op);
     forEachLogicalChild(op, [&](const BoundLogicalOperator& c) { collectOpVars(c, out); });
+}
+
+bool labelBindingMatches(const std::string& name, binder::SlotId slot, const std::string& target_name,
+                         binder::SlotId target_slot) {
+    if (slot != binder::INVALID_SLOT_ID && target_slot != binder::INVALID_SLOT_ID)
+        return slot == target_slot;
+    return !name.empty() && name == target_name;
+}
+
+bool sameLabelBinding(const LabelMembership& a, const LabelMembership& b) {
+    if (a.slot != binder::INVALID_SLOT_ID && b.slot != binder::INVALID_SLOT_ID)
+        return a.slot == b.slot;
+    return a.variable == b.variable;
+}
+
+bool absorbLabelIntoBinding(BoundLogicalOperator& node, const std::string& variable, binder::SlotId slot,
+                            const std::vector<LabelId>& labels, const catalog::Catalog& catalog) {
+    if (auto* scan = std::get_if<binder::BoundScanOp>(&node)) {
+        if (!labelBindingMatches(scan->variable, scan->slot_id, variable, slot))
+            return false;
+        binder::BoundLabelScanOp label_scan;
+        label_scan.variable = scan->variable;
+        label_scan.column_index = scan->column_index;
+        label_scan.slot_id = scan->slot_id;
+        label_scan.label_ids = labels;
+        label_scan.label_names.reserve(labels.size());
+        for (LabelId label : labels) {
+            const LabelDef* def = catalog.lookupLabel(label);
+            label_scan.label_names.push_back(def != nullptr ? def->name : std::string{});
+        }
+        node = BoundLogicalOperator(std::move(label_scan));
+        return true;
+    }
+    if (auto* scan = std::get_if<binder::BoundLabelScanOp>(&node)) {
+        if (!labelBindingMatches(scan->variable, scan->slot_id, variable, slot))
+            return false;
+        // Do not merge into an already-labelled scan: a multi-label LabelScan
+        // is not an index access-path candidate today, so absorbing a second
+        // label could make an existing property index unreachable. Only a
+        // redundant filter (all labels already enforced) is removed.
+        for (LabelId label : labels) {
+            if (std::find(scan->label_ids.begin(), scan->label_ids.end(), label) == scan->label_ids.end())
+                return false;
+        }
+        return true;
+    }
+    if (auto* expand_ptr = std::get_if<std::unique_ptr<binder::BoundExpandOp>>(&node)) {
+        if (expand_ptr == nullptr || !*expand_ptr)
+            return false;
+        binder::BoundExpandOp& expand = **expand_ptr;
+        // Prefer the binding that already exists below this Expand (source or
+        // an earlier pattern node). Only when the variable is not provided by
+        // the child is it the destination introduced here.
+        if (absorbLabelIntoBinding(expand.child, variable, slot, labels, catalog))
+            return true;
+        if (!expand.dst_variable.empty() &&
+            labelBindingMatches(expand.dst_variable, expand.dst_slot_id, variable, slot)) {
+            for (LabelId label : labels) {
+                if (std::find(expand.dst_label_ids.begin(), expand.dst_label_ids.end(), label) ==
+                    expand.dst_label_ids.end())
+                    expand.dst_label_ids.push_back(label);
+            }
+            return true;
+        }
+        return false;
+    }
+    if (auto* filter_ptr = std::get_if<std::unique_ptr<binder::BoundFilterOp>>(&node)) {
+        if (filter_ptr == nullptr || !*filter_ptr)
+            return false;
+        // A relationship-uniqueness filter is an internal semantic boundary;
+        // do not move a label check across it.
+        if ((*filter_ptr)->uniqueness_scope != binder::BoundFilterOp::UniquenessScope::None)
+            return false;
+        return absorbLabelIntoBinding((*filter_ptr)->child, variable, slot, labels, catalog);
+    }
+    return false;
+}
+
+void normalizeLabelPredicates(BoundLogicalOperator& node, const catalog::Catalog& catalog) {
+    forEachLogicalChild(node, [&](BoundLogicalOperator& child) { normalizeLabelPredicates(child, catalog); });
+
+    auto* filter_ptr = std::get_if<std::unique_ptr<binder::BoundFilterOp>>(&node);
+    if (filter_ptr == nullptr || !*filter_ptr ||
+        (*filter_ptr)->uniqueness_scope != binder::BoundFilterOp::UniquenessScope::None)
+        return;
+
+    for (;;) {
+        binder::BoundFilterOp& filter = **filter_ptr;
+        const std::vector<LabelMembership> memberships = collectPositiveLabelMemberships(filter.predicate, catalog);
+        if (memberships.empty())
+            return;
+
+        std::vector<LabelMembership> targets;
+        for (const LabelMembership& membership : memberships) {
+            if (std::none_of(targets.begin(), targets.end(),
+                             [&](const LabelMembership& target) { return sameLabelBinding(membership, target); }))
+                targets.push_back(membership);
+        }
+
+        bool progressed = false;
+        for (const LabelMembership& target : targets) {
+            auto fact = extractLabelPredicates(filter.predicate, catalog, target.variable, target.slot);
+            if (!fact || !absorbLabelIntoBinding(filter.child, target.variable, target.slot, fact->labels, catalog))
+                continue;
+            if (fact->fullyConsumed()) {
+                BoundLogicalOperator replacement = std::move(filter.child);
+                node = std::move(replacement);
+                return;
+            }
+            filter.predicate = std::move(*fact->residual);
+            progressed = true;
+            break;
+        }
+        if (!progressed)
+            return;
+    }
 }
 
 void splitAnd(const binder::BoundExpression& expr, std::vector<const binder::BoundExpression*>& out) {
@@ -614,6 +734,12 @@ void PruneRedundantVarlenEndpointDistinctNormalization::apply(binder::BoundLogic
     if (catalog_ == nullptr || std::getenv(config::kEnvVleGroupedDistinctOff) != nullptr)
         return;
     pruneRedundantEndpointDistinctNormalization(root, *catalog_);
+}
+
+void PushLabelPredicateNormalization::apply(binder::BoundLogicalOperator& root, NormalizationContext& /*ctx*/) const {
+    if (catalog_ == nullptr || std::getenv(config::kEnvLabelPredicatePushdownOff) != nullptr)
+        return;
+    normalizeLabelPredicates(root, *catalog_);
 }
 
 } // namespace optimizer

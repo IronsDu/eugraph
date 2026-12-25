@@ -368,6 +368,42 @@ std::string getExplainPlanText(QueryExecutor& executor, const std::string& query
     return plan_text;
 }
 
+struct ExpandProfile {
+    bool found = false;
+    bool ok = false;
+    uint64_t rows = 0;
+    std::string details;
+    std::string error;
+};
+
+ExpandProfile getExpandProfile(QueryExecutor& executor, const std::string& query) {
+    ExpandProfile result;
+    auto ctx = blockingWait(executor.prepareStream("PROFILE " + query));
+    if (!ctx->error.empty()) {
+        result.error = ctx->error;
+        return result;
+    }
+    ctx->startProfileExecution();
+    blockingWait(co_invoke([&]() -> Task<void> {
+        while (auto chunk = co_await ctx->gen.next())
+            (void)chunk;
+    }));
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    std::function<void(const ProfileNode&)> walk = [&](const ProfileNode& node) {
+        if (!result.found && node.operator_type == "Expand") {
+            result.found = true;
+            result.rows = node.rows;
+            result.details = node.details;
+        }
+        for (const auto& child : node.children)
+            walk(*child);
+    };
+    for (const auto& root : profile.roots)
+        walk(*root);
+    result.ok = true;
+    return result;
+}
+
 /// Set an environment variable for the duration of a test, restoring it even
 /// when a gtest assertion returns early from the test body.
 struct ScopedEnvVar {
@@ -2330,27 +2366,97 @@ TEST(DescribeBoundExpressionTest, RendersAllDebugShapes) {
 }
 
 TEST_F(QueryExecutorTest, FullEdgeScanExplainAndExecution) {
-    // Bare all-node scan feeding an untyped endpoint Expand: the optimizer
-    // strategy replaces the child scan with one untyped edge scan, so EXPLAIN
-    // must not show the (unexecuted) AllNodeScan child.
+    // Bare all-node scan feeding an endpoint Expand: the optimizer strategy
+    // replaces the child scan with an edge-type scan, so EXPLAIN must not show
+    // the (unexecuted) AllNodeScan child.
     ASSERT_TRUE(execSync(*executor_, "CREATE (:FeA)-[:FE_R]->(:FeB)").error.empty());
+    ASSERT_TRUE(execSync(*executor_, "CREATE (:FeA)-[:FE_R]->(:FeA)").error.empty());
 
-    auto result = execSync(*executor_, "MATCH ()-[r:FE_R]->() RETURN count(r) AS c");
-    ASSERT_TRUE(result.error.empty()) << result.error;
-    ASSERT_EQ(result.rows.size(), 1u);
-    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][0]));
-    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 1);
+    auto count = [&](const std::string& query) {
+        auto result = execSync(*executor_, query);
+        EXPECT_TRUE(result.error.empty()) << result.error;
+        EXPECT_EQ(result.rows.size(), 1u);
+        return result.rows.empty() || !std::holds_alternative<int64_t>(result.rows[0][0])
+                   ? int64_t{-1}
+                   : std::get<int64_t>(result.rows[0][0]);
+    };
+    EXPECT_EQ(count("MATCH ()-[r:FE_R]->() RETURN count(r) AS c"), 2);
+    EXPECT_EQ(count("MATCH (a)-[r:FE_R]->(b) RETURN count(r) AS c"), 2);
+    EXPECT_EQ(count("MATCH (a)-[r:FE_R]->(b:FeB) RETURN count(r) AS c"), 1);
 
-    auto explain = execSync(*executor_, "EXPLAIN MATCH ()-[r:FE_R]->() RETURN count(r) AS c");
-    ASSERT_TRUE(explain.error.empty()) << explain.error;
-    std::string plan;
-    for (const auto& row : explain.rows) {
-        ASSERT_FALSE(row.empty());
-        if (std::holds_alternative<std::string>(row[0]))
-            plan += std::get<std::string>(row[0]) + "\n";
-    }
+    std::string plan = getExplainPlanText(*executor_, "MATCH ()-[r:FE_R]->() RETURN count(r) AS c");
     EXPECT_NE(plan.find("Expand("), std::string::npos) << plan;
     EXPECT_EQ(plan.find("AllNodeScan"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("labels=[FE_R]"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("labels=<any>"), std::string::npos) << plan;
+
+    // Named source: the edge scan still supplies the source binding.
+    plan = getExplainPlanText(*executor_, "MATCH (a)-[r:FE_R]->(b) RETURN count(r) AS c");
+    EXPECT_NE(plan.find("Expand(src=a"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("AllNodeScan"), std::string::npos) << plan;
+
+    // Destination label: the same edge scan filters the destination label.
+    plan = getExplainPlanText(*executor_, "MATCH (a)-[r:FE_R]->(b:FeB) RETURN count(r) AS c");
+    EXPECT_EQ(plan.find("AllNodeScan"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("labels=[FE_R]"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("dstLabels=[FeB]"), std::string::npos) << plan;
+
+    {
+        ScopedEnvVar off("EUGRAPH_EXPAND_EDGE_SCAN_EXT_OFF", "1");
+        plan = getExplainPlanText(*executor_, "MATCH (a)-[r:FE_R]->(b) RETURN count(r) AS c");
+        EXPECT_NE(plan.find("AllNodeScan"), std::string::npos) << plan;
+        plan = getExplainPlanText(*executor_, "MATCH (a)-[r:FE_R]->(b:FeB) RETURN count(r) AS c");
+        EXPECT_NE(plan.find("AllNodeScan"), std::string::npos) << plan;
+    }
+}
+
+TEST_F(QueryExecutorTest, WhereLabelPredicatesLowerIntoScanAndExpand) {
+    {
+        auto txn = sync_data_->beginTransaction();
+        for (VertexId vid = 1; vid <= 3; ++vid) {
+            std::vector<std::pair<LabelId, Properties>> labels = {
+                {PERSON_LABEL, Properties{PropertyValue(std::string("p") + std::to_string(vid))}}};
+            ASSERT_TRUE(sync_data_->insertVertex(txn, vid, labels));
+        }
+        for (VertexId vid = 4; vid <= 5; ++vid) {
+            std::vector<std::pair<LabelId, Properties>> labels = {
+                {CITY_LABEL, Properties{PropertyValue(std::string("c") + std::to_string(vid))}}};
+            ASSERT_TRUE(sync_data_->insertVertex(txn, vid, labels));
+        }
+        ASSERT_TRUE(sync_data_->insertEdge(txn, 1, 1, 4, LIVES_IN_LABEL, {}));
+        ASSERT_TRUE(sync_data_->insertEdge(txn, 2, 2, 5, LIVES_IN_LABEL, {}));
+        ASSERT_TRUE(sync_data_->commitTransaction(txn));
+    }
+
+    const std::string both_labels = "MATCH (a)-[r:LIVES_IN]->(b) WHERE a:Person AND b:City RETURN a, r, b";
+    auto result = execSync(*executor_, both_labels);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    EXPECT_EQ(result.rows.size(), 2u);
+
+    std::string plan = getExplainPlanText(*executor_, both_labels);
+    EXPECT_NE(plan.find("NodeByLabelScan(variable=a, labels=Person)"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("dstLabels=[City]"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("labels(a)"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("labels(b)"), std::string::npos) << plan;
+
+    // Destination label only: after the Filter is absorbed, the bare
+    // AllNodeScan source is eligible for the childless edge scan.
+    const std::string destination_label = "MATCH (a)-[r:LIVES_IN]->(b) WHERE b:City RETURN a, r, b";
+    result = execSync(*executor_, destination_label);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    EXPECT_EQ(result.rows.size(), 2u);
+    plan = getExplainPlanText(*executor_, destination_label);
+    EXPECT_EQ(plan.find("AllNodeScan"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("dstLabels=[City]"), std::string::npos) << plan;
+
+    // Source label on a bare node scan becomes a LabelScan with no Filter.
+    const std::string source_label = "MATCH (n) WHERE n:Person RETURN n";
+    result = execSync(*executor_, source_label);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    EXPECT_EQ(result.rows.size(), 3u);
+    plan = getExplainPlanText(*executor_, source_label);
+    EXPECT_NE(plan.find("NodeByLabelScan(variable=n, labels=Person)"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Filter("), std::string::npos) << plan;
 }
 
 TEST_F(QueryExecutorTest, ExplainWithLimit) {
@@ -8671,6 +8777,61 @@ TEST_F(QueryExecutorTest, ExpandOutputBudgetLimitAndUndirectedStayCorrect) {
     for (size_t i = 0; i < result.rows.size(); ++i)
         EXPECT_EQ(std::get<int64_t>(result.rows[i][0]), static_cast<int64_t>(i + 1));
     EXPECT_GT(ExpandPhysicalOp::outputChunkCount(), 0u);
+}
+
+TEST_F(QueryExecutorTest, OrdinaryExpandConsumesLimitHint) {
+    ASSERT_TRUE(execSync(*executor_, "UNWIND range(1, 50) AS i "
+                                     "CREATE (:TckLimitHub {id: i})-[:TCK_LIMIT_E]->(:TckLimitLeaf {id: i})")
+                    .error.empty());
+
+    const std::string query = "MATCH (h:TckLimitHub)-[:TCK_LIMIT_E]->(l) RETURN l.id AS id LIMIT 1";
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    auto profile = getExpandProfile(*executor_, query);
+    ASSERT_TRUE(profile.ok) << profile.error;
+    ASSERT_TRUE(profile.found);
+    EXPECT_EQ(profile.rows, 1u);
+
+    // Disabling the new consumption restores the full budgeted output chunk.
+    {
+        ScopedEnvVar off("EUGRAPH_EXPAND_LIMIT_HINT_OFF", "1");
+        auto off_profile = getExpandProfile(*executor_, query);
+        ASSERT_TRUE(off_profile.ok) << off_profile.error;
+        ASSERT_TRUE(off_profile.found);
+        EXPECT_GT(off_profile.rows, 1u);
+    }
+
+    // The legacy (budget 0) path must still obey the hint.
+    {
+        ScopedEnvVar legacy("EUGRAPH_EXPAND_OUTPUT_BUDGET", "0");
+        auto legacy_profile = getExpandProfile(*executor_, query);
+        ASSERT_TRUE(legacy_profile.ok) << legacy_profile.error;
+        ASSERT_TRUE(legacy_profile.found);
+        EXPECT_EQ(legacy_profile.rows, 1u);
+    }
+
+    // A Filter between LIMIT and Expand blocks propagation: rows rejected by
+    // the Filter must not consume the LIMIT budget.
+    const std::string filtered = "MATCH (h:TckLimitHub)-[:TCK_LIMIT_E]->(l) WHERE l.id >= 40 RETURN l.id AS id LIMIT 1";
+    auto filtered_result = execSync(*executor_, filtered);
+    ASSERT_TRUE(filtered_result.error.empty()) << filtered_result.error;
+    ASSERT_EQ(filtered_result.rows.size(), 1u);
+    auto filtered_profile = getExpandProfile(*executor_, filtered);
+    ASSERT_TRUE(filtered_profile.ok) << filtered_profile.error;
+    ASSERT_TRUE(filtered_profile.found);
+    EXPECT_GT(filtered_profile.rows, 1u);
+}
+
+TEST_F(QueryExecutorTest, ProjectionExtractStopsLimitPropagationWhenItDropsRows) {
+    ColumnSpec dropping;
+    dropping.required_labels = {LabelId{1}};
+    ProjectionExtractPhysicalOp dropping_op({dropping}, *async_data_, {}, {}, Schema{}, {}, nullptr);
+    EXPECT_FALSE(dropping_op.supportsLimitPushdown());
+
+    ColumnSpec plain;
+    ProjectionExtractPhysicalOp plain_op({plain}, *async_data_, {}, {}, Schema{}, {}, nullptr);
+    EXPECT_TRUE(plain_op.supportsLimitPushdown());
 }
 
 TEST_F(QueryExecutorTest, UserWrittenEndpointIdEqualityIsNotFoldedIntoExpand) {

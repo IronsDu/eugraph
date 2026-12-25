@@ -407,6 +407,7 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/analysis/slot_validation.cpp
     src/query/optimizer/analysis/expand_strategy.cpp
     src/query/optimizer/analysis/expand_predicate_pushdown.cpp
+    src/query/optimizer/analysis/label_predicate.cpp
     src/query/optimizer/analysis/varlen_or_conditions.cpp
     src/query/optimizer/analysis/varlen_direction.cpp
     src/query/optimizer/analysis/varlen_path_predicate.cpp

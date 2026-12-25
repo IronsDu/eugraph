@@ -29,13 +29,17 @@ analysis/      Read-only passes that inspect the logical tree
   expand_predicate_pushdown.* Filter -> single-hop Expand destination scalar
                            property comparisons: eligibility, candidates,
                            runtime-guard handoff; never mutates the plan
+  label_predicate.*        positive `v:Label` membership extraction for
+                           source LabelScan / destination Expand candidates;
+                           residual conjuncts stay in the Filter
   varlen_endpoint_distinct.* endpoint-pruned VLE + grouped unique-key facts:
                            which count(DISTINCT ...) items are redundant;
                            never mutates the plan
 
 normalization/ Pre-memo invariants/annotations; no Cascades alternatives
   normalization_pass.hpp   NormalizationPass/Pipeline/Context
-  plan_normalizations.*    join conditions, endpoint-probe annotations, join safety
+  plan_normalizations.*    join conditions, endpoint-probe annotations, join safety,
+                           positive label predicates into LabelScan/Expand
 
 extraction/    Demand-pull extraction decisions (no expression lowering)
   plan_data.hpp            data contracts only (PEPlan/PEPlans, requirements,

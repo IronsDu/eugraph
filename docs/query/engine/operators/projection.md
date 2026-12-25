@@ -716,6 +716,14 @@ Expand 的目标标签过滤只决定**该行是否继续**。因此把它移到
 `ConstructVertex`（c9 是前者）。其他形态（c6 的 Expand 后面直接接另一个 Expand）不适用，
 需要单独的 labels-only PE（见 §6）。
 
+#### 2.1 LIMIT 行界不能穿过会丢行的 PE
+
+挂载 `required_labels` 的 PE 会按标签集合丢弃行，因此它不是行保持算子。
+`ProjectionExtractPhysicalOp::supportsLimitPushdown()` 在任一 spec 带
+`required_labels` 时返回 false，祖先 `Limit(n)` 不会把 "只要 n 行" 的 row bound
+继续下传给 child（Expand/Sort）。否则 child 先产出 n 行、PE 再丢掉其中若干行，
+`Limit(n)` 会少返回行。普通不丢行的 PE 仍保持 limit 传播。
+
 ### 3. 设计
 
 #### 3.1 存储 API

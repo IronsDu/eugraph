@@ -28,7 +28,7 @@
 | `EUGRAPH_OPTIMIZER_FORCE_RBO` | 关闭 | 优化器 | 值为 `1` 时跳过 CBO，强制 RBO 计划 | A/B 诊断用 |
 | `EUGRAPH_SHARED_PREFIX_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 pattern-comprehension shared-prefix fork 候选 | 同二进制交错 A/B 用；结果不变，只影响计划选择 |
 | `EUGRAPH_SHARED_ANCHOR_EXPAND_OFF` | 关闭 | optimizer/rules | 值为非空时禁用共享锚点 Expand 链重排候选（`GenerateSharedAnchorExpand`） | 同二进制交错 A/B 用；结果不变，只影响计划形状 |
-| `EUGRAPH_FIXED_CHAIN_ANCHOR_OFF` | 关闭 | optimizer/rules | 值为非空时禁用固定长度 Expand 链的目的端锚定反向候选（`GenerateFixedChainDestinationAnchor`） | 同二进制交错 A/B 用；结果不变，只影响计划形状 |
+| `EUGRAPH_FIXED_CHAIN_ANCHOR_OFF` | 关闭 | optimizer/rules | 值为非空时禁用固定长度 Expand 链（含单跳）的目的端锚定反向候选（`GenerateFixedChainDestinationAnchor`） | 同二进制交错 A/B 用；结果不变，只影响计划形状 |
 | `EUGRAPH_SHARED_PREFIX_DEBUG` | 关闭 | 优化器 | 值为任意非空时输出 shared-prefix 规则的候选/放弃原因 | 诊断用；只影响日志 |
 | `EUGRAPH_ENDPOINT_HOIST_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 `startNode(r).id`/`endNode(r).id` 的 post-CBO 提升 | A/B 诊断；结果不变 |
 | `EUGRAPH_ENDPOINT_REF_OFF` | 关闭 | 优化器 | 值为 `1` 时禁用 `startNode(r).p`/`endNode(r).p` 的 `Project(EndpointRef)` + `ProjectionExtract` 显式加载路径，回退旧 prefetch | A/B 诊断；结果不变 |
@@ -58,6 +58,9 @@
 | `EUGRAPH_EXPAND_INPUT_ROWS` | 128 | Expand 执行 | 输入 staging 切片的最大行数；上限 4096；输出侧行预算见 [expand.md](../query/engine/operators/expand.md)（#354） | 只控制切片拷贝/缓冲追加粒度；单次展开批大小由 `EUGRAPH_EXPAND_BATCH_ROWS` 控制 |
 | `EUGRAPH_EXPAND_BATCH_ROWS` | 1024 | Expand 执行 | 输入缓冲中一次展开批处理的最大行数；上限 4096 | 0/非法值回退默认；放大到 1024 可摊薄 per-batch 扫描/过滤开销；仍受输入切片上限约束 |
 | `EUGRAPH_EXPAND_OUTPUT_BUDGET` | 131072 | Expand 执行 | 单个 Expand 输出 chunk 的行预算；上限 1,048,576；`0` 关闭并回退到 128 行切片旧路径（同二进制 A/B/回退开关） | 行边界优先；单行 degree 超预算时该行单独成 chunk（允许超预算，不截断）；见 [expand.md](../query/engine/operators/expand.md) |
+| `EUGRAPH_EXPAND_EDGE_SCAN_EXT_OFF` | 关闭 | optimizer/analysis | 值为非空时关闭 full-edge-scan 的命名源端点/有向目标标签扩展，只保留旧的匿名源、无目标标签资格 | 同二进制交错 A/B/回退；结果不变，只影响访问路径/计划形状 |
+| `EUGRAPH_EXPAND_LIMIT_HINT_OFF` | 关闭 | physical_plan：Expand 执行 | 值为非空时普通 Expand 不消费祖先 LIMIT 的 row bound，恢复其完整输出 chunk；full-edge-scan 既有 limit 行为不变 | A/B/回退；结果不变，只影响输出 chunk 粒度 |
+| `EUGRAPH_LABEL_PREDICATE_PUSHDOWN_OFF` | 关闭 | optimizer/normalization | 值为非空时禁用 `PushLabelPredicateNormalization`（正标签 `v:Label` 规范化吸收到源 LabelScan / Expand dstLabels） | A/B/回退；结果不变，只影响计划形状 |
 | `EUGRAPH_LABEL_MEMO_MAX_VIDS` | 65536 | Expand 目的端标签过滤 | 扫描路径按算子 memo 的 vid 总预算；超过后该标签不缓存、逐 chunk 重扫 | 0 或非法值回退默认；只影响缓存，结果不变 |
 | `EUGRAPH_LABEL_MEMBERSHIP_PATH` | `label_fwd` | storage：批量标签成员判定 | `label_fwd`（默认）对每个 required label 精确探测 `label_fwd_{id}`；`summary` 走旧的 `vertex_summary` 全标签读取 | 同二进制 A/B/回退；结果不变，只影响 storage 访问路径；不读取/解码完整的 label 集合 |
 | `EUGRAPH_CBO_STATS_FIX_OFF` | 未设置（修正启用） | optimizer/analysis | 值为 `1`/`true` 时禁用标签感知属性选择性、唯一索引等值、Expand/VLE/Project 标签传播、IndexProbe 反查度数、Expand 的 dst-label 基数上限 | A/B 诊断；只影响基数估算/计划选择；结果不变 |

@@ -106,9 +106,21 @@ inline constexpr const char* kEnvExpandOutputBudget = "EUGRAPH_EXPAND_OUTPUT_BUD
 /// slice cap (EUGRAPH_EXPAND_INPUT_ROWS) still bounds staging; this knob
 /// amortises per-batch scan/filter work up to 4096 rows.
 inline constexpr const char* kEnvExpandBatchRows = "EUGRAPH_EXPAND_BATCH_ROWS";
+/// A/B diagnostic kill switch for the broadened full-edge-scan eligibility
+/// (named sources and directed destination-label filters). When set, only the
+/// pre-existing anonymous-source/no-destination-label shape is eligible.
+inline constexpr const char* kEnvExpandEdgeScanExtOff = "EUGRAPH_EXPAND_EDGE_SCAN_EXT_OFF";
+/// A/B diagnostic kill switch for ordinary Expand consuming an ancestor
+/// LIMIT's row bound. The full-edge-scan path keeps its existing limit
+/// handling; any non-empty value disables the new ordinary-path early stop.
+inline constexpr const char* kEnvExpandLimitHintOff = "EUGRAPH_EXPAND_LIMIT_HINT_OFF";
 /// A/B diagnostic kill switch for destination-property predicate pushdown into
 /// Expand. `1`/`true` disables it; the default (unset) is enabled.
 inline constexpr const char* kEnvExpandPredicatePushdownOff = "EUGRAPH_EXPAND_PREDICATE_PUSHDOWN_OFF";
+/// A/B diagnostic kill switch for absorbing positive label predicates
+/// (`v:Label`) into the source LabelScan / Expand destination label filter.
+/// Unset keeps the candidate; any non-empty value disables it.
+inline constexpr const char* kEnvLabelPredicatePushdownOff = "EUGRAPH_LABEL_PREDICATE_PUSHDOWN_OFF";
 /// Runtime guard for pushed Expand predicates without selectivity statistics:
 /// after this many rows have been sampled, a pass ratio above the threshold
 /// disables the pre-filter for the remaining chunks.

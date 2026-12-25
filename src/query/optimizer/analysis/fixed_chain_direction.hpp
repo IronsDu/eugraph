@@ -2,9 +2,9 @@
 
 #include "query/optimizer/framework/memo.hpp"
 #include "query/planner/logical_plan/operator/bound_expand_op.hpp"
-#include "query/planner/logical_plan/operator/bound_label_scan_op.hpp"
 
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace eugraph {
@@ -19,12 +19,12 @@ namespace optimizer {
 ///   relationship types, ending at one plain single-label LabelScan;
 /// - every Expand has one destination label and unique graph bindings/slots;
 /// - the destination endpoint label has fewer vertices than the source label,
-///   so the reverse traversal starts from the smaller label. This also keeps
-///   the rule from reversing a candidate it already produced.
+///   so the reverse traversal starts from the smaller label and the rule cannot
+///   reverse its own candidate again.
 struct FixedChainDirectionFact {
-    const binder::BoundLabelScanOp* source_scan = nullptr;
+    std::string source_variable;
     /// Expands from the outermost (closest to the group root) to the innermost
-    /// (directly above `source_scan`).
+    /// (directly above the source scan).
     std::vector<const binder::BoundExpandOp*> expands;
     LabelId source_label = INVALID_LABEL_ID;
     LabelId destination_label = INVALID_LABEL_ID;

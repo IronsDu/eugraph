@@ -12,7 +12,9 @@ EuGraph 使用 [openCypher TCK](https://github.com/opencypher/openCypher/tree/ma
 复合索引 leading prefix，以及索引扫描返回多个字符串列时的值正确性；
 `vertex-summary-invalidation.feature` 覆盖同一事务/跨事务属性更新、属性删除、标签增删后
 摘要缓存失效的 Cypher 可见结果；`exists-pattern-predicate.feature` 覆盖
-`EXISTS((pattern))` 语法、裸模式谓词以及量词列表中的模式谓词（期望值已对 Neo4j 核验）。
+`EXISTS((pattern))` 语法、裸模式谓词以及量词列表中的模式谓词（期望值已对 Neo4j 核验）；
+`relationship-label-predicates.feature` 覆盖关系模式端点 `WHERE` label 谓词与
+`LIMIT`/`ORDER BY` 的语义（#445，期望值已对 Neo4j 核验）。
 
 ## 构建
 
@@ -306,4 +308,3 @@ __log_server         ← WT 的日志服务线程
 
 所以遇到它时：**先确认 `Failed: 0`，再重跑一次**，不要把它当成引擎缺陷去改查询逻辑。
 要真正定位得单独查 WT 日志子系统（`--wt-txn-sync` / 日志文件清理路径），属独立议题。
-

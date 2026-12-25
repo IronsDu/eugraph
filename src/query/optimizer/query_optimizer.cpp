@@ -74,6 +74,7 @@ std::unique_ptr<ChosenPlan> QueryOptimizer::optimize(binder::BoundLogicalPlan& p
     normalization.add(std::make_unique<AnnotateVarlenPathTopologyNormalization>());
     normalization.add(std::make_unique<AnnotateVarlenEndpointPruneNormalization>());
     normalization.add(std::make_unique<PruneRedundantVarlenEndpointDistinctNormalization>(catalog));
+    normalization.add(std::make_unique<PushLabelPredicateNormalization>(catalog));
     NormalizationContext normalization_ctx;
     normalization.run(plan.root, normalization_ctx);
     memo_.setCommuteSafe(normalization_ctx.commute_safe);

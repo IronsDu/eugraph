@@ -374,7 +374,17 @@ std::string ExpandPhysicalOp::toString() const {
     auto s = "Expand(src=" + src_var_ + ", dst=" + dst_var_;
     if (!edge_var_.empty())
         s += ", edge=" + edge_var_;
-    if (all_edge_labels_ || !label_filters_.has_value()) {
+    if (full_edge_scan_ && !full_scan_labels_.empty() && !all_edge_labels_) {
+        std::vector<EdgeLabelId> sorted_labels = full_scan_labels_;
+        std::sort(sorted_labels.begin(), sorted_labels.end());
+        s += ", labels=[";
+        for (size_t i = 0; i < sorted_labels.size(); ++i) {
+            if (i > 0)
+                s += ",";
+            s += std::to_string(sorted_labels[i]);
+        }
+        s += "]";
+    } else if (all_edge_labels_ || !label_filters_.has_value()) {
         // Untyped `[]` (or a type set covering every edge label) is one
         // untyped adjacency scan at runtime; do not print an unstable list of
         // 15 catalog ids in the plan.
@@ -409,6 +419,8 @@ std::string ExpandPhysicalOp::profileDetails() const {
         details += ", budgetHits=" + std::to_string(output_budget_hits_);
         details += ", maxChunkRows=" + std::to_string(max_output_chunk_rows_);
     }
+    if (limit_hint_.has_value())
+        details += ", rowLimit=" + std::to_string(*limit_hint_);
     if (!topn_boundary_)
         return details;
     details += ", dynamicBoundary=" + topn_boundary_->label();
@@ -709,6 +721,9 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunkLegacy() {
     auto child_gen = cancellable(slicedChild());
     std::vector<VertexId> row_src_ids;
     std::vector<EdgeEntryScratch> edges;
+    const std::optional<size_t> limit =
+        std::getenv(config::kEnvExpandLimitHintOff) == nullptr ? limit_hint_ : std::nullopt;
+    size_t emitted = 0;
     while (auto chunk = co_await child_gen.next()) {
         const size_t rows = chunk->numRows();
         if (rows == 0)
@@ -720,7 +735,19 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunkLegacy() {
         co_await expandInputRange(*chunk, 0, rows, row_src_ids, edges);
         if (edges.empty())
             continue;
-        co_yield buildOutputChunk(*chunk, row_src_ids, edges.data(), edges.size());
+        if (!limit.has_value()) {
+            co_yield buildOutputChunk(*chunk, row_src_ids, edges.data(), edges.size());
+            continue;
+        }
+        if (emitted >= *limit)
+            co_return;
+        const size_t take = std::min(edges.size(), *limit - emitted);
+        if (take == 0)
+            co_return;
+        co_yield buildOutputChunk(*chunk, row_src_ids, edges.data(), take);
+        emitted += take;
+        if (emitted >= *limit)
+            co_return;
     }
 }
 
@@ -739,6 +766,44 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
                 auto edge_batch = co_await edge_gen.next();
                 if (!edge_batch.has_value())
                     break;
+                if (!dst_label_ids_.empty()) {
+                    // Directed OUT full-edge-scan with a destination label.
+                    // Eligibility is decided by optimizer/analysis; this only
+                    // executes the already-selected destination-label filter
+                    // on the physical destination of each edge.
+                    std::vector<EdgeEntryScratch> filtered;
+                    filtered.reserve(edge_batch->size());
+                    for (size_t i = 0; i < edge_batch->size(); ++i) {
+                        const auto& e = (*edge_batch)[i];
+                        filtered.push_back({i, e.dst_vertex_id, e.edge_id, lid, true});
+                    }
+                    co_await filterDstLabels(filtered);
+                    if (filtered.empty())
+                        continue;
+                    const size_t n = std::min(filtered.size(), remaining_rows);
+                    DataChunk out;
+                    out.count = n;
+                    out.addColumn(output_types_[0].kind);
+                    out.addColumn(binder::BoundTypeKind::EDGE_KEY);
+                    out.addColumn(binder::BoundTypeKind::VERTEX_REF);
+                    out.columns[0].reserve(n);
+                    out.columns[1].reserve(n);
+                    out.columns[2].reserve(n);
+                    auto* src_data = out.columns[0].buffer->vertex_ref_data.data();
+                    auto* edge_data = out.columns[1].buffer->edge_key_data.data();
+                    auto* dst_data = out.columns[2].buffer->vertex_ref_data.data();
+                    for (size_t i = 0; i < n; ++i) {
+                        const auto& e = (*edge_batch)[filtered[i].src_row];
+                        src_data[i] = VertexRef(e.src_vertex_id);
+                        edge_data[i] = EdgeKey(e.edge_id, e.src_vertex_id, e.dst_vertex_id, lid);
+                        dst_data[i] = VertexRef(e.dst_vertex_id);
+                    }
+                    remaining_rows = (remaining_rows > n) ? remaining_rows - n : 0;
+                    co_yield std::move(out);
+                    if (remaining_rows == 0)
+                        break;
+                    continue;
+                }
                 const size_t n = std::min(edge_batch->size(), remaining_rows);
                 DataChunk out;
                 out.count = n;
@@ -797,7 +862,11 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
                     if (e.src_vertex_id == e.dst_vertex_id)
                         continue;
                     rsrc_data[w] = VertexRef(e.dst_vertex_id);
-                    redge_data[w] = EdgeKey(e.edge_id, e.dst_vertex_id, e.src_vertex_id, lid);
+                    // Keep the physically stored edge direction in the key.
+                    // The reversed row is expressed by src/dst columns above;
+                    // path rendering compares the node sequence with this
+                    // physical key to choose `<-[:T]-` vs `-[:T]->`.
+                    redge_data[w] = EdgeKey(e.edge_id, e.src_vertex_id, e.dst_vertex_id, lid);
                     rdst_data[w] = VertexRef(e.src_vertex_id);
                     ++w;
                 }
@@ -809,6 +878,16 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
         }
         co_return;
     }
+
+    const std::optional<size_t> output_limit =
+        std::getenv(config::kEnvExpandLimitHintOff) == nullptr ? limit_hint_ : std::nullopt;
+    const size_t slice_rows = expandInputRows();
+    // A small LIMIT should not expand a whole input slice before yielding its
+    // first row. Larger limits keep the normal batch trigger and only shrink
+    // the output budget, so batching throughput is unchanged.
+    const bool incremental_limit = output_limit.has_value() && *output_limit <= slice_rows;
+    if (output_limit.has_value() && effective_output_budget_ > 0)
+        effective_output_budget_ = std::min(effective_output_budget_, std::max<size_t>(*output_limit, 1));
 
     // The buffer copies each input row once, so it only pays off when the
     // per-chunk saving (fewer scans/output chunks) dominates that copy. A
@@ -837,8 +916,8 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
     }
 
     const size_t budget = effective_output_budget_;
-    const size_t slice_rows = expandInputRows();
-    const size_t batch_rows = std::max(expandBatchRows(), slice_rows);
+    const size_t batch_rows =
+        incremental_limit ? std::max<size_t>(*output_limit, 1) : std::max(expandBatchRows(), slice_rows);
     const size_t buffer_cap = std::max({budget, batch_rows, slice_rows, size_t{1}});
     auto child_gen = cancellable(slicedChild());
     DataChunk input_buffer;
@@ -847,6 +926,8 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
     std::vector<EdgeEntryScratch> pending;
     size_t pending_start = 0;
     size_t unexpanded_begin = 0;
+    size_t remaining_limit = output_limit.value_or(std::numeric_limits<size_t>::max());
+    const auto limit_reached = [&]() { return output_limit.has_value() && remaining_limit == 0; };
 
     auto pending_count = [&]() { return pending.size() - pending_start; };
     auto compact_pending = [&]() {
@@ -863,6 +944,10 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
         }
     };
     auto emit = [&](size_t count) -> DataChunk {
+        if (output_limit.has_value()) {
+            count = std::min(count, remaining_limit);
+            remaining_limit -= count;
+        }
         DataChunk out = buildOutputChunk(input_buffer, buffer_src_ids, pending.data() + pending_start, count);
         pending_start += count;
         ++output_chunks_;
@@ -893,6 +978,8 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
         if (ordered) {
             size_t i = 0;
             while (i < group_edges.size()) {
+                if (limit_reached())
+                    co_return;
                 const size_t row = group_edges[i].src_row;
                 size_t j = i + 1;
                 while (j < group_edges.size() && group_edges[j].src_row == row)
@@ -901,6 +988,8 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
                 if (pending_count() > 0 && pending_count() + run > budget) {
                     co_yield emit(pending_count());
                     compact_pending();
+                    if (limit_reached())
+                        co_return;
                 }
                 pending.insert(pending.end(), group_edges.begin() + static_cast<std::ptrdiff_t>(i),
                                group_edges.begin() + static_cast<std::ptrdiff_t>(j));
@@ -910,24 +999,34 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
                     ++output_budget_hits_;
                     output_budget_hit_count_.fetch_add(1, std::memory_order_relaxed);
                     compact_pending();
+                    if (limit_reached())
+                        co_return;
                 }
             }
         } else {
             pending.insert(pending.end(), group_edges.begin(), group_edges.end());
             while (pending_count() >= budget) {
+                if (limit_reached())
+                    co_return;
                 co_yield emit(budget);
                 ++output_budget_hits_;
                 output_budget_hit_count_.fetch_add(1, std::memory_order_relaxed);
                 compact_pending();
+                if (limit_reached())
+                    co_return;
             }
         }
     };
 
     auto flush_pending_all = [&]() -> folly::coro::AsyncGenerator<DataChunk> {
         while (pending_count() > 0) {
+            if (limit_reached())
+                co_return;
             const size_t n = std::min(pending_count(), budget);
             co_yield emit(n);
             compact_pending();
+            if (limit_reached())
+                co_return;
         }
     };
 
@@ -941,6 +1040,8 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
         const size_t rows = slice->numRows();
         if (rows == 0)
             continue;
+        if (limit_reached())
+            co_return;
 
         if (input_buffer.count + rows > buffer_cap) {
             if (unexpanded_begin < input_buffer.count) {
@@ -948,20 +1049,36 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
                 while (auto chunk = co_await chunks.next())
                     co_yield std::move(*chunk);
                 unexpanded_begin = input_buffer.count;
+                if (limit_reached())
+                    co_return;
             }
             auto chunks = flush_pending_all();
             while (auto chunk = co_await chunks.next())
                 co_yield std::move(*chunk);
+            if (limit_reached())
+                co_return;
             reset_buffer();
         }
 
         appendSliceToBuffer(*slice, input_buffer, buffer_src_ids);
 
-        if (input_buffer.count - unexpanded_begin >= batch_rows || input_buffer.count >= buffer_cap) {
+        if (incremental_limit) {
+            while (unexpanded_begin < input_buffer.count && !limit_reached()) {
+                const size_t end = std::min(input_buffer.count, unexpanded_begin + batch_rows);
+                auto chunks = expand_and_append(unexpanded_begin, end);
+                while (auto chunk = co_await chunks.next())
+                    co_yield std::move(*chunk);
+                unexpanded_begin = end;
+            }
+            if (limit_reached())
+                co_return;
+        } else if (input_buffer.count - unexpanded_begin >= batch_rows || input_buffer.count >= buffer_cap) {
             auto chunks = expand_and_append(unexpanded_begin, input_buffer.count);
             while (auto chunk = co_await chunks.next())
                 co_yield std::move(*chunk);
             unexpanded_begin = input_buffer.count;
+            if (limit_reached())
+                co_return;
         }
 
         // Every edge referencing the buffer is now pending and will be emitted
@@ -971,15 +1088,21 @@ folly::coro::AsyncGenerator<DataChunk> ExpandPhysicalOp::executeChunk() {
             auto chunks = flush_pending_all();
             while (auto chunk = co_await chunks.next())
                 co_yield std::move(*chunk);
+            if (limit_reached())
+                co_return;
             reset_buffer();
         }
     }
 
+    if (limit_reached())
+        co_return;
     if (unexpanded_begin < input_buffer.count) {
         auto chunks = expand_and_append(unexpanded_begin, input_buffer.count);
         while (auto chunk = co_await chunks.next())
             co_yield std::move(*chunk);
         unexpanded_begin = input_buffer.count;
+        if (limit_reached())
+            co_return;
     }
     auto chunks = flush_pending_all();
     while (auto chunk = co_await chunks.next())
@@ -1586,7 +1709,9 @@ void ExpandPhysicalOp::explain(ExplainNode& node, const ExplainContext& ctx) con
     node.details.push_back("dst=" + explainVariableName(dst_var_));
     if (!edge_var_.empty())
         node.details.push_back("edge=" + explainVariableName(edge_var_));
-    if (all_edge_labels_ || !label_filters_.has_value()) {
+    if (full_edge_scan_ && !full_scan_labels_.empty() && !all_edge_labels_) {
+        node.details.push_back("labels=[" + explainEdgeLabelList(full_scan_labels_, ctx) + "]");
+    } else if (all_edge_labels_ || !label_filters_.has_value()) {
         node.details.push_back("labels=<any>");
     } else {
         node.details.push_back("labels=[" + explainEdgeLabelList(*label_filters_, ctx) + "]");
