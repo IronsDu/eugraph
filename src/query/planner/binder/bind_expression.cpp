@@ -448,28 +448,12 @@ std::optional<BoundExpression> Binder::bindExpression(const cypher::Expression& 
                         }
                     }
 
-                    // A user-defined property named id/src_id/dst_id/label_id
-                    // takes precedence over the historical structural-field
-                    // fallback below. Internal ids remain available through
-                    // id(r); property access must behave like a normal
-                    // user property when the edge label declares it.
-                    if (!prop_ref->candidates.empty()) {
-                        prop_ref->result_type = merged;
-                        return BoundExpression(std::move(prop_ref));
-                    }
-
-                    // Structural fields of EdgeValue (fallback when no edge
-                    // label declares a property with this name).
-                    if (ptr->property == "id" || ptr->property == "src_id" || ptr->property == "dst_id") {
-                        prop_ref->result_type = BoundType::Int64();
-                        return BoundExpression(std::move(prop_ref));
-                    }
-                    if (ptr->property == "label_id") {
-                        prop_ref->result_type = BoundType::Int64();
-                        return BoundExpression(std::move(prop_ref));
-                    }
-
-                    prop_ref->result_type = BoundType::Any();
+                    // Relationship properties are weak: the name is always a
+                    // property access, regardless of whether any edge label
+                    // currently declares it. A missing property evaluates to
+                    // null; internal ids use id(r), never a structural-field
+                    // fallback.
+                    prop_ref->result_type = prop_ref->candidates.empty() ? BoundType::Any() : merged;
                     return BoundExpression(std::move(prop_ref));
                 }
 

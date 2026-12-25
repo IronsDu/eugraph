@@ -165,15 +165,15 @@ MATCH (n) RETURN n::Employee
 > `Label 'City' has no property 'name'`；请使用 `n.name`（跨标签弱读取）或
 > `n::Place.name`（强类型读取主标签）。`DESCRIBE LABEL City` 也不会再显示字段。
 
-### 边属性与结构字段
+### 关系属性（弱模式）
 
-`r.id`、`r.src_id`、`r.dst_id`、`r.label_id` 首先按普通边属性解析：如果 catalog 中
-存在声明同名属性的 edge label，就按普通边属性（与顶点相同的候选解析规则）读取，
-不再被内部结构字段遮蔽。内部关系 id 仍用 `id(r)` 获取。
+关系类型不约束实例的属性集合：同一关系类型的不同实例可以拥有不同的属性（与 Neo4j
+的弱模式一致）。因此 `r.id`、`r.src_id`、`r.dst_id`、`r.label_id` 始终是普通的
+属性访问，实例没有对应属性时返回 `null`；不存在“按 catalog 声明切换成结构字段”的
+fallback。catalog 只用于解析属性候选和生成读取计划，不决定属性访问的语义。
 
-只有所有 edge label 都没有声明同名属性时，才保留历史的结构字段 fallback
-（`id` / `src_id` / `dst_id` / `label_id`）；这属于兼容性回退，不应作为新的
-Cypher 语义依赖。
+关系内部 id 使用 `id(r)`；端点使用 `startNode(r)` / `endNode(r)`；关系类型使用
+`type(r)`。旧查询若用 `r.id` 读取内部 edge id，需要迁移为 `id(r)`。
 
 ### WITH — 中间投影
 
