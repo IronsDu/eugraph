@@ -4760,6 +4760,32 @@ TEST_F(QueryExecutorTest, PropertyNamedIdWorksWithInlineFilter) {
     EXPECT_EQ(noResult.rows.size(), 0);
 }
 
+TEST_F(QueryExecutorTest, EdgePropertyNamedIdReturnsStoredValue) {
+    // Relationship property named "id" must not be shadowed by the
+    // historical r.id structural fallback when the edge label declares it.
+    PropertyDef id_prop{0, "id", PropertyType::INT64, false, std::nullopt};
+    auto edge_label = blockingWait(async_meta_->createEdgeLabel("EDGE_ID_PROP", {id_prop}));
+    ASSERT_NE(edge_label, INVALID_EDGE_LABEL_ID);
+    ASSERT_TRUE(blockingWait(async_data_->createEdgeLabel(edge_label)));
+
+    QueryExecutor executor(*async_data_, *async_meta_, *session_pool_, {});
+    executor.setSchemaGenerationTracker(schema_generations_);
+
+    auto create = execSync(executor, "CREATE (a:Person)-[:EDGE_ID_PROP {id: 100}]->(b:Person)");
+    ASSERT_TRUE(create.error.empty()) << create.error;
+
+    auto result =
+        execSync(executor, "MATCH ()-[r:EDGE_ID_PROP]->() WHERE r.id = 100 RETURN r.id AS id, id(r) AS internalId");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_EQ(result.rows[0].size(), 2u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 100);
+
+    auto internal_id = std::get<int64_t>(result.rows[0][1]);
+    EXPECT_GT(internal_id, 0);
+    EXPECT_NE(internal_id, 100);
+}
+
 // ==================== CreateEdge With Edge Index ====================
 
 TEST_F(QueryExecutorTest, CreateEdgeMaintainsIndex) {

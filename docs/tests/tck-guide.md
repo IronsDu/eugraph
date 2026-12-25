@@ -14,7 +14,9 @@ EuGraph 使用 [openCypher TCK](https://github.com/opencypher/openCypher/tree/ma
 摘要缓存失效的 Cypher 可见结果；`exists-pattern-predicate.feature` 覆盖
 `EXISTS((pattern))` 语法、裸模式谓词以及量词列表中的模式谓词（期望值已对 Neo4j 核验）；
 `relationship-label-predicates.feature` 覆盖关系模式端点 `WHERE` label 谓词与
-`LIMIT`/`ORDER BY` 的语义（#445，期望值已对 Neo4j 核验）。
+`LIMIT`/`ORDER BY` 的语义（#445，期望值已对 Neo4j 核验）；
+`edge-property-id.feature` 覆盖已匹配边的用户属性 `id` / `src_id` 优先于历史结构字段
+fallback 的语义（期望值已对 Neo4j 核验）。
 
 ## 构建
 

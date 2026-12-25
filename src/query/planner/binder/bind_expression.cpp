@@ -426,16 +426,6 @@ std::optional<BoundExpression> Binder::bindExpression(const cypher::Expression& 
                     prop_ref->object = std::move(*obj);
                     prop_ref->property_name = ptr->property;
 
-                    // Structural fields of EdgeValue
-                    if (ptr->property == "id" || ptr->property == "src_id" || ptr->property == "dst_id") {
-                        prop_ref->result_type = BoundType::Int64();
-                        return BoundExpression(std::move(prop_ref));
-                    }
-                    if (ptr->property == "label_id") {
-                        prop_ref->result_type = BoundType::Int64();
-                        return BoundExpression(std::move(prop_ref));
-                    }
-
                     // Extract variable name for property requirement pushdown
                     std::optional<std::string> var_name;
                     if (std::holds_alternative<BoundColumnRef>(prop_ref->object))
@@ -457,7 +447,29 @@ std::optional<BoundExpression> Binder::bindExpression(const cypher::Expression& 
                             }
                         }
                     }
-                    prop_ref->result_type = prop_ref->candidates.empty() ? BoundType::Any() : merged;
+
+                    // A user-defined property named id/src_id/dst_id/label_id
+                    // takes precedence over the historical structural-field
+                    // fallback below. Internal ids remain available through
+                    // id(r); property access must behave like a normal
+                    // user property when the edge label declares it.
+                    if (!prop_ref->candidates.empty()) {
+                        prop_ref->result_type = merged;
+                        return BoundExpression(std::move(prop_ref));
+                    }
+
+                    // Structural fields of EdgeValue (fallback when no edge
+                    // label declares a property with this name).
+                    if (ptr->property == "id" || ptr->property == "src_id" || ptr->property == "dst_id") {
+                        prop_ref->result_type = BoundType::Int64();
+                        return BoundExpression(std::move(prop_ref));
+                    }
+                    if (ptr->property == "label_id") {
+                        prop_ref->result_type = BoundType::Int64();
+                        return BoundExpression(std::move(prop_ref));
+                    }
+
+                    prop_ref->result_type = BoundType::Any();
                     return BoundExpression(std::move(prop_ref));
                 }
 

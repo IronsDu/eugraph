@@ -165,6 +165,16 @@ MATCH (n) RETURN n::Employee
 > `Label 'City' has no property 'name'`；请使用 `n.name`（跨标签弱读取）或
 > `n::Place.name`（强类型读取主标签）。`DESCRIBE LABEL City` 也不会再显示字段。
 
+### 边属性与结构字段
+
+`r.id`、`r.src_id`、`r.dst_id`、`r.label_id` 首先按普通边属性解析：如果 catalog 中
+存在声明同名属性的 edge label，就按普通边属性（与顶点相同的候选解析规则）读取，
+不再被内部结构字段遮蔽。内部关系 id 仍用 `id(r)` 获取。
+
+只有所有 edge label 都没有声明同名属性时，才保留历史的结构字段 fallback
+（`id` / `src_id` / `dst_id` / `label_id`）；这属于兼容性回退，不应作为新的
+Cypher 语义依赖。
+
 ### WITH — 中间投影
 
 WITH 子句用于在查询中间进行投影、聚合、排序和过滤，类似于 RETURN 但会重置作用域（只有 WITH 列出的变量在后续子句中可见）。
