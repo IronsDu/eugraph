@@ -238,56 +238,30 @@ void ExpressionEvaluator::evalPropertyRef(const binder::BoundPropertyRef& ref, c
                 }
             }
         } else if (std::holds_alternative<EdgeKey>(ov)) {
-            const auto& ek = std::get<EdgeKey>(ov);
-            // Structural field access on topology-form edge (r.id, r.src_id,
-            // r.dst_id, r.label_id). Avoids forcing ConstructEdge when only
-            // the structural id is needed.
-            if (ref.candidates.empty() && !ref.property_name.empty()) {
-                if (ref.property_name == "id") {
-                    r = Value(static_cast<int64_t>(ek.id));
-                } else if (ref.property_name == "src_id") {
-                    r = Value(static_cast<int64_t>(ek.src_id));
-                } else if (ref.property_name == "dst_id") {
-                    r = Value(static_cast<int64_t>(ek.dst_id));
-                } else if (ref.property_name == "label_id") {
-                    r = Value(static_cast<int64_t>(ek.label_id));
-                }
-            }
+            // A topology-form edge carries no user properties. If the catalog
+            // resolved candidates, ProjectionExtract materializes the edge or
+            // the requested property before this expression sees an EdgeKey.
+            // An unresolved name is therefore just a missing property (null);
+            // internal ids are only available through id(r).
         } else if (std::holds_alternative<EdgeValuePtr>(ov)) {
             const auto& edge = (*std::get<EdgeValuePtr>(ov));
             if (edge.deleted)
                 throw std::runtime_error("EntityNotFound: DeletedEntityAccess");
             // When the property wasn't resolved at bind time (candidates empty),
-            // look it up by name at runtime. User-defined properties take
-            // precedence over structural fields — otherwise a user property
-            // named "id" would always be shadowed by the internal edge id.
+            // look it up by name at runtime. A missing user property is null;
+            // there is no structural-field fallback.
             if (ref.candidates.empty() && !ref.property_name.empty()) {
-                bool resolved = false;
                 if (edge.properties.has_value()) {
                     const EdgeLabelDef* eldef = findEdgeLabelDef(edge.label_id);
                     if (eldef) {
                         for (const auto& pd : eldef->properties) {
                             if (pd.name == ref.property_name && pd.id < edge.properties->size()) {
                                 const auto& pv = (*edge.properties)[pd.id];
-                                if (pv.has_value()) {
+                                if (pv.has_value())
                                     r = pvToValue(*pv);
-                                    resolved = true;
-                                }
                                 break;
                             }
                         }
-                    }
-                }
-                // Fall back to structural fields only if no user property matches.
-                if (!resolved) {
-                    if (ref.property_name == "id") {
-                        r = Value(static_cast<int64_t>(edge.id));
-                    } else if (ref.property_name == "src_id") {
-                        r = Value(static_cast<int64_t>(edge.src_id));
-                    } else if (ref.property_name == "dst_id") {
-                        r = Value(static_cast<int64_t>(edge.dst_id));
-                    } else if (ref.property_name == "label_id") {
-                        r = Value(static_cast<int64_t>(edge.label_id));
                     }
                 }
             } else if (edge.properties.has_value()) {
@@ -566,15 +540,7 @@ void ExpressionEvaluator::evalDynamicPropertyRef(const binder::BoundDynamicPrope
             const auto& edge = (*std::get<EdgeValuePtr>(ov));
             if (edge.deleted)
                 throw std::runtime_error("EntityNotFound: DeletedEntityAccess");
-            if (ref.property == "id") {
-                r = Value(static_cast<int64_t>(edge.id));
-            } else if (ref.property == "src_id") {
-                r = Value(static_cast<int64_t>(edge.src_id));
-            } else if (ref.property == "dst_id") {
-                r = Value(static_cast<int64_t>(edge.dst_id));
-            } else if (ref.property == "label_id") {
-                r = Value(static_cast<int64_t>(edge.label_id));
-            } else if (edge.properties.has_value()) {
+            if (edge.properties.has_value()) {
                 const auto& props = *edge.properties;
                 if (eval_ctx_.catalog) {
                     const auto* eldef = eval_ctx_.catalog->lookupEdgeLabel(edge.label_id);

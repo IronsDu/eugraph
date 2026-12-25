@@ -165,6 +165,16 @@ MATCH (n) RETURN n::Employee
 > `Label 'City' has no property 'name'`；请使用 `n.name`（跨标签弱读取）或
 > `n::Place.name`（强类型读取主标签）。`DESCRIBE LABEL City` 也不会再显示字段。
 
+### 关系属性（弱模式）
+
+关系类型不约束实例的属性集合：同一关系类型的不同实例可以拥有不同的属性（与 Neo4j
+的弱模式一致）。因此 `r.id`、`r.src_id`、`r.dst_id`、`r.label_id` 始终是普通的
+属性访问，实例没有对应属性时返回 `null`；不存在“按 catalog 声明切换成结构字段”的
+fallback。catalog 只用于解析属性候选和生成读取计划，不决定属性访问的语义。
+
+关系内部 id 使用 `id(r)`；端点使用 `startNode(r)` / `endNode(r)`；关系类型使用
+`type(r)`。旧查询若用 `r.id` 读取内部 edge id，需要迁移为 `id(r)`。
+
 ### WITH — 中间投影
 
 WITH 子句用于在查询中间进行投影、聚合、排序和过滤，类似于 RETURN 但会重置作用域（只有 WITH 列出的变量在后续子句中可见）。

@@ -329,6 +329,9 @@ PathElementPropertyDemand
   `LoadVertexPropCoalesce`（多 label），**不会**重写成 edge 的 `src_id`/`dst_id`
   （否则 933 会变成内部顶点 id）。`endpointId` 纯函数只保留给内部结构化身份用途，
   不用于用户 `.id` 语义。
+- 关系上的 `r.id` / `r.src_id` / `r.dst_id` / `r.label_id` 同样是普通的弱模式属性
+  访问；内部 edge id 用 `id(r)`，端点用 `startNode`/`endNode`，关系类型用
+  `type(r)`。不存在按 catalog 声明回退到结构字段的路径。
 - `Project` 只做行保持的列计算；它不读属性、不做过滤/join。
 - `ProjectionExtract` 只加载；它可以消费 `VertexRef` 列（端点或普通顶点），
   按 `LoadVertexProp` / `LoadVertexPropCoalesce` 批量、按 VertexId 去重。

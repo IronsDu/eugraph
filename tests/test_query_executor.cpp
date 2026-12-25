@@ -4760,6 +4760,63 @@ TEST_F(QueryExecutorTest, PropertyNamedIdWorksWithInlineFilter) {
     EXPECT_EQ(noResult.rows.size(), 0);
 }
 
+TEST_F(QueryExecutorTest, EdgePropertyNamedIdReturnsStoredValue) {
+    // Relationship properties are weak per instance: r.id is always a
+    // property access, never a structural id.
+    PropertyDef id_prop{0, "id", PropertyType::INT64, false, std::nullopt};
+    auto edge_label = blockingWait(async_meta_->createEdgeLabel("EDGE_ID_PROP", {id_prop}));
+    ASSERT_NE(edge_label, INVALID_EDGE_LABEL_ID);
+    ASSERT_TRUE(blockingWait(async_data_->createEdgeLabel(edge_label)));
+
+    QueryExecutor executor(*async_data_, *async_meta_, *session_pool_, {});
+    executor.setSchemaGenerationTracker(schema_generations_);
+
+    auto create = execSync(executor, "CREATE (a:Person)-[:EDGE_ID_PROP {id: 100}]->(b:Person)");
+    ASSERT_TRUE(create.error.empty()) << create.error;
+
+    auto result =
+        execSync(executor, "MATCH ()-[r:EDGE_ID_PROP]->() WHERE r.id = 100 RETURN r.id AS id, id(r) AS internalId");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_EQ(result.rows[0].size(), 2u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 100);
+
+    auto internal_id = std::get<int64_t>(result.rows[0][1]);
+    EXPECT_GT(internal_id, 0);
+    EXPECT_NE(internal_id, 100);
+
+    // Another instance of the same type has no id property: it returns null.
+    auto create_missing = execSync(executor, "CREATE (c:Person)-[:EDGE_ID_PROP]->(d:Person)");
+    ASSERT_TRUE(create_missing.error.empty()) << create_missing.error;
+    auto mixed = execSync(executor, "MATCH ()-[r:EDGE_ID_PROP]->() RETURN r.id AS id");
+    ASSERT_TRUE(mixed.error.empty()) << mixed.error;
+    ASSERT_EQ(mixed.rows.size(), 2u);
+    int property_values = 0;
+    int null_values = 0;
+    for (const auto& row : mixed.rows) {
+        if (std::holds_alternative<std::monostate>(row[0]))
+            ++null_values;
+        else if (std::holds_alternative<int64_t>(row[0]) && std::get<int64_t>(row[0]) == 100)
+            ++property_values;
+    }
+    EXPECT_EQ(property_values, 1);
+    EXPECT_EQ(null_values, 1);
+}
+
+TEST_F(QueryExecutorTest, EdgeIdWithoutDeclaredPropertyIsNull) {
+    auto create = execSync(*executor_, "CREATE (a:Person)-[:KNOWS]->(b:Person)");
+    ASSERT_TRUE(create.error.empty()) << create.error;
+
+    auto result =
+        execSync(*executor_, "MATCH ()-[r:KNOWS]->() RETURN r.id AS id, id(r) AS internalId, r['id'] AS dynamicId");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_EQ(result.rows[0].size(), 3u);
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(result.rows[0][0]));
+    EXPECT_TRUE(std::holds_alternative<int64_t>(result.rows[0][1]));
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(result.rows[0][2]));
+}
+
 // ==================== CreateEdge With Edge Index ====================
 
 TEST_F(QueryExecutorTest, CreateEdgeMaintainsIndex) {
@@ -11615,7 +11672,7 @@ TEST_F(QueryExecutorTest, CreateEdgeEidMonotonic) {
         auto r = execSync(*executor_, "CREATE (a:Person)-[:KNOWS]->(b:Person)");
         ASSERT_TRUE(r.error.empty()) << r.error;
     }
-    auto edges = execSync(*executor_, "MATCH ()-[r:KNOWS]->() RETURN r ORDER BY r.id");
+    auto edges = execSync(*executor_, "MATCH ()-[r:KNOWS]->() RETURN r ORDER BY id(r)");
     ASSERT_EQ(edges.rows.size(), 3u);
     for (size_t i = 1; i < edges.rows.size(); ++i) {
         auto prev = (*std::get<EdgeValuePtr>(edges.rows[i - 1][0])).id;
@@ -11737,12 +11794,12 @@ TEST_F(QueryExecutorTest, OrderByEdgeId) {
     for (int i = 0; i < 3; ++i)
         execSync(*executor_, "CREATE (a:Person)-[:KNOWS]->(b:Person)");
 
-    // Verify r.id returns correct int64_t values
-    auto ids = execSync(*executor_, "MATCH ()-[r:KNOWS]->() RETURN r.id ORDER BY r.id");
+    // Verify id(r) returns correct int64_t values
+    auto ids = execSync(*executor_, "MATCH ()-[r:KNOWS]->() RETURN id(r) ORDER BY id(r)");
     ASSERT_EQ(ids.rows.size(), 3u);
     for (auto& row : ids.rows) {
         EXPECT_TRUE(std::holds_alternative<int64_t>(row[0]))
-            << "r.id should be int64_t, got variant index " << row[0].index();
+            << "id(r) should be int64_t, got variant index " << row[0].index();
     }
     // SetUp reserves a 100-edge buffer, so the three CREATEs allocate three
     // consecutive ids starting at 101. Don't hardcode 1/2/3 — verify the

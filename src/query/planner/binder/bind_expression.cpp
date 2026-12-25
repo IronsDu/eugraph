@@ -426,16 +426,6 @@ std::optional<BoundExpression> Binder::bindExpression(const cypher::Expression& 
                     prop_ref->object = std::move(*obj);
                     prop_ref->property_name = ptr->property;
 
-                    // Structural fields of EdgeValue
-                    if (ptr->property == "id" || ptr->property == "src_id" || ptr->property == "dst_id") {
-                        prop_ref->result_type = BoundType::Int64();
-                        return BoundExpression(std::move(prop_ref));
-                    }
-                    if (ptr->property == "label_id") {
-                        prop_ref->result_type = BoundType::Int64();
-                        return BoundExpression(std::move(prop_ref));
-                    }
-
                     // Extract variable name for property requirement pushdown
                     std::optional<std::string> var_name;
                     if (std::holds_alternative<BoundColumnRef>(prop_ref->object))
@@ -457,6 +447,12 @@ std::optional<BoundExpression> Binder::bindExpression(const cypher::Expression& 
                             }
                         }
                     }
+
+                    // Relationship properties are weak: the name is always a
+                    // property access, regardless of whether any edge label
+                    // currently declares it. A missing property evaluates to
+                    // null; internal ids use id(r), never a structural-field
+                    // fallback.
                     prop_ref->result_type = prop_ref->candidates.empty() ? BoundType::Any() : merged;
                     return BoundExpression(std::move(prop_ref));
                 }
