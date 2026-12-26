@@ -69,7 +69,8 @@ PhysicalPlanner::planIndexJoin(binder::BoundIndexJoinOp& ij, IAsyncGraphDataStor
             ch = std::make_unique<ExpandPhysicalOp>(
                 cv, nx, e.edge_variable, e.edge_label_ids, rd(e.direction), store, std::move(in), ct, std::move(ch),
                 std::unordered_map<LabelId, std::vector<uint16_t>>{}, std::vector<uint16_t>{}, dl, false, false, -1, -1,
-                std::vector<EdgeLabelId>{}, false, false, false, false, optimizer::kUnknownDstLabelFetchBudget);
+                std::vector<EdgeLabelId>{}, false, false, false, false, optimizer::kUnknownDstLabelFetchBudget,
+                ctx.read_only);
             cv = std::move(nx);
         }
         ch->setOutputSchema(cs, ct);
@@ -114,7 +115,8 @@ PhysicalPlanner::planIndexJoin(binder::BoundIndexJoinOp& ij, IAsyncGraphDataStor
             ch = std::make_unique<ExpandPhysicalOp>(
                 cv, nx, e.edge_variable, e.edge_label_ids, rd(e.direction), store, std::move(in), ct, std::move(ch),
                 std::unordered_map<LabelId, std::vector<uint16_t>>{}, std::vector<uint16_t>{}, dl, false, false, -1, -1,
-                std::vector<EdgeLabelId>{}, false, false, false, false, optimizer::kUnknownDstLabelFetchBudget);
+                std::vector<EdgeLabelId>{}, false, false, false, false, optimizer::kUnknownDstLabelFetchBudget,
+                ctx.read_only);
             cv = std::move(nx);
         }
         ch->setOutputSchema(cs, ct);

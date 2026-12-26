@@ -4,11 +4,13 @@
 #include "query/dataset/data_chunk.hpp"
 #include "query/optimizer/analysis/expand_pushed_predicate.hpp"
 #include "query/parser/ast.hpp"
+#include "query/physical_plan/memory/memory_tracker.hpp"
 #include "query/physical_plan/operator/topn_boundary_state.hpp"
 #include "query/physical_plan/physical_operator_base.hpp"
 #include "query/planner/bound_type.hpp"
 #include "storage/data/i_async_graph_data_store.hpp"
 
+#include <folly/container/F14Map.h>
 #include <folly/coro/AsyncGenerator.h>
 
 #include <atomic>
@@ -32,7 +34,7 @@ public:
                      std::vector<uint16_t> edge_prop_ids, std::vector<LabelId> dst_label_ids, bool dst_bound,
                      bool edge_bound, int dst_col_idx, int edge_col_idx, std::vector<EdgeLabelId> full_scan_labels,
                      bool full_edge_scan, bool neighbor_cache, bool all_edge_labels, bool probe_bound_dst,
-                     uint64_t dst_label_fetch_budget)
+                     uint64_t dst_label_fetch_budget, bool read_only)
         : src_var_(std::move(src_var)), dst_var_(std::move(dst_var)), edge_var_(std::move(edge_var)),
           label_filters_(std::move(label_filters)), direction_(direction), store_(store),
           input_schema_(std::move(input_schema)), output_types_(std::move(output_types)), child_(std::move(child)),
@@ -63,6 +65,7 @@ public:
                 }
             }
         }
+        initDstLabelMemo(read_only);
     }
 
     folly::coro::AsyncGenerator<DataChunk> executeChunk() override;
@@ -129,6 +132,14 @@ public:
     /// Chunks whose destination-label test was answered from the per-operator
     /// label memo instead of re-scanning the label. Proves the memo is live.
     static uint64_t labelScanMemoHitCount() noexcept;
+    /// Diagnostics for the fetch path's cross-chunk destination-label memo:
+    /// destinations actually sent to storage, destinations answered from the
+    /// memo, admitted entries, and operators whose memo stopped growing at its
+    /// entry/memory budget.
+    static uint64_t labelFetchLookupCount() noexcept;
+    static uint64_t labelFetchMemoHitCount() noexcept;
+    static uint64_t labelFetchMemoEntryCount() noexcept;
+    static uint64_t labelFetchMemoOverflowCount() noexcept;
     static void resetLabelFilterCounts() noexcept;
 
     /// Diagnostics: rows that could not be answered from the destination probe
@@ -178,6 +189,16 @@ private:
     /// Apply dst_label_ids_ to `list` in place. Shared by the normal path and
     /// the neighbour-cache path (which fills the cache with filtered entries).
     folly::coro::Task<void> filterDstLabels(std::vector<EdgeEntryScratch>& list);
+
+    /// Configure the fetch-path destination-label memo. Only a read-only
+    /// statement may memoise label membership: its execution holds one read
+    /// snapshot, so a destination's labels cannot change under the memo.
+    void initDstLabelMemo(bool read_only);
+
+    /// Admit one destination membership result if the operator's entry/memory
+    /// budget allows it. Once the budget is reached the memo stops growing and
+    /// later destinations keep using the normal per-chunk fetch.
+    void rememberDstLabelMemo(VertexId vid, uint8_t matched);
 
     /// Evaluate the optimizer-provided destination-property descriptor on the
     /// current edge list. Reads the coalesce candidates in one batch, drops
@@ -329,6 +350,21 @@ private:
     std::unordered_map<LabelId, std::unordered_set<VertexId>> label_scan_memo_;
     size_t label_scan_memo_vids_ = 0;
     static constexpr size_t kMaxMemoisedLabelVids = 65'536;
+
+    /// Bounded per-operator destination-label membership memo for the fetch
+    /// path. The value is the final conjunction for this operator's fixed
+    /// dst_label_ids_, not a query result; it lives only for this operator
+    /// instance (thus only for the current query). It is enabled only for
+    /// read-only statements so label membership is stable for the whole
+    /// execution. Entries are charged to the query/global MemoryTracker.
+    bool dst_label_memo_enabled_ = false;
+    bool dst_label_memo_growth_stopped_ = false;
+    bool dst_label_memo_memory_ready_ = false;
+    size_t dst_label_memo_max_entries_ = 0;
+    folly::F14FastMap<VertexId, uint8_t> dst_label_memo_;
+    MemoryReservation dst_label_memo_memory_;
+    uint64_t dst_label_memo_hits_ = 0;
+    uint64_t label_fetch_lookups_ = 0;
     /// Memo budget, overridable per process so tests can force the uncached
     /// branch (that label then keeps the pre-memo per-chunk scan).
     static size_t maxMemoisedLabelVids();
@@ -336,6 +372,10 @@ private:
     static std::atomic<uint64_t> label_fetch_count_;
     static std::atomic<uint64_t> label_scan_count_;
     static std::atomic<uint64_t> label_scan_memo_hit_count_;
+    static std::atomic<uint64_t> label_fetch_lookup_count_;
+    static std::atomic<uint64_t> label_fetch_memo_hit_count_;
+    static std::atomic<uint64_t> label_fetch_memo_entry_count_;
+    static std::atomic<uint64_t> label_fetch_memo_overflow_count_;
     static std::atomic<uint64_t> probe_fallback_count_;
     static std::atomic<uint64_t> output_chunk_count_;
     static std::atomic<uint64_t> output_budget_hit_count_;

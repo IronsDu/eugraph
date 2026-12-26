@@ -35,7 +35,7 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                         v.src_variable, v.dst_variable, v.edge_variable, std::nullopt, v.direction, store, Schema{},
                         std::move(output_types), nullptr, std::unordered_map<LabelId, std::vector<uint16_t>>{},
                         std::vector<uint16_t>{}, v.dst_label_ids, false, false, -1, -1, full->second, true, false,
-                        v.all_edge_labels, false, dst_label_fetch_budget);
+                        v.all_edge_labels, false, dst_label_fetch_budget, ctx.read_only);
                     result->setEvalContext(ctx.eval_ctx);
                     // Schema is [src, edge, dst]; publish the binder slots that
                     // correspond to those three bindings (the leaf has no child
@@ -129,7 +129,7 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                     std::move(child_schema), std::vector<binder::BoundType>(output_types), std::move(child_op),
                     std::unordered_map<LabelId, std::vector<uint16_t>>{}, std::vector<uint16_t>{}, v.dst_label_ids,
                     dst_bound, edge_bound, dst_existing, edge_existing, std::vector<EdgeLabelId>{}, false,
-                    cache_neighbors, all_edge_labels, v.probe_bound_dst, dst_label_fetch_budget);
+                    cache_neighbors, all_edge_labels, v.probe_bound_dst, dst_label_fetch_budget, ctx.read_only);
                 ExpandPhysicalOp* expand_op = result.get();
                 if (!dst_bound) {
                     // Destination-property pre-filter descriptor. The Filter
