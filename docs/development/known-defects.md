@@ -5,7 +5,7 @@
 >
 > 来源复盘见 Git 历史。
 >
-> **状态总览（更新至 2026-12-20）**：
+> **状态总览（更新至 2026-12-26）**：
 >
 > | # | 缺陷 | 状态 |
 > |---|---|---|
@@ -22,7 +22,7 @@
 > | 11 | PROFILE + 并发崩溃 | ✅ 已修复（2026-11-12） |
 > | 12 | `DISTINCT`/`LIMIT` 顺序（#335 根因） | ✅ 已修复（2026-11-29） |
 > | 13 | 零或多跳 VLE lowering 丢谓词 | ✅ 已修复（2026-11-29） |
-> | 14 | dynamic-key IndexJoin 缺 source key 列导致规划失败（#345） | ⏳ 待办 |
+> | 14 | dynamic-key IndexJoin 缺 source key 列导致规划失败（#345） | ✅ 已修复（#345 / PR #380，2026-12-13） |
 > | 15 | 批量导入 RPC 超时/断连后的重复边风险（#392 后续） | ⏳ 待办（需幂等标识） |
 > | 16 | 批量导入失败的首个 WT_ROLLBACK 丢失，loader 收到 Unknown/22 不重试 | ✅ 已修复（adjacency 写路径未经过 GraphSession 粘错；Issue #401） |
 >
@@ -462,7 +462,7 @@ c9 则从 ~25.7 s 降到 ~1.7 s（反向重写对 c9 的计划是有害的）。
 规则/代价候选重新实现（保持源侧谓词与索引），见
 `roadmap.md` §3 待办。
 
-## 14. dynamic-key IndexJoin 在 source 子树不含 key 列时规划失败 —— 待办（#345）
+## 14. dynamic-key IndexJoin 在 source 子树不含 key 列时规划失败 —— 已修复（#345 / PR #380，2026-12-13）
 
 **现象**：`GenerateIndexJoinRule` 对 dynamic-key 形状选出 `BoundIndexJoinOp`，但
 `PhysicalPlanner::planIndexJoin` 在规划期直接失败，查询与 `EXPLAIN` 都返回
@@ -484,8 +484,16 @@ RETURN c.name AS n LIMIT 1
 `dynamic_key = true`、`dynamic_key_variable = col->name`，没有校验该列由 chain 的
 source 子树输出；lowering 找不到该列即失败。
 
-**修法方向**：规则在产候选前校验 dynamic key 列在 source 子树 schema 中；否则不产候选，
-退回 generic plan。补两个复现形态的 EXPLAIN/执行回归（理想情况还应验证回退后结果正确）。
+**修复**（commit `9d06641d`，PR #380）：
+
+- `chainDbg` 现在把最内层 Expand 的直接 child group 作为 IndexJoin 的 source 子树
+  （不再越过其上的 Project/Filter/Distinct 去选底层 scan）；
+- `GenerateIndexJoinRule::substitute` 在产候选前检查 `source_variable` 与
+  `dynamic_key_variable` 都在该 source 子树的 LogProp columns 中；否则拒绝候选，
+  保留 generic forward plan；
+- 回归：`GenerateIndexJoinRuleTest.RejectsDynamicKeyMissingFromSourceSchema`
+  （以及有效 Project source 候选测试）。提交时复核 `optimizer_tests` 238/238、
+  `query_executor_tests` 766/766，两个 #345 复现查询 EXPLAIN/执行均正常。
 
 **影响面**：正确性/可用性（optimizer 规则），不是性能项；与 R8 dynamic-key fallback 收敛相关。
 
