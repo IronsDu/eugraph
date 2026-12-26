@@ -289,6 +289,67 @@ protected:
         ASSERT_TRUE(sync_data_->insertEdge(txn, 6, 5, 2, LIVES_IN_LABEL, {}));
         ASSERT_TRUE(sync_data_->commitTransaction(txn));
     }
+
+    // ---- destination-label membership memo fixtures (#443) ----
+    struct DstLabelMemoLabels {
+        LabelId src = INVALID_LABEL_ID;
+        LabelId a = INVALID_LABEL_ID;
+        LabelId b = INVALID_LABEL_ID;
+        EdgeLabelId edge = INVALID_EDGE_LABEL_ID;
+    };
+
+    DstLabelMemoLabels createDstLabelMemoLabels() {
+        DstLabelMemoLabels labels;
+        labels.src = blockingWait(async_meta_->createLabel("TckMemoSrc"));
+        labels.a = blockingWait(async_meta_->createLabel("TckMemoA"));
+        labels.b = blockingWait(async_meta_->createLabel("TckMemoB"));
+        labels.edge = blockingWait(async_meta_->createEdgeLabel("TCK_MEMO_E"));
+        EXPECT_NE(labels.src, INVALID_LABEL_ID);
+        EXPECT_NE(labels.a, INVALID_LABEL_ID);
+        EXPECT_NE(labels.b, INVALID_LABEL_ID);
+        EXPECT_NE(labels.edge, INVALID_EDGE_LABEL_ID);
+        blockingWait(async_data_->createLabel(labels.src));
+        blockingWait(async_data_->createLabel(labels.a));
+        blockingWait(async_data_->createLabel(labels.b));
+        blockingWait(async_data_->createEdgeLabel(labels.edge));
+        // Planning reads graph-open label counts. Keep the source small and the
+        // destinations broad so the forward Expand takes the fetch path.
+        async_meta_->setLabelVertexCount(labels.src, 10);
+        async_meta_->setLabelVertexCount(labels.a, 1000);
+        async_meta_->setLabelVertexCount(labels.b, 1000);
+        return labels;
+    }
+
+    /// Insert sources 1..source_count labelled TckMemoSrc and destination
+    /// vertices 201+i with the requested label sets. Every destination points
+    /// at every source with TCK_MEMO_E (so the query pattern `(f)<-[:E]-(x)`
+    /// expands from the source to the destination). With `dangling`, also add
+    /// edges from a vertex id that does not exist.
+    void insertDstLabelMemoGraph(const DstLabelMemoLabels& labels, size_t source_count,
+                                 const std::vector<std::vector<LabelId>>& destination_labels, bool dangling) {
+        auto txn = sync_data_->beginTransaction();
+        for (size_t f = 1; f <= source_count; ++f) {
+            std::vector<std::pair<LabelId, Properties>> lp = {{labels.src, Properties{}}};
+            ASSERT_TRUE(sync_data_->insertVertex(txn, static_cast<VertexId>(f), lp));
+        }
+        EdgeId eid = 1;
+        for (size_t i = 0; i < destination_labels.size(); ++i) {
+            const VertexId x = static_cast<VertexId>(201 + i);
+            std::vector<std::pair<LabelId, Properties>> lp;
+            lp.reserve(destination_labels[i].size());
+            for (LabelId label : destination_labels[i])
+                lp.push_back({label, Properties{}});
+            ASSERT_TRUE(sync_data_->insertVertex(txn, x, lp));
+            for (size_t f = 1; f <= source_count; ++f)
+                ASSERT_TRUE(sync_data_->insertEdge(txn, eid++, x, static_cast<VertexId>(f), labels.edge, {}));
+        }
+        if (dangling) {
+            constexpr VertexId kDangling = 999'999;
+            for (size_t f = 1; f <= source_count; ++f)
+                ASSERT_TRUE(sync_data_->insertEdge(txn, eid++, kDangling, static_cast<VertexId>(f), labels.edge, {}));
+        }
+        ASSERT_TRUE(sync_data_->commitTransaction(txn));
+    }
 };
 
 // Helper: drain prepareStream into ExecutionResult (replaces the old executeSync/executeAsync)
@@ -354,6 +415,30 @@ std::vector<std::string> collectStrings(const ExecutionResult& result, size_t co
             values.push_back(std::get<std::string>(row[column]));
     }
     return values;
+}
+
+/// Row-by-row comparison for the destination-label memo tests: they only
+/// project ids and nulls, so compare int64/null cells exactly.
+bool sameIdRows(const ExecutionResult& a, const ExecutionResult& b) {
+    if (a.rows.size() != b.rows.size())
+        return false;
+    for (size_t i = 0; i < a.rows.size(); ++i) {
+        if (a.rows[i].size() != b.rows[i].size())
+            return false;
+        for (size_t j = 0; j < a.rows[i].size(); ++j) {
+            const Value& av = a.rows[i][j];
+            const Value& bv = b.rows[i][j];
+            if (av.index() != bv.index())
+                return false;
+            if (std::holds_alternative<int64_t>(av)) {
+                if (std::get<int64_t>(av) != std::get<int64_t>(bv))
+                    return false;
+            } else if (!std::holds_alternative<std::monostate>(av)) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 std::string getExplainPlanText(QueryExecutor& executor, const std::string& query) {
@@ -8738,6 +8823,314 @@ TEST_F(QueryExecutorTest, DestinationLabelScanIsMemoisedAcrossChunks) {
         EXPECT_EQ(ExpandPhysicalOp::labelScanCount(), 10u) << "uncached branch must rescan per chunk";
         EXPECT_EQ(ExpandPhysicalOp::labelScanMemoHitCount(), 0u);
     }
+}
+
+TEST_F(QueryExecutorTest, ExpandDstLabelMemoReusesDestinationsAcrossChunks) {
+    auto labels = createDstLabelMemoLabels();
+    // Destination 201 has both labels; 202 misses B, 203 misses A, 204 has no
+    // label, and 999999 does not exist. Every source connects to all of them.
+    insertDstLabelMemoGraph(labels, 4, {{labels.a, labels.b}, {labels.a}, {labels.b}, std::vector<LabelId>{}},
+                            /*dangling=*/true);
+    const std::string query = "MATCH (f:TckMemoSrc)<-[:TCK_MEMO_E]-(x:TckMemoA:TckMemoB) "
+                              "RETURN id(f) AS fid, id(x) AS xid ORDER BY fid, xid";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("dstLabels=[TckMemoA:TckMemoB]"), std::string::npos) << plan;
+
+    ExecutionResult off_result;
+    {
+        ScopedEnvVar off("EUGRAPH_EXPAND_DST_LABEL_MEMO_OFF", "1");
+        ScopedEnvVar rows("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        off_result = execSync(*executor_, query);
+        ASSERT_TRUE(off_result.error.empty()) << off_result.error;
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchCount(), 4u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchLookupCount(), 4u * 5u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoHitCount(), 0u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 0u);
+    }
+
+    ExecutionResult on_result;
+    {
+        ScopedEnvVar rows("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        on_result = execSync(*executor_, query);
+        ASSERT_TRUE(on_result.error.empty()) << on_result.error;
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchCount(), 4u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchLookupCount(), 5u) << "only the first chunk may reach storage";
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 5u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoHitCount(), 15u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoOverflowCount(), 0u);
+    }
+
+    EXPECT_TRUE(sameIdRows(on_result, off_result));
+    ASSERT_EQ(on_result.rows.size(), 4u);
+    for (size_t i = 0; i < on_result.rows.size(); ++i) {
+        EXPECT_EQ(std::get<int64_t>(on_result.rows[i][0]), static_cast<int64_t>(i + 1));
+        EXPECT_EQ(std::get<int64_t>(on_result.rows[i][1]), 201);
+    }
+}
+
+TEST_F(QueryExecutorTest, ExpandDstLabelMemoHandlesDuplicateLabelPattern) {
+    auto labels = createDstLabelMemoLabels();
+    insertDstLabelMemoGraph(labels, 2, {{labels.a}, {labels.b}}, /*dangling=*/false);
+    // The binder deduplicates repeated labels; the memo still sees the fixed
+    // destination label set and must answer exactly like the uncached path.
+    const std::string query = "MATCH (f:TckMemoSrc)<-[:TCK_MEMO_E]-(x:TckMemoA:TckMemoA) "
+                              "RETURN id(f) AS fid, id(x) AS xid ORDER BY fid, xid";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("dstLabels=[TckMemoA]"), std::string::npos) << plan;
+
+    ExecutionResult off_result;
+    {
+        ScopedEnvVar off("EUGRAPH_EXPAND_DST_LABEL_MEMO_OFF", "1");
+        ScopedEnvVar rows("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        off_result = execSync(*executor_, query);
+        ASSERT_TRUE(off_result.error.empty()) << off_result.error;
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchLookupCount(), 4u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 0u);
+    }
+    ExecutionResult on_result;
+    {
+        ScopedEnvVar rows("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        on_result = execSync(*executor_, query);
+        ASSERT_TRUE(on_result.error.empty()) << on_result.error;
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchLookupCount(), 2u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 2u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoHitCount(), 2u);
+    }
+    EXPECT_TRUE(sameIdRows(on_result, off_result));
+    ASSERT_EQ(on_result.rows.size(), 2u);
+    for (size_t i = 0; i < on_result.rows.size(); ++i) {
+        EXPECT_EQ(std::get<int64_t>(on_result.rows[i][0]), static_cast<int64_t>(i + 1));
+        EXPECT_EQ(std::get<int64_t>(on_result.rows[i][1]), 201);
+    }
+}
+
+TEST_F(QueryExecutorTest, ExpandDstLabelMemoKillSwitchAndProfile) {
+    auto labels = createDstLabelMemoLabels();
+    insertDstLabelMemoGraph(labels, 3, {{labels.a}, {labels.b}}, /*dangling=*/false);
+    const std::string query = "MATCH (f:TckMemoSrc)<-[:TCK_MEMO_E]-(x:TckMemoA) "
+                              "RETURN id(f) AS fid, id(x) AS xid ORDER BY fid, xid";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("dstLabels=[TckMemoA]"), std::string::npos) << plan;
+
+    ExecutionResult on_result;
+    {
+        ScopedEnvVar rows("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        on_result = execSync(*executor_, query);
+        ASSERT_TRUE(on_result.error.empty()) << on_result.error;
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchLookupCount(), 2u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 2u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoHitCount(), 4u);
+
+        const auto profile = getExpandProfile(*executor_, query);
+        ASSERT_TRUE(profile.ok) << profile.error;
+        ASSERT_TRUE(profile.found);
+        EXPECT_NE(profile.details.find("dstLabelMemo=1"), std::string::npos) << profile.details;
+        EXPECT_NE(profile.details.find("dstLabelMemoLimit=1048576"), std::string::npos) << profile.details;
+        EXPECT_NE(profile.details.find("dstLabelMemoEntries=2"), std::string::npos) << profile.details;
+        EXPECT_NE(profile.details.find("dstLabelMemoHits=4"), std::string::npos) << profile.details;
+        EXPECT_NE(profile.details.find("dstLabelMemoOverflow=0"), std::string::npos) << profile.details;
+        EXPECT_NE(profile.details.find("labelFetchLookups=2"), std::string::npos) << profile.details;
+
+        // A second statement gets a fresh operator and must not reuse the
+        // previous statement's memo (no cross-query cache).
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        auto second = execSync(*executor_, query);
+        ASSERT_TRUE(second.error.empty()) << second.error;
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchLookupCount(), 2u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 2u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoHitCount(), 4u);
+        EXPECT_TRUE(sameIdRows(on_result, second));
+    }
+
+    ExecutionResult off_result;
+    {
+        ScopedEnvVar off("EUGRAPH_EXPAND_DST_LABEL_MEMO_OFF", "1");
+        ScopedEnvVar rows("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        off_result = execSync(*executor_, query);
+        ASSERT_TRUE(off_result.error.empty()) << off_result.error;
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchLookupCount(), 6u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 0u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoHitCount(), 0u);
+
+        const auto profile = getExpandProfile(*executor_, query);
+        ASSERT_TRUE(profile.ok) << profile.error;
+        ASSERT_TRUE(profile.found);
+        EXPECT_NE(profile.details.find("dstLabelMemo=0"), std::string::npos) << profile.details;
+        EXPECT_EQ(profile.details.find("dstLabelMemoEntries"), std::string::npos) << profile.details;
+        EXPECT_NE(profile.details.find("labelFetchLookups=6"), std::string::npos) << profile.details;
+    }
+    EXPECT_TRUE(sameIdRows(on_result, off_result));
+    ASSERT_EQ(on_result.rows.size(), 3u);
+    for (size_t i = 0; i < on_result.rows.size(); ++i) {
+        EXPECT_EQ(std::get<int64_t>(on_result.rows[i][0]), static_cast<int64_t>(i + 1));
+        EXPECT_EQ(std::get<int64_t>(on_result.rows[i][1]), 201);
+    }
+}
+
+TEST_F(QueryExecutorTest, ExpandDstLabelMemoDisabledForWritePlan) {
+    auto labels = createDstLabelMemoLabels();
+    insertDstLabelMemoGraph(labels, 2, {{labels.a}}, /*dangling=*/false);
+    const auto marked = blockingWait(async_meta_->createLabel("TckMemoMarked"));
+    ASSERT_NE(marked, INVALID_LABEL_ID);
+    blockingWait(async_data_->createLabel(marked));
+    const std::string read_query = "MATCH (f:TckMemoSrc)<-[:TCK_MEMO_E]-(x:TckMemoA) "
+                                   "RETURN id(f) AS fid, id(x) AS xid ORDER BY fid, xid";
+    const std::string write_query = "MATCH (f:TckMemoSrc)<-[:TCK_MEMO_E]-(x:TckMemoA) "
+                                    "SET f:TckMemoMarked RETURN id(f) AS fid, id(x) AS xid ORDER BY fid, xid";
+    const std::string write_plan = getExplainPlanText(*executor_, write_query);
+    ASSERT_NE(write_plan.find("dstLabels=[TckMemoA]"), std::string::npos) << write_plan;
+
+    ScopedEnvVar rows("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+    ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+
+    ExpandPhysicalOp::resetLabelFilterCounts();
+    auto read_result = execSync(*executor_, read_query);
+    ASSERT_TRUE(read_result.error.empty()) << read_result.error;
+    EXPECT_EQ(ExpandPhysicalOp::labelFetchLookupCount(), 1u);
+    EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 1u);
+    EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoHitCount(), 1u);
+
+    ExpandPhysicalOp::resetLabelFilterCounts();
+    auto write_result = execSync(*executor_, write_query);
+    ASSERT_TRUE(write_result.error.empty()) << write_result.error;
+    EXPECT_EQ(ExpandPhysicalOp::labelFetchCount(), 2u);
+    EXPECT_EQ(ExpandPhysicalOp::labelFetchLookupCount(), 2u);
+    EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 0u) << "write plans must not memoise labels";
+    EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoHitCount(), 0u);
+    EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoOverflowCount(), 0u);
+    EXPECT_TRUE(sameIdRows(read_result, write_result));
+}
+
+TEST_F(QueryExecutorTest, ExpandDstLabelMemoBudgetOverflowKeepsResult) {
+    auto labels = createDstLabelMemoLabels();
+    insertDstLabelMemoGraph(labels, 4, {{labels.a}, {labels.a}, {labels.a}}, /*dangling=*/false);
+    const std::string query = "MATCH (f:TckMemoSrc)<-[:TCK_MEMO_E]-(x:TckMemoA) "
+                              "RETURN id(f) AS fid, id(x) AS xid ORDER BY fid, xid";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("dstLabels=[TckMemoA]"), std::string::npos) << plan;
+
+    ExecutionResult off_result;
+    {
+        ScopedEnvVar off("EUGRAPH_EXPAND_DST_LABEL_MEMO_OFF", "1");
+        ScopedEnvVar rows("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        off_result = execSync(*executor_, query);
+        ASSERT_TRUE(off_result.error.empty()) << off_result.error;
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchLookupCount(), 12u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 0u);
+    }
+
+    ExecutionResult on_result;
+    {
+        ScopedEnvVar max_entries("EUGRAPH_EXPAND_DST_LABEL_MEMO_MAX_ENTRIES", "1");
+        ScopedEnvVar rows("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        on_result = execSync(*executor_, query);
+        ASSERT_TRUE(on_result.error.empty()) << on_result.error;
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchLookupCount(), 9u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 1u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoHitCount(), 3u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoOverflowCount(), 1u);
+
+        const auto profile = getExpandProfile(*executor_, query);
+        ASSERT_TRUE(profile.ok) << profile.error;
+        ASSERT_TRUE(profile.found);
+        EXPECT_NE(profile.details.find("dstLabelMemoLimit=1"), std::string::npos) << profile.details;
+        EXPECT_NE(profile.details.find("dstLabelMemoEntries=1"), std::string::npos) << profile.details;
+        EXPECT_NE(profile.details.find("dstLabelMemoOverflow=1"), std::string::npos) << profile.details;
+    }
+
+    EXPECT_TRUE(sameIdRows(on_result, off_result));
+    ASSERT_EQ(on_result.rows.size(), 12u);
+    for (size_t i = 0; i < on_result.rows.size(); ++i) {
+        EXPECT_EQ(std::get<int64_t>(on_result.rows[i][0]), static_cast<int64_t>(i / 3 + 1));
+        EXPECT_EQ(std::get<int64_t>(on_result.rows[i][1]), static_cast<int64_t>(201 + i % 3));
+    }
+}
+
+TEST_F(QueryExecutorTest, ExpandDstLabelMemoMemoryLimitFallsBack) {
+    auto labels = createDstLabelMemoLabels();
+    insertDstLabelMemoGraph(labels, 2, {{labels.a}, {labels.b}}, /*dangling=*/false);
+    // No ORDER BY: the tiny query budget must not be consumed (and exhausted)
+    // by a Sort; this test isolates the memo reservation.
+    const std::string query = "MATCH (f:TckMemoSrc)<-[:TCK_MEMO_E]-(x:TckMemoA) "
+                              "RETURN id(f) AS fid, id(x) AS xid";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("dstLabels=[TckMemoA]"), std::string::npos) << plan;
+    recreateExecutorWithQueryMemory(8);
+
+    ScopedEnvVar rows("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+    ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+    ExpandPhysicalOp::resetLabelFilterCounts();
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 0u) << "memory budget must stop memo growth";
+    EXPECT_GT(ExpandPhysicalOp::labelFetchMemoOverflowCount(), 0u);
+    ASSERT_EQ(result.rows.size(), 2u);
+    std::vector<int64_t> source_ids;
+    for (const auto& row : result.rows) {
+        ASSERT_EQ(row.size(), 2u);
+        source_ids.push_back(std::get<int64_t>(row[0]));
+        EXPECT_EQ(std::get<int64_t>(row[1]), 201);
+    }
+    std::sort(source_ids.begin(), source_ids.end());
+    EXPECT_EQ(source_ids, (std::vector<int64_t>{1, 2}));
+}
+
+TEST_F(QueryExecutorTest, ExpandDstLabelMemoKeepsOptionalNullRows) {
+    auto labels = createDstLabelMemoLabels();
+    insertDstLabelMemoGraph(labels, 2, {{labels.a}}, /*dangling=*/false);
+    // Source 3 is isolated: OPTIONAL MATCH must still produce a null x row.
+    {
+        auto txn = sync_data_->beginTransaction();
+        std::vector<std::pair<LabelId, Properties>> lp = {{labels.src, Properties{}}};
+        ASSERT_TRUE(sync_data_->insertVertex(txn, 3, lp));
+        ASSERT_TRUE(sync_data_->commitTransaction(txn));
+    }
+    const std::string query = "MATCH (f:TckMemoSrc) OPTIONAL MATCH (f)<-[:TCK_MEMO_E]-(x:TckMemoA) "
+                              "RETURN id(f) AS fid, id(x) AS xid ORDER BY fid, xid";
+
+    ExecutionResult off_result;
+    {
+        ScopedEnvVar off("EUGRAPH_EXPAND_DST_LABEL_MEMO_OFF", "1");
+        ScopedEnvVar rows("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        off_result = execSync(*executor_, query);
+        ASSERT_TRUE(off_result.error.empty()) << off_result.error;
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 0u);
+    }
+    ExecutionResult on_result;
+    {
+        ScopedEnvVar rows("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        on_result = execSync(*executor_, query);
+        ASSERT_TRUE(on_result.error.empty()) << on_result.error;
+        EXPECT_GT(ExpandPhysicalOp::labelFetchMemoEntryCount(), 0u);
+    }
+    EXPECT_TRUE(sameIdRows(on_result, off_result));
+    ASSERT_EQ(on_result.rows.size(), 3u);
+    for (size_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(std::get<int64_t>(on_result.rows[i][0]), static_cast<int64_t>(i + 1));
+        EXPECT_EQ(std::get<int64_t>(on_result.rows[i][1]), 201);
+    }
+    EXPECT_EQ(std::get<int64_t>(on_result.rows[2][0]), 3);
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(on_result.rows[2][1]));
 }
 
 TEST_F(QueryExecutorTest, ExpandOutputBudgetSplitsChunksAndKeepsRows) {

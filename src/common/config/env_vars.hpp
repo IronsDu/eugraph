@@ -128,6 +128,15 @@ inline constexpr const char* kEnvExpandPushdownGuardMin = "EUGRAPH_EXPAND_PUSHDO
 /// Storage dispatch mode override for A/B runs: pool | inline | same.
 inline constexpr const char* kEnvIoMode = "EUGRAPH_IO_MODE";
 inline constexpr const char* kEnvLabelMemoMaxVids = "EUGRAPH_LABEL_MEMO_MAX_VIDS";
+/// A/B diagnostic: disable the per-operator read-only destination-label
+/// membership memo on the Expand fetch path. Any non-empty value restores the
+/// pre-memo per-chunk fetch; results must be identical.
+inline constexpr const char* kEnvExpandDstLabelMemoOff = "EUGRAPH_EXPAND_DST_LABEL_MEMO_OFF";
+/// Per-Expand cap for the destination-label membership memo entries; each
+/// entry is charged 64 bytes to the query/global memory tracker. 0/invalid
+/// falls back to the default.
+inline constexpr const char* kEnvExpandDstLabelMemoMaxEntries = "EUGRAPH_EXPAND_DST_LABEL_MEMO_MAX_ENTRIES";
+inline constexpr std::size_t kDefaultExpandDstLabelMemoMaxEntries = 1'048'576;
 /// A/B diagnostic: destination-label membership access path. `summary` keeps
 /// the old vertex_summary lookup; the default probes the per-label forward
 /// tables. Results must be identical.

@@ -22,6 +22,10 @@ std::atomic<uint64_t> ExpandPhysicalOp::cache_hit_count_{0};
 std::atomic<uint64_t> ExpandPhysicalOp::label_fetch_count_{0};
 std::atomic<uint64_t> ExpandPhysicalOp::label_scan_count_{0};
 std::atomic<uint64_t> ExpandPhysicalOp::label_scan_memo_hit_count_{0};
+std::atomic<uint64_t> ExpandPhysicalOp::label_fetch_lookup_count_{0};
+std::atomic<uint64_t> ExpandPhysicalOp::label_fetch_memo_hit_count_{0};
+std::atomic<uint64_t> ExpandPhysicalOp::label_fetch_memo_entry_count_{0};
+std::atomic<uint64_t> ExpandPhysicalOp::label_fetch_memo_overflow_count_{0};
 std::atomic<uint64_t> ExpandPhysicalOp::probe_fallback_count_{0};
 std::atomic<uint64_t> ExpandPhysicalOp::output_chunk_count_{0};
 std::atomic<uint64_t> ExpandPhysicalOp::output_budget_hit_count_{0};
@@ -50,6 +54,12 @@ void ExpandPhysicalOp::resetCacheHitCount() noexcept {
 }
 
 namespace {
+/// Conservative accounting estimate for one destination-label memo entry
+/// (VertexId + byte result + F14 control bytes/allocator slack). The entry cap
+/// is the hard bound; the MemoryReservation keeps the memo inside the
+/// statement/global memory budget.
+constexpr uint64_t kDstLabelMemoEntryBytes = 64;
+
 size_t envBudget(const char* name, size_t fallback) {
     const char* env = std::getenv(name);
     if (env == nullptr || *env == '\0')
@@ -72,6 +82,43 @@ size_t ExpandPhysicalOp::maxProbeCachedEdges() {
 
 size_t ExpandPhysicalOp::maxMemoisedLabelVids() {
     return envBudget(config::kEnvLabelMemoMaxVids, kMaxMemoisedLabelVids);
+}
+
+void ExpandPhysicalOp::initDstLabelMemo(bool read_only) {
+    if (!read_only || dst_label_ids_.empty())
+        return;
+    if (std::getenv(config::kEnvExpandDstLabelMemoOff) != nullptr)
+        return;
+    dst_label_memo_max_entries_ =
+        config::envPositiveSize(config::kEnvExpandDstLabelMemoMaxEntries, config::kDefaultExpandDstLabelMemoMaxEntries);
+    dst_label_memo_enabled_ = dst_label_memo_max_entries_ != 0;
+}
+
+void ExpandPhysicalOp::rememberDstLabelMemo(VertexId vid, uint8_t matched) {
+    if (!dst_label_memo_enabled_ || dst_label_memo_growth_stopped_)
+        return;
+    if (dst_label_memo_.size() >= dst_label_memo_max_entries_) {
+        dst_label_memo_growth_stopped_ = true;
+        label_fetch_memo_overflow_count_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (!dst_label_memo_memory_ready_) {
+        dst_label_memo_memory_ = MemoryReservation(memoryTracker(), 0, MemoryClass::Cache);
+        dst_label_memo_memory_ready_ = true;
+    }
+    if (!dst_label_memo_memory_.tryGrow(kDstLabelMemoEntryBytes)) {
+        dst_label_memo_growth_stopped_ = true;
+        label_fetch_memo_overflow_count_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    auto [it, inserted] = dst_label_memo_.emplace(vid, matched != 0 ? 1 : 0);
+    (void)it;
+    if (inserted) {
+        label_fetch_memo_entry_count_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        // Preserve exact accounting if the same destination is offered twice.
+        dst_label_memo_memory_.shrink(kDstLabelMemoEntryBytes);
+    }
 }
 
 size_t ExpandPhysicalOp::pushedGuardMinRows() {
@@ -132,10 +179,30 @@ uint64_t ExpandPhysicalOp::labelScanMemoHitCount() noexcept {
     return label_scan_memo_hit_count_.load(std::memory_order_relaxed);
 }
 
+uint64_t ExpandPhysicalOp::labelFetchLookupCount() noexcept {
+    return label_fetch_lookup_count_.load(std::memory_order_relaxed);
+}
+
+uint64_t ExpandPhysicalOp::labelFetchMemoHitCount() noexcept {
+    return label_fetch_memo_hit_count_.load(std::memory_order_relaxed);
+}
+
+uint64_t ExpandPhysicalOp::labelFetchMemoEntryCount() noexcept {
+    return label_fetch_memo_entry_count_.load(std::memory_order_relaxed);
+}
+
+uint64_t ExpandPhysicalOp::labelFetchMemoOverflowCount() noexcept {
+    return label_fetch_memo_overflow_count_.load(std::memory_order_relaxed);
+}
+
 void ExpandPhysicalOp::resetLabelFilterCounts() noexcept {
     label_fetch_count_.store(0, std::memory_order_relaxed);
     label_scan_count_.store(0, std::memory_order_relaxed);
     label_scan_memo_hit_count_.store(0, std::memory_order_relaxed);
+    label_fetch_lookup_count_.store(0, std::memory_order_relaxed);
+    label_fetch_memo_hit_count_.store(0, std::memory_order_relaxed);
+    label_fetch_memo_entry_count_.store(0, std::memory_order_relaxed);
+    label_fetch_memo_overflow_count_.store(0, std::memory_order_relaxed);
 }
 
 uint64_t ExpandPhysicalOp::probeFallbackCount() noexcept {
@@ -421,6 +488,16 @@ std::string ExpandPhysicalOp::profileDetails() const {
     }
     if (limit_hint_.has_value())
         details += ", rowLimit=" + std::to_string(*limit_hint_);
+    if (!dst_label_ids_.empty()) {
+        details += std::string(", dstLabelMemo=") + (dst_label_memo_enabled_ ? "1" : "0");
+        if (dst_label_memo_enabled_) {
+            details += ", dstLabelMemoLimit=" + std::to_string(dst_label_memo_max_entries_);
+            details += ", dstLabelMemoEntries=" + std::to_string(dst_label_memo_.size());
+            details += ", dstLabelMemoHits=" + std::to_string(dst_label_memo_hits_);
+            details += ", dstLabelMemoOverflow=" + std::string(dst_label_memo_growth_stopped_ ? "1" : "0");
+        }
+        details += ", labelFetchLookups=" + std::to_string(label_fetch_lookups_);
+    }
     if (!topn_boundary_)
         return details;
     details += ", dynamicBoundary=" + topn_boundary_->label();
@@ -1634,7 +1711,48 @@ folly::coro::Task<void> ExpandPhysicalOp::filterDstLabels(std::vector<EdgeEntryS
     const bool prefer_fetch = label_neighbors.size() <= dst_label_fetch_budget_;
     if (prefer_fetch) {
         label_fetch_count_.fetch_add(1, std::memory_order_relaxed);
-        auto label_matches = co_await store_.matchVertexLabelsBatch(label_neighbors, dst_label_ids_);
+        std::vector<uint8_t> label_matches;
+        if (dst_label_memo_enabled_) {
+            // The memo value is the final conjunction for this operator's
+            // fixed label set, so a hit answers the whole destination check.
+            // Only destinations missing from the memo reach storage; the
+            // storage result is cached as-is (including negative answers).
+            label_matches.assign(label_neighbors.size(), 0);
+            std::vector<VertexId> missing;
+            std::vector<size_t> missing_indices;
+            missing.reserve(label_neighbors.size());
+            missing_indices.reserve(label_neighbors.size());
+            for (size_t i = 0; i < label_neighbors.size(); ++i) {
+                auto memo = dst_label_memo_.find(label_neighbors[i]);
+                if (memo != dst_label_memo_.end()) {
+                    label_matches[i] = memo->second;
+                    ++dst_label_memo_hits_;
+                    label_fetch_memo_hit_count_.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    missing.push_back(label_neighbors[i]);
+                    missing_indices.push_back(i);
+                }
+            }
+            if (!missing.empty()) {
+                label_fetch_lookups_ += missing.size();
+                label_fetch_lookup_count_.fetch_add(missing.size(), std::memory_order_relaxed);
+                auto fetched = co_await store_.matchVertexLabelsBatch(missing, dst_label_ids_);
+                const bool aligned = fetched.size() == missing.size();
+                for (size_t i = 0; i < missing.size(); ++i) {
+                    const uint8_t matched = i < fetched.size() && fetched[i] != 0 ? 1 : 0;
+                    label_matches[missing_indices[i]] = matched;
+                    // A short result keeps the old per-row drop behaviour and
+                    // is not memoised, so a later chunk never reuses a
+                    // truncated answer.
+                    if (aligned)
+                        rememberDstLabelMemo(missing[i], matched);
+                }
+            }
+        } else {
+            label_fetch_lookups_ += label_neighbors.size();
+            label_fetch_lookup_count_.fetch_add(label_neighbors.size(), std::memory_order_relaxed);
+            label_matches = co_await store_.matchVertexLabelsBatch(label_neighbors, dst_label_ids_);
+        }
         list.erase(std::remove_if(list.begin(), list.end(),
                                   [&](const EdgeEntryScratch& e) {
                                       auto it = label_neighbors_index.find(e.dst_id);

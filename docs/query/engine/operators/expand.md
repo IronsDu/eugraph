@@ -766,6 +766,91 @@ Country 4,551→111），wall 35.8 → 29.9ms。
 属性同样价）与 WORK_AT/IS_LOCATED_IN 两跳的逐源点查上；那部分属于「单次点读成本 +
 单 IO 线程串行」问题，不在本 memo 的覆盖范围。
 
+### 7. fetch 路径跨 chunk 成员缓存（[#443](https://github.com/IronsDu/eugraph/issues/443)）
+
+`filterDstLabels` 的 fetch 路径在每个展开 batch 内先对 destination 去重，再调用
+`matchVertexLabelsBatch`。SF10 #18/#19 在 #442 的 endpoint prune 之后仍有 100 个
+输出 chunk、Expand 约 1,300 万行，而不同 destination 只有 537,020 / 535,286 个；
+Expand 的 `wtSearch` 仍为 6,425,758 / 6,409,077，即同一 destination 的成员关系在
+batch 之间被重复读取。该现象由 `EUGRAPH_LABEL_MEMBERSHIP_PATH=summary` 差分确认：
+Expand 的 `wtSearch` 为 0、`wtSearchNear` 增加 6,425,758，结果不变。
+
+实现（仅执行层）：
+
+- 每个 `ExpandPhysicalOp` 实例维护 `VertexId -> uint8_t` 的 `dst_label_memo_`；value
+  是 destination 是否满足该算子固定的全部 `dst_label_ids_`（正、负结果都缓存）。
+  缓存的是成员关系，不缓存查询结果，不跨算子/跨查询；
+- 仅在**只读语句**启用：`PlanContext::read_only`（由 `planHasWriteOperator` 计算）
+  为真时才初始化。依据与 SemiJoin probe memo / VLE root prefetch 相同：只读语句在
+  整个执行期持有一个读快照，标签成员关系不会在查询内变化；写计划继续走逐 chunk
+  fetch；
+- 仅在 fetch 分支生效：先对本 chunk 的 destination 去重，再分成 memo 命中与未命中，
+  只把未命中集合送入 `matchVertexLabelsBatch`；结果按输入顺序对齐后沿用原有
+  `remove_if` 过滤。storage 返回长度不对齐时保持原有“未对齐项丢弃”行为，且不写
+  memo，避免后续 chunk 复用截断结果；
+- 预算：默认最多 `kDefaultExpandDstLabelMemoMaxEntries = 1,048,576` 条
+  （`EUGRAPH_EXPAND_DST_LABEL_MEMO_MAX_ENTRIES`），每条按 64 B 计入 query/global
+  `MemoryTracker`（`MemoryClass::Cache`）。达到条目上限或内存预算后**停止插入新
+  条目**，保留已有条目并继续走原 fetch 路径，不静默丢失正确性；条目上限与内存
+  reserve 都在插入前检查；
+- 运行时关闭：`EUGRAPH_EXPAND_DST_LABEL_MEMO_OFF` 非空即恢复逐 chunk fetch，用于
+  同二进制 A/B（结果不变）；
+- 可观测性：PROFILE Expand details 增加
+  `dstLabelMemo=0|1, dstLabelMemoLimit=..., dstLabelMemoEntries=...,
+  dstLabelMemoHits=..., dstLabelMemoOverflow=0|1, labelFetchLookups=...`。
+  静态计数器：`labelFetchLookupCount()`（实际送往 storage 的 destination 数，
+  原有 `labelFetchCount()` 仍是 fetch 分支 chunk 数）、`labelFetchMemoHitCount()`、
+  `labelFetchMemoEntryCount()`、`labelFetchMemoOverflowCount()`，与
+  `labelFetchCount()`/`labelScanCount()` 一起由 `resetLabelFilterCounts()` 清零。
+- 不改变 optimizer 决策、计划形状、EXPLAIN 文本、storage 访问路径或 Cypher 语义；
+  既有的 scan 路径 `label_scan_memo_` 行为保持不变。
+
+回归（新增 query_executor_tests，均强制 1-row input chunk 以制造跨 chunk 重复）：
+
+- `ExpandDstLabelMemoReusesDestinationsAcrossChunks`：两个 destination 标签 +
+  缺失/无标签 endpoint + dangling VertexId；memo 命中后重复 destination 不再
+  search，开启/关闭逐行一致；
+- `ExpandDstLabelMemoHandlesDuplicateLabelPattern`：`(x:A:A)` 由 binder 去重为
+  `[A]`，结果与关闭一致；
+- `ExpandDstLabelMemoKillSwitchAndProfile`：关闭开关回退逐 chunk fetch；PROFILE
+  字段可见；第二条同形语句重新建立 memo（证明不跨查询）；
+- `ExpandDstLabelMemoDisabledForWritePlan`：含 `SET` 的写计划仍走 fetch 但
+  entries/hits 为 0；只读对照有 memo；
+- `ExpandDstLabelMemoBudgetOverflowKeepsResult`：
+  `EUGRAPH_EXPAND_DST_LABEL_MEMO_MAX_ENTRIES=1` 时停止增长、overflow 可见，结果与
+  关闭一致；
+- `ExpandDstLabelMemoMemoryLimitFallsBack`：query memory 很小时 memo 不增长、
+  overflow 可见，查询本身成功且结果正确；
+- `ExpandDstLabelMemoKeepsOptionalNullRows`：`OPTIONAL MATCH` 的 null 行与关闭一致。
+
+验证（2026-12-26，AMD Ryzen 7 5825U / 16 逻辑核 / powersave，release server，
+`--compute-threads 8 --storage-io-threads 4 --wt-cache-size-mb 2048
+--wt-txn-sync none`；两份独立 SF10 reflink 副本、同一二进制；3 轮 warmup + 5 轮
+on/off 交错，按轮翻转先后顺序；运行期 loadavg 约 2.2–3.0，scaling 频率在
+1.1–4.2 GHz 间波动）：
+
+| 查询 | on min / p50 | off min / p50 | min 加速 | 结果（on/off） |
+|---|---:|---:|---:|---:|
+| #18 `count(DISTINCT c)` after KNOWS*1..2 + LIKES | **8.517s / 9.353s** | 12.209s / 13.015s | **1.43×** | 537020 / 537020 |
+| #19 同形（KNOWS*2） | **8.427s / 8.515s** | 12.241s / 12.314s | **1.45×** | 535286 / 535286 |
+
+同二进制 PROFILE（单次、warm cache；on 为默认，off 为
+`EUGRAPH_EXPAND_DST_LABEL_MEMO_OFF=1`）：
+
+| 查询 | Expand self off → on | Expand `wtSearch` off → on | memo entries | memo hits | label lookups | queryMemPeak off → on | 结果 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| #18 | 9,097.49 → **5,272.77 ms** | 6,425,758 → **994,900** | 994,900 | 5,430,858 | 994,900 | 51.6 → 115.2 MB | 537020 |
+| #19 | 8,229.24 → **4,407.43 ms** | 6,409,077 → **991,772** | 991,772 | 5,417,305 | 991,772 | 51.4 → 114.9 MB | 535286 |
+
+`entries + hits == off 侧 wtSearch`（6,425,758 / 6,409,077），`overflow=0`、
+`memLimitHits=0`、`spillFiles=0`。注意 Expand 的 distinct destination 是 LIKES
+的全部目标（包含非 Comment 顶点），所以 memo entries / `wtSearch` 约 0.99M，而
+结果里满足 `:Comment` 的 distinct 只有 537,020 / 535,286；正、负成员结果都缓存。
+服务器进程峰值 RSS（VmHWM）on 约 2.07–2.09 GB、off 约 1.98 GB（差值含 memo 及
+分配器/缓存波动）；memo 的 query 记账为 64 B/条，约 63.7 MB（`queryMemPeak`
+由约 51 MB 升到约 115 MB）。`memLimitHits=0`、`overflow=0`、`spillFiles=0`，
+query/global MemoryTracker 未触发限制，未发生 OOM。
+
 ## Bound-dst Expand 的独立边扫描 HashJoin 候选
 
 `optimizer/rules/logical/generate_bound_dst_join.cpp` 对满足条件的
