@@ -61,7 +61,7 @@
 | `EUGRAPH_EXPAND_EDGE_SCAN_EXT_OFF` | 关闭 | optimizer/analysis | 值为非空时关闭 full-edge-scan 的命名源端点/有向目标标签扩展，只保留旧的匿名源、无目标标签资格 | 同二进制交错 A/B/回退；结果不变，只影响访问路径/计划形状 |
 | `EUGRAPH_EXPAND_LIMIT_HINT_OFF` | 关闭 | physical_plan：Expand 执行 | 值为非空时普通 Expand 不消费祖先 LIMIT 的 row bound，恢复其完整输出 chunk；full-edge-scan 既有 limit 行为不变 | A/B/回退；结果不变，只影响输出 chunk 粒度 |
 | `EUGRAPH_LABEL_PREDICATE_PUSHDOWN_OFF` | 关闭 | optimizer/normalization | 值为非空时禁用 `PushLabelPredicateNormalization`（正标签 `v:Label` 规范化吸收到源 LabelScan / Expand dstLabels） | A/B/回退；结果不变，只影响计划形状 |
-| `EUGRAPH_LABEL_MEMO_MAX_VIDS` | 65536 | Expand 目的端标签过滤 | 扫描路径按算子 memo 的 vid 总预算；超过后该标签不缓存、逐 chunk 重扫 | 0 或非法值回退默认；只影响缓存，结果不变 |
+| `EUGRAPH_LABEL_MEMO_MAX_VIDS` | 65536 | Expand 目的端标签过滤 | 扫描路径按算子 memo 的 vid 总预算；仅只读语句启用，写语句逐 chunk 重扫；超过预算后该标签不缓存、逐 chunk 重扫 | 0 或非法值回退默认；只影响缓存，结果不变 |
 | `EUGRAPH_EXPAND_DST_LABEL_MEMO_OFF` | 关闭 | Expand 目的端标签过滤（fetch 路径） | 值为非空时禁用只读语句中按算子实例维护的 destination label 成员 memo，恢复逐 chunk fetch | 同二进制 A/B/回退；结果不变；PROFILE 的 `dstLabelMemo=1` 消失；仅只读语句启用 |
 | `EUGRAPH_EXPAND_DST_LABEL_MEMO_MAX_ENTRIES` | 1048576 | Expand 目的端标签过滤（fetch 路径） | 单个 Expand 的 destination label 成员 memo 条目上限；每条按 64 B 计入 query/global MemoryTracker；超过条目或内存预算后停止插入、保留已有条目并继续逐 chunk fetch | 0 或非法值回退默认；只影响执行缓存与内存，结果不变；仅只读语句启用 |
 | `EUGRAPH_LABEL_MEMBERSHIP_PATH` | `label_fwd` | storage：批量标签成员判定 | `label_fwd`（默认）对每个 required label 精确探测 `label_fwd_{id}`；`summary` 走旧的 `vertex_summary` 全标签读取 | 同二进制 A/B/回退；结果不变，只影响 storage 访问路径；不读取/解码完整的 label 集合 |
