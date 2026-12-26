@@ -1767,25 +1767,29 @@ folly::coro::Task<void> ExpandPhysicalOp::filterDstLabels(std::vector<EdgeEntryS
     const std::unordered_map<VertexId, size_t>& neighbor_set = label_neighbors_index;
 
     std::vector<VertexId> label_batch;
-    // Resolve every required label to a membership set. A label small enough
-    // for the memo is scanned once per operator and probed from then on; an
-    // Expand normally runs the filter once per input chunk, so the same full
-    // scan used to repeat for every chunk (c11/SF1: 17 x 1,575 Company rows).
-    // Labels above the budget keep the old per-chunk scan restricted to this
-    // chunk's neighbours, so a huge label never materialises in memory.
+    // Resolve every required label to a membership set. In a read-only
+    // statement a label small enough for the memo is scanned once per operator
+    // and probed from then on; an Expand normally runs the filter once per
+    // input chunk, so the same full scan used to repeat for every chunk
+    // (c11/SF1: 17 x 1,575 Company rows). Write plans may change labels while
+    // the operator runs, so they skip the memo and keep the per-chunk scan.
+    // Labels above the budget also keep the old per-chunk scan restricted to
+    // this chunk's neighbours, so a huge label never materialises in memory.
     std::vector<const std::unordered_set<VertexId>*> member_sets;
     member_sets.reserve(dst_label_ids_.size());
     std::vector<std::unique_ptr<std::unordered_set<VertexId>>> local_sets;
     for (LabelId need : dst_label_ids_) {
-        auto memo = label_scan_memo_.find(need);
-        if (memo != label_scan_memo_.end()) {
-            label_scan_memo_hit_count_.fetch_add(1, std::memory_order_relaxed);
-            member_sets.push_back(&memo->second);
-            continue;
+        if (label_scan_memo_enabled_) {
+            auto memo = label_scan_memo_.find(need);
+            if (memo != label_scan_memo_.end()) {
+                label_scan_memo_hit_count_.fetch_add(1, std::memory_order_relaxed);
+                member_sets.push_back(&memo->second);
+                continue;
+            }
         }
         label_scan_count_.fetch_add(1, std::memory_order_relaxed);
         const size_t memo_budget = maxMemoisedLabelVids();
-        const bool memoise = label_scan_memo_vids_ < memo_budget;
+        const bool memoise = label_scan_memo_enabled_ && label_scan_memo_vids_ < memo_budget;
         std::unordered_set<VertexId> fresh;
         auto label_gen = cancellable(store_.scanVerticesByLabel(need, label_batch));
         while (auto batch = co_await label_gen.next()) {

@@ -8825,6 +8825,63 @@ TEST_F(QueryExecutorTest, DestinationLabelScanIsMemoisedAcrossChunks) {
     }
 }
 
+TEST_F(QueryExecutorTest, DestinationLabelScanMemoDisabledForWritePlan) {
+    ASSERT_TRUE(execSync(*executor_, "UNWIND range(1, 10) AS i CREATE (:TckF {id: i})").error.empty());
+    ASSERT_TRUE(execSync(*executor_, "UNWIND range(1, 30) AS i CREATE (:TckX {id: i})").error.empty());
+    // Same shape as DestinationLabelScanIsMemoisedAcrossChunks: 3 distinct
+    // neighbours per chunk against a 30-vertex label prices the scan path.
+    ASSERT_TRUE(execSync(*executor_, "MATCH (f:TckF), (x:TckX) WHERE x.id IN [f.id, f.id + 10, f.id + 20] "
+                                     "CREATE (x)-[:TCK_C]->(f)")
+                    .error.empty());
+    auto x_label = blockingWait(async_meta_->getLabelId("TckX"));
+    ASSERT_TRUE(x_label.has_value());
+    async_meta_->setLabelVertexCount(*x_label, 30);
+    auto marked = blockingWait(async_meta_->createLabel("TckScanMarked"));
+    ASSERT_NE(marked, INVALID_LABEL_ID);
+    blockingWait(async_data_->createLabel(marked));
+
+    const std::string read_query =
+        "MATCH (f:TckF)<-[:TCK_C]-(x:TckX) RETURN f.id AS fid, x.id AS xid ORDER BY fid, xid";
+    const std::string write_query = "MATCH (f:TckF)<-[:TCK_C]-(x:TckX) SET f:TckScanMarked "
+                                    "RETURN f.id AS fid, x.id AS xid ORDER BY fid, xid";
+    const std::string write_plan = getExplainPlanText(*executor_, write_query);
+    ASSERT_NE(write_plan.find("dstLabels=[TckX]"), std::string::npos) << write_plan;
+    auto expect_rows = [&](const ExecutionResult& result) {
+        ASSERT_TRUE(result.error.empty()) << result.error;
+        ASSERT_EQ(result.rows.size(), 30u);
+        for (size_t i = 0; i < result.rows.size(); ++i) {
+            const auto fid = static_cast<int64_t>(i / 3) + 1;
+            const auto xid = fid + 10 * static_cast<int64_t>(i % 3);
+            EXPECT_EQ(std::get<int64_t>(result.rows[i][0]), fid);
+            EXPECT_EQ(std::get<int64_t>(result.rows[i][1]), xid);
+        }
+    };
+
+    ExecutionResult read_result;
+    {
+        ScopedEnvVar chunk("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        read_result = execSync(*executor_, read_query);
+        expect_rows(read_result);
+        EXPECT_EQ(ExpandPhysicalOp::labelScanCount(), 1u);
+        EXPECT_GT(ExpandPhysicalOp::labelScanMemoHitCount(), 0u);
+    }
+    {
+        // A write statement may change labels while the Expand runs. It must
+        // keep the per-chunk scan instead of reusing the cached label set.
+        ScopedEnvVar chunk("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        auto write_result = execSync(*executor_, write_query);
+        expect_rows(write_result);
+        EXPECT_EQ(ExpandPhysicalOp::labelScanCount(), 10u) << "write plan must rescan per chunk";
+        EXPECT_EQ(ExpandPhysicalOp::labelScanMemoHitCount(), 0u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchCount(), 0u);
+        EXPECT_TRUE(sameIdRows(read_result, write_result));
+    }
+}
+
 TEST_F(QueryExecutorTest, ExpandDstLabelMemoReusesDestinationsAcrossChunks) {
     auto labels = createDstLabelMemoLabels();
     // Destination 201 has both labels; 202 misses B, 203 misses A, 204 has no

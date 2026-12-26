@@ -734,7 +734,8 @@ prefer_fetch = scan_rows > 0 ? distinct × 12 <= scan_rows
 friend、18 个 chunk：4,580 条 WORK_AT 结果对应的却是 **17 × 1,575 = 26,775 行**
 Company 扫描；`(company)-[:IS_LOCATED_IN]->(:Country)` 又叠加 41 × 111 行。
 
-同一语句内一个标签的顶点集合不会变，因此改为按 operator 实例 memo：
+只读语句内一个标签的顶点集合不会变，因此只在只读语句按 operator 实例 memo；
+写语句可能通过 `SET`/`REMOVE` 等在查询内改变标签，继续逐 chunk 扫描、不使用该 memo：
 
 - 扫描路径首次遇到某标签时，把该标签的完整 vid 集合存进
   `label_scan_memo_`（`unordered_map<LabelId, unordered_set<VertexId>>`），
@@ -751,6 +752,9 @@ Company 扫描；`(company)-[:IS_LOCATED_IN]->(:Country)` 又叠加 41 × 111 �
   回归 `QueryExecutorTest.DestinationLabelScanIsMemoisedAcrossChunks` 强制
   `EUGRAPH_EXPAND_INPUT_ROWS=1`（10 个 chunk）断言扫描 1 次、memo 命中 > 0，
   并用 `EUGRAPH_LABEL_MEMO_MAX_VIDS=1` 断言超预算分支回到 10 次扫描、结果不变。
+  写计划变体 `DestinationLabelScanMemoDisabledForWritePlan` 使用同一形状的
+  `SET` 查询：写计划强制 scan 路径时 `labelScanCount=10`、`labelScanMemoHitCount=0`，
+  只读对照仍为 1 次扫描 + memo 命中，结果逐行一致。
 
 SF1 实测（同机交错 A/B，20 轮取 min，bench-sf1 数据）：
 
@@ -803,7 +807,8 @@ Expand 的 `wtSearch` 为 0、`wtSearchNear` 增加 6,425,758，结果不变。
   `labelFetchMemoEntryCount()`、`labelFetchMemoOverflowCount()`，与
   `labelFetchCount()`/`labelScanCount()` 一起由 `resetLabelFilterCounts()` 清零。
 - 不改变 optimizer 决策、计划形状、EXPLAIN 文本、storage 访问路径或 Cypher 语义；
-  既有的 scan 路径 `label_scan_memo_` 行为保持不变。
+  既有 scan 路径 `label_scan_memo_` 的只读门控见 §6（
+  [Issue #452](https://github.com/IronsDu/eugraph/issues/452)）。
 
 回归（新增 query_executor_tests，均强制 1-row input chunk 以制造跨 chunk 重复）：
 

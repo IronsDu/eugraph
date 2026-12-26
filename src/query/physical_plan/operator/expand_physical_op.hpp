@@ -65,6 +65,7 @@ public:
                 }
             }
         }
+        label_scan_memo_enabled_ = read_only;
         initDstLabelMemo(read_only);
     }
 
@@ -343,12 +344,16 @@ private:
     /// Destination-label membership memo for the forward-scan path of
     /// filterDstLabels. An Expand filters its input chunk by chunk; the scan
     /// path used to re-scan the whole label for every chunk (c11/SF1: 17 x
-    /// 1,575 Company rows to keep 4,580 edges). The full vid set of a label is
-    /// immutable within one statement, so it is scanned once and probed
-    /// afterwards. Only labels within the budget are memoised; larger labels
-    /// keep the per-chunk scan.
+    /// 1,575 Company rows to keep 4,580 edges). The full vid set is stable only
+    /// in a read-only statement, so only then is it scanned once and probed
+    /// afterwards. Write statements may change labels while the operator runs,
+    /// so they keep the per-chunk scan without caching. Only labels within the
+    /// budget are memoised; larger labels keep the per-chunk scan.
     std::unordered_map<LabelId, std::unordered_set<VertexId>> label_scan_memo_;
     size_t label_scan_memo_vids_ = 0;
+    /// Statement-level fact: only read-only statements may reuse a label's full
+    /// vid set across chunks. Write plans skip the scan memo entirely.
+    bool label_scan_memo_enabled_ = false;
     static constexpr size_t kMaxMemoisedLabelVids = 65'536;
 
     /// Bounded per-operator destination-label membership memo for the fetch
