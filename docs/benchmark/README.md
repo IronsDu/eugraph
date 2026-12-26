@@ -1,6 +1,8 @@
 # Benchmark 文档
 
-> 状态：当前。最后核验：2026-12-23（SF0.1/SF1/SF10 文末已追加 #430 回归检查）。
+> 状态：当前。最后核验：2026-12-26（SF0.1/SF1/SF10/SF30 主表已按 `main` 54ea5956 复测；SF30 complex-12 当前在 eugraph 上规划失败）。2026-12-26 复测产物：`/home/dodo/ldbc-bench-20261226/`。
+
+> SF10 复杂查询 40 Scenario 最新报告：`/home/dodo/ldbc-bench-20261226/sf10_complex/REPORT.md`（38/40 与 Neo4j 结果一致；#14/#30 为 Neo4j 事务内存 OOM）。
 
 ## 当前结果
 
