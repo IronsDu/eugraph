@@ -1,8 +1,8 @@
 # Benchmark 文档
 
-> 状态：当前。最后核验：2026-12-26（SF0.1/SF1/SF10/SF30 主表已按 `main` 54ea5956 复测；SF30 complex-12 当前在 eugraph 上规划失败）。2026-12-26 复测产物：`/home/dodo/ldbc-bench-20261226/`。
+> 状态：当前。最后核验：2026-12-27（SF0.1/SF1/SF10/SF30 主表已按 `main` 54ea5956 复测；SF30 complex-12 当前在 eugraph 上规划失败；SF10 复杂查询 feature 见 [sf10-complex-feature-comparison.md](sf10-complex-feature-comparison.md)）。2026-12-26 复测产物：`/home/dodo/ldbc-bench-20261226/`。
 
-> SF10 复杂查询 40 Scenario 最新报告：`/home/dodo/ldbc-bench-20261226/sf10_complex/REPORT.md`（38/40 与 Neo4j 结果一致；#14/#30 为 Neo4j 事务内存 OOM）。
+> SF10 复杂查询 40 Scenario：[sf10-complex-feature-comparison.md](sf10-complex-feature-comparison.md)（38/40 与 Neo4j 结果一致；#14/#30 为 Neo4j 事务内存 OOM；feature 期望值未使用）。
 
 ## 当前结果
 
@@ -10,6 +10,7 @@
 |---|---|
 | [ldbc-snb-sf30-comparison.md](ldbc-snb-sf30-comparison.md) | SF30：complex-10/11/14 同二进制 A/B、优化后 Neo4j 对照、计划/CPU/IO 瓶颈归因；附全 21 条探索性性能表 |
 | [ldbc-snb-sf10-comparison.md](ldbc-snb-sf10-comparison.md) | SF10：eugraph vs Neo4j 全 21 条读查询；含 c5 scale-guard 回退与 c9 早停结果 |
+| [sf10-complex-feature-comparison.md](sf10-complex-feature-comparison.md) | SF10 自定义复杂查询 feature：40 Scenario 的 eugraph vs Neo4j 结果/耗时（38/40 一致；#14/#30 Neo4j OOM） |
 | [ldbc-snb-sf1-comparison.md](ldbc-snb-sf1-comparison.md) | SF1：EuGraph vs Neo4j 同机交错 A/B、21 条读查询、RSS/计划注释 |
 | [ldbc-snb-sf0.1-comparison.md](ldbc-snb-sf0.1-comparison.md) | SF0.1：同口径 A/B、并发 QPS、慢查询/能力缺口 |
 | [methodology/storage-operation-costs.md](methodology/storage-operation-costs.md) | WT seek / IO dispatch 单次成本与语句级归因 |

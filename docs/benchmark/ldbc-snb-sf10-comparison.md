@@ -5,6 +5,8 @@
 
 > **2026-12-26 最新复测**：eugraph `eugraph-sf10-opt-data`（graph `sf10`，17 索引），Neo4j `neo4j-sf10`（15 命名索引+2 LOOKUP）；`verify_ldbc_results.py` **21/21 MATCH**；`bench_ldbc_ab.py --warmup 1 --rounds 2 --timeout 1200`，下表为 min/p50。历史轮次保留在下方。
 
+> SF10 自定义复杂查询 feature（40 Scenario）最新结果见 [sf10-complex-feature-comparison.md](sf10-complex-feature-comparison.md)。
+
 > **2026-12-23 #430 回归检查**：21 条 on+Neo4j 两引擎复测（on/off 回归另见文末说明）。
 
 > **2026-12-20 后续（移除 import-time property bounds）**：本表使用带属性范围
