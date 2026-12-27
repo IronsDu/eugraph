@@ -9389,9 +9389,6 @@ TEST(BoundDstJoinTest, DoesNotRewriteFreshDestinationExpand) {
     catalog.setLabelStats(LabelId{2}, 16080);
     catalog.setEdgeLabelStats(EdgeLabelId{8}, 1535511, 0.0);
 
-    // Isolate the bound-dst join rule from the new single-hop reverse
-    // candidate (City is smaller than Person here and would otherwise win).
-    ScopedEnv off(config::kEnvFixedChainAnchorOff, "1");
     BoundLogicalPlan plan;
     plan.root = makeFreshDstJoinPlan();
     binder::SlotSemanticMap semantics;
@@ -9563,7 +9560,7 @@ TEST(GenerateFixedChainDestinationAnchorTest, RefusesLargerOrUnknownDestination)
     EXPECT_TRUE(refuses(catalog, makeFixedChainPlan()));
 }
 
-TEST(GenerateFixedChainDestinationAnchorTest, AllowsSingleHopWithLabelledSource) {
+TEST(GenerateFixedChainDestinationAnchorTest, RefusesSingleHop) {
     auto schema = makeFixedChainSchema();
     catalog::Catalog catalog;
     catalog.load(schema);
@@ -9572,25 +9569,13 @@ TEST(GenerateFixedChainDestinationAnchorTest, AllowsSingleHopWithLabelledSource)
     catalog.setLabelStats(LabelId{3}, 10);
     GenerateFixedChainDestinationAnchorRule rule;
 
-    {
-        Memo memo;
-        memo.setCatalog(&catalog);
-        memo.setCommuteSafe(true);
-        BoundLogicalOperator single_hop_root = makeFixedChainPlan(false, false, true);
-        GroupId gid = memo.copyIn(single_hop_root);
-        GroupExpr& root = memo.getExpr(memo.getGroup(gid).logical_exprs.front());
-        auto produced = rule.substitute(root, memo);
-        ASSERT_EQ(produced.size(), 1u);
-        const auto* project = std::get_if<std::unique_ptr<BoundProjectOp>>(&produced[0]->op);
-        ASSERT_TRUE(project != nullptr && *project);
-        ASSERT_EQ(produced[0]->child_groups.size(), 1u);
-        Group& reverse_group = memo.getGroup(produced[0]->child_groups[0]);
-        ASSERT_FALSE(reverse_group.logical_exprs.empty());
-        const auto* reverse =
-            std::get_if<std::unique_ptr<BoundExpandOp>>(&memo.getExpr(reverse_group.logical_exprs.back()).op);
-        ASSERT_TRUE(reverse != nullptr && *reverse);
-        EXPECT_EQ((*reverse)->dst_label_ids, (std::vector<LabelId>{LabelId{1}}));
-    }
+    Memo memo;
+    memo.setCatalog(&catalog);
+    memo.setCommuteSafe(true);
+    BoundLogicalOperator single_hop_root = makeFixedChainPlan(false, false, true);
+    GroupId gid = memo.copyIn(single_hop_root);
+    GroupExpr& root = memo.getExpr(memo.getGroup(gid).logical_exprs.front());
+    EXPECT_TRUE(rule.substitute(root, memo).empty());
 }
 
 TEST(GenerateFixedChainDestinationAnchorTest, CboSelectsTheDestinationAnchoredChain) {
