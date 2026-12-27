@@ -13,7 +13,7 @@
 | [benchmark/ldbc-snb-sf0.1-comparison.md](benchmark/ldbc-snb-sf0.1-comparison.md) | LDBC SNB Interactive SF0.1 对照（最新状态） | # LDBC SNB Interactive SF0.1 对照（最新状态） |
 | [benchmark/ldbc-snb-sf1-comparison.md](benchmark/ldbc-snb-sf1-comparison.md) | LDBC SNB Interactive SF1 对照（最终版） | 状态：当前。最新复测：2026-12-26（§2）；历史后续 2026-12-20 见文末；主体表最后核验：2026-12-26，main `54ea5956`。 |
 | [benchmark/ldbc-snb-sf10-comparison.md](benchmark/ldbc-snb-sf10-comparison.md) | LDBC SNB Interactive SF10 对照（eugraph vs Neo4j 全 21 条） | 状态：当前；2026-12-26 最新复测（`main` 54ea5956，Release）。 |
-| [benchmark/ldbc-snb-sf30-comparison.md](benchmark/ldbc-snb-sf30-comparison.md) | LDBC SNB Interactive SF30 对照（complex-10/11/14） | 状态：当前。最新复测 2026-12-26（`main` 54ea5956，Release）；历史优化分支 |
+| [benchmark/ldbc-snb-sf30-comparison.md](benchmark/ldbc-snb-sf30-comparison.md) | LDBC SNB Interactive SF30 对照（complex-10/11/14） | 状态：当前。最新复测 2026-12-27（`main` 54ea5956，Release）；SF30 索引恢复后重跑；历史优化分支 |
 | [benchmark/methodology/query-performance-optimization-notes.md](benchmark/methodology/query-performance-optimization-notes.md) | 查询性能排查与优化笔记（complex-3 复盘） | 状态：参考（历史复盘；文中绝对数值不作为当前基线）。最后核验：2026-12-13，main `07c82af9`。 |
 | [benchmark/methodology/scheduler-hop-throughput.md](benchmark/methodology/scheduler-hop-throughput.md) | 双调度器 hop 的并发吞吐（单 worker） | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
 | [benchmark/methodology/storage-operation-costs.md](benchmark/methodology/storage-operation-costs.md) | Storage 操作成本：WT seek 与 IO dispatch | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
