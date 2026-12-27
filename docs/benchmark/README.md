@@ -4,6 +4,8 @@
 
 > SF10 复杂查询 40 Scenario：[sf10-complex-feature-comparison.md](sf10-complex-feature-comparison.md)（38/40 与 Neo4j 结果一致；#14/#30 为 Neo4j 事务内存 OOM；feature 期望值未使用）。
 
+> SF10 复杂查询原始 feature 文件：[sf10_complex_queries.feature](sf10_complex_queries.feature)（含原期望表；本轮仅比较 eugraph 与 Neo4j 实际结果，未使用期望值）。
+
 ## 当前结果
 
 | 文档 | 内容 |

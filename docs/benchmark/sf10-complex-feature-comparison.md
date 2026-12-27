@@ -1,6 +1,6 @@
 # SF10 复杂查询 feature 对照（eugraph vs Neo4j）
 
-> 状态：当前。最后核验：2026-12-27，main `54ea5956`（Release）。原 feature 文件不在本仓库；期望值未使用，仅比较 eugraph 与 Neo4j 实际结果。
+> 状态：当前。最后核验：2026-12-27，main `54ea5956`（Release）。feature 文件已随本文档放在同目录；其中原期望值未使用，仅比较 eugraph 与 Neo4j 实际结果。
 
 ## 摘要
 
@@ -16,7 +16,7 @@
 - 数据：`/home/dodo/eugraph-sf10-opt-data` / `/home/dodo/code/fuck/neo4j-sf10`（29,987,835 顶点 / 176,623,433 边）
 - eugraph：`main` 54ea5956，Release，8 compute / 4 storage IO，2 GiB WT cache，`--wt-txn-sync none`，Bolt 7792，graph `sf10`
 - Neo4j：5.26.33，2 GiB heap / 2 GiB pagecache，Bolt 8690，database `neo4j`
-- 查询：外部文件 `/home/dodo/文档/xwechat_files/wxid_p0lsi2w5ns9022_c93d/msg/file/2026-12/features/4-single/sf10_complex_queries.feature` 的全部 40 个 Scenario；**原样执行**（不进行 `EXISTS` 改写），**忽略 feature 期望值**，只比较 eugraph 与 Neo4j 实际结果。
+- 查询：同目录 [sf10_complex_queries.feature](sf10_complex_queries.feature) 的全部 40 个 Scenario；**原样执行**（不进行 `EXISTS` 改写），**忽略 feature 期望值**，只比较 eugraph 与 Neo4j 实际结果。该文件为外部原始 feature 的原样副本（sha256 `ba8e3a5011789df0a559fdb197f313bc0c892d7fc34728ccebba3de00e0667ab`）。
 - 运行窗口：2026-12-26 21:18–2026-12-27 07:50。逐条 JSON 保留了每次运行。
 - 休眠影响：期间本机发生 3 次 s2idle 挂起：21:38:26–22:16:42（38m16s）、22:48:40–04:17:32（5h28m52s）、04:18:00–07:34:11（3h16m11s）。第一次发生在 #21 的最后一轮执行附近（该轮 eugraph 383.6ms / Neo4j 353.7ms，高于其余轮次，但 min/p50 不受影响）；后两次发生在 #37 Neo4j warmup 期间，measured 轮在最终恢复后执行。计时使用 `time.perf_counter()` = `CLOCK_MONOTONIC`，不包含挂起时间；受影响查询的 rows 仍与 Neo4j 一致。
 - Neo4j 的 `#14/#30` OOM 来自 2 GiB heap / 1.4 GiB transaction memory 上限；`#14` 在第一次挂起前发生，且此前同配置复测也 OOM，与休眠无关。
@@ -74,11 +74,12 @@
   - #14：eg_error=None neo_error=TransientError: {neo4j_code: Neo.TransientError.General.MemoryPoolOutOfMemoryError} {message: The allocation of an extra 2.0 MiB would use more than the limit 1.4 GiB. Currently using 1.4 GiB. dbms.memory.transaction.total.max threshold reached} {gql_status: 50N42} {gql_status_description: error: general processing exception - unexpected error. Unexpected error has occurred. See debug log for details.}
   - #30：eg_error=None neo_error=TransientError: {neo4j_code: Neo.TransientError.General.MemoryPoolOutOfMemoryError} {message: The allocation of an extra 256.0 MiB would use more than the limit 1.4 GiB. Currently using 1.3 GiB. dbms.memory.transaction.total.max threshold reached} {gql_status: 50N42} {gql_status_description: error: general processing exception - unexpected error. Unexpected error has occurred. See debug log for details.}
 
-> 本报告不使用 feature 中的期望值；原 feature 文件未修改。
+> 本报告不使用 feature 中的期望值；原 feature 文件内容未修改（本目录为其原样副本）。
 
 ## 复现与产物
 
 - 测量脚本：`/home/dodo/ldbc-bench-20261226/sf10_complex/run_feature.py`（原始查询文本、子进程超时隔离、只比较两个引擎的实际结果）。
+- feature 文件：[sf10_complex_queries.feature](sf10_complex_queries.feature)（包含原始期望表；这些期望值未用于判定）。
 - 原始结果：`/home/dodo/ldbc-bench-20261226/sf10_complex/results.json`。
 - 生成报告：`/home/dodo/ldbc-bench-20261226/sf10_complex/REPORT.md`。
 - 运行方式：先启动 SF10 eugraph（Bolt 7792，graph `sf10`，2 GiB WT cache）与 Neo4j（Bolt 8690，2 GiB heap/2 GiB pagecache），再运行上述脚本。

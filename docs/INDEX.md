@@ -17,7 +17,7 @@
 | [benchmark/methodology/query-performance-optimization-notes.md](benchmark/methodology/query-performance-optimization-notes.md) | 查询性能排查与优化笔记（complex-3 复盘） | 状态：参考（历史复盘；文中绝对数值不作为当前基线）。最后核验：2026-12-13，main `07c82af9`。 |
 | [benchmark/methodology/scheduler-hop-throughput.md](benchmark/methodology/scheduler-hop-throughput.md) | 双调度器 hop 的并发吞吐（单 worker） | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
 | [benchmark/methodology/storage-operation-costs.md](benchmark/methodology/storage-operation-costs.md) | Storage 操作成本：WT seek 与 IO dispatch | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
-| [benchmark/sf10-complex-feature-comparison.md](benchmark/sf10-complex-feature-comparison.md) | SF10 复杂查询 feature 对照（eugraph vs Neo4j） | 状态：当前。最后核验：2026-12-27，main `54ea5956`（Release）。原 feature 文件不在本仓库；期望值未使用，仅比较 eugraph 与 Neo4j 实际结果。 |
+| [benchmark/sf10-complex-feature-comparison.md](benchmark/sf10-complex-feature-comparison.md) | SF10 复杂查询 feature 对照（eugraph vs Neo4j） | 状态：当前。最后核验：2026-12-27，main `54ea5956`（Release）。feature 文件已随本文档放在同目录；其中原期望值未使用，仅比较 eugraph 与 Neo4j 实际结果。 |
 | [build/build-guide.md](build/build-guide.md) | 构建与运行指南 | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
 | [build/dependency-versions.md](build/dependency-versions.md) | 依赖版本（vcpkg） | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
 | [debugging/metrics-and-tracing.md](debugging/metrics-and-tracing.md) | 指标与诊断日志（op-trace / io-trace / plan debug） | 状态：当前。最后核验：2026-12-13，main `07c82af9`。 |
