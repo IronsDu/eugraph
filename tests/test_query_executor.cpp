@@ -8625,6 +8625,50 @@ TEST_F(QueryExecutorTest, TemporalLargeDurationArithmeticMatchesNeo4j) {
               "PT4166666H40M0.185185183S");
 }
 
+TEST_F(QueryExecutorTest, TemporalDurationIntegerMultiplicationWideAndBoundary) {
+    // Direct calls exercise both native __int128 and the MSVC Int128 fallback.
+    DurationValue huge;
+    huge.seconds = int64_t{1} << 60;
+    EXPECT_THROW(mulDuration(huge, int64_t{1} << 60), QueryException);
+
+    DurationValue max_seconds;
+    max_seconds.seconds = std::numeric_limits<int64_t>::max();
+    EXPECT_THROW(mulDuration(max_seconds, int64_t{2}), QueryException);
+
+    DurationValue min_seconds;
+    min_seconds.seconds = std::numeric_limits<int64_t>::min();
+    EXPECT_THROW(mulDuration(min_seconds, int64_t{-1}), QueryException);
+
+    DurationValue carry_in;
+    carry_in.seconds = 1;
+    carry_in.nanos = 900'000'000;
+    const DurationValue carried = mulDuration(carry_in, int64_t{2});
+    EXPECT_EQ(carried.seconds, 3);
+    EXPECT_EQ(carried.nanos, 800'000'000);
+
+    DurationValue negative_in;
+    negative_in.seconds = 2;
+    negative_in.nanos = 500'000'000;
+    const DurationValue negative = mulDuration(negative_in, int64_t{-1});
+    EXPECT_EQ(negative.seconds, -3);
+    EXPECT_EQ(negative.nanos, 500'000'000);
+
+    DurationValue neg_seconds_in;
+    neg_seconds_in.seconds = -3;
+    neg_seconds_in.nanos = 500'000'000;
+    const DurationValue neg_seconds = mulDuration(neg_seconds_in, int64_t{-2});
+    EXPECT_EQ(neg_seconds.seconds, 5);
+    EXPECT_EQ(neg_seconds.nanos, 0);
+
+    auto overflow = execSync(*executor_, "RETURN duration({seconds: 1152921504606846976}) * 1152921504606846976 AS v");
+    EXPECT_FALSE(overflow.error.empty());
+    EXPECT_NE(overflow.error.find("out of range"), std::string::npos) << overflow.error;
+
+    EXPECT_EQ(temporalRepr(*executor_, "duration({seconds: 1, nanoseconds: 900000000}) * 2"), "PT3.8S");
+    EXPECT_EQ(temporalRepr(*executor_, "duration({seconds: 2, nanoseconds: 500000000}) * -1"), "PT-2.5S");
+    EXPECT_EQ(temporalRepr(*executor_, "duration({seconds: -3, nanoseconds: 500000000}) * -2"), "PT5S");
+}
+
 TEST_F(QueryExecutorTest, TemporalDurationOrderingMatchesNeo4j) {
     // ORDER BY 按"近似长度"比较：1 个月 = 365.2425/12 天 = 30 天 + 37'746 秒（neo4j 的取值，
     // 此前按整 30 天算，P1Y 会被排到 P365D 前面）；长度还必须按 128 位算，否则极值 duration

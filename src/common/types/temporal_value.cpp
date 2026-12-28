@@ -619,11 +619,22 @@ DurationValue mulDuration(const DurationValue& dur, int64_t factor) {
     DurationValue result;
     result.months = checkedNarrow(static_cast<int128_t>(dur.months) * factor, "duration months");
     result.days = checkedNarrow(static_cast<int128_t>(dur.days) * factor, "duration days");
-    const int128_t total =
-        (static_cast<int128_t>(dur.seconds) * 1'000'000'000LL + dur.nanos) * static_cast<int128_t>(factor);
-    result.seconds = checkedNarrow(total / 1'000'000'000LL, "duration seconds");
-    result.nanos = static_cast<int64_t>(total % 1'000'000'000LL);
-    normalizeDurationNanos(result);
+    // 分别计算 seconds * factor 与 nanos * factor：若先合成
+    // (seconds * 1e9 + nanos) 再乘 factor，大 seconds/factor 时 128 位乘积会
+    // 在 checkedNarrow() 之前回绕（例如 (2^60) * (2^60) * 1e9 的低 128 位为 0）。
+    // seconds/factor 均为 int64，二者乘积 <= 2^126，纳秒乘积经 1e9 拆分后的
+    // 进位也远小于 2^127，因此整个中间过程不会溢出 128 位。
+    const int128_t nanoseconds_per_second = 1'000'000'000LL;
+    const int128_t seconds_product = static_cast<int128_t>(dur.seconds) * static_cast<int128_t>(factor);
+    const int128_t nanos_product = static_cast<int128_t>(dur.nanos) * static_cast<int128_t>(factor);
+    int128_t carry = nanos_product / nanoseconds_per_second;
+    int128_t remainder = nanos_product % nanoseconds_per_second;
+    if (remainder < 0) {
+        remainder += nanoseconds_per_second;
+        carry = carry - 1;
+    }
+    result.seconds = checkedNarrow(seconds_product + carry, "duration seconds");
+    result.nanos = static_cast<int64_t>(remainder);
     return result;
 }
 
