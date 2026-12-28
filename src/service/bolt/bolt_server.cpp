@@ -682,11 +682,14 @@ BoltServer::~BoltServer() {
 bool BoltServer::waitForAcceptCallbacksStopped(size_t callback_count) {
     bool all_stopped = true;
     const size_t count = std::min(callback_count, listeners_.size());
+    const auto deadline = std::chrono::steady_clock::now() + accept_stopped_timeout_;
     for (size_t i = 0; i < count; ++i) {
         auto& state = listeners_[i];
         if (!state || !state->accept_callback)
             continue;
-        if (!state->accept_callback->stopped().try_wait_for(accept_stopped_timeout_)) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::max(deadline - std::chrono::steady_clock::now(), std::chrono::steady_clock::duration::zero()));
+        if (!state->accept_callback->stopped().try_wait_for(remaining)) {
             spdlog::error("[bolt] acceptStopped() did not fire within {}ms for listener",
                           accept_stopped_timeout_.count());
             all_stopped = false;
@@ -754,6 +757,8 @@ void BoltServer::start() {
 #if defined(_WIN32)
     bool any_thread_started = false;
     size_t registered_callbacks = 0;
+    const size_t fail_after_callbacks = start_fail_after_callbacks_for_test_;
+    start_fail_after_callbacks_for_test_ = std::numeric_limits<size_t>::max();
     try {
         {
             std::lock_guard<std::mutex> lock(connections_mu_);
@@ -783,17 +788,13 @@ void BoltServer::start() {
                 socket->bind(std::vector<folly::IPAddress>{folly::IPAddress("0.0.0.0"), folly::IPAddress("::")},
                              static_cast<uint16_t>(port_));
                 socket->listen(128);
-                if (start_fail_after_callbacks_for_test_ == 0) {
-                    start_fail_after_callbacks_for_test_ = std::numeric_limits<size_t>::max();
+                if (fail_after_callbacks == 0)
                     throw std::runtime_error("injected BoltServer start failure before accept callbacks");
-                }
                 for (auto& state : listeners_) {
                     socket->addAcceptCallback(state->accept_callback.get(), state->evb.get());
                     ++registered_callbacks;
-                    if (registered_callbacks == start_fail_after_callbacks_for_test_) {
-                        start_fail_after_callbacks_for_test_ = std::numeric_limits<size_t>::max();
+                    if (registered_callbacks == fail_after_callbacks)
                         throw std::runtime_error("injected BoltServer accept callback failure");
-                    }
                 }
                 socket->startAccepting();
                 listeners_.front()->socket = std::move(socket);
@@ -811,6 +812,16 @@ void BoltServer::start() {
             accepting_connections_ = false;
         }
         if (any_thread_started) {
+            // If the socket was already installed, stop it before waiting for
+            // acceptStopped; normally it was a local and already destroyed by
+            // the failed setup block.
+            if (!listeners_.empty() && listeners_.front() && listeners_.front()->evb && listeners_.front()->socket) {
+                auto* primary = listeners_.front()->evb.get();
+                primary->runInEventBaseThreadAndWait([this]() {
+                    if (!listeners_.empty() && listeners_.front()->socket)
+                        listeners_.front()->socket->stopAccepting();
+                });
+            }
             // Destroying the partially configured socket queues acceptStopped()
             // on every registered callback's EventBase. Keep the loops running
             // until those callbacks confirm stopped before releasing them;
