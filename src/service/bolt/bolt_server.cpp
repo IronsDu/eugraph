@@ -13,7 +13,9 @@
 #include <chrono>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <mutex>
+#include <stdexcept>
 #include <vector>
 
 namespace eugraph {
@@ -676,13 +678,87 @@ BoltServer::~BoltServer() {
     stop();
 }
 
+#if defined(_WIN32)
+bool BoltServer::waitForAcceptCallbacksStopped(size_t callback_count) {
+    bool all_stopped = true;
+    const size_t count = std::min(callback_count, listeners_.size());
+    for (size_t i = 0; i < count; ++i) {
+        auto& state = listeners_[i];
+        if (!state || !state->accept_callback)
+            continue;
+        if (!state->accept_callback->stopped().try_wait_for(accept_stopped_timeout_)) {
+            spdlog::error("[bolt] acceptStopped() did not fire within {}ms for listener",
+                          accept_stopped_timeout_.count());
+            all_stopped = false;
+        }
+    }
+    return all_stopped;
+}
+
+void BoltServer::releaseListenerResourcesOnPrimary() {
+    if (listeners_.empty() || !listeners_.front() || !listeners_.front()->evb)
+        return;
+    auto* primary = listeners_.front()->evb.get();
+    // Flush every worker before freeing callbacks on the primary EventBase:
+    // folly may still have queued work that references them.
+    for (size_t i = 1; i < listeners_.size(); ++i) {
+        if (listeners_[i] && listeners_[i]->evb && listeners_[i]->thread.joinable())
+            listeners_[i]->evb->runInEventBaseThreadAndWait([]() {});
+    }
+    primary->runInEventBaseThreadAndWait([this]() {
+        if (listeners_.empty())
+            return;
+        if (listeners_.front()->socket)
+            listeners_.front()->socket.reset();
+        for (auto& state : listeners_) {
+            if (state)
+                state->accept_callback.reset();
+        }
+    });
+}
+
+void BoltServer::terminateAndJoinListenerThreads() {
+    for (auto& state : listeners_) {
+        if (state && state->evb)
+            state->evb->terminateLoopSoon();
+    }
+    for (auto& state : listeners_) {
+        if (state && state->thread.joinable())
+            state->thread.join();
+    }
+}
+
+void BoltServer::preserveOrClearListeners(bool preserve_on_timeout) {
+    if (preserve_on_timeout && !listeners_.empty()) {
+        const size_t preserved = listeners_.size();
+        {
+            std::lock_guard<std::mutex> lock(g_abandoned_listeners_mutex);
+            auto* abandoned = abandonedListeners();
+            abandoned->reserve(abandoned->size() + preserved);
+            for (auto& state : listeners_)
+                abandoned->push_back(std::move(state));
+        }
+        listeners_.clear();
+        spdlog::error("[bolt] preserved {} listener(s) after acceptStopped timeout", preserved);
+    } else {
+        listeners_.clear();
+    }
+}
+#endif
+
 void BoltServer::start() {
     if (running_.exchange(true))
         return;
     stop_timed_out_ = false;
 
 #if defined(_WIN32)
+    bool any_thread_started = false;
+    size_t registered_callbacks = 0;
     try {
+        {
+            std::lock_guard<std::mutex> lock(connections_mu_);
+            accepting_connections_ = true;
+        }
         listeners_.reserve(io_threads_);
         for (size_t i = 0; i < io_threads_; ++i) {
             auto state = std::make_unique<ListenerState>();
@@ -690,8 +766,10 @@ void BoltServer::start() {
             state->accept_callback = std::make_unique<ListenerAcceptCallback>(this, state->evb.get());
             listeners_.push_back(std::move(state));
         }
-        for (auto& state : listeners_)
+        for (auto& state : listeners_) {
             state->thread = std::thread([evb = state->evb]() { evb->loopForever(); });
+            any_thread_started = true;
+        }
 
         // One listener binding explicit IPv4/IPv6 wildcard sockets (Folly's
         // port-only bind resolves concrete interfaces on Windows) and
@@ -705,8 +783,18 @@ void BoltServer::start() {
                 socket->bind(std::vector<folly::IPAddress>{folly::IPAddress("0.0.0.0"), folly::IPAddress("::")},
                              static_cast<uint16_t>(port_));
                 socket->listen(128);
-                for (auto& state : listeners_)
+                if (start_fail_after_callbacks_for_test_ == 0) {
+                    start_fail_after_callbacks_for_test_ = std::numeric_limits<size_t>::max();
+                    throw std::runtime_error("injected BoltServer start failure before accept callbacks");
+                }
+                for (auto& state : listeners_) {
                     socket->addAcceptCallback(state->accept_callback.get(), state->evb.get());
+                    ++registered_callbacks;
+                    if (registered_callbacks == start_fail_after_callbacks_for_test_) {
+                        start_fail_after_callbacks_for_test_ = std::numeric_limits<size_t>::max();
+                        throw std::runtime_error("injected BoltServer accept callback failure");
+                    }
+                }
                 socket->startAccepting();
                 listeners_.front()->socket = std::move(socket);
             } catch (...) {
@@ -718,19 +806,31 @@ void BoltServer::start() {
         spdlog::info("[bolt] listener started on port {} with {} worker eventbase(s)", port_, io_threads_);
     } catch (...) {
         spdlog::error("[bolt] failed to start listener on port {}", port_);
-        for (auto& state : listeners_) {
-            if (state->evb)
-                state->evb->terminateLoopSoon();
+        {
+            std::lock_guard<std::mutex> lock(connections_mu_);
+            accepting_connections_ = false;
         }
-        for (auto& state : listeners_) {
-            if (state->thread.joinable())
-                state->thread.join();
+        if (any_thread_started) {
+            // Destroying the partially configured socket queues acceptStopped()
+            // on every registered callback's EventBase. Keep the loops running
+            // until those callbacks confirm stopped before releasing them;
+            // otherwise a queued notification can fire into a freed callback.
+            const bool all_accept_stopped = waitForAcceptCallbacksStopped(registered_callbacks);
+            stop_timed_out_ = !all_accept_stopped;
+            if (all_accept_stopped)
+                releaseListenerResourcesOnPrimary();
+            terminateAndJoinListenerThreads();
+            preserveOrClearListeners(!all_accept_stopped);
+        } else {
+            for (auto& state : listeners_) {
+                if (!state)
+                    continue;
+                if (state->socket)
+                    state->socket.reset();
+                state->accept_callback.reset();
+            }
+            listeners_.clear();
         }
-        for (auto& state : listeners_) {
-            state->socket.reset();
-            state->accept_callback.reset();
-        }
-        listeners_.clear();
         running_.store(false);
         throw;
     }
@@ -761,6 +861,18 @@ void BoltServer::stop() {
         return;
 
 #if defined(_WIN32)
+    // Atomically stop accepting and snapshot connections: a connection already
+    // dispatched to a worker (including one delayed by a timeout) either lands
+    // in this snapshot and is closed on its EventBase, or observes
+    // accepting_connections_ == false and closes itself on the worker thread.
+    std::vector<std::shared_ptr<BoltConnection>> conns;
+    {
+        std::lock_guard<std::mutex> lock(connections_mu_);
+        accepting_connections_ = false;
+        conns.assign(active_connections_.begin(), active_connections_.end());
+        active_connections_.clear();
+    }
+
     bool all_accept_stopped = true;
     if (!listeners_.empty() && listeners_.front() && listeners_.front()->evb) {
         auto* primary = listeners_.front()->evb.get();
@@ -768,36 +880,14 @@ void BoltServer::stop() {
             if (!listeners_.empty() && listeners_.front()->socket)
                 listeners_.front()->socket->stopAccepting();
         });
-        for (auto& state : listeners_) {
-            if (state->accept_callback && !state->accept_callback->stopped().try_wait_for(accept_stopped_timeout_)) {
-                spdlog::error("[bolt] acceptStopped() did not fire within {}ms for listener",
-                              accept_stopped_timeout_.count());
-                all_accept_stopped = false;
-            }
-        }
+        all_accept_stopped = waitForAcceptCallbacksStopped(listeners_.size());
         // Only release callbacks/socket before stopping the loops once every
         // callback reported stopped; a timed-out callback may still be invoked.
-        if (all_accept_stopped) {
-            for (size_t i = 1; i < listeners_.size(); ++i) {
-                if (listeners_[i] && listeners_[i]->evb)
-                    listeners_[i]->evb->runInEventBaseThreadAndWait([]() {});
-            }
-            primary->runInEventBaseThreadAndWait([this]() {
-                if (!listeners_.empty()) {
-                    listeners_.front()->socket.reset();
-                    for (auto& state : listeners_)
-                        state->accept_callback.reset();
-                }
-            });
-        }
+        if (all_accept_stopped)
+            releaseListenerResourcesOnPrimary();
     }
     stop_timed_out_ = !all_accept_stopped;
 
-    std::vector<std::shared_ptr<BoltConnection>> conns;
-    {
-        std::lock_guard<std::mutex> lock(connections_mu_);
-        conns.assign(active_connections_.begin(), active_connections_.end());
-    }
     for (auto& conn : conns) {
         if (!conn->connection_event_base_)
             continue;
@@ -805,10 +895,6 @@ void BoltServer::stop() {
             conn->server_ = nullptr;
             conn->closeConnection();
         });
-    }
-    {
-        std::lock_guard<std::mutex> lock(connections_mu_);
-        active_connections_.clear();
     }
     if (pending_messages_counter_) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -820,28 +906,8 @@ void BoltServer::stop() {
             spdlog::error("[bolt] {} in-flight message(s) did not finish within 5s during shutdown", remaining);
     }
 
-    for (auto& state : listeners_) {
-        if (state->evb)
-            state->evb->terminateLoopSoon();
-    }
-    for (auto& state : listeners_) {
-        if (state->thread.joinable())
-            state->thread.join();
-    }
-    if (!all_accept_stopped && !listeners_.empty()) {
-        const size_t preserved = listeners_.size();
-        {
-            std::lock_guard<std::mutex> lock(g_abandoned_listeners_mutex);
-            auto* abandoned = abandonedListeners();
-            abandoned->reserve(abandoned->size() + preserved);
-            for (auto& state : listeners_)
-                abandoned->push_back(std::move(state));
-        }
-        listeners_.clear();
-        spdlog::error("[bolt] preserved {} listener(s) after acceptStopped timeout", preserved);
-    } else {
-        listeners_.clear();
-    }
+    terminateAndJoinListenerThreads();
+    preserveOrClearListeners(!all_accept_stopped);
 #else
     // Tear down the acceptor while its EventBase is still running. Destroying
     // the AsyncServerSocket after the loop has stopped makes folly's
@@ -895,13 +961,34 @@ void BoltServer::handleAccepted(folly::NetworkSocket fd, const folly::SocketAddr
     conn->server_ = this;
 #if defined(_WIN32)
     conn->pending_messages_counter_ = pending_messages_counter_;
+    conn->session_.setPullStartedHookForTest(pull_started_hook_for_test_);
 #endif
     conn->setBookmarkGenerator([this]() { return nextBookmark(); });
     conn->setBoltPort(port_);
+#if defined(_WIN32)
+    if (accepted_connection_hook_for_test_)
+        accepted_connection_hook_for_test_();
+    bool accepted = false;
+    {
+        std::lock_guard<std::mutex> lock(connections_mu_);
+        if (accepting_connections_) {
+            active_connections_.insert(conn);
+            accepted = true;
+        }
+    }
+    if (!accepted) {
+        // stop() already took its snapshot; close this late connection on the
+        // worker EventBase instead of letting it escape or outlive the server.
+        conn->server_ = nullptr;
+        conn->closeConnection();
+        return;
+    }
+#else
     {
         std::lock_guard<std::mutex> lock(connections_mu_);
         active_connections_.insert(conn);
     }
+#endif
     conn->start();
 }
 

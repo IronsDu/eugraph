@@ -13,6 +13,7 @@
 #include <chrono>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string_view>
@@ -144,6 +145,35 @@ public:
         accept_stopped_delay_ = delay < std::chrono::milliseconds::zero() ? std::chrono::milliseconds::zero() : delay;
     }
 
+#if defined(_WIN32)
+    /// Test hook: throw after the given number of accept callbacks have been
+    /// registered (0 fails before registering any) and before startAccepting().
+    void setStartFailureAfterAcceptCallbacksForTest(size_t count) noexcept {
+        start_fail_after_callbacks_for_test_ = count;
+    }
+
+    /// Test hook: invoked in handleAccepted() before registering the connection,
+    /// so a test can hold a dispatched accept across stop()'s snapshot.
+    void setAcceptedConnectionHookForTest(std::function<void()> hook) {
+        accepted_connection_hook_for_test_ = std::move(hook);
+    }
+
+    /// Test hook forwarded to newly accepted connections' BoltSession::PULL.
+    void setPullStartedHookForTest(std::function<void()> hook) {
+        pull_started_hook_for_test_ = std::move(hook);
+    }
+
+    bool isAcceptingConnectionsForTest() {
+        std::lock_guard<std::mutex> lock(connections_mu_);
+        return accepting_connections_;
+    }
+
+    size_t activeConnectionCountForTest() {
+        std::lock_guard<std::mutex> lock(connections_mu_);
+        return active_connections_.size();
+    }
+#endif
+
     void removeConnection(BoltConnection* conn);
 
     uint64_t nextBookmark() {
@@ -167,6 +197,13 @@ private:
     void handleAccepted(folly::NetworkSocket fd, const folly::SocketAddress& clientAddr,
                         folly::EventBase* evb) noexcept;
 
+#if defined(_WIN32)
+    bool waitForAcceptCallbacksStopped(size_t callback_count);
+    void releaseListenerResourcesOnPrimary();
+    void terminateAndJoinListenerThreads();
+    void preserveOrClearListeners(bool preserve_on_timeout);
+#endif
+
     service::GraphService& service_;
     uint16_t port_;
     size_t io_threads_ = 1;
@@ -183,6 +220,10 @@ private:
     std::unordered_set<std::shared_ptr<BoltConnection>> active_connections_;
 #if defined(_WIN32)
     std::shared_ptr<std::atomic<size_t>> pending_messages_counter_;
+    bool accepting_connections_ = false;
+    size_t start_fail_after_callbacks_for_test_ = std::numeric_limits<size_t>::max();
+    std::function<void()> accepted_connection_hook_for_test_;
+    std::function<void()> pull_started_hook_for_test_;
 #endif
 };
 

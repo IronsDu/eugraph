@@ -21,9 +21,12 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <folly/SocketAddress.h>
 #include <folly/coro/BlockingWait.h>
+#include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 #if defined(_WIN32)
@@ -1275,6 +1278,18 @@ TEST_F(RpcIntegrationTest, BoltServerStopDrainsInFlightQuery) {
     const uint16_t port = findFreeLoopbackPort();
     ASSERT_NE(port, 0u);
     service::bolt::BoltServer server(*graph_service_, port, 2);
+
+    using eugraph::service::bolt::tags::SUCCESS;
+
+    std::mutex pull_mu;
+    std::condition_variable pull_cv;
+    bool pull_started = false;
+    server.setPullStartedHookForTest([&]() {
+        std::lock_guard<std::mutex> lock(pull_mu);
+        pull_started = true;
+        pull_cv.notify_all();
+    });
+
     ASSERT_NO_THROW(server.start());
 
     const TestSocket active = connectLoopback(port);
@@ -1283,21 +1298,100 @@ TEST_F(RpcIntegrationTest, BoltServerStopDrainsInFlightQuery) {
 
     const auto hello = makeHelloMessage();
     ASSERT_TRUE(sendAll(active, hello.data(), hello.size()));
-    ASSERT_FALSE(recvChunkedBoltMessage(active).empty());
+    const auto hello_response = recvChunkedBoltMessage(active);
+    ASSERT_GE(hello_response.size(), 2u);
+    EXPECT_EQ(hello_response[1], SUCCESS);
 
     const auto run = makeRunMessage("UNWIND range(1, 5000000) AS x RETURN x");
     ASSERT_TRUE(sendAll(active, run.data(), run.size()));
-    ASSERT_FALSE(recvChunkedBoltMessage(active).empty());
+    const auto run_response = recvChunkedBoltMessage(active);
+    ASSERT_GE(run_response.size(), 2u);
+    EXPECT_EQ(run_response[1], SUCCESS);
 
     const auto pull = makePullMessage(-1);
     ASSERT_TRUE(sendAll(active, pull.data(), pull.size()));
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    {
+        std::unique_lock<std::mutex> lock(pull_mu);
+        ASSERT_TRUE(pull_cv.wait_for(lock, std::chrono::seconds(5), [&]() { return pull_started; }));
+    }
 
     const auto stop_begin = Clock::now();
     EXPECT_NO_THROW(server.stop());
     EXPECT_LT(Clock::now() - stop_begin, std::chrono::seconds(4));
     expectPeerClosed(active);
     closeTestSocket(active);
+    server.setPullStartedHookForTest({});
+}
+
+TEST_F(RpcIntegrationTest, BoltServerStartRollbackWaitsForAcceptCallbacks) {
+    const uint16_t port = findFreeLoopbackPort();
+    ASSERT_NE(port, 0u);
+    service::bolt::BoltServer server(*graph_service_, port, 2);
+    server.setAcceptStoppedDelayForTest(std::chrono::milliseconds(50));
+    server.setStartFailureAfterAcceptCallbacksForTest(2);
+    EXPECT_THROW(server.start(), std::runtime_error);
+    EXPECT_FALSE(server.stopTimedOut());
+
+    // A failed start must release the port and allow the same server to restart.
+    ASSERT_NO_THROW(server.start());
+    const TestSocket fd = connectLoopback(port);
+    ASSERT_NE(fd, kInvalidTestSocket);
+    EXPECT_TRUE(sendBoltHandshake51(fd));
+    closeBoltConnection(fd);
+    ASSERT_NO_THROW(server.stop());
+}
+
+TEST_F(RpcIntegrationTest, BoltServerStopTimeoutClosesLateAcceptedConnection) {
+    const uint16_t port = findFreeLoopbackPort();
+    ASSERT_NE(port, 0u);
+    service::bolt::BoltServer server(*graph_service_, port, 2, std::chrono::milliseconds(0));
+    server.setAcceptStoppedDelayForTest(std::chrono::milliseconds(100));
+
+    std::mutex hook_mu;
+    std::condition_variable hook_cv;
+    bool hook_entered = false;
+    bool release_hook = false;
+    server.setAcceptedConnectionHookForTest([&]() {
+        std::unique_lock<std::mutex> lock(hook_mu);
+        hook_entered = true;
+        hook_cv.notify_all();
+        hook_cv.wait(lock, [&]() { return release_hook; });
+    });
+
+    ASSERT_NO_THROW(server.start());
+    const TestSocket peer = connectLoopback(port);
+    ASSERT_NE(peer, kInvalidTestSocket);
+    {
+        std::unique_lock<std::mutex> lock(hook_mu);
+        ASSERT_TRUE(hook_cv.wait_for(lock, std::chrono::seconds(5), [&]() { return hook_entered; }));
+    }
+
+    std::thread stopper([&]() { server.stop(); });
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    while (server.isAcceptingConnectionsForTest() && Clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    EXPECT_FALSE(server.isAcceptingConnectionsForTest());
+
+    // Let the dispatched connection reach registration after stop()'s snapshot.
+    {
+        std::lock_guard<std::mutex> lock(hook_mu);
+        release_hook = true;
+    }
+    hook_cv.notify_all();
+    stopper.join();
+    EXPECT_TRUE(server.stopTimedOut());
+
+    expectPeerClosed(peer);
+    closeTestSocket(peer);
+    EXPECT_EQ(server.activeConnectionCountForTest(), 0u);
+
+    server.setAcceptedConnectionHookForTest({});
+    ASSERT_NO_THROW(server.start());
+    const TestSocket fd = connectLoopback(port);
+    ASSERT_NE(fd, kInvalidTestSocket);
+    EXPECT_TRUE(sendBoltHandshake51(fd));
+    closeBoltConnection(fd);
+    ASSERT_NO_THROW(server.stop());
 }
 
 TEST_F(RpcIntegrationTest, BoltServerStopPreservesListenersOnAcceptStopTimeout) {

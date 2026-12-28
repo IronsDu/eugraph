@@ -368,6 +368,8 @@ folly::coro::Task<std::vector<uint8_t>> BoltSession::processMessage(const uint8_
                 if (it != d.end() && std::holds_alternative<int64_t>(it->second.value))
                     msg.n = std::get<int64_t>(it->second.value);
             }
+            if (pull_started_hook_for_test_)
+                pull_started_hook_for_test_();
             co_return co_await handlePull(msg);
         }
         case tags::DISCARD: {
