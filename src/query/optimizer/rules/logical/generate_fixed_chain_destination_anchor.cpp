@@ -54,7 +54,7 @@ binder::BoundProjectOp::ProjectItem projectItem(binder::BoundColumnRef ref, cons
 
 std::vector<SchemaColumn> applyForwardSchema(Memo& memo, const FixedChainDirectionFact& fact) {
     std::vector<SchemaColumn> schema;
-    if (!deriveScanSchema(memo, fact.source_scan->variable, fact.source_scan->slot_id, schema))
+    if (!deriveScanSchema(memo, fact.source_variable, fact.source_slot, schema))
         return {};
     // The fact stores outermost -> innermost; forward binding applies the
     // innermost Expand first.
@@ -95,7 +95,7 @@ std::vector<std::unique_ptr<GroupExpr>> GenerateFixedChainDestinationAnchorRule:
     // The source label of every original node is known: the plain scan binds
     // the chain's source, and each Expand binds its destination label.
     std::unordered_map<std::string, LabelId> node_labels;
-    node_labels.emplace(fact->source_scan->variable, fact->source_label);
+    node_labels.emplace(fact->source_variable, fact->source_label);
     for (const binder::BoundExpandOp* expand : fact->expands) {
         if (expand->dst_label_ids.size() != 1)
             return {};

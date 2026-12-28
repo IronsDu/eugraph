@@ -22,6 +22,7 @@
 #include "query/optimizer/rules/logical/pattern_comprehension_shared_prefix.hpp"
 #include "query/optimizer/rules/logical/prune_expand_edge_labels.hpp"
 #include "query/optimizer/rules/logical/prune_varlen_or_filters.hpp"
+#include "query/optimizer/rules/logical/push_varlen_path_node_filter.hpp"
 #include "query/optimizer/rules/logical/resolve_index_probe.hpp"
 #include "query/optimizer/rules/logical/split_varlen_or_by_index.hpp"
 #include "query/optimizer/rules/physical/impl_rules.hpp"
@@ -69,6 +70,11 @@ std::unique_ptr<ChosenPlan> QueryOptimizer::optimize(binder::BoundLogicalPlan& p
     // LIMIT/SKIP nodes stay for the LateMaterialize boundary and FilterPushdown
     // barrier; physical lowering absorbs them via absorbed_by_top_n.
     normalization.add(std::make_unique<AnnotateTopNNormalization>());
+    normalization.add(std::make_unique<PruneVarlenPathPatternQuantifierNormalization>());
+    normalization.add(std::make_unique<AnnotateVarlenPathTopologyNormalization>());
+    normalization.add(std::make_unique<AnnotateVarlenEndpointPruneNormalization>());
+    normalization.add(std::make_unique<PruneRedundantVarlenEndpointDistinctNormalization>(catalog));
+    normalization.add(std::make_unique<PushLabelPredicateNormalization>(catalog));
     NormalizationContext normalization_ctx;
     normalization.run(plan.root, normalization_ctx);
     memo_.setCommuteSafe(normalization_ctx.commute_safe);
@@ -162,6 +168,7 @@ void QueryOptimizer::initRules() {
     // the anchor child group, and CBO compares against the binder orientation.
     rules_.addRule(std::make_unique<GenerateVarLenDestinationAnchorRule>());
     rules_.addRule(std::make_unique<GenerateVarLenDestinationProbeRule>());
+    rules_.addRule(std::make_unique<PushVarlenPathNodeFilterRule>());
     rules_.addRule(std::make_unique<FilterPushdownRule>());
     rules_.addRule(std::make_unique<JoinCommuteRule>());
     rules_.addRule(std::make_unique<JoinAssociateRule>());

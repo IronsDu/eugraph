@@ -19,8 +19,7 @@ namespace binder {
 /// For strong-type access (n::Person.name), there is exactly one
 /// candidate with a definite type.
 struct BoundPropertyRef {
-    /// The object whose property is being accessed.
-    /// The property name (used for structural field access like r.id, n.labels).
+    /// The property name.
     std::string property_name;
 
     /// The object whose property is being accessed.

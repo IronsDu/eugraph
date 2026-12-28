@@ -51,6 +51,37 @@ struct BoundVarLenExpandOp {
     uint32_t path_column_index = 0;
     SlotId path_slot_id = INVALID_SLOT_ID;
     bool path_handled_by_varlen = false;
+    /// Optimizer-owned demand descriptor: every use of `path_variable` is
+    /// `length(path)` and no correlated sub-plan observes the path. The
+    /// physical VLE may then emit a PathTopology (which `length()` consumes)
+    /// instead of materializing a full PathValue for every path. Set only by
+    /// AnnotateVarlenPathTopologyNormalization.
+    bool path_topology_only = false;
+    /// Optimizer-owned demand descriptor: the binder-internal anonymous edge
+    /// list is never observed by any expression/correlation (e.g. a named path
+    /// already carries its edges). Physical VLE may skip materialising it and
+    /// leave the (unused) output column null.
+    bool edge_list_unused = false;
+    /// Optimizer-owned demand descriptor: every row-consuming parent expression
+    /// is a DISTINCT aggregate over a direct Aggregate child and the VLE's
+    /// path/edge outputs are unobserved. Duplicate traversal rows that differ
+    /// only by their path are therefore unobservable, so physical VLE may emit
+    /// each reachable endpoint once per input row while preserving
+    /// relationship-uniqueness. Set only by
+    /// AnnotateVarlenEndpointPruneNormalization. A later normalization may drop
+    /// DISTINCT from a count over the other side when the group key proves that
+    /// side unique per group; the endpoint pair stays unique under the same
+    /// descriptor. Full enumeration is the fallback.
+    bool prune_unique_endpoints = false;
+    /// Optimizer-owned descriptor: a top-level path-node predicate pushed from
+    /// a Filter `ALL(v IN nodes(path)[1..-1] WHERE ...)` / `nodes(path)`.
+    /// `path_node_predicate` references the loop variable at
+    /// `path_node_loop_column` and no other columns; physical VLE evaluates it
+    /// on the per-path vertex and prunes the branch. Set only by
+    /// PushVarlenPathNodeFilterRule after the eligibility analysis.
+    std::shared_ptr<BoundExpression> path_node_predicate;
+    uint32_t path_node_loop_column = 0;
+    bool path_node_intermediate_only = false;
     /// shortestPath / allShortestPaths planner hint. The physical planner
     /// emits ShortestPathPhysicalOp for these; VarLenExpandPhysicalOp only
     /// handles ordinary variable-length enumeration.
@@ -61,6 +92,9 @@ struct BoundVarLenExpandOp {
     uint32_t edge_column_index = 0;
     /// Binder-assigned slot for the edge variable (§6.2).
     SlotId edge_slot_id = INVALID_SLOT_ID;
+    /// True when the binder created `edge_variable` internally for named-path
+    /// assembly (`__anon_edge_*`); no user expression can reference it.
+    bool edge_variable_internal = false;
     /// Previous fixed-hop edge column. VarLenExpand excludes this
     /// relationship from the DFS visited set for path uniqueness.
     std::string prev_edge_var;

@@ -497,6 +497,13 @@ uint64_t hashBoundLogicalOperator(const binder::BoundLogicalOperator& op) {
                 seed = hashBytes(seed, val->path_variable);
                 seed = combine(seed, val->path_column_index);
                 seed = combine(seed, val->path_handled_by_varlen ? 1u : 0u);
+                seed = combine(seed, val->path_topology_only ? 1u : 0u);
+                seed = combine(seed, val->edge_list_unused ? 1u : 0u);
+                seed = combine(seed, val->prune_unique_endpoints ? 1u : 0u);
+                seed = combine(seed, val->path_node_loop_column);
+                seed = combine(seed, val->path_node_intermediate_only ? 1u : 0u);
+                if (val->path_node_predicate)
+                    seed = combine(seed, hashBoundExpression(*val->path_node_predicate));
                 seed = combine(seed, val->shortest_path ? 1u : 0u);
                 seed = combine(seed, val->all_shortest_paths ? 1u : 0u);
                 seed = combine(seed, val->dst_label_missing ? 1u : 0u);
@@ -504,6 +511,7 @@ uint64_t hashBoundLogicalOperator(const binder::BoundLogicalOperator& op) {
                 seed = hashBytes(seed, val->edge_variable);
                 seed = combine(seed, val->edge_column_index);
                 seed = combine(seed, val->edge_slot_id);
+                seed = combine(seed, val->edge_variable_internal ? 1u : 0u);
                 seed = combine(seed, val->bound_edge_list ? 1u : 0u);
                 seed = combine(seed, val->bound_edge_list_col_index);
                 seed = hashBytes(seed, val->prev_edge_var);
@@ -536,6 +544,10 @@ uint64_t hashBoundLogicalOperator(const binder::BoundLogicalOperator& op) {
                     seed = hashBytes(seed, name);
                 for (auto lid : val->edge_label_ids)
                     seed = combine(seed, static_cast<uint64_t>(lid));
+                for (auto lid : val->dst_label_ids)
+                    seed = combine(seed, static_cast<uint64_t>(lid));
+                seed = combine(seed, val->edge_reuse_impossible ? 1u : 0u);
+                seed = combine(seed, static_cast<uint64_t>(val->direction));
                 seed = hashBytes(seed, val->output_name);
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPathBuildOp>>) {
                 if (!val)

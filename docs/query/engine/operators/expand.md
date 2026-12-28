@@ -1,7 +1,8 @@
 # Expand 算子
 
 > 状态：当前设计。
-> 本文内容：输出行预算、邻居标量属性谓词下推、目标标签过滤。
+> 本文内容：输出行预算、邻居标量属性谓词下推、目标标签过滤、full-edge-scan 与
+> LIMIT/WHERE label 下推。
 
 ## 输出行预算（#354/#379）
 
@@ -733,7 +734,8 @@ prefer_fetch = scan_rows > 0 ? distinct × 12 <= scan_rows
 friend、18 个 chunk：4,580 条 WORK_AT 结果对应的却是 **17 × 1,575 = 26,775 行**
 Company 扫描；`(company)-[:IS_LOCATED_IN]->(:Country)` 又叠加 41 × 111 行。
 
-同一语句内一个标签的顶点集合不会变，因此改为按 operator 实例 memo：
+只读语句内一个标签的顶点集合不会变，因此只在只读语句按 operator 实例 memo；
+写语句可能通过 `SET`/`REMOVE` 等在查询内改变标签，继续逐 chunk 扫描、不使用该 memo：
 
 - 扫描路径首次遇到某标签时，把该标签的完整 vid 集合存进
   `label_scan_memo_`（`unordered_map<LabelId, unordered_set<VertexId>>`），
@@ -750,6 +752,9 @@ Company 扫描；`(company)-[:IS_LOCATED_IN]->(:Country)` 又叠加 41 × 111 �
   回归 `QueryExecutorTest.DestinationLabelScanIsMemoisedAcrossChunks` 强制
   `EUGRAPH_EXPAND_INPUT_ROWS=1`（10 个 chunk）断言扫描 1 次、memo 命中 > 0，
   并用 `EUGRAPH_LABEL_MEMO_MAX_VIDS=1` 断言超预算分支回到 10 次扫描、结果不变。
+  写计划变体 `DestinationLabelScanMemoDisabledForWritePlan` 使用同一形状的
+  `SET` 查询：写计划强制 scan 路径时 `labelScanCount=10`、`labelScanMemoHitCount=0`，
+  只读对照仍为 1 次扫描 + memo 命中，结果逐行一致。
 
 SF1 实测（同机交错 A/B，20 轮取 min，bench-sf1 数据）：
 
@@ -764,6 +769,92 @@ Country 4,551→111），wall 35.8 → 29.9ms。
 注意：c11 剩余时间仍在 2,572 行 `friend` 的属性/顶点点读（9.3ms，实测换成 3 个扁平
 属性同样价）与 WORK_AT/IS_LOCATED_IN 两跳的逐源点查上；那部分属于「单次点读成本 +
 单 IO 线程串行」问题，不在本 memo 的覆盖范围。
+
+### 7. fetch 路径跨 chunk 成员缓存（[#443](https://github.com/IronsDu/eugraph/issues/443)）
+
+`filterDstLabels` 的 fetch 路径在每个展开 batch 内先对 destination 去重，再调用
+`matchVertexLabelsBatch`。SF10 #18/#19 在 #442 的 endpoint prune 之后仍有 100 个
+输出 chunk、Expand 约 1,300 万行，而不同 destination 只有 537,020 / 535,286 个；
+Expand 的 `wtSearch` 仍为 6,425,758 / 6,409,077，即同一 destination 的成员关系在
+batch 之间被重复读取。该现象由 `EUGRAPH_LABEL_MEMBERSHIP_PATH=summary` 差分确认：
+Expand 的 `wtSearch` 为 0、`wtSearchNear` 增加 6,425,758，结果不变。
+
+实现（仅执行层）：
+
+- 每个 `ExpandPhysicalOp` 实例维护 `VertexId -> uint8_t` 的 `dst_label_memo_`；value
+  是 destination 是否满足该算子固定的全部 `dst_label_ids_`（正、负结果都缓存）。
+  缓存的是成员关系，不缓存查询结果，不跨算子/跨查询；
+- 仅在**只读语句**启用：`PlanContext::read_only`（由 `planHasWriteOperator` 计算）
+  为真时才初始化。依据与 SemiJoin probe memo / VLE root prefetch 相同：只读语句在
+  整个执行期持有一个读快照，标签成员关系不会在查询内变化；写计划继续走逐 chunk
+  fetch；
+- 仅在 fetch 分支生效：先对本 chunk 的 destination 去重，再分成 memo 命中与未命中，
+  只把未命中集合送入 `matchVertexLabelsBatch`；结果按输入顺序对齐后沿用原有
+  `remove_if` 过滤。storage 返回长度不对齐时保持原有“未对齐项丢弃”行为，且不写
+  memo，避免后续 chunk 复用截断结果；
+- 预算：默认最多 `kDefaultExpandDstLabelMemoMaxEntries = 1,048,576` 条
+  （`EUGRAPH_EXPAND_DST_LABEL_MEMO_MAX_ENTRIES`），每条按 64 B 计入 query/global
+  `MemoryTracker`（`MemoryClass::Cache`）。达到条目上限或内存预算后**停止插入新
+  条目**，保留已有条目并继续走原 fetch 路径，不静默丢失正确性；条目上限与内存
+  reserve 都在插入前检查；
+- 运行时关闭：`EUGRAPH_EXPAND_DST_LABEL_MEMO_OFF` 非空即恢复逐 chunk fetch，用于
+  同二进制 A/B（结果不变）；
+- 可观测性：PROFILE Expand details 增加
+  `dstLabelMemo=0|1, dstLabelMemoLimit=..., dstLabelMemoEntries=...,
+  dstLabelMemoHits=..., dstLabelMemoOverflow=0|1, labelFetchLookups=...`。
+  静态计数器：`labelFetchLookupCount()`（实际送往 storage 的 destination 数，
+  原有 `labelFetchCount()` 仍是 fetch 分支 chunk 数）、`labelFetchMemoHitCount()`、
+  `labelFetchMemoEntryCount()`、`labelFetchMemoOverflowCount()`，与
+  `labelFetchCount()`/`labelScanCount()` 一起由 `resetLabelFilterCounts()` 清零。
+- 不改变 optimizer 决策、计划形状、EXPLAIN 文本、storage 访问路径或 Cypher 语义；
+  既有 scan 路径 `label_scan_memo_` 的只读门控见 §6（
+  [Issue #452](https://github.com/IronsDu/eugraph/issues/452)）。
+
+回归（新增 query_executor_tests，均强制 1-row input chunk 以制造跨 chunk 重复）：
+
+- `ExpandDstLabelMemoReusesDestinationsAcrossChunks`：两个 destination 标签 +
+  缺失/无标签 endpoint + dangling VertexId；memo 命中后重复 destination 不再
+  search，开启/关闭逐行一致；
+- `ExpandDstLabelMemoHandlesDuplicateLabelPattern`：`(x:A:A)` 由 binder 去重为
+  `[A]`，结果与关闭一致；
+- `ExpandDstLabelMemoKillSwitchAndProfile`：关闭开关回退逐 chunk fetch；PROFILE
+  字段可见；第二条同形语句重新建立 memo（证明不跨查询）；
+- `ExpandDstLabelMemoDisabledForWritePlan`：含 `SET` 的写计划仍走 fetch 但
+  entries/hits 为 0；只读对照有 memo；
+- `ExpandDstLabelMemoBudgetOverflowKeepsResult`：
+  `EUGRAPH_EXPAND_DST_LABEL_MEMO_MAX_ENTRIES=1` 时停止增长、overflow 可见，结果与
+  关闭一致；
+- `ExpandDstLabelMemoMemoryLimitFallsBack`：query memory 很小时 memo 不增长、
+  overflow 可见，查询本身成功且结果正确；
+- `ExpandDstLabelMemoKeepsOptionalNullRows`：`OPTIONAL MATCH` 的 null 行与关闭一致。
+
+验证（2026-12-26，AMD Ryzen 7 5825U / 16 逻辑核 / powersave，release server，
+`--compute-threads 8 --storage-io-threads 4 --wt-cache-size-mb 2048
+--wt-txn-sync none`；两份独立 SF10 reflink 副本、同一二进制；3 轮 warmup + 5 轮
+on/off 交错，按轮翻转先后顺序；运行期 loadavg 约 2.2–3.0，scaling 频率在
+1.1–4.2 GHz 间波动）：
+
+| 查询 | on min / p50 | off min / p50 | min 加速 | 结果（on/off） |
+|---|---:|---:|---:|---:|
+| #18 `count(DISTINCT c)` after KNOWS*1..2 + LIKES | **8.517s / 9.353s** | 12.209s / 13.015s | **1.43×** | 537020 / 537020 |
+| #19 同形（KNOWS*2） | **8.427s / 8.515s** | 12.241s / 12.314s | **1.45×** | 535286 / 535286 |
+
+同二进制 PROFILE（单次、warm cache；on 为默认，off 为
+`EUGRAPH_EXPAND_DST_LABEL_MEMO_OFF=1`）：
+
+| 查询 | Expand self off → on | Expand `wtSearch` off → on | memo entries | memo hits | label lookups | queryMemPeak off → on | 结果 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| #18 | 9,097.49 → **5,272.77 ms** | 6,425,758 → **994,900** | 994,900 | 5,430,858 | 994,900 | 51.6 → 115.2 MB | 537020 |
+| #19 | 8,229.24 → **4,407.43 ms** | 6,409,077 → **991,772** | 991,772 | 5,417,305 | 991,772 | 51.4 → 114.9 MB | 535286 |
+
+`entries + hits == off 侧 wtSearch`（6,425,758 / 6,409,077），`overflow=0`、
+`memLimitHits=0`、`spillFiles=0`。注意 Expand 的 distinct destination 是 LIKES
+的全部目标（包含非 Comment 顶点），所以 memo entries / `wtSearch` 约 0.99M，而
+结果里满足 `:Comment` 的 distinct 只有 537,020 / 535,286；正、负成员结果都缓存。
+服务器进程峰值 RSS（VmHWM）on 约 2.07–2.09 GB、off 约 1.98 GB（差值含 memo 及
+分配器/缓存波动）；memo 的 query 记账为 64 B/条，约 63.7 MB（`queryMemPeak`
+由约 51 MB 升到约 115 MB）。`memLimitHits=0`、`overflow=0`、`spillFiles=0`，
+query/global MemoryTracker 未触发限制，未发生 OOM。
 
 ## Bound-dst Expand 的独立边扫描 HashJoin 候选
 
@@ -805,10 +896,23 @@ SF10 #33 验证（`MATCH (p:Person)-[:HAS_INTEREST]->(t:Tag) WITH p,t MATCH
 - #417 的 HashJoin 执行优化（探测 key 复用、<=2 key 内联存储）后，profile 中
   HashJoin self 降至 **31.2–31.5s**，query memory peak 约 601.9MB；热态单次查询约
   **38.6s**，冷态 profile 约 49.6s。与 Neo4j（约 21s）仍有差距。
-- 当前 HashJoin 的主要剩余成本仍是哈希表探测（perf 采样约 73% 在
-  `std::_Hashtable` 相关路径），不是 key 分配本身；计划形状已经消除 bound-dst
-  的 89M 次逐行存储 seek，后续应继续优化 HashJoin 表结构/列裁剪，而不是回到
-  runtime cache。上述为 profile 级证据，正式同二进制交错 A/B 留待交付验证。
+- HashJoin build/probe 默认后端改为 `folly::F14FastMap<Key, Rows>`（`#413`）；
+  `EUGRAPH_HASH_JOIN_FLAT_OFF=1` 可切回旧 `std::unordered_map` 做同二进制 A/B，
+  PROFILE 以 `HashJoin(table=f14|chained)` 标识。F14 表在插入前按约 1.25× 显式
+  `reserve`，避免默认大步扩容留下的容量余量；#33 实测保留表分配约 280.9MB，
+  低于现有每-key 计费（约 294.8MB）。
+- 同一 release 二进制、两份只读 reflink SF10 数据副本、warmup 1 + 3 轮交错
+  PROFILE 测量（min / p50）：
+
+  | 后端 | HashJoin self | wall | 结果 | queryMemPeak | spill |
+  |---|---:|---:|---:|---:|---:|
+  | chained（旧） | 33.49 / 33.83s | 41.83 / 43.33s | 3,535,566 | 601.9MB | 0 |
+  | f14（新） | **19.04 / 19.04s** | **27.87 / 28.51s** | 3,535,566 | 601.9MB | 0 |
+
+  两种后端都执行了 89,347,772 行 probe 输入，结果与计划不变。F14 扩容时旧/新表
+  短暂并存，进程 VmHWM 比 chained 高约 0.3GB（未计入 queryMemPeak）；账本与
+  spill 判断仍按保留容量/行数据计费。当前剩余差距主要仍需重新采样确认热点，
+  下一步候选是 build 行紧凑化/列裁剪，而不是回到 runtime cache。
 
 ## Shared-anchor Expand 链重排候选（#409）
 
@@ -840,10 +944,10 @@ SF10 #25（`MATCH (p1:Person {id:8599})-[:KNOWS]->(p2:Person) MATCH
 bound-dst Expand 的 `wtSearchNear` 为 **4,466,850**（self 约 1.65 s），修复后
 为 **3,074**，执行时间约 **93 ms**。
 
-## Fixed-chain 目的端锚定候选（#408）
+## Fixed-chain 目的端锚定候选（#408/#445）
 
-`GenerateFixedChainDestinationAnchor` 处理至少两跳的线性固定长度 Expand 链：
-起点必须是单一 plain `LabelScan`，每条 Expand 都是有向、显式边类型、单一目的
+`GenerateFixedChainDestinationAnchor` 处理线性固定长度 Expand 链（至少两跳）：
+起点必须是单一 plain `LabelScan`；每条 Expand 都是有向、显式边类型、单一目的
 标签且绑定/slot 唯一；目的标签顶点数必须小于源标签顶点数。规则只生成等价
 CBO 候选，不强制替换：
 
@@ -879,3 +983,76 @@ RETURN country.name AS country, count(p) AS personCount ORDER BY personCount DES
 
 第一阶段目标（≤100 ms）达成；剩余时间主要在 `ProjectionExtract` 的属性读取，
 不继续用特化/缓存解决。
+
+## 关系模式 LIMIT / edge-scan / WHERE label（#445）
+
+> 关联 [Issue #445](https://github.com/IronsDu/eugraph/issues/445)。目标：关系模式
+> `LIMIT N` 不再退化为 `AllNodeScan + Expand`，也不再先物化约 131k 行输出 chunk。
+> 不新增统计信息；只使用现有 catalog label/edge 计数和逻辑形状。
+
+### full-edge-scan 资格
+
+- `analyzeExpandStrategy` 的 `full_edge_scan_labels` 现在允许命名源端点（子节点仍须
+  是裸 `BoundScanOp`），以及有向 OUT、显式边类型时的 `dst_label_ids`。目标标签在
+  edge scan 输出前复用 `ExpandPhysicalOp::filterDstLabels` 过滤；无向 + 目标标签
+  仍不走该路径（反向副本的目标语义不同），源端 LabelScan/IndexScan、Filter、VLE 或
+  绑定端点仍不走。
+- physical lowering 只消费 descriptor，并将 `dst_label_fetch_budget` 传入算符；
+  EXPLAIN/toString 对有类型的 edge scan 显示实际 `full_scan_labels`，不再显示
+  `labels=<any>`。
+- 无向 full-edge-scan 的 reverse copy 只交换输出 `src`/`dst` 列，`EdgeKey` 保留
+  物理存储方向；路径渲染据此区分 `<-[:T]-` / `-[:T]->`（覆盖命名源端路径，
+  `clauses/match/Match6.feature` 回归）。
+- `EUGRAPH_EXPAND_EDGE_SCAN_EXT_OFF` 恢复旧的资格（匿名源、无目标标签）。
+
+### WHERE label 谓词下推
+
+`PushLabelPredicateNormalization`（`optimizer/normalization`）在 memo 前端规范化
+parser 生成的 `'Label' IN labels(v)`（即 `v:Label`），等价于把它写成 inline label：
+
+- 源端裸 `Scan` 吸收为带该标签的 `LabelScan`（可通过 Expand/Filter 源端链找到）；
+  已有 plain `LabelScan` 只在标签已被覆盖时移除冗余 Filter，避免多标签合并丢失索引扫描；
+- 目标端 `Expand` 吸收为 `dst_label_ids`；
+- 只消费正向 label conjunct；其他 conjunct 保留为 residual Filter；匹配优先使用
+  binder `SlotId`；未知 label、`NOT`/`OR` 形式、带 uniqueness scope 的 Filter 不消费；
+- 这是与 inline label 等价的语义规范化，不参与 CBO 选择；
+  `EUGRAPH_LABEL_PREDICATE_PUSHDOWN_OFF` 关闭。
+
+### 单跳固定链不生成反向候选
+
+单跳链保留 binder 方向，不生成目的端反向候选。单跳反转没有中间节点来摊薄
+成本，且目的端标签过滤可能先扫描大量非匹配邻居；实测会把部分正向单跳计划
+拖慢约 2–3×。#445/#448 的 full-edge-scan、WHERE label 下推和 LIMIT 早停
+不依赖该候选：SF1 关键查询开启/关闭固定链锚定时计划完全相同。
+`EUGRAPH_FIXED_CHAIN_ANCHOR_OFF` 继续作为 A/B/回退开关。
+
+### 普通 Expand 消费 LIMIT hint
+
+- Limit 仍只对无副作用 child 下发 row bound；普通 Expand 在 budgeted 和 legacy 路径
+  按**输出行数**早停，直到达到 N 行或 child 耗尽。小 LIMIT（≤ input slice）使用有限
+  批处理，避免先展开整个 slice；大 LIMIT 保持正常批处理，仅收缩有效输出预算。
+  无 hint 时走原路径，不改变无 LIMIT 查询的批处理。
+- `ProjectionExtractPhysicalOp` 挂载 `required_labels` 时会丢行，它的
+  `supportsLimitPushdown()` 返回 false，避免 `Limit(n) → PE → Expand` 欠行。
+- PROFILE 中 Expand 的 Rows 从 131,008 降到 1 可直接验证早停（算子被 LIMIT 提前
+  终止时 trace 名称可能仍停在初始 toString，不能用 `profileDetails` 的 rowLimit
+  作为唯一判据）；`EUGRAPH_EXPAND_LIMIT_HINT_OFF` 关闭普通 Expand 消费，
+  full-edge-scan 既有 limit 行为不变。
+
+回归：`tests/tck/features-eugraph/relationship-label-predicates.feature` 覆盖关系模式
+两端 `WHERE` label 谓词与 `LIMIT`/`ORDER BY` 的语义；query_executor 的
+`FullEdgeScanExplainAndExecution`、`WhereLabelPredicatesLowerIntoScanAndExpand`、
+`OrdinaryExpandConsumesLimitHint` 和 `ProjectionExtractStopsLimitPropagationWhenItDropsRows`
+覆盖计划与早停行为。
+
+SF1 定向同二进制 A/B（3 轮 × 3 次测量，warm，16C/14G；同一二进制用三个新 kill
+switch + fixed-chain 开关模拟旧路径）：
+
+- `MATCH (a)-[r:HAS_INTEREST]->(b) RETURN a,r,b LIMIT 1`：p50 **1,414.2 ms → 0.237 ms**；
+  `totalScanRows` 2,293,476 → 1,024；`totalDbHits` 4,450,024 → 1,028；
+  `totalWtSearchNear` 2,156,548 → 4。
+- `... WHERE a:Person AND b:Tag ... LIMIT 1`：p50 **5,210.5 ms → 0.293 ms**；
+  `totalScanRows` 2,300,763 → 1,094；`totalDbHits` 8,698,323 → 1,169；
+  `totalWtSearchNear` 6,397,560 → 5。
+- 两条无 LIMIT 的 `count(r)` 查询两种配置均返回 229,166（语义一致；p50 分别
+  2,164.2 → 21.4 ms、2,136.3 → 54.7 ms）。

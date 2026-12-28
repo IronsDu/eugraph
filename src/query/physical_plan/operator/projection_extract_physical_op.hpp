@@ -109,7 +109,16 @@ public:
 
     folly::coro::AsyncGenerator<DataChunk> executeChunk() override;
     std::string toString() const override;
+    /// A deferred destination-label filter can drop rows after this operator
+    /// reads them. Such a node must not propagate an ancestor LIMIT's row
+    /// bound into its child: asking the child for N rows could yield fewer
+    /// than N rows after the filter. Ordinary row-preserving projections keep
+    /// propagating the hint.
     bool supportsLimitPushdown() const override {
+        for (const auto& spec : specs_) {
+            if (!spec.required_labels.empty())
+                return false;
+        }
         return true;
     }
     std::vector<const PhysicalOperator*> children() const override {

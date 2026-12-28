@@ -40,6 +40,7 @@
 #include <folly/coro/BlockingWait.h>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <set>
 #include <sstream>
 
@@ -290,6 +291,67 @@ protected:
         ASSERT_TRUE(sync_data_->insertEdge(txn, 6, 5, 2, LIVES_IN_LABEL, {}));
         ASSERT_TRUE(sync_data_->commitTransaction(txn));
     }
+
+    // ---- destination-label membership memo fixtures (#443) ----
+    struct DstLabelMemoLabels {
+        LabelId src = INVALID_LABEL_ID;
+        LabelId a = INVALID_LABEL_ID;
+        LabelId b = INVALID_LABEL_ID;
+        EdgeLabelId edge = INVALID_EDGE_LABEL_ID;
+    };
+
+    DstLabelMemoLabels createDstLabelMemoLabels() {
+        DstLabelMemoLabels labels;
+        labels.src = blockingWait(async_meta_->createLabel("TckMemoSrc"));
+        labels.a = blockingWait(async_meta_->createLabel("TckMemoA"));
+        labels.b = blockingWait(async_meta_->createLabel("TckMemoB"));
+        labels.edge = blockingWait(async_meta_->createEdgeLabel("TCK_MEMO_E"));
+        EXPECT_NE(labels.src, INVALID_LABEL_ID);
+        EXPECT_NE(labels.a, INVALID_LABEL_ID);
+        EXPECT_NE(labels.b, INVALID_LABEL_ID);
+        EXPECT_NE(labels.edge, INVALID_EDGE_LABEL_ID);
+        blockingWait(async_data_->createLabel(labels.src));
+        blockingWait(async_data_->createLabel(labels.a));
+        blockingWait(async_data_->createLabel(labels.b));
+        blockingWait(async_data_->createEdgeLabel(labels.edge));
+        // Planning reads graph-open label counts. Keep the source small and the
+        // destinations broad so the forward Expand takes the fetch path.
+        async_meta_->setLabelVertexCount(labels.src, 10);
+        async_meta_->setLabelVertexCount(labels.a, 1000);
+        async_meta_->setLabelVertexCount(labels.b, 1000);
+        return labels;
+    }
+
+    /// Insert sources 1..source_count labelled TckMemoSrc and destination
+    /// vertices 201+i with the requested label sets. Every destination points
+    /// at every source with TCK_MEMO_E (so the query pattern `(f)<-[:E]-(x)`
+    /// expands from the source to the destination). With `dangling`, also add
+    /// edges from a vertex id that does not exist.
+    void insertDstLabelMemoGraph(const DstLabelMemoLabels& labels, size_t source_count,
+                                 const std::vector<std::vector<LabelId>>& destination_labels, bool dangling) {
+        auto txn = sync_data_->beginTransaction();
+        for (size_t f = 1; f <= source_count; ++f) {
+            std::vector<std::pair<LabelId, Properties>> lp = {{labels.src, Properties{}}};
+            ASSERT_TRUE(sync_data_->insertVertex(txn, static_cast<VertexId>(f), lp));
+        }
+        EdgeId eid = 1;
+        for (size_t i = 0; i < destination_labels.size(); ++i) {
+            const VertexId x = static_cast<VertexId>(201 + i);
+            std::vector<std::pair<LabelId, Properties>> lp;
+            lp.reserve(destination_labels[i].size());
+            for (LabelId label : destination_labels[i])
+                lp.push_back({label, Properties{}});
+            ASSERT_TRUE(sync_data_->insertVertex(txn, x, lp));
+            for (size_t f = 1; f <= source_count; ++f)
+                ASSERT_TRUE(sync_data_->insertEdge(txn, eid++, x, static_cast<VertexId>(f), labels.edge, {}));
+        }
+        if (dangling) {
+            constexpr VertexId kDangling = 999'999;
+            for (size_t f = 1; f <= source_count; ++f)
+                ASSERT_TRUE(sync_data_->insertEdge(txn, eid++, kDangling, static_cast<VertexId>(f), labels.edge, {}));
+        }
+        ASSERT_TRUE(sync_data_->commitTransaction(txn));
+    }
 };
 
 // Helper: drain prepareStream into ExecutionResult (replaces the old executeSync/executeAsync)
@@ -357,6 +419,30 @@ std::vector<std::string> collectStrings(const ExecutionResult& result, size_t co
     return values;
 }
 
+/// Row-by-row comparison for the destination-label memo tests: they only
+/// project ids and nulls, so compare int64/null cells exactly.
+bool sameIdRows(const ExecutionResult& a, const ExecutionResult& b) {
+    if (a.rows.size() != b.rows.size())
+        return false;
+    for (size_t i = 0; i < a.rows.size(); ++i) {
+        if (a.rows[i].size() != b.rows[i].size())
+            return false;
+        for (size_t j = 0; j < a.rows[i].size(); ++j) {
+            const Value& av = a.rows[i][j];
+            const Value& bv = b.rows[i][j];
+            if (av.index() != bv.index())
+                return false;
+            if (std::holds_alternative<int64_t>(av)) {
+                if (std::get<int64_t>(av) != std::get<int64_t>(bv))
+                    return false;
+            } else if (!std::holds_alternative<std::monostate>(av)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 std::string getExplainPlanText(QueryExecutor& executor, const std::string& query) {
     auto result = execSync(executor, "EXPLAIN " + query);
     if (!result.error.empty())
@@ -367,6 +453,42 @@ std::string getExplainPlanText(QueryExecutor& executor, const std::string& query
             plan_text += std::get<std::string>(row[0]) + "\n";
     }
     return plan_text;
+}
+
+struct ExpandProfile {
+    bool found = false;
+    bool ok = false;
+    uint64_t rows = 0;
+    std::string details;
+    std::string error;
+};
+
+ExpandProfile getExpandProfile(QueryExecutor& executor, const std::string& query) {
+    ExpandProfile result;
+    auto ctx = blockingWait(executor.prepareStream("PROFILE " + query));
+    if (!ctx->error.empty()) {
+        result.error = ctx->error;
+        return result;
+    }
+    ctx->startProfileExecution();
+    blockingWait(co_invoke([&]() -> Task<void> {
+        while (auto chunk = co_await ctx->gen.next())
+            (void)chunk;
+    }));
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    std::function<void(const ProfileNode&)> walk = [&](const ProfileNode& node) {
+        if (!result.found && node.operator_type == "Expand") {
+            result.found = true;
+            result.rows = node.rows;
+            result.details = node.details;
+        }
+        for (const auto& child : node.children)
+            walk(*child);
+    };
+    for (const auto& root : profile.roots)
+        walk(*root);
+    result.ok = true;
+    return result;
 }
 
 /// Set an environment variable for the duration of a test, restoring it even
@@ -2331,27 +2453,97 @@ TEST(DescribeBoundExpressionTest, RendersAllDebugShapes) {
 }
 
 TEST_F(QueryExecutorTest, FullEdgeScanExplainAndExecution) {
-    // Bare all-node scan feeding an untyped endpoint Expand: the optimizer
-    // strategy replaces the child scan with one untyped edge scan, so EXPLAIN
-    // must not show the (unexecuted) AllNodeScan child.
+    // Bare all-node scan feeding an endpoint Expand: the optimizer strategy
+    // replaces the child scan with an edge-type scan, so EXPLAIN must not show
+    // the (unexecuted) AllNodeScan child.
     ASSERT_TRUE(execSync(*executor_, "CREATE (:FeA)-[:FE_R]->(:FeB)").error.empty());
+    ASSERT_TRUE(execSync(*executor_, "CREATE (:FeA)-[:FE_R]->(:FeA)").error.empty());
 
-    auto result = execSync(*executor_, "MATCH ()-[r:FE_R]->() RETURN count(r) AS c");
-    ASSERT_TRUE(result.error.empty()) << result.error;
-    ASSERT_EQ(result.rows.size(), 1u);
-    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][0]));
-    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 1);
+    auto count = [&](const std::string& query) {
+        auto result = execSync(*executor_, query);
+        EXPECT_TRUE(result.error.empty()) << result.error;
+        EXPECT_EQ(result.rows.size(), 1u);
+        return result.rows.empty() || !std::holds_alternative<int64_t>(result.rows[0][0])
+                   ? int64_t{-1}
+                   : std::get<int64_t>(result.rows[0][0]);
+    };
+    EXPECT_EQ(count("MATCH ()-[r:FE_R]->() RETURN count(r) AS c"), 2);
+    EXPECT_EQ(count("MATCH (a)-[r:FE_R]->(b) RETURN count(r) AS c"), 2);
+    EXPECT_EQ(count("MATCH (a)-[r:FE_R]->(b:FeB) RETURN count(r) AS c"), 1);
 
-    auto explain = execSync(*executor_, "EXPLAIN MATCH ()-[r:FE_R]->() RETURN count(r) AS c");
-    ASSERT_TRUE(explain.error.empty()) << explain.error;
-    std::string plan;
-    for (const auto& row : explain.rows) {
-        ASSERT_FALSE(row.empty());
-        if (std::holds_alternative<std::string>(row[0]))
-            plan += std::get<std::string>(row[0]) + "\n";
-    }
+    std::string plan = getExplainPlanText(*executor_, "MATCH ()-[r:FE_R]->() RETURN count(r) AS c");
     EXPECT_NE(plan.find("Expand("), std::string::npos) << plan;
     EXPECT_EQ(plan.find("AllNodeScan"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("labels=[FE_R]"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("labels=<any>"), std::string::npos) << plan;
+
+    // Named source: the edge scan still supplies the source binding.
+    plan = getExplainPlanText(*executor_, "MATCH (a)-[r:FE_R]->(b) RETURN count(r) AS c");
+    EXPECT_NE(plan.find("Expand(src=a"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("AllNodeScan"), std::string::npos) << plan;
+
+    // Destination label: the same edge scan filters the destination label.
+    plan = getExplainPlanText(*executor_, "MATCH (a)-[r:FE_R]->(b:FeB) RETURN count(r) AS c");
+    EXPECT_EQ(plan.find("AllNodeScan"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("labels=[FE_R]"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("dstLabels=[FeB]"), std::string::npos) << plan;
+
+    {
+        ScopedEnvVar off("EUGRAPH_EXPAND_EDGE_SCAN_EXT_OFF", "1");
+        plan = getExplainPlanText(*executor_, "MATCH (a)-[r:FE_R]->(b) RETURN count(r) AS c");
+        EXPECT_NE(plan.find("AllNodeScan"), std::string::npos) << plan;
+        plan = getExplainPlanText(*executor_, "MATCH (a)-[r:FE_R]->(b:FeB) RETURN count(r) AS c");
+        EXPECT_NE(plan.find("AllNodeScan"), std::string::npos) << plan;
+    }
+}
+
+TEST_F(QueryExecutorTest, WhereLabelPredicatesLowerIntoScanAndExpand) {
+    {
+        auto txn = sync_data_->beginTransaction();
+        for (VertexId vid = 1; vid <= 3; ++vid) {
+            std::vector<std::pair<LabelId, Properties>> labels = {
+                {PERSON_LABEL, Properties{PropertyValue(std::string("p") + std::to_string(vid))}}};
+            ASSERT_TRUE(sync_data_->insertVertex(txn, vid, labels));
+        }
+        for (VertexId vid = 4; vid <= 5; ++vid) {
+            std::vector<std::pair<LabelId, Properties>> labels = {
+                {CITY_LABEL, Properties{PropertyValue(std::string("c") + std::to_string(vid))}}};
+            ASSERT_TRUE(sync_data_->insertVertex(txn, vid, labels));
+        }
+        ASSERT_TRUE(sync_data_->insertEdge(txn, 1, 1, 4, LIVES_IN_LABEL, {}));
+        ASSERT_TRUE(sync_data_->insertEdge(txn, 2, 2, 5, LIVES_IN_LABEL, {}));
+        ASSERT_TRUE(sync_data_->commitTransaction(txn));
+    }
+
+    const std::string both_labels = "MATCH (a)-[r:LIVES_IN]->(b) WHERE a:Person AND b:City RETURN a, r, b";
+    auto result = execSync(*executor_, both_labels);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    EXPECT_EQ(result.rows.size(), 2u);
+
+    std::string plan = getExplainPlanText(*executor_, both_labels);
+    EXPECT_NE(plan.find("NodeByLabelScan(variable=a, labels=Person)"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("dstLabels=[City]"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("labels(a)"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("labels(b)"), std::string::npos) << plan;
+
+    // Destination label only: after the Filter is absorbed, the bare
+    // AllNodeScan source is eligible for the childless edge scan.
+    const std::string destination_label = "MATCH (a)-[r:LIVES_IN]->(b) WHERE b:City RETURN a, r, b";
+    result = execSync(*executor_, destination_label);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    EXPECT_EQ(result.rows.size(), 2u);
+    plan = getExplainPlanText(*executor_, destination_label);
+    EXPECT_EQ(plan.find("AllNodeScan"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("dstLabels=[City]"), std::string::npos) << plan;
+
+    // Source label on a bare node scan becomes a LabelScan with no Filter.
+    const std::string source_label = "MATCH (n) WHERE n:Person RETURN n";
+    result = execSync(*executor_, source_label);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    EXPECT_EQ(result.rows.size(), 3u);
+    plan = getExplainPlanText(*executor_, source_label);
+    EXPECT_NE(plan.find("NodeByLabelScan(variable=n, labels=Person)"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Filter("), std::string::npos) << plan;
 }
 
 TEST_F(QueryExecutorTest, ExplainWithLimit) {
@@ -2476,6 +2668,165 @@ TEST_F(QueryExecutorTest, PathCountCacheLimitPreservesResult) {
     ASSERT_TRUE(fused.error.empty()) << fused.error;
     ASSERT_TRUE(normal.error.empty()) << normal.error;
     EXPECT_EQ(std::get<int64_t>(fused.rows[0][0]), std::get<int64_t>(normal.rows[0][0]));
+}
+
+TEST_F(QueryExecutorTest, PathCountFusesLabeledFinalHopWithDisjointEdgeLabels) {
+    insertTestVertices();
+    auto txn = sync_data_->beginTransaction();
+    for (VertexId vid = 6; vid <= 15; ++vid) {
+        std::vector<std::pair<LabelId, Properties>> city_props = {
+            {CITY_LABEL, Properties{PropertyValue(std::string("city") + std::to_string(vid))}}};
+        ASSERT_TRUE(sync_data_->insertVertex(txn, vid, city_props));
+    }
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 1, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 2, 1, 3, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 3, 2, 3, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 4, 2, 6, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 5, 3, 7, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 6, 3, 8, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 7, 1, 9, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->commitTransaction(txn));
+    async_meta_->setLabelVertexCount(PERSON_LABEL, 5);
+    async_meta_->setLabelVertexCount(CITY_LABEL, 10);
+
+    const std::string query = "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:LIVES_IN]->(c:City) "
+                              "RETURN count(*) AS cnt";
+    auto fused = execSync(*executor_, query);
+    ASSERT_TRUE(fused.error.empty()) << fused.error;
+    ASSERT_EQ(fused.rows.size(), 1u);
+    ASSERT_EQ(std::get<int64_t>(fused.rows[0][0]), 5);
+
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("PathCount"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("dstLabels=[City]"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("edgeReuse=impossible"), std::string::npos) << plan;
+
+    // Two aggregates keep the regular plan; the counts must still match.
+    const std::string unfused_query = "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:LIVES_IN]->(c:City) "
+                                      "RETURN count(*) AS c1, count(*) AS c2";
+    auto unfused = execSync(*executor_, unfused_query);
+    ASSERT_TRUE(unfused.error.empty()) << unfused.error;
+    ASSERT_EQ(unfused.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(unfused.rows[0][0]), 5);
+    EXPECT_EQ(std::get<int64_t>(unfused.rows[0][1]), 5);
+    EXPECT_EQ(getExplainPlanText(*executor_, unfused_query).find("PathCount"), std::string::npos);
+
+    {
+        ScopedEnvVar off("EUGRAPH_PATH_COUNT_LABELED_OFF", "1");
+        auto off_result = execSync(*executor_, query);
+        ASSERT_TRUE(off_result.error.empty()) << off_result.error;
+        ASSERT_EQ(off_result.rows.size(), 1u);
+        EXPECT_EQ(std::get<int64_t>(off_result.rows[0][0]), 5);
+        EXPECT_EQ(getExplainPlanText(*executor_, query).find("PathCount"), std::string::npos);
+    }
+
+    // Labeled fusion also applies to a longer forward chain once every
+    // previous hop has an explicit disjoint edge-label set.
+    const std::string multi_hop = "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)-[:LIVES_IN]->(d:City) "
+                                  "RETURN count(*) AS cnt";
+    auto multi_hop_result = execSync(*executor_, multi_hop);
+    ASSERT_TRUE(multi_hop_result.error.empty()) << multi_hop_result.error;
+    ASSERT_EQ(multi_hop_result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(multi_hop_result.rows[0][0]), 2);
+    const std::string multi_hop_plan = getExplainPlanText(*executor_, multi_hop);
+    EXPECT_NE(multi_hop_plan.find("PathCount"), std::string::npos) << multi_hop_plan;
+
+    // The optimizer and physical operator share the configured cache limit:
+    // a zero budget disqualifies the labeled cache-fit shape.
+    {
+        ScopedEnvVar zero("EUGRAPH_PATH_COUNT_CACHE_MAX_ENTRIES", "0");
+        EXPECT_EQ(getExplainPlanText(*executor_, query).find("PathCount"), std::string::npos);
+    }
+
+    // The labeled-off switch must not disable the pre-existing unlabeled
+    // PathCount fusion.
+    {
+        ScopedEnvVar off("EUGRAPH_PATH_COUNT_LABELED_OFF", "1");
+        const std::string unlabeled = "MATCH (n:Person)-[]->()-[]->()-[]->(m) RETURN count(m)";
+        EXPECT_NE(getExplainPlanText(*executor_, unlabeled).find("PathCount"), std::string::npos);
+    }
+
+    // Overlapping final/previous edge labels cannot prove no previous-edge reuse.
+    const std::string overlapping = "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person) "
+                                    "RETURN count(*) AS cnt";
+    EXPECT_EQ(getExplainPlanText(*executor_, overlapping).find("PathCount"), std::string::npos);
+
+    // An untyped previous hop has no explicit edge-label set to prove disjoint.
+    const std::string untyped_previous = "MATCH (a:Person)-[]->(b:Person)-[:LIVES_IN]->(c:City) "
+                                         "RETURN count(*) AS cnt";
+    EXPECT_EQ(getExplainPlanText(*executor_, untyped_previous).find("PathCount"), std::string::npos);
+
+    // A destination label already larger than the bounded label cache cannot
+    // amortize its membership cache; keep the regular chunk-batched plan.
+    async_meta_->setLabelVertexCount(CITY_LABEL, 2'000'000);
+    EXPECT_EQ(getExplainPlanText(*executor_, query).find("PathCount"), std::string::npos);
+
+    // The final hop's source label is part of the same cache-fit gate.
+    async_meta_->setLabelVertexCount(CITY_LABEL, 10);
+    async_meta_->setLabelVertexCount(PERSON_LABEL, 2'000'000);
+    EXPECT_EQ(getExplainPlanText(*executor_, query).find("PathCount"), std::string::npos);
+}
+
+TEST_F(QueryExecutorTest, PathCountFusesReversedLabeledFinalHop) {
+    insertTestVertices();
+    auto txn = sync_data_->beginTransaction();
+    for (VertexId vid = 6; vid <= 7; ++vid) {
+        std::vector<std::pair<LabelId, Properties>> city_props = {
+            {CITY_LABEL, Properties{PropertyValue(std::string("city") + std::to_string(vid))}}};
+        ASSERT_TRUE(sync_data_->insertVertex(txn, vid, city_props));
+    }
+    // Keep the destination label (City) much smaller than the source label
+    // (Person) so the fixed-chain destination anchor actually wins; the extra
+    // isolated people do not add paths.
+    for (VertexId vid = 8; vid <= 27; ++vid) {
+        std::vector<std::pair<LabelId, Properties>> person_props = {{PERSON_LABEL, Properties{}}};
+        ASSERT_TRUE(sync_data_->insertVertex(txn, vid, person_props));
+    }
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 1, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 2, 1, 3, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 3, 2, 3, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 4, 2, 6, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 5, 3, 7, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 6, 3, 6, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->commitTransaction(txn));
+    async_meta_->setLabelVertexCount(PERSON_LABEL, 25);
+    async_meta_->setLabelVertexCount(CITY_LABEL, 2);
+
+    // Count the original source `a`: the reverse final hop reaches `a`, while
+    // the forward final hop reaches `c`, so forward PathCount fusion is
+    // ineligible and the reversed candidate is the only one that can fuse.
+    const std::string query = "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:LIVES_IN]->(c:City) "
+                              "RETURN count(a) AS cnt";
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_EQ(std::get<int64_t>(result.rows[0][0]), 5);
+
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("PathCount"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("direction=IN"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("dstLabels=[Person]"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("edgeReuse=impossible"), std::string::npos) << plan;
+
+    // A naturally written left-arrow pattern also reaches an IN final hop; its
+    // filter argument order puts the final edge at the other list position.
+    const std::string natural_query = "MATCH (c:City)<-[:LIVES_IN]-(b:Person)<-[:KNOWS]-(a:Person) "
+                                      "RETURN count(*) AS cnt";
+    auto natural_result = execSync(*executor_, natural_query);
+    ASSERT_TRUE(natural_result.error.empty()) << natural_result.error;
+    ASSERT_EQ(natural_result.rows.size(), 1u);
+    ASSERT_EQ(std::get<int64_t>(natural_result.rows[0][0]), 5);
+    const std::string natural_plan = getExplainPlanText(*executor_, natural_query);
+    ASSERT_NE(natural_plan.find("PathCount"), std::string::npos) << natural_plan;
+    EXPECT_NE(natural_plan.find("direction=IN"), std::string::npos) << natural_plan;
+
+    const std::string unfused_query = "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:LIVES_IN]->(c:City) "
+                                      "RETURN count(a) AS c1, count(a) AS c2";
+    auto unfused = execSync(*executor_, unfused_query);
+    ASSERT_TRUE(unfused.error.empty()) << unfused.error;
+    ASSERT_EQ(unfused.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(unfused.rows[0][0]), 5);
+    EXPECT_EQ(std::get<int64_t>(unfused.rows[0][1]), 5);
 }
 
 TEST_F(QueryExecutorTest, ExplainFinalHopCountFusion) {
@@ -4496,6 +4847,63 @@ TEST_F(QueryExecutorTest, PropertyNamedIdWorksWithInlineFilter) {
     EXPECT_EQ(noResult.rows.size(), 0);
 }
 
+TEST_F(QueryExecutorTest, EdgePropertyNamedIdReturnsStoredValue) {
+    // Relationship properties are weak per instance: r.id is always a
+    // property access, never a structural id.
+    PropertyDef id_prop{0, "id", PropertyType::INT64, false, std::nullopt};
+    auto edge_label = blockingWait(async_meta_->createEdgeLabel("EDGE_ID_PROP", {id_prop}));
+    ASSERT_NE(edge_label, INVALID_EDGE_LABEL_ID);
+    ASSERT_TRUE(blockingWait(async_data_->createEdgeLabel(edge_label)));
+
+    QueryExecutor executor(*async_data_, *async_meta_, *session_pool_, {});
+    executor.setSchemaGenerationTracker(schema_generations_);
+
+    auto create = execSync(executor, "CREATE (a:Person)-[:EDGE_ID_PROP {id: 100}]->(b:Person)");
+    ASSERT_TRUE(create.error.empty()) << create.error;
+
+    auto result =
+        execSync(executor, "MATCH ()-[r:EDGE_ID_PROP]->() WHERE r.id = 100 RETURN r.id AS id, id(r) AS internalId");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_EQ(result.rows[0].size(), 2u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 100);
+
+    auto internal_id = std::get<int64_t>(result.rows[0][1]);
+    EXPECT_GT(internal_id, 0);
+    EXPECT_NE(internal_id, 100);
+
+    // Another instance of the same type has no id property: it returns null.
+    auto create_missing = execSync(executor, "CREATE (c:Person)-[:EDGE_ID_PROP]->(d:Person)");
+    ASSERT_TRUE(create_missing.error.empty()) << create_missing.error;
+    auto mixed = execSync(executor, "MATCH ()-[r:EDGE_ID_PROP]->() RETURN r.id AS id");
+    ASSERT_TRUE(mixed.error.empty()) << mixed.error;
+    ASSERT_EQ(mixed.rows.size(), 2u);
+    int property_values = 0;
+    int null_values = 0;
+    for (const auto& row : mixed.rows) {
+        if (std::holds_alternative<std::monostate>(row[0]))
+            ++null_values;
+        else if (std::holds_alternative<int64_t>(row[0]) && std::get<int64_t>(row[0]) == 100)
+            ++property_values;
+    }
+    EXPECT_EQ(property_values, 1);
+    EXPECT_EQ(null_values, 1);
+}
+
+TEST_F(QueryExecutorTest, EdgeIdWithoutDeclaredPropertyIsNull) {
+    auto create = execSync(*executor_, "CREATE (a:Person)-[:KNOWS]->(b:Person)");
+    ASSERT_TRUE(create.error.empty()) << create.error;
+
+    auto result =
+        execSync(*executor_, "MATCH ()-[r:KNOWS]->() RETURN r.id AS id, id(r) AS internalId, r['id'] AS dynamicId");
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_EQ(result.rows[0].size(), 3u);
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(result.rows[0][0]));
+    EXPECT_TRUE(std::holds_alternative<int64_t>(result.rows[0][1]));
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(result.rows[0][2]));
+}
+
 // ==================== CreateEdge With Edge Index ====================
 
 TEST_F(QueryExecutorTest, CreateEdgeMaintainsIndex) {
@@ -5747,6 +6155,276 @@ TEST_F(QueryExecutorTest, VarLenExpandMultiEdge) {
     EXPECT_EQ(result.rows.size(), 2u);
 }
 
+TEST_F(QueryExecutorTest, VarLenExpandDistinctEndpointPruneMatchesFullEnumeration) {
+    insertTestVertices();
+    auto txn = sync_data_->beginTransaction();
+    std::vector<std::pair<LabelId, Properties>> city_props = {{CITY_LABEL, Properties{}}};
+    ASSERT_TRUE(sync_data_->insertVertex(txn, 6, city_props));
+    // Cycle + parallel edge + self-loop + a City in the middle of a Person path.
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 1, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 2, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 3, 2, 3, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 4, 3, 1, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 5, 1, 1, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 6, 1, 6, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 7, 6, 4, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->commitTransaction(txn));
+
+    const auto count_distinct = [&](const std::string& query) {
+        auto result = execSync(*executor_, query);
+        EXPECT_TRUE(result.error.empty()) << result.error;
+        EXPECT_EQ(result.rows.size(), 1u);
+        if (result.rows.empty())
+            return int64_t{-1};
+        return std::get<int64_t>(result.rows[0][0]);
+    };
+
+    for (const std::string direction : {"->", "-"}) {
+        const std::string match = "(a:Person {name: 'name1'})-[:KNOWS*1..3]" + direction + "(b:Person)";
+        const std::string full_query = "MATCH " + match + " RETURN b.name AS n";
+        auto full = execSync(*executor_, full_query);
+        ASSERT_TRUE(full.error.empty()) << full.error;
+        std::set<std::string> expected;
+        for (const auto& row : full.rows) {
+            ASSERT_FALSE(row.empty());
+            expected.insert(std::get<std::string>(row[0]));
+        }
+        ASSERT_EQ(expected.size(), 4u) << "fixture must reach 2, 3, 4 (through City) and 1 (cycle/self-loop)";
+
+        const std::string query = "MATCH " + match + " RETURN count(DISTINCT b) AS c";
+        const std::string plan = getExplainPlanText(*executor_, query);
+        ASSERT_NE(plan.find("endpointPrune=1"), std::string::npos) << plan;
+        EXPECT_EQ(count_distinct(query), static_cast<int64_t>(expected.size())) << query;
+
+        {
+            ScopedEnvVar off("EUGRAPH_VLE_ENDPOINT_PRUNE_OFF", "1");
+            const std::string off_plan = getExplainPlanText(*executor_, query);
+            EXPECT_EQ(off_plan.find("endpointPrune=1"), std::string::npos) << off_plan;
+            EXPECT_EQ(count_distinct(query), static_cast<int64_t>(expected.size())) << query;
+        }
+
+        // count(*) observes path multiplicity and must not use endpoint pruning.
+        const std::string all_paths = "MATCH " + match + " RETURN count(*) AS c";
+        const std::string all_plan = getExplainPlanText(*executor_, all_paths);
+        EXPECT_EQ(all_plan.find("endpointPrune=1"), std::string::npos) << all_plan;
+        EXPECT_GT(count_distinct(all_paths), static_cast<int64_t>(expected.size()));
+    }
+}
+
+TEST_F(QueryExecutorTest, VarLenExpandChainedDistinctEndpointPruneMatchesFullEnumeration) {
+    insertTestVertices();
+    auto txn = sync_data_->beginTransaction();
+    for (VertexId vid = 6; vid <= 8; ++vid) {
+        std::vector<std::pair<LabelId, Properties>> city_props = {
+            {CITY_LABEL, Properties{PropertyValue(std::string("city") + std::to_string(vid))}}};
+        ASSERT_TRUE(sync_data_->insertVertex(txn, vid, city_props));
+    }
+    // Duplicate 1..2-hop paths to b in {2,3,4}: parallel edges, a diamond and
+    // the direct 1->3 / 1->2->3 overlap.
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 1, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 2, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 3, 1, 3, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 4, 2, 3, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 5, 2, 4, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 6, 3, 4, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 7, 2, 6, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 8, 2, 7, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 9, 3, 7, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 10, 3, 8, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 11, 4, 6, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 12, 4, 8, LIVES_IN_LABEL, {}));
+    ASSERT_TRUE(sync_data_->commitTransaction(txn));
+
+    const std::string match = "(a:Person {name: 'name1'})-[:KNOWS*1..2]->(b:Person)-[:LIVES_IN]->(c:City)";
+    auto full = execSync(*executor_, "MATCH " + match + " RETURN c.name AS n");
+    ASSERT_TRUE(full.error.empty()) << full.error;
+    std::set<std::string> expected;
+    for (const auto& row : full.rows)
+        expected.insert(std::get<std::string>(row[0]));
+    ASSERT_EQ(expected.size(), 3u);
+
+    const auto count_distinct = [&](const std::string& query) {
+        auto result = execSync(*executor_, query);
+        EXPECT_TRUE(result.error.empty()) << result.error;
+        EXPECT_EQ(result.rows.size(), 1u);
+        if (result.rows.empty())
+            return int64_t{-1};
+        return std::get<int64_t>(result.rows[0][0]);
+    };
+
+    const std::string query = "MATCH " + match + " RETURN count(DISTINCT c) AS cnt";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("endpointPrune=1"), std::string::npos) << plan;
+    EXPECT_EQ(count_distinct(query), static_cast<int64_t>(expected.size()));
+    {
+        ScopedEnvVar off("EUGRAPH_VLE_ENDPOINT_PRUNE_OFF", "1");
+        const std::string off_plan = getExplainPlanText(*executor_, query);
+        EXPECT_EQ(off_plan.find("endpointPrune=1"), std::string::npos) << off_plan;
+        EXPECT_EQ(count_distinct(query), static_cast<int64_t>(expected.size()));
+    }
+
+    // Without a duplicate-insensitive aggregate the multiplicity is observable.
+    const std::string all_rows = "MATCH " + match + " RETURN count(*) AS cnt";
+    EXPECT_EQ(getExplainPlanText(*executor_, all_rows).find("endpointPrune=1"), std::string::npos);
+    const std::string non_distinct = "MATCH " + match + " RETURN count(c) AS cnt";
+    EXPECT_EQ(getExplainPlanText(*executor_, non_distinct).find("endpointPrune=1"), std::string::npos);
+    const std::string returned = "MATCH " + match + " RETURN c.name AS n";
+    EXPECT_EQ(getExplainPlanText(*executor_, returned).find("endpointPrune=1"), std::string::npos);
+    // A LIMIT can observe row multiplicity before the aggregate.
+    const std::string limited = "MATCH (a:Person {name: 'name1'})-[:KNOWS*1..2]->(b:Person) WITH b LIMIT 2 "
+                                "MATCH (b)-[:LIVES_IN]->(c:City) RETURN count(DISTINCT c) AS cnt";
+    EXPECT_EQ(getExplainPlanText(*executor_, limited).find("endpointPrune=1"), std::string::npos);
+}
+
+TEST_F(QueryExecutorTest, VarLenExpandGroupedDistinctEndpointPrune) {
+    insertTestVertices();
+    auto txn = sync_data_->beginTransaction();
+    std::vector<std::pair<LabelId, Properties>> city_props = {{CITY_LABEL, Properties{}}};
+    ASSERT_TRUE(sync_data_->insertVertex(txn, 6, city_props));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 1, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 2, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 3, 2, 3, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 4, 3, 1, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 5, 1, 1, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 6, 1, 6, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 7, 6, 4, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->commitTransaction(txn));
+
+    const std::string full_query = "MATCH (a:Person)-[:KNOWS*2]->(b:Person) RETURN a.name AS g, b.name AS n";
+    auto full = execSync(*executor_, full_query);
+    ASSERT_TRUE(full.error.empty()) << full.error;
+    std::map<std::string, std::set<std::string>> expected;
+    for (const auto& row : full.rows) {
+        expected[std::get<std::string>(row[0])].insert(std::get<std::string>(row[1]));
+    }
+    ASSERT_FALSE(expected.empty());
+
+    const std::string query = "MATCH (a:Person)-[:KNOWS*2]->(b:Person) "
+                              "RETURN a.name AS g, count(DISTINCT b) AS c ORDER BY g";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("endpointPrune=1"), std::string::npos) << plan;
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), expected.size());
+    size_t i = 0;
+    for (const auto& [g, names] : expected) {
+        ASSERT_LT(i, result.rows.size());
+        EXPECT_EQ(std::get<std::string>(result.rows[i][0]), g);
+        EXPECT_EQ(std::get<int64_t>(result.rows[i][1]), static_cast<int64_t>(names.size())) << g;
+        ++i;
+    }
+}
+
+TEST_F(QueryExecutorTest, VarLenExpandGroupedDistinctPrunesUniqueGroupKey) {
+    PropertyDef name_prop;
+    name_prop.id = 0;
+    name_prop.name = "name";
+    name_prop.type = PropertyType::STRING;
+    PropertyDef id_prop;
+    id_prop.id = 1;
+    id_prop.name = "id";
+    id_prop.type = PropertyType::INT64;
+    const LabelId actor_label = blockingWait(async_meta_->createLabel("IdPerson", {name_prop, id_prop}, {"id"}));
+    ASSERT_NE(actor_label, INVALID_LABEL_ID);
+    ASSERT_TRUE(blockingWait(async_data_->createLabel(actor_label)));
+    ASSERT_TRUE(blockingWait(async_meta_->createVertexIndex("idx_IdPerson_id_unique", "IdPerson", {"id"}, true)));
+    ASSERT_TRUE(blockingWait(async_meta_->updateIndexState("idx_IdPerson_id_unique", IndexState::PUBLIC)));
+
+    auto txn = sync_data_->beginTransaction();
+    const std::vector<std::pair<VertexId, std::string>> people = {
+        {1, "alice"}, {2, "alice"}, {3, "bob"}, {4, "carol"}, {5, "dave"}};
+    for (const auto& [vid, name] : people) {
+        std::vector<std::pair<LabelId, Properties>> label_props = {
+            {actor_label, Properties{PropertyValue(name), PropertyValue(static_cast<int64_t>(vid))}}};
+        ASSERT_TRUE(sync_data_->insertVertex(txn, vid, label_props));
+    }
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 1, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 2, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 3, 2, 3, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 4, 3, 1, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 5, 1, 1, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 6, 1, 4, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 7, 4, 5, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->commitTransaction(txn));
+
+    const std::string full_query = "MATCH (a:IdPerson)-[:KNOWS*2]->(b:IdPerson) RETURN a.id AS g, b.id AS b";
+    auto full = execSync(*executor_, full_query);
+    ASSERT_TRUE(full.error.empty()) << full.error;
+    std::map<int64_t, std::set<int64_t>> expected_by_id;
+    std::map<std::string, std::set<int64_t>> expected_by_name;
+    for (const auto& row : full.rows) {
+        ASSERT_EQ(row.size(), 2u);
+        const int64_t a_id = std::get<int64_t>(row[0]);
+        expected_by_id[a_id].insert(std::get<int64_t>(row[1]));
+    }
+    for (const auto& [vid, name] : people) {
+        const auto it = expected_by_id.find(static_cast<int64_t>(vid));
+        if (it == expected_by_id.end())
+            continue;
+        expected_by_name[name].insert(it->second.begin(), it->second.end());
+    }
+
+    const std::string grouped_by_id = "MATCH (a:IdPerson)-[:KNOWS*2]->(b:IdPerson) "
+                                      "RETURN a.id AS g, a.name AS n, count(DISTINCT b) AS c ORDER BY g";
+    const std::string plan = getExplainPlanText(*executor_, grouped_by_id);
+    ASSERT_NE(plan.find("endpointPrune=1"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("count DISTINCT"), std::string::npos) << plan;
+    auto grouped = execSync(*executor_, grouped_by_id);
+    ASSERT_TRUE(grouped.error.empty()) << grouped.error;
+    ASSERT_EQ(grouped.rows.size(), expected_by_id.size());
+    for (size_t i = 0; i < grouped.rows.size(); ++i) {
+        ASSERT_EQ(grouped.rows[i].size(), 3u);
+        const int64_t g = std::get<int64_t>(grouped.rows[i][0]);
+        const auto expected = expected_by_id.find(g);
+        ASSERT_NE(expected, expected_by_id.end());
+        EXPECT_EQ(std::get<int64_t>(grouped.rows[i][2]), static_cast<int64_t>(expected->second.size()));
+    }
+    {
+        ScopedEnvVar off("EUGRAPH_VLE_GROUPED_DISTINCT_OFF", "1");
+        const std::string off_plan = getExplainPlanText(*executor_, grouped_by_id);
+        EXPECT_NE(off_plan.find("count DISTINCT"), std::string::npos) << off_plan;
+        auto off_result = execSync(*executor_, grouped_by_id);
+        ASSERT_TRUE(off_result.error.empty()) << off_result.error;
+        ASSERT_EQ(off_result.rows.size(), grouped.rows.size());
+        for (size_t i = 0; i < off_result.rows.size(); ++i)
+            EXPECT_EQ(off_result.rows[i], grouped.rows[i]);
+    }
+
+    // The same label grouped by a non-unique property must keep DISTINCT.
+    const std::string grouped_by_name = "MATCH (a:IdPerson)-[:KNOWS*2]->(b:IdPerson) "
+                                        "RETURN a.name AS g, count(DISTINCT b) AS c ORDER BY g";
+    const std::string name_plan = getExplainPlanText(*executor_, grouped_by_name);
+    EXPECT_NE(name_plan.find("count DISTINCT"), std::string::npos) << name_plan;
+    auto by_name = execSync(*executor_, grouped_by_name);
+    ASSERT_TRUE(by_name.error.empty()) << by_name.error;
+    ASSERT_EQ(by_name.rows.size(), expected_by_name.size());
+    for (size_t i = 0; i < by_name.rows.size(); ++i) {
+        ASSERT_EQ(by_name.rows[i].size(), 2u);
+        const std::string g = std::get<std::string>(by_name.rows[i][0]);
+        const auto expected = expected_by_name.find(g);
+        ASSERT_NE(expected, expected_by_name.end());
+        EXPECT_EQ(std::get<int64_t>(by_name.rows[i][1]), static_cast<int64_t>(expected->second.size()));
+    }
+}
+
+TEST_F(QueryExecutorTest, VarLenExpandDistinctEndpointPruneWithBoundDestination) {
+    insertTestVertices();
+    auto txn = sync_data_->beginTransaction();
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 1, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 2, 2, 3, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 3, 3, 4, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->commitTransaction(txn));
+
+    const std::string query = "MATCH (a:Person {name: 'name1'}), (b:Person {name: 'name4'}) "
+                              "MATCH (a)-[:KNOWS*1..3]->(b) RETURN count(DISTINCT b) AS c";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("endpointPrune=1"), std::string::npos) << plan;
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 1);
+}
+
 TEST_F(QueryExecutorTest, VarLenExpandExplain) {
     auto result = execSync(*executor_, "EXPLAIN MATCH (a:Person)-[*2..3]->(b) RETURN b");
     ASSERT_TRUE(result.error.empty()) << result.error;
@@ -5759,6 +6437,156 @@ TEST_F(QueryExecutorTest, VarLenExpandExplain) {
     }
     EXPECT_NE(plan_text.find("VarLenExpand"), std::string::npos);
     EXPECT_NE(plan_text.find("hops=[2..3]"), std::string::npos);
+}
+
+TEST_F(QueryExecutorTest, VarLenExpandRootPrefetchMatchesDisabled) {
+    insertTestVertices();
+    auto txn = sync_data_->beginTransaction();
+    // Multiple source rows, a cycle, parallel edges and a self-loop exercise
+    // path multiplicity and batch boundaries.
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 1, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 2, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 3, 2, 3, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 4, 3, 1, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 5, 1, 1, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 6, 1, 4, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 7, 4, 5, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->commitTransaction(txn));
+
+    const std::string query = "MATCH (a:Person)-[:KNOWS*1..3]->(b:Person) RETURN a.name AS an, b.name AS bn";
+    const auto collect = [&]() {
+        auto result = execSync(*executor_, query);
+        EXPECT_TRUE(result.error.empty()) << result.error;
+        std::vector<std::pair<std::string, std::string>> rows;
+        rows.reserve(result.rows.size());
+        for (const auto& row : result.rows)
+            rows.emplace_back(std::get<std::string>(row[0]), std::get<std::string>(row[1]));
+        return rows;
+    };
+
+    const auto baseline = collect();
+    ASSERT_FALSE(baseline.empty());
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("rootPrefetch=1"), std::string::npos) << plan;
+    {
+        ScopedEnvVar off("EUGRAPH_VLE_ROOT_PREFETCH_OFF", "1");
+        const std::string off_plan = getExplainPlanText(*executor_, query);
+        EXPECT_EQ(off_plan.find("rootPrefetch=1"), std::string::npos) << off_plan;
+        EXPECT_EQ(collect(), baseline);
+    }
+    {
+        ScopedEnvVar rows("EUGRAPH_VLE_ROOT_PREFETCH_ROWS", "2");
+        const std::string batch_plan = getExplainPlanText(*executor_, query);
+        ASSERT_NE(batch_plan.find("rootPrefetch=1"), std::string::npos) << batch_plan;
+        EXPECT_EQ(collect(), baseline);
+    }
+}
+
+TEST_F(QueryExecutorTest, VarLenExpandRootPrefetchProfileCounters) {
+    insertMultiHopEdges();
+    ScopedEnvVar rows("EUGRAPH_VLE_ROOT_PREFETCH_ROWS", "2");
+    const std::string query = "MATCH (a:Person)-[:KNOWS*1..2]->(b:Person) RETURN a.name AS an, b.name AS bn";
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto chunk = co_await ctx->gen.next())
+            (void)chunk;
+    }));
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    std::string vle_details;
+    for (const auto& root : profile.roots) {
+        std::function<void(const ProfileNode&)> walk = [&](const ProfileNode& node) {
+            if (node.operator_type == "VarLenExpand")
+                vle_details = node.details;
+            for (const auto& child : node.children)
+                walk(*child);
+        };
+        walk(*root);
+    }
+    ASSERT_FALSE(vle_details.empty());
+    EXPECT_NE(vle_details.find("rootPrefetch=1"), std::string::npos) << vle_details;
+    EXPECT_NE(vle_details.find("rootBatches=3"), std::string::npos) << vle_details;
+    EXPECT_NE(vle_details.find("rootSources=6"), std::string::npos) << vle_details;
+}
+
+TEST_F(QueryExecutorTest, VarLenExpandRootPrefetchSkipsSingleSource) {
+    auto txn = sync_data_->beginTransaction();
+    std::vector<std::pair<LabelId, Properties>> label_props = {
+        {PERSON_LABEL, Properties{PropertyValue(std::string("only"))}}};
+    ASSERT_TRUE(sync_data_->insertVertex(txn, 1, label_props));
+    ASSERT_TRUE(sync_data_->commitTransaction(txn));
+
+    ScopedEnvVar rows("EUGRAPH_VLE_ROOT_PREFETCH_ROWS", "2");
+    const std::string query = "MATCH (a:Person)-[:KNOWS*1..2]->(b:Person) RETURN b.name AS n";
+    auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+    ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+    ASSERT_TRUE(ctx->profile_requested);
+    ctx->startProfileExecution();
+    blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+        while (auto chunk = co_await ctx->gen.next())
+            (void)chunk;
+    }));
+    const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+    std::string vle_details;
+    for (const auto& root : profile.roots) {
+        std::function<void(const ProfileNode&)> walk = [&](const ProfileNode& node) {
+            if (node.operator_type == "VarLenExpand")
+                vle_details = node.details;
+            for (const auto& child : node.children)
+                walk(*child);
+        };
+        walk(*root);
+    }
+    ASSERT_FALSE(vle_details.empty());
+    EXPECT_NE(vle_details.find("rootPrefetch=1"), std::string::npos) << vle_details;
+    EXPECT_NE(vle_details.find("rootBatches=0"), std::string::npos) << vle_details;
+    EXPECT_NE(vle_details.find("rootSources=0"), std::string::npos) << vle_details;
+}
+
+TEST_F(QueryExecutorTest, VarLenExpandRootPrefetchSkipsPathNodePredicate) {
+    insertMultiHopEdges();
+    const std::string query = "MATCH p = (a:Person)-[:KNOWS*1..2]->(b:Person) "
+                              "WHERE ALL(n IN nodes(p) WHERE n.name <> 'name99') RETURN b.name AS n";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("pathFilter=1"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("rootPrefetch=1"), std::string::npos) << plan;
+}
+
+TEST_F(QueryExecutorTest, VarLenExpandRootPrefetchSkipsBoundDestination) {
+    insertMultiHopEdges();
+    const std::string query = "MATCH (a:Person {name: 'name1'}), (b:Person {name: 'name4'}) "
+                              "MATCH (a)-[:KNOWS*1..3]->(b) RETURN count(*) AS c";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("VarLenExpand"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("rootPrefetch=1"), std::string::npos) << plan;
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 1);
+}
+
+TEST_F(QueryExecutorTest, VarLenExpandRootPrefetchSkipsEndpointPrune) {
+    insertMultiHopEdges();
+    const std::string query = "MATCH (a:Person)-[:KNOWS*1..2]->(b:Person) RETURN count(DISTINCT b) AS c";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("endpointPrune=1"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("rootPrefetch=1"), std::string::npos) << plan;
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 3);
+}
+
+TEST_F(QueryExecutorTest, VarLenExpandRootPrefetchDisabledForWritePlan) {
+    insertMultiHopEdges();
+    const std::string query = "MATCH (a:Person)-[:KNOWS*1..2]->(b:Person) SET b.name = b.name";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("VarLenExpand"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("rootPrefetch=1"), std::string::npos) << plan;
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
 }
 
 TEST_F(QueryExecutorTest, VarLenExpandNamedEdgeVariable) {
@@ -5920,6 +6748,160 @@ TEST_F(QueryExecutorTest, VarLenExpandPathLength) {
         ASSERT_EQ(row.size(), 1u);
         EXPECT_TRUE(std::holds_alternative<int64_t>(row[0]));
         EXPECT_EQ(std::get<int64_t>(row[0]), 2);
+    }
+}
+
+TEST_F(QueryExecutorTest, VarLenExpandPathNodesQuantifierUsesTopologyPrefetch) {
+    insertMultiHopEdges();
+
+    const std::string all_pass_query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                       "WHERE ALL(n IN nodes(p)[1..-1] WHERE n.name <> 'name99') "
+                                       "RETURN b.name AS n, length(p) AS hops ORDER BY hops";
+    const std::string all_pass_plan = getExplainPlanText(*executor_, all_pass_query);
+    ASSERT_NE(all_pass_plan.find("pathTopology=1"), std::string::npos) << all_pass_plan;
+    ASSERT_NE(all_pass_plan.find("pathFilter=1"), std::string::npos) << all_pass_plan;
+    ExpressionEvaluator::resetMissingPrefetchCount();
+    auto all_pass = execSync(*executor_, all_pass_query);
+    ASSERT_TRUE(all_pass.error.empty()) << all_pass.error;
+    ASSERT_EQ(all_pass.rows.size(), 3u);
+    EXPECT_EQ(std::get<std::string>(all_pass.rows[0][0]), "name2");
+    EXPECT_EQ(std::get<int64_t>(all_pass.rows[0][1]), 1);
+    EXPECT_EQ(std::get<std::string>(all_pass.rows[1][0]), "name3");
+    EXPECT_EQ(std::get<int64_t>(all_pass.rows[1][1]), 2);
+    EXPECT_EQ(std::get<std::string>(all_pass.rows[2][0]), "name4");
+    EXPECT_EQ(std::get<int64_t>(all_pass.rows[2][1]), 3);
+    EXPECT_EQ(ExpressionEvaluator::missingPrefetchCount(), 0u);
+
+    const std::string all_nodes_query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                        "WHERE ALL(n IN nodes(p) WHERE n.name <> 'name4') "
+                                        "RETURN b.name AS n, length(p) AS hops ORDER BY hops";
+    const std::string all_nodes_plan = getExplainPlanText(*executor_, all_nodes_query);
+    ASSERT_NE(all_nodes_plan.find("pathFilter=1"), std::string::npos) << all_nodes_plan;
+    auto all_nodes = execSync(*executor_, all_nodes_query);
+    ASSERT_TRUE(all_nodes.error.empty()) << all_nodes.error;
+    ASSERT_EQ(all_nodes.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(all_nodes.rows[0][0]), "name2");
+    EXPECT_EQ(std::get<int64_t>(all_nodes.rows[0][1]), 1);
+    EXPECT_EQ(std::get<std::string>(all_nodes.rows[1][0]), "name3");
+    EXPECT_EQ(std::get<int64_t>(all_nodes.rows[1][1]), 2);
+
+    const std::string start_fails_query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                          "WHERE ALL(n IN nodes(p) WHERE n.name <> 'name1') "
+                                          "RETURN b.name AS n, length(p) AS hops ORDER BY hops";
+    const std::string start_fails_plan = getExplainPlanText(*executor_, start_fails_query);
+    ASSERT_NE(start_fails_plan.find("pathFilter=1"), std::string::npos) << start_fails_plan;
+    auto start_fails = execSync(*executor_, start_fails_query);
+    ASSERT_TRUE(start_fails.error.empty()) << start_fails.error;
+    EXPECT_TRUE(start_fails.rows.empty());
+
+    const std::string filtered_query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                       "WHERE ALL(n IN nodes(p)[1..-1] WHERE n.name <> 'name3') "
+                                       "RETURN b.name AS n, length(p) AS hops ORDER BY hops";
+    const std::string filtered_plan = getExplainPlanText(*executor_, filtered_query);
+    ASSERT_NE(filtered_plan.find("pathTopology=1"), std::string::npos) << filtered_plan;
+    ASSERT_NE(filtered_plan.find("pathFilter=1"), std::string::npos) << filtered_plan;
+    auto filtered = execSync(*executor_, filtered_query);
+    ASSERT_TRUE(filtered.error.empty()) << filtered.error;
+    ASSERT_EQ(filtered.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(filtered.rows[0][0]), "name2");
+    EXPECT_EQ(std::get<int64_t>(filtered.rows[0][1]), 1);
+    EXPECT_EQ(std::get<std::string>(filtered.rows[1][0]), "name3");
+    EXPECT_EQ(std::get<int64_t>(filtered.rows[1][1]), 2);
+
+    const std::string any_query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                  "WHERE ANY(n IN nodes(p)[1..-1] WHERE n.name = 'name2') "
+                                  "RETURN b.name AS n, length(p) AS hops ORDER BY hops";
+    const std::string any_plan = getExplainPlanText(*executor_, any_query);
+    ASSERT_NE(any_plan.find("pathTopology=1"), std::string::npos) << any_plan;
+    EXPECT_EQ(any_plan.find("pathFilter=1"), std::string::npos) << any_plan;
+    auto any = execSync(*executor_, any_query);
+    ASSERT_TRUE(any.error.empty()) << any.error;
+    ASSERT_EQ(any.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(any.rows[0][0]), "name3");
+    EXPECT_EQ(std::get<int64_t>(any.rows[0][1]), 2);
+    EXPECT_EQ(std::get<std::string>(any.rows[1][0]), "name4");
+    EXPECT_EQ(std::get<int64_t>(any.rows[1][1]), 3);
+
+    const std::string labels_query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                     "WHERE ALL(n IN nodes(p)[1..-1] WHERE 'Person' IN labels(n)) "
+                                     "RETURN b.name AS n, length(p) AS hops ORDER BY hops";
+    const std::string labels_plan = getExplainPlanText(*executor_, labels_query);
+    EXPECT_EQ(labels_plan.find("pathTopology=1"), std::string::npos) << labels_plan;
+    EXPECT_EQ(labels_plan.find("pathFilter=1"), std::string::npos) << labels_plan;
+    auto labels = execSync(*executor_, labels_query);
+    ASSERT_TRUE(labels.error.empty()) << labels.error;
+    EXPECT_EQ(labels.rows.size(), 3u);
+
+    const std::string outer_ref_query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                        "WHERE ALL(n IN nodes(p)[1..-1] WHERE n.name <> b.name) "
+                                        "RETURN b.name AS n, length(p) AS hops ORDER BY hops";
+    const std::string outer_ref_plan = getExplainPlanText(*executor_, outer_ref_query);
+    EXPECT_EQ(outer_ref_plan.find("pathFilter=1"), std::string::npos) << outer_ref_plan;
+    EXPECT_NE(outer_ref_plan.find("pathTopology=1"), std::string::npos) << outer_ref_plan;
+    ExpressionEvaluator::resetMissingPrefetchCount();
+    auto outer_ref = execSync(*executor_, outer_ref_query);
+    ASSERT_TRUE(outer_ref.error.empty()) << outer_ref.error;
+    ASSERT_EQ(outer_ref.rows.size(), 3u);
+    EXPECT_EQ(std::get<std::string>(outer_ref.rows[0][0]), "name2");
+    EXPECT_EQ(std::get<int64_t>(outer_ref.rows[0][1]), 1);
+    EXPECT_EQ(std::get<std::string>(outer_ref.rows[1][0]), "name3");
+    EXPECT_EQ(std::get<int64_t>(outer_ref.rows[1][1]), 2);
+    EXPECT_EQ(std::get<std::string>(outer_ref.rows[2][0]), "name4");
+    EXPECT_EQ(std::get<int64_t>(outer_ref.rows[2][1]), 3);
+    EXPECT_EQ(ExpressionEvaluator::missingPrefetchCount(), 0u);
+
+    {
+        ScopedEnvVar off("EUGRAPH_VLE_PATH_NODE_FILTER_OFF", "1");
+        const std::string off_plan = getExplainPlanText(*executor_, all_pass_query);
+        EXPECT_EQ(off_plan.find("pathFilter=1"), std::string::npos) << off_plan;
+        EXPECT_NE(off_plan.find("pathTopology=1"), std::string::npos) << off_plan;
+        ExpressionEvaluator::resetMissingPrefetchCount();
+        auto off_result = execSync(*executor_, all_pass_query);
+        ASSERT_TRUE(off_result.error.empty()) << off_result.error;
+        EXPECT_EQ(off_result.rows.size(), 3u);
+        EXPECT_EQ(ExpressionEvaluator::missingPrefetchCount(), 0u);
+    }
+}
+
+TEST_F(QueryExecutorTest, VarLenExpandLengthOnlyUsesPathTopology) {
+    insertMultiHopEdges();
+
+    const std::string query = "MATCH p = (a:Person)-[:KNOWS*2]->(b) RETURN length(p) AS n";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    EXPECT_NE(plan.find("pathTopology=1"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("edgeList=skipped"), std::string::npos) << plan;
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 2u);
+    for (const auto& row : result.rows) {
+        ASSERT_EQ(row.size(), 1u);
+        ASSERT_TRUE(std::holds_alternative<int64_t>(row[0]));
+        EXPECT_EQ(std::get<int64_t>(row[0]), 2);
+    }
+
+    const std::string path_plan = getExplainPlanText(*executor_, "MATCH p = (a:Person)-[:KNOWS*2]->(b) RETURN p");
+    EXPECT_EQ(path_plan.find("pathTopology=1"), std::string::npos) << path_plan;
+    const std::string nodes_plan =
+        getExplainPlanText(*executor_, "MATCH p = (a:Person)-[:KNOWS*2]->(b) RETURN nodes(p)");
+    EXPECT_EQ(nodes_plan.find("pathTopology=1"), std::string::npos) << nodes_plan;
+    const std::string mixed_plan =
+        getExplainPlanText(*executor_, "MATCH p = (a:Person)-[:KNOWS*2]->(b) RETURN p, length(p)");
+    EXPECT_EQ(mixed_plan.find("pathTopology=1"), std::string::npos) << mixed_plan;
+
+    {
+        ScopedEnvVar off("EUGRAPH_VLE_PATH_TOPOLOGY_OFF", "1");
+        const std::string off_plan = getExplainPlanText(*executor_, query);
+        EXPECT_EQ(off_plan.find("pathTopology=1"), std::string::npos) << off_plan;
+        EXPECT_EQ(off_plan.find("edgeList=skipped"), std::string::npos) << off_plan;
+        auto off_result = execSync(*executor_, query);
+        ASSERT_TRUE(off_result.error.empty()) << off_result.error;
+        ASSERT_EQ(off_result.rows.size(), 2u);
+        for (const auto& row : off_result.rows) {
+            ASSERT_EQ(row.size(), 1u);
+            ASSERT_TRUE(std::holds_alternative<int64_t>(row[0]));
+            EXPECT_EQ(std::get<int64_t>(row[0]), 2);
+        }
     }
 }
 
@@ -6552,6 +7534,30 @@ void insertExistsTestGraph(test::TestSyncGraphDataStore& sync_data, LabelId pers
     sync_data.commitTransaction(txn);
 }
 
+// Repeated endpoints for EXISTS-probe memo tests:
+//   name1 -> name2 -> name4, name1 -> name3 -> name4
+//   name1 -> name2 -> name6, name1 -> name3 -> name6
+//   name4 -[:LIVES_IN]-> name5
+// name4 is reached twice and matches the EXISTS; name6 is reached twice and
+// does not. name2/name3 are unique misses.
+void insertExistsProbeMemoGraph(test::TestSyncGraphDataStore& sync_data, LabelId person_label, EdgeLabelId knows_label,
+                                EdgeLabelId lives_label) {
+    auto txn = sync_data.beginTransaction();
+    for (VertexId vid = 1; vid <= 6; ++vid) {
+        std::vector<std::pair<LabelId, Properties>> label_props = {
+            {person_label, Properties{PropertyValue(std::string("name") + std::to_string(vid))}}};
+        sync_data.insertVertex(txn, vid, label_props);
+    }
+    sync_data.insertEdge(txn, 1, 1, 2, knows_label, {});
+    sync_data.insertEdge(txn, 2, 1, 3, knows_label, {});
+    sync_data.insertEdge(txn, 3, 2, 4, knows_label, {});
+    sync_data.insertEdge(txn, 4, 3, 4, knows_label, {});
+    sync_data.insertEdge(txn, 5, 2, 6, knows_label, {});
+    sync_data.insertEdge(txn, 6, 3, 6, knows_label, {});
+    sync_data.insertEdge(txn, 7, 4, 5, lives_label, {});
+    sync_data.commitTransaction(txn);
+}
+
 // ── Basic EXISTS semantics ──
 
 TEST_F(QueryExecutorTest, ExistsSingleHopFound) {
@@ -6824,6 +7830,317 @@ TEST_F(QueryExecutorTest, ExistsPatternPredicateInListQuantifier) {
     ASSERT_EQ(paths.rows.size(), 1u);
     ASSERT_TRUE(std::holds_alternative<int64_t>(paths.rows[0][0]));
     EXPECT_EQ(std::get<int64_t>(paths.rows[0][0]), 4);
+}
+
+TEST_F(QueryExecutorTest, VarlenPathPatternQuantifierPrunesTautologicalAllNodes) {
+    insertMultiHopEdges();
+    const std::string query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                              "WHERE ALL(n IN nodes(p) WHERE EXISTS((n)-[:KNOWS]-())) "
+                              "RETURN b.name AS name, length(p) AS hops ORDER BY hops, name";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_EQ(plan.find("PatternComprehensionApply"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("pathTopology=1"), std::string::npos) << plan;
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 3u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "name2");
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][1]), 1);
+    EXPECT_EQ(std::get<std::string>(result.rows[1][0]), "name3");
+    EXPECT_EQ(std::get<int64_t>(result.rows[1][1]), 2);
+    EXPECT_EQ(std::get<std::string>(result.rows[2][0]), "name4");
+    EXPECT_EQ(std::get<int64_t>(result.rows[2][1]), 3);
+}
+
+TEST_F(QueryExecutorTest, VarlenPathPatternQuantifierPrunesIntermediateSlice) {
+    insertMultiHopEdges();
+    for (const std::string& pattern : {"-", "->"}) {
+        const std::string query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                  "WHERE ALL(n IN nodes(p)[1..-1] WHERE EXISTS((n)-[:KNOWS]" +
+                                  pattern +
+                                  "())) "
+                                  "RETURN b.name AS name, length(p) AS hops ORDER BY hops, name";
+        const std::string plan = getExplainPlanText(*executor_, query);
+        ASSERT_FALSE(plan.empty());
+        EXPECT_EQ(plan.find("PatternComprehensionApply"), std::string::npos) << pattern << "\n" << plan;
+        auto result = execSync(*executor_, query);
+        ASSERT_TRUE(result.error.empty()) << result.error;
+        ASSERT_EQ(result.rows.size(), 3u);
+        EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "name2");
+        EXPECT_EQ(std::get<int64_t>(result.rows[0][1]), 1);
+        EXPECT_EQ(std::get<std::string>(result.rows[1][0]), "name3");
+        EXPECT_EQ(std::get<int64_t>(result.rows[1][1]), 2);
+        EXPECT_EQ(std::get<std::string>(result.rows[2][0]), "name4");
+        EXPECT_EQ(std::get<int64_t>(result.rows[2][1]), 3);
+    }
+}
+
+TEST_F(QueryExecutorTest, VarlenPathPatternQuantifierKeepsNonTautologicalPattern) {
+    insertMultiHopEdges();
+
+    const std::string label_query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                    "WHERE ALL(n IN nodes(p) WHERE EXISTS((n)-[:LIVES_IN]-())) "
+                                    "RETURN b.name AS name, length(p) AS hops ORDER BY hops, name";
+    const std::string label_plan = getExplainPlanText(*executor_, label_query);
+    ASSERT_FALSE(label_plan.empty());
+    EXPECT_NE(label_plan.find("PatternComprehensionApply"), std::string::npos) << label_plan;
+    auto label_result = execSync(*executor_, label_query);
+    ASSERT_TRUE(label_result.error.empty()) << label_result.error;
+    ASSERT_EQ(label_result.rows.size(), 1u);
+    EXPECT_EQ(std::get<std::string>(label_result.rows[0][0]), "name2");
+    EXPECT_EQ(std::get<int64_t>(label_result.rows[0][1]), 1);
+
+    const std::string directed_query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                       "WHERE ALL(n IN nodes(p) WHERE EXISTS((n)-[:KNOWS]->())) "
+                                       "RETURN b.name AS name, length(p) AS hops ORDER BY hops, name";
+    const std::string directed_plan = getExplainPlanText(*executor_, directed_query);
+    ASSERT_FALSE(directed_plan.empty());
+    EXPECT_NE(directed_plan.find("PatternComprehensionApply"), std::string::npos) << directed_plan;
+    auto directed_result = execSync(*executor_, directed_query);
+    ASSERT_TRUE(directed_result.error.empty()) << directed_result.error;
+    ASSERT_EQ(directed_result.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(directed_result.rows[0][0]), "name2");
+    EXPECT_EQ(std::get<int64_t>(directed_result.rows[0][1]), 1);
+    EXPECT_EQ(std::get<std::string>(directed_result.rows[1][0]), "name3");
+    EXPECT_EQ(std::get<int64_t>(directed_result.rows[1][1]), 2);
+}
+
+TEST_F(QueryExecutorTest, VarlenPathPatternQuantifierKeepsConstrainedPattern) {
+    insertMultiHopEdges();
+
+    const std::string node_label_query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                         "WHERE ALL(n IN nodes(p) WHERE EXISTS((n:Person)-[:KNOWS]-())) "
+                                         "RETURN count(*) AS cnt";
+    const std::string node_label_plan = getExplainPlanText(*executor_, node_label_query);
+    ASSERT_FALSE(node_label_plan.empty());
+    EXPECT_NE(node_label_plan.find("PatternComprehensionApply"), std::string::npos) << node_label_plan;
+
+    const std::string bound_endpoint_query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                             "WHERE ALL(n IN nodes(p) WHERE EXISTS((n)-[:KNOWS]-(b))) "
+                                             "RETURN count(*) AS cnt";
+    const std::string bound_endpoint_plan = getExplainPlanText(*executor_, bound_endpoint_query);
+    ASSERT_FALSE(bound_endpoint_plan.empty());
+    EXPECT_NE(bound_endpoint_plan.find("PatternComprehensionApply"), std::string::npos) << bound_endpoint_plan;
+    auto bound_endpoint_result = execSync(*executor_, bound_endpoint_query);
+    ASSERT_TRUE(bound_endpoint_result.error.empty()) << bound_endpoint_result.error;
+    ASSERT_EQ(bound_endpoint_result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(bound_endpoint_result.rows[0][0]), 0);
+}
+
+TEST_F(QueryExecutorTest, VarlenPathPatternQuantifierKeepsResidualFilter) {
+    insertMultiHopEdges();
+    const std::string query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                              "WHERE ALL(n IN nodes(p) WHERE EXISTS((n)-[:KNOWS]-())) AND b.name = 'name4' "
+                              "RETURN b.name AS name, length(p) AS hops";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_EQ(plan.find("PatternComprehensionApply"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("Filter"), std::string::npos) << plan;
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "name4");
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][1]), 3);
+}
+
+TEST_F(QueryExecutorTest, VarlenPathPatternQuantifierZeroHopBoundaries) {
+    insertExistsTestGraph(*sync_data_, PERSON_LABEL, KNOWS_LABEL);
+
+    const std::string all_nodes_query = "MATCH p = (a:Person {name: 'name5'})-[:KNOWS*0..2]->(b:Person) "
+                                        "WHERE ALL(n IN nodes(p) WHERE EXISTS((n)-[:KNOWS]-())) "
+                                        "RETURN count(*) AS cnt";
+    const std::string all_nodes_plan = getExplainPlanText(*executor_, all_nodes_query);
+    ASSERT_FALSE(all_nodes_plan.empty());
+    EXPECT_NE(all_nodes_plan.find("PatternComprehensionApply"), std::string::npos) << all_nodes_plan;
+    auto all_nodes_result = execSync(*executor_, all_nodes_query);
+    ASSERT_TRUE(all_nodes_result.error.empty()) << all_nodes_result.error;
+    ASSERT_EQ(all_nodes_result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(all_nodes_result.rows[0][0]), 0);
+
+    const std::string slice_query = "MATCH p = (a:Person {name: 'name5'})-[:KNOWS*0..2]->(b:Person) "
+                                    "WHERE ALL(n IN nodes(p)[1..-1] WHERE EXISTS((n)-[:KNOWS]-())) "
+                                    "RETURN count(*) AS cnt";
+    const std::string slice_plan = getExplainPlanText(*executor_, slice_query);
+    ASSERT_FALSE(slice_plan.empty());
+    EXPECT_EQ(slice_plan.find("PatternComprehensionApply"), std::string::npos) << slice_plan;
+    auto slice_result = execSync(*executor_, slice_query);
+    ASSERT_TRUE(slice_result.error.empty()) << slice_result.error;
+    ASSERT_EQ(slice_result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(slice_result.rows[0][0]), 1);
+}
+
+TEST_F(QueryExecutorTest, VarlenPathPatternQuantifierKeepsWhenListColumnObserved) {
+    insertMultiHopEdges();
+    const std::string query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                              "WHERE ALL(n IN nodes(p) WHERE EXISTS((n)-[:KNOWS]-())) "
+                              "WITH * RETURN count(*) AS cnt";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("PatternComprehensionApply"), std::string::npos) << plan;
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 3);
+}
+
+TEST_F(QueryExecutorTest, VarlenPathPatternQuantifierSelfLoopAndParallelEdges) {
+    insertTestVertices();
+    auto txn = sync_data_->beginTransaction();
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 1, 1, 1, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 2, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->insertEdge(txn, 3, 1, 2, KNOWS_LABEL, {}));
+    ASSERT_TRUE(sync_data_->commitTransaction(txn));
+
+    const std::string filtered = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                 "WHERE ALL(n IN nodes(p) WHERE EXISTS((n)-[:KNOWS]-())) "
+                                 "RETURN count(*) AS cnt";
+    const std::string unfiltered = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                                   "RETURN count(*) AS cnt";
+    auto filtered_result = execSync(*executor_, filtered);
+    ASSERT_TRUE(filtered_result.error.empty()) << filtered_result.error;
+    auto unfiltered_result = execSync(*executor_, unfiltered);
+    ASSERT_TRUE(unfiltered_result.error.empty()) << unfiltered_result.error;
+    ASSERT_EQ(filtered_result.rows.size(), 1u);
+    ASSERT_EQ(unfiltered_result.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(filtered_result.rows[0][0]), std::get<int64_t>(unfiltered_result.rows[0][0]));
+    EXPECT_GT(std::get<int64_t>(filtered_result.rows[0][0]), 0);
+
+    const std::string plan = getExplainPlanText(*executor_, filtered);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_EQ(plan.find("PatternComprehensionApply"), std::string::npos) << plan;
+}
+
+TEST_F(QueryExecutorTest, VarlenPathPatternQuantifierReturnedPathKeepsFullPath) {
+    insertMultiHopEdges();
+    const std::string query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                              "WHERE ALL(n IN nodes(p) WHERE EXISTS((n)-[:KNOWS]-())) "
+                              "RETURN p";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_EQ(plan.find("PatternComprehensionApply"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("pathTopology=1"), std::string::npos) << plan;
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    EXPECT_EQ(result.rows.size(), 3u);
+}
+
+TEST_F(QueryExecutorTest, VarlenPathPatternQuantifierKillSwitch) {
+    insertMultiHopEdges();
+    const std::string query = "MATCH p = (a:Person {name: 'name1'})-[:KNOWS*1..3]->(b:Person) "
+                              "WHERE ALL(n IN nodes(p) WHERE EXISTS((n)-[:KNOWS]-())) "
+                              "RETURN b.name AS name, length(p) AS hops ORDER BY hops, name";
+    ScopedEnvVar off("EUGRAPH_VLE_PATH_PATTERN_QUANTIFIER_OFF", "1");
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("PatternComprehensionApply"), std::string::npos) << plan;
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 3u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "name2");
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][1]), 1);
+}
+
+TEST_F(QueryExecutorTest, ExistsProbeMemoReusesRepeatedKeys) {
+    insertExistsProbeMemoGraph(*sync_data_, PERSON_LABEL, KNOWS_LABEL, LIVES_IN_LABEL);
+    const std::string query = "MATCH path = (p1:Person {name: 'name1'})-[:KNOWS*1..3]->(p2:Person) "
+                              "WHERE EXISTS((p2)-[:LIVES_IN]->(:Person)) "
+                              "RETURN p2.name AS name, length(path) AS hops ORDER BY hops, name";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("probe=exists"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("probeMemo=1"), std::string::npos) << plan;
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 2u);
+    for (const auto& row : result.rows) {
+        EXPECT_EQ(std::get<std::string>(row[0]), "name4");
+        EXPECT_EQ(std::get<int64_t>(row[1]), 2);
+    }
+
+    const std::string anti_query = "MATCH path = (p1:Person {name: 'name1'})-[:KNOWS*1..3]->(p2:Person) "
+                                   "WHERE NOT EXISTS((p2)-[:LIVES_IN]->(:Person)) "
+                                   "RETURN p2.name AS name, length(path) AS hops ORDER BY hops, name";
+    const std::string anti_plan = getExplainPlanText(*executor_, anti_query);
+    ASSERT_FALSE(anti_plan.empty());
+    EXPECT_NE(anti_plan.find("probe=exists"), std::string::npos) << anti_plan;
+    EXPECT_NE(anti_plan.find("probeMemo=1"), std::string::npos) << anti_plan;
+    auto anti_result = execSync(*executor_, anti_query);
+    ASSERT_TRUE(anti_result.error.empty()) << anti_result.error;
+    ASSERT_EQ(anti_result.rows.size(), 4u);
+    EXPECT_EQ(std::get<std::string>(anti_result.rows[0][0]), "name2");
+    EXPECT_EQ(std::get<int64_t>(anti_result.rows[0][1]), 1);
+    EXPECT_EQ(std::get<std::string>(anti_result.rows[1][0]), "name3");
+    EXPECT_EQ(std::get<int64_t>(anti_result.rows[1][1]), 1);
+    EXPECT_EQ(std::get<std::string>(anti_result.rows[2][0]), "name6");
+    EXPECT_EQ(std::get<int64_t>(anti_result.rows[2][1]), 2);
+    EXPECT_EQ(std::get<std::string>(anti_result.rows[3][0]), "name6");
+    EXPECT_EQ(std::get<int64_t>(anti_result.rows[3][1]), 2);
+}
+
+TEST_F(QueryExecutorTest, ExistsProbeMemoKillSwitch) {
+    insertExistsProbeMemoGraph(*sync_data_, PERSON_LABEL, KNOWS_LABEL, LIVES_IN_LABEL);
+    const std::string query = "MATCH path = (p1:Person {name: 'name1'})-[:KNOWS*1..3]->(p2:Person) "
+                              "WHERE EXISTS((p2)-[:LIVES_IN]->(:Person)) "
+                              "RETURN p2.name AS name, length(path) AS hops ORDER BY hops, name";
+    ScopedEnvVar off("EUGRAPH_SJ_PROBE_MEMO_OFF", "1");
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("probe=exists"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("probeMemo=1"), std::string::npos) << plan;
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "name4");
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][1]), 2);
+}
+
+TEST_F(QueryExecutorTest, ExistsProbeMemoDisabledForWritePlan) {
+    insertExistsProbeMemoGraph(*sync_data_, PERSON_LABEL, KNOWS_LABEL, LIVES_IN_LABEL);
+    const std::string query = "MATCH path = (p1:Person {name: 'name1'})-[:KNOWS*1..3]->(p2:Person) "
+                              "WHERE EXISTS((p2)-[:LIVES_IN]->(:Person)) "
+                              "SET p2.name = p2.name";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    // Write plans currently take the RBO SemiJoin path (no ExistsProbe); the
+    // read-only guard is also defense-in-depth for any future ExistsProbe
+    // candidate in a write plan.
+    EXPECT_NE(plan.find("SemiJoin"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("probeMemo=1"), std::string::npos) << plan;
+}
+
+TEST_F(QueryExecutorTest, ExistsProbeMemoBudgetExhaustionKeepsResult) {
+    insertExistsProbeMemoGraph(*sync_data_, PERSON_LABEL, KNOWS_LABEL, LIVES_IN_LABEL);
+    const std::string query = "MATCH path = (p1:Person {name: 'name1'})-[:KNOWS*1..3]->(p2:Person) "
+                              "WHERE EXISTS((p2)-[:LIVES_IN]->(:Person)) "
+                              "RETURN p2.name AS name, length(path) AS hops ORDER BY hops, name";
+    ScopedEnvVar max_entries("EUGRAPH_SJ_PROBE_MEMO_MAX_ENTRIES", "1");
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_FALSE(plan.empty());
+    EXPECT_NE(plan.find("probeMemo=1"), std::string::npos) << plan;
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "name4");
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][1]), 2);
+}
+
+TEST_F(QueryExecutorTest, ExistsProbeMemoMemoryLimitFallsBack) {
+    insertExistsProbeMemoGraph(*sync_data_, PERSON_LABEL, KNOWS_LABEL, LIVES_IN_LABEL);
+    recreateExecutorWithQueryMemory(8);
+    // No Sort/Aggregate here: the only operator that can reserve memory is
+    // the EXISTS probe memo. The tiny query budget must make memo insertion
+    // fail without failing the query.
+    const std::string query = "MATCH path = (p1:Person {name: 'name1'})-[:KNOWS*1..3]->(p2:Person) "
+                              "WHERE EXISTS((p2)-[:LIVES_IN]->(:Person)) "
+                              "RETURN p2.name AS name";
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(result.rows[0][0]), "name4");
+    EXPECT_EQ(std::get<std::string>(result.rows[1][0]), "name4");
 }
 
 // ── Bare pattern predicate with two outer-correlated nodes (Pattern1 [12]) ──
@@ -7510,6 +8827,371 @@ TEST_F(QueryExecutorTest, DestinationLabelScanIsMemoisedAcrossChunks) {
     }
 }
 
+TEST_F(QueryExecutorTest, DestinationLabelScanMemoDisabledForWritePlan) {
+    ASSERT_TRUE(execSync(*executor_, "UNWIND range(1, 10) AS i CREATE (:TckF {id: i})").error.empty());
+    ASSERT_TRUE(execSync(*executor_, "UNWIND range(1, 30) AS i CREATE (:TckX {id: i})").error.empty());
+    // Same shape as DestinationLabelScanIsMemoisedAcrossChunks: 3 distinct
+    // neighbours per chunk against a 30-vertex label prices the scan path.
+    ASSERT_TRUE(execSync(*executor_, "MATCH (f:TckF), (x:TckX) WHERE x.id IN [f.id, f.id + 10, f.id + 20] "
+                                     "CREATE (x)-[:TCK_C]->(f)")
+                    .error.empty());
+    auto x_label = blockingWait(async_meta_->getLabelId("TckX"));
+    ASSERT_TRUE(x_label.has_value());
+    async_meta_->setLabelVertexCount(*x_label, 30);
+    auto marked = blockingWait(async_meta_->createLabel("TckScanMarked"));
+    ASSERT_NE(marked, INVALID_LABEL_ID);
+    blockingWait(async_data_->createLabel(marked));
+
+    const std::string read_query =
+        "MATCH (f:TckF)<-[:TCK_C]-(x:TckX) RETURN f.id AS fid, x.id AS xid ORDER BY fid, xid";
+    const std::string write_query = "MATCH (f:TckF)<-[:TCK_C]-(x:TckX) SET f:TckScanMarked "
+                                    "RETURN f.id AS fid, x.id AS xid ORDER BY fid, xid";
+    const std::string write_plan = getExplainPlanText(*executor_, write_query);
+    ASSERT_NE(write_plan.find("dstLabels=[TckX]"), std::string::npos) << write_plan;
+    auto expect_rows = [&](const ExecutionResult& result) {
+        ASSERT_TRUE(result.error.empty()) << result.error;
+        ASSERT_EQ(result.rows.size(), 30u);
+        for (size_t i = 0; i < result.rows.size(); ++i) {
+            const auto fid = static_cast<int64_t>(i / 3) + 1;
+            const auto xid = fid + 10 * static_cast<int64_t>(i % 3);
+            EXPECT_EQ(std::get<int64_t>(result.rows[i][0]), fid);
+            EXPECT_EQ(std::get<int64_t>(result.rows[i][1]), xid);
+        }
+    };
+
+    ExecutionResult read_result;
+    {
+        ScopedEnvVar chunk("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        read_result = execSync(*executor_, read_query);
+        expect_rows(read_result);
+        EXPECT_EQ(ExpandPhysicalOp::labelScanCount(), 1u);
+        EXPECT_GT(ExpandPhysicalOp::labelScanMemoHitCount(), 0u);
+    }
+    {
+        // A write statement may change labels while the Expand runs. It must
+        // keep the per-chunk scan instead of reusing the cached label set.
+        ScopedEnvVar chunk("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        auto write_result = execSync(*executor_, write_query);
+        expect_rows(write_result);
+        EXPECT_EQ(ExpandPhysicalOp::labelScanCount(), 10u) << "write plan must rescan per chunk";
+        EXPECT_EQ(ExpandPhysicalOp::labelScanMemoHitCount(), 0u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchCount(), 0u);
+        EXPECT_TRUE(sameIdRows(read_result, write_result));
+    }
+}
+
+TEST_F(QueryExecutorTest, ExpandDstLabelMemoReusesDestinationsAcrossChunks) {
+    auto labels = createDstLabelMemoLabels();
+    // Destination 201 has both labels; 202 misses B, 203 misses A, 204 has no
+    // label, and 999999 does not exist. Every source connects to all of them.
+    insertDstLabelMemoGraph(labels, 4, {{labels.a, labels.b}, {labels.a}, {labels.b}, std::vector<LabelId>{}},
+                            /*dangling=*/true);
+    const std::string query = "MATCH (f:TckMemoSrc)<-[:TCK_MEMO_E]-(x:TckMemoA:TckMemoB) "
+                              "RETURN id(f) AS fid, id(x) AS xid ORDER BY fid, xid";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("dstLabels=[TckMemoA:TckMemoB]"), std::string::npos) << plan;
+
+    ExecutionResult off_result;
+    {
+        ScopedEnvVar off("EUGRAPH_EXPAND_DST_LABEL_MEMO_OFF", "1");
+        ScopedEnvVar rows("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        off_result = execSync(*executor_, query);
+        ASSERT_TRUE(off_result.error.empty()) << off_result.error;
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchCount(), 4u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchLookupCount(), 4u * 5u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoHitCount(), 0u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 0u);
+    }
+
+    ExecutionResult on_result;
+    {
+        ScopedEnvVar rows("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        on_result = execSync(*executor_, query);
+        ASSERT_TRUE(on_result.error.empty()) << on_result.error;
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchCount(), 4u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchLookupCount(), 5u) << "only the first chunk may reach storage";
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 5u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoHitCount(), 15u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoOverflowCount(), 0u);
+    }
+
+    EXPECT_TRUE(sameIdRows(on_result, off_result));
+    ASSERT_EQ(on_result.rows.size(), 4u);
+    for (size_t i = 0; i < on_result.rows.size(); ++i) {
+        EXPECT_EQ(std::get<int64_t>(on_result.rows[i][0]), static_cast<int64_t>(i + 1));
+        EXPECT_EQ(std::get<int64_t>(on_result.rows[i][1]), 201);
+    }
+}
+
+TEST_F(QueryExecutorTest, ExpandDstLabelMemoHandlesDuplicateLabelPattern) {
+    auto labels = createDstLabelMemoLabels();
+    insertDstLabelMemoGraph(labels, 2, {{labels.a}, {labels.b}}, /*dangling=*/false);
+    // The binder deduplicates repeated labels; the memo still sees the fixed
+    // destination label set and must answer exactly like the uncached path.
+    const std::string query = "MATCH (f:TckMemoSrc)<-[:TCK_MEMO_E]-(x:TckMemoA:TckMemoA) "
+                              "RETURN id(f) AS fid, id(x) AS xid ORDER BY fid, xid";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("dstLabels=[TckMemoA]"), std::string::npos) << plan;
+
+    ExecutionResult off_result;
+    {
+        ScopedEnvVar off("EUGRAPH_EXPAND_DST_LABEL_MEMO_OFF", "1");
+        ScopedEnvVar rows("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        off_result = execSync(*executor_, query);
+        ASSERT_TRUE(off_result.error.empty()) << off_result.error;
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchLookupCount(), 4u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 0u);
+    }
+    ExecutionResult on_result;
+    {
+        ScopedEnvVar rows("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        on_result = execSync(*executor_, query);
+        ASSERT_TRUE(on_result.error.empty()) << on_result.error;
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchLookupCount(), 2u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 2u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoHitCount(), 2u);
+    }
+    EXPECT_TRUE(sameIdRows(on_result, off_result));
+    ASSERT_EQ(on_result.rows.size(), 2u);
+    for (size_t i = 0; i < on_result.rows.size(); ++i) {
+        EXPECT_EQ(std::get<int64_t>(on_result.rows[i][0]), static_cast<int64_t>(i + 1));
+        EXPECT_EQ(std::get<int64_t>(on_result.rows[i][1]), 201);
+    }
+}
+
+TEST_F(QueryExecutorTest, ExpandDstLabelMemoKillSwitchAndProfile) {
+    auto labels = createDstLabelMemoLabels();
+    insertDstLabelMemoGraph(labels, 3, {{labels.a}, {labels.b}}, /*dangling=*/false);
+    const std::string query = "MATCH (f:TckMemoSrc)<-[:TCK_MEMO_E]-(x:TckMemoA) "
+                              "RETURN id(f) AS fid, id(x) AS xid ORDER BY fid, xid";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("dstLabels=[TckMemoA]"), std::string::npos) << plan;
+
+    ExecutionResult on_result;
+    {
+        ScopedEnvVar rows("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        on_result = execSync(*executor_, query);
+        ASSERT_TRUE(on_result.error.empty()) << on_result.error;
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchLookupCount(), 2u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 2u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoHitCount(), 4u);
+
+        const auto profile = getExpandProfile(*executor_, query);
+        ASSERT_TRUE(profile.ok) << profile.error;
+        ASSERT_TRUE(profile.found);
+        EXPECT_NE(profile.details.find("dstLabelMemo=1"), std::string::npos) << profile.details;
+        EXPECT_NE(profile.details.find("dstLabelMemoLimit=1048576"), std::string::npos) << profile.details;
+        EXPECT_NE(profile.details.find("dstLabelMemoEntries=2"), std::string::npos) << profile.details;
+        EXPECT_NE(profile.details.find("dstLabelMemoHits=4"), std::string::npos) << profile.details;
+        EXPECT_NE(profile.details.find("dstLabelMemoOverflow=0"), std::string::npos) << profile.details;
+        EXPECT_NE(profile.details.find("labelFetchLookups=2"), std::string::npos) << profile.details;
+
+        // A second statement gets a fresh operator and must not reuse the
+        // previous statement's memo (no cross-query cache).
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        auto second = execSync(*executor_, query);
+        ASSERT_TRUE(second.error.empty()) << second.error;
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchLookupCount(), 2u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 2u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoHitCount(), 4u);
+        EXPECT_TRUE(sameIdRows(on_result, second));
+    }
+
+    ExecutionResult off_result;
+    {
+        ScopedEnvVar off("EUGRAPH_EXPAND_DST_LABEL_MEMO_OFF", "1");
+        ScopedEnvVar rows("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        off_result = execSync(*executor_, query);
+        ASSERT_TRUE(off_result.error.empty()) << off_result.error;
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchLookupCount(), 6u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 0u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoHitCount(), 0u);
+
+        const auto profile = getExpandProfile(*executor_, query);
+        ASSERT_TRUE(profile.ok) << profile.error;
+        ASSERT_TRUE(profile.found);
+        EXPECT_NE(profile.details.find("dstLabelMemo=0"), std::string::npos) << profile.details;
+        EXPECT_EQ(profile.details.find("dstLabelMemoEntries"), std::string::npos) << profile.details;
+        EXPECT_NE(profile.details.find("labelFetchLookups=6"), std::string::npos) << profile.details;
+    }
+    EXPECT_TRUE(sameIdRows(on_result, off_result));
+    ASSERT_EQ(on_result.rows.size(), 3u);
+    for (size_t i = 0; i < on_result.rows.size(); ++i) {
+        EXPECT_EQ(std::get<int64_t>(on_result.rows[i][0]), static_cast<int64_t>(i + 1));
+        EXPECT_EQ(std::get<int64_t>(on_result.rows[i][1]), 201);
+    }
+}
+
+TEST_F(QueryExecutorTest, ExpandDstLabelMemoDisabledForWritePlan) {
+    auto labels = createDstLabelMemoLabels();
+    insertDstLabelMemoGraph(labels, 2, {{labels.a}}, /*dangling=*/false);
+    const auto marked = blockingWait(async_meta_->createLabel("TckMemoMarked"));
+    ASSERT_NE(marked, INVALID_LABEL_ID);
+    blockingWait(async_data_->createLabel(marked));
+    const std::string read_query = "MATCH (f:TckMemoSrc)<-[:TCK_MEMO_E]-(x:TckMemoA) "
+                                   "RETURN id(f) AS fid, id(x) AS xid ORDER BY fid, xid";
+    const std::string write_query = "MATCH (f:TckMemoSrc)<-[:TCK_MEMO_E]-(x:TckMemoA) "
+                                    "SET f:TckMemoMarked RETURN id(f) AS fid, id(x) AS xid ORDER BY fid, xid";
+    const std::string write_plan = getExplainPlanText(*executor_, write_query);
+    ASSERT_NE(write_plan.find("dstLabels=[TckMemoA]"), std::string::npos) << write_plan;
+
+    ScopedEnvVar rows("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+    ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+
+    ExpandPhysicalOp::resetLabelFilterCounts();
+    auto read_result = execSync(*executor_, read_query);
+    ASSERT_TRUE(read_result.error.empty()) << read_result.error;
+    EXPECT_EQ(ExpandPhysicalOp::labelFetchLookupCount(), 1u);
+    EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 1u);
+    EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoHitCount(), 1u);
+
+    ExpandPhysicalOp::resetLabelFilterCounts();
+    auto write_result = execSync(*executor_, write_query);
+    ASSERT_TRUE(write_result.error.empty()) << write_result.error;
+    EXPECT_EQ(ExpandPhysicalOp::labelFetchCount(), 2u);
+    EXPECT_EQ(ExpandPhysicalOp::labelFetchLookupCount(), 2u);
+    EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 0u) << "write plans must not memoise labels";
+    EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoHitCount(), 0u);
+    EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoOverflowCount(), 0u);
+    EXPECT_TRUE(sameIdRows(read_result, write_result));
+}
+
+TEST_F(QueryExecutorTest, ExpandDstLabelMemoBudgetOverflowKeepsResult) {
+    auto labels = createDstLabelMemoLabels();
+    insertDstLabelMemoGraph(labels, 4, {{labels.a}, {labels.a}, {labels.a}}, /*dangling=*/false);
+    const std::string query = "MATCH (f:TckMemoSrc)<-[:TCK_MEMO_E]-(x:TckMemoA) "
+                              "RETURN id(f) AS fid, id(x) AS xid ORDER BY fid, xid";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("dstLabels=[TckMemoA]"), std::string::npos) << plan;
+
+    ExecutionResult off_result;
+    {
+        ScopedEnvVar off("EUGRAPH_EXPAND_DST_LABEL_MEMO_OFF", "1");
+        ScopedEnvVar rows("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        off_result = execSync(*executor_, query);
+        ASSERT_TRUE(off_result.error.empty()) << off_result.error;
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchLookupCount(), 12u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 0u);
+    }
+
+    ExecutionResult on_result;
+    {
+        ScopedEnvVar max_entries("EUGRAPH_EXPAND_DST_LABEL_MEMO_MAX_ENTRIES", "1");
+        ScopedEnvVar rows("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        on_result = execSync(*executor_, query);
+        ASSERT_TRUE(on_result.error.empty()) << on_result.error;
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchLookupCount(), 9u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 1u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoHitCount(), 3u);
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoOverflowCount(), 1u);
+
+        const auto profile = getExpandProfile(*executor_, query);
+        ASSERT_TRUE(profile.ok) << profile.error;
+        ASSERT_TRUE(profile.found);
+        EXPECT_NE(profile.details.find("dstLabelMemoLimit=1"), std::string::npos) << profile.details;
+        EXPECT_NE(profile.details.find("dstLabelMemoEntries=1"), std::string::npos) << profile.details;
+        EXPECT_NE(profile.details.find("dstLabelMemoOverflow=1"), std::string::npos) << profile.details;
+    }
+
+    EXPECT_TRUE(sameIdRows(on_result, off_result));
+    ASSERT_EQ(on_result.rows.size(), 12u);
+    for (size_t i = 0; i < on_result.rows.size(); ++i) {
+        EXPECT_EQ(std::get<int64_t>(on_result.rows[i][0]), static_cast<int64_t>(i / 3 + 1));
+        EXPECT_EQ(std::get<int64_t>(on_result.rows[i][1]), static_cast<int64_t>(201 + i % 3));
+    }
+}
+
+TEST_F(QueryExecutorTest, ExpandDstLabelMemoMemoryLimitFallsBack) {
+    auto labels = createDstLabelMemoLabels();
+    insertDstLabelMemoGraph(labels, 2, {{labels.a}, {labels.b}}, /*dangling=*/false);
+    // No ORDER BY: the tiny query budget must not be consumed (and exhausted)
+    // by a Sort; this test isolates the memo reservation.
+    const std::string query = "MATCH (f:TckMemoSrc)<-[:TCK_MEMO_E]-(x:TckMemoA) "
+                              "RETURN id(f) AS fid, id(x) AS xid";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("dstLabels=[TckMemoA]"), std::string::npos) << plan;
+    recreateExecutorWithQueryMemory(8);
+
+    ScopedEnvVar rows("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+    ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+    ExpandPhysicalOp::resetLabelFilterCounts();
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 0u) << "memory budget must stop memo growth";
+    EXPECT_GT(ExpandPhysicalOp::labelFetchMemoOverflowCount(), 0u);
+    ASSERT_EQ(result.rows.size(), 2u);
+    std::vector<int64_t> source_ids;
+    for (const auto& row : result.rows) {
+        ASSERT_EQ(row.size(), 2u);
+        source_ids.push_back(std::get<int64_t>(row[0]));
+        EXPECT_EQ(std::get<int64_t>(row[1]), 201);
+    }
+    std::sort(source_ids.begin(), source_ids.end());
+    EXPECT_EQ(source_ids, (std::vector<int64_t>{1, 2}));
+}
+
+TEST_F(QueryExecutorTest, ExpandDstLabelMemoKeepsOptionalNullRows) {
+    auto labels = createDstLabelMemoLabels();
+    insertDstLabelMemoGraph(labels, 2, {{labels.a}}, /*dangling=*/false);
+    // Source 3 is isolated: OPTIONAL MATCH must still produce a null x row.
+    {
+        auto txn = sync_data_->beginTransaction();
+        std::vector<std::pair<LabelId, Properties>> lp = {{labels.src, Properties{}}};
+        ASSERT_TRUE(sync_data_->insertVertex(txn, 3, lp));
+        ASSERT_TRUE(sync_data_->commitTransaction(txn));
+    }
+    const std::string query = "MATCH (f:TckMemoSrc) OPTIONAL MATCH (f)<-[:TCK_MEMO_E]-(x:TckMemoA) "
+                              "RETURN id(f) AS fid, id(x) AS xid ORDER BY fid, xid";
+
+    ExecutionResult off_result;
+    {
+        ScopedEnvVar off("EUGRAPH_EXPAND_DST_LABEL_MEMO_OFF", "1");
+        ScopedEnvVar rows("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        off_result = execSync(*executor_, query);
+        ASSERT_TRUE(off_result.error.empty()) << off_result.error;
+        EXPECT_EQ(ExpandPhysicalOp::labelFetchMemoEntryCount(), 0u);
+    }
+    ExecutionResult on_result;
+    {
+        ScopedEnvVar rows("EUGRAPH_EXPAND_INPUT_ROWS", "1");
+        ScopedEnvVar batch("EUGRAPH_EXPAND_BATCH_ROWS", "1");
+        ExpandPhysicalOp::resetLabelFilterCounts();
+        on_result = execSync(*executor_, query);
+        ASSERT_TRUE(on_result.error.empty()) << on_result.error;
+        EXPECT_GT(ExpandPhysicalOp::labelFetchMemoEntryCount(), 0u);
+    }
+    EXPECT_TRUE(sameIdRows(on_result, off_result));
+    ASSERT_EQ(on_result.rows.size(), 3u);
+    for (size_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(std::get<int64_t>(on_result.rows[i][0]), static_cast<int64_t>(i + 1));
+        EXPECT_EQ(std::get<int64_t>(on_result.rows[i][1]), 201);
+    }
+    EXPECT_EQ(std::get<int64_t>(on_result.rows[2][0]), 3);
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(on_result.rows[2][1]));
+}
+
 TEST_F(QueryExecutorTest, ExpandOutputBudgetSplitsChunksAndKeepsRows) {
     // Fifty input rows with one edge each: row-atomic chunking can fill the
     // budget exactly and must split across several chunks.
@@ -7604,6 +9286,61 @@ TEST_F(QueryExecutorTest, ExpandOutputBudgetLimitAndUndirectedStayCorrect) {
     for (size_t i = 0; i < result.rows.size(); ++i)
         EXPECT_EQ(std::get<int64_t>(result.rows[i][0]), static_cast<int64_t>(i + 1));
     EXPECT_GT(ExpandPhysicalOp::outputChunkCount(), 0u);
+}
+
+TEST_F(QueryExecutorTest, OrdinaryExpandConsumesLimitHint) {
+    ASSERT_TRUE(execSync(*executor_, "UNWIND range(1, 50) AS i "
+                                     "CREATE (:TckLimitHub {id: i})-[:TCK_LIMIT_E]->(:TckLimitLeaf {id: i})")
+                    .error.empty());
+
+    const std::string query = "MATCH (h:TckLimitHub)-[:TCK_LIMIT_E]->(l) RETURN l.id AS id LIMIT 1";
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    auto profile = getExpandProfile(*executor_, query);
+    ASSERT_TRUE(profile.ok) << profile.error;
+    ASSERT_TRUE(profile.found);
+    EXPECT_EQ(profile.rows, 1u);
+
+    // Disabling the new consumption restores the full budgeted output chunk.
+    {
+        ScopedEnvVar off("EUGRAPH_EXPAND_LIMIT_HINT_OFF", "1");
+        auto off_profile = getExpandProfile(*executor_, query);
+        ASSERT_TRUE(off_profile.ok) << off_profile.error;
+        ASSERT_TRUE(off_profile.found);
+        EXPECT_GT(off_profile.rows, 1u);
+    }
+
+    // The legacy (budget 0) path must still obey the hint.
+    {
+        ScopedEnvVar legacy("EUGRAPH_EXPAND_OUTPUT_BUDGET", "0");
+        auto legacy_profile = getExpandProfile(*executor_, query);
+        ASSERT_TRUE(legacy_profile.ok) << legacy_profile.error;
+        ASSERT_TRUE(legacy_profile.found);
+        EXPECT_EQ(legacy_profile.rows, 1u);
+    }
+
+    // A Filter between LIMIT and Expand blocks propagation: rows rejected by
+    // the Filter must not consume the LIMIT budget.
+    const std::string filtered = "MATCH (h:TckLimitHub)-[:TCK_LIMIT_E]->(l) WHERE l.id >= 40 RETURN l.id AS id LIMIT 1";
+    auto filtered_result = execSync(*executor_, filtered);
+    ASSERT_TRUE(filtered_result.error.empty()) << filtered_result.error;
+    ASSERT_EQ(filtered_result.rows.size(), 1u);
+    auto filtered_profile = getExpandProfile(*executor_, filtered);
+    ASSERT_TRUE(filtered_profile.ok) << filtered_profile.error;
+    ASSERT_TRUE(filtered_profile.found);
+    EXPECT_GT(filtered_profile.rows, 1u);
+}
+
+TEST_F(QueryExecutorTest, ProjectionExtractStopsLimitPropagationWhenItDropsRows) {
+    ColumnSpec dropping;
+    dropping.required_labels = {LabelId{1}};
+    ProjectionExtractPhysicalOp dropping_op({dropping}, *async_data_, {}, {}, Schema{}, {}, nullptr);
+    EXPECT_FALSE(dropping_op.supportsLimitPushdown());
+
+    ColumnSpec plain;
+    ProjectionExtractPhysicalOp plain_op({plain}, *async_data_, {}, {}, Schema{}, {}, nullptr);
+    EXPECT_TRUE(plain_op.supportsLimitPushdown());
 }
 
 TEST_F(QueryExecutorTest, UserWrittenEndpointIdEqualityIsNotFoldedIntoExpand) {
@@ -10431,7 +12168,7 @@ TEST_F(QueryExecutorTest, CreateEdgeEidMonotonic) {
         auto r = execSync(*executor_, "CREATE (a:Person)-[:KNOWS]->(b:Person)");
         ASSERT_TRUE(r.error.empty()) << r.error;
     }
-    auto edges = execSync(*executor_, "MATCH ()-[r:KNOWS]->() RETURN r ORDER BY r.id");
+    auto edges = execSync(*executor_, "MATCH ()-[r:KNOWS]->() RETURN r ORDER BY id(r)");
     ASSERT_EQ(edges.rows.size(), 3u);
     for (size_t i = 1; i < edges.rows.size(); ++i) {
         auto prev = (*std::get<EdgeValuePtr>(edges.rows[i - 1][0])).id;
@@ -10553,12 +12290,12 @@ TEST_F(QueryExecutorTest, OrderByEdgeId) {
     for (int i = 0; i < 3; ++i)
         execSync(*executor_, "CREATE (a:Person)-[:KNOWS]->(b:Person)");
 
-    // Verify r.id returns correct int64_t values
-    auto ids = execSync(*executor_, "MATCH ()-[r:KNOWS]->() RETURN r.id ORDER BY r.id");
+    // Verify id(r) returns correct int64_t values
+    auto ids = execSync(*executor_, "MATCH ()-[r:KNOWS]->() RETURN id(r) ORDER BY id(r)");
     ASSERT_EQ(ids.rows.size(), 3u);
     for (auto& row : ids.rows) {
         EXPECT_TRUE(std::holds_alternative<int64_t>(row[0]))
-            << "r.id should be int64_t, got variant index " << row[0].index();
+            << "id(r) should be int64_t, got variant index " << row[0].index();
     }
     // SetUp reserves a 100-edge buffer, so the three CREATEs allocate three
     // consecutive ids starting at 101. Don't hardcode 1/2/3 — verify the
@@ -14435,6 +16172,53 @@ TEST_F(QueryExecutorTest, GenericHashJoinThreeKeysExercisesOverflowKeyStorage) {
     EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 5); // 2x2 matching a/b pairs + 1 c-c
     auto plan = getExplainPlanText(*executor_, query);
     EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+}
+
+TEST_F(QueryExecutorTest, HashJoinF14FallbackMatchesLegacyResults) {
+    ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name:'same'}), (b:Person {name:'same'}), "
+                                     "(c:Person {name:'other'}), (d:Person)")
+                    .error.empty());
+    async_meta_->setLabelVertexCount(PERSON_LABEL, 4);
+
+    const std::string query = "MATCH (a:Person), (b:Person) WHERE a.name = b.name RETURN count(*) AS c";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+
+    auto run_profiled = [&](const char* table_mode) {
+        auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+        ASSERT_TRUE(ctx->error.empty()) << ctx->error;
+        ASSERT_TRUE(ctx->profile_requested);
+        ctx->startProfileExecution();
+        int64_t count = -1;
+        blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+            while (auto chunk = co_await ctx->gen.next()) {
+                for (auto& row : eugraph::test::chunkToRows(*chunk)) {
+                    if (!row.empty() && std::holds_alternative<int64_t>(row[0]))
+                        count = std::get<int64_t>(row[0]);
+                }
+            }
+        }));
+        EXPECT_EQ(count, 5);
+        const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+        bool saw_hash_join = false;
+        std::function<void(const ProfileNode&)> walk = [&](const ProfileNode& node) {
+            if (node.operator_type == "HashJoin") {
+                saw_hash_join = true;
+                EXPECT_NE(node.details.find(std::string("table=") + table_mode), std::string::npos) << node.details;
+            }
+            for (const auto& child : node.children)
+                walk(*child);
+        };
+        for (const auto& root : profile.roots)
+            walk(*root);
+        EXPECT_TRUE(saw_hash_join);
+    };
+
+    {
+        ScopedEnvVar off("EUGRAPH_HASH_JOIN_FLAT_OFF", "1");
+        run_profiled("chained");
+    }
+    run_profiled("f14");
 }
 
 TEST_F(QueryExecutorTest, CrossWithMultiKeyEquiJoinExtractsAllKeys) {

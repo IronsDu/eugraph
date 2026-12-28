@@ -27,11 +27,15 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                     Schema output_schema{v.src_variable, v.edge_variable, v.dst_variable};
                     std::vector<binder::BoundType> output_types{
                         binder::BoundType::VertexRef(), binder::BoundType::EdgeKey(), binder::BoundType::VertexRef()};
+                    uint64_t dst_label_fetch_budget = optimizer::kUnknownDstLabelFetchBudget;
+                    if (auto it = ctx.expand_strategy.dst_label_fetch_budget.find(&v);
+                        it != ctx.expand_strategy.dst_label_fetch_budget.end())
+                        dst_label_fetch_budget = it->second;
                     auto result = std::make_unique<ExpandPhysicalOp>(
                         v.src_variable, v.dst_variable, v.edge_variable, std::nullopt, v.direction, store, Schema{},
                         std::move(output_types), nullptr, std::unordered_map<LabelId, std::vector<uint16_t>>{},
                         std::vector<uint16_t>{}, v.dst_label_ids, false, false, -1, -1, full->second, true, false,
-                        v.all_edge_labels, false, optimizer::kUnknownDstLabelFetchBudget);
+                        v.all_edge_labels, false, dst_label_fetch_budget, ctx.read_only);
                     result->setEvalContext(ctx.eval_ctx);
                     // Schema is [src, edge, dst]; publish the binder slots that
                     // correspond to those three bindings (the leaf has no child
@@ -125,7 +129,7 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                     std::move(child_schema), std::vector<binder::BoundType>(output_types), std::move(child_op),
                     std::unordered_map<LabelId, std::vector<uint16_t>>{}, std::vector<uint16_t>{}, v.dst_label_ids,
                     dst_bound, edge_bound, dst_existing, edge_existing, std::vector<EdgeLabelId>{}, false,
-                    cache_neighbors, all_edge_labels, v.probe_bound_dst, dst_label_fetch_budget);
+                    cache_neighbors, all_edge_labels, v.probe_bound_dst, dst_label_fetch_budget, ctx.read_only);
                 ExpandPhysicalOp* expand_op = result.get();
                 if (!dst_bound) {
                     // Destination-property pre-filter descriptor. The Filter
@@ -228,7 +232,9 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                         /*dst_bound=*/false, /*dst_col_idx=*/-1, /*edge_list_bound=*/false,
                         /*edge_list_col_idx=*/-1, std::string{}, /*prev_edge_col_idx=*/-1,
                         /*dst_label_missing=*/false, /*src_filter_index_id=*/0, PropertyValue{},
-                        /*dst_filter_index_id=*/0, PropertyValue{}, /*anchored_output=*/true, ctx.schema);
+                        /*dst_filter_index_id=*/0, PropertyValue{}, /*anchored_output=*/true, ctx.schema,
+                        /*path_topology_only=*/false, /*edge_list_unused=*/false, v.prune_unique_endpoints,
+                        v.path_node_predicate, v.path_node_loop_column, v.path_node_intermediate_only, ctx.read_only);
                     result->setEvalContext(ctx.eval_ctx);
                     auto plan_result = PlanOperatorResult{
                         std::move(result), std::move(anchored_schema),
@@ -266,7 +272,8 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                 // P1: add PATH column if path variable is set
                 if (!v.path_variable.empty()) {
                     output_schema.push_back(v.path_variable);
-                    output_types.push_back(binder::BoundType::Path());
+                    output_types.push_back(v.path_topology_only ? binder::BoundType::PathTopology()
+                                                                : binder::BoundType::Path());
                 }
                 // P2: add LIST<EDGE> column unless the edge variable is a
                 // bound input list (already present in child schema).
@@ -347,7 +354,9 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                     v.edge_prop_filters, v.edge_prop_filter_exprs, v.dst_label_ids, dst_bound, dst_existing,
                     v.bound_edge_list, edge_list_existing, v.prev_edge_var, prev_edge_existing, v.dst_label_missing,
                     v.src_filter_index_id, v.src_filter_value, v.dst_filter_index_id, v.dst_filter_value,
-                    /*anchored_output=*/false, ctx.schema);
+                    /*anchored_output=*/false, ctx.schema, v.path_topology_only, v.edge_list_unused,
+                    v.prune_unique_endpoints, v.path_node_predicate, v.path_node_loop_column,
+                    v.path_node_intermediate_only, ctx.read_only);
                 result->setEvalContext(ctx.eval_ctx);
                 auto plan_result = PlanOperatorResult{std::move(result), std::move(output_schema),
                                                       std::move(output_types), std::move(vle_layout)};
@@ -409,8 +418,15 @@ FamilyResult PhysicalPlanner::planExpandOperator(binder::BoundLogicalOperator& o
                 Schema output_schema{v.output_name};
                 std::vector<binder::BoundType> output_types{binder::BoundType::Int64()};
                 TupleSlotLayout layout = makeSlotLayout(output_schema, ctx);
-                auto op = std::make_unique<PathCountPhysicalOp>(std::move(cr.op), store, static_cast<uint32_t>(src_col),
-                                                                std::move(prev_cols), v.edge_label_ids);
+                std::vector<std::string> dst_label_names;
+                dst_label_names.reserve(v.dst_label_ids.size());
+                for (LabelId label : v.dst_label_ids) {
+                    auto it = ctx.label_defs.find(label);
+                    dst_label_names.push_back(it != ctx.label_defs.end() ? it->second.name : std::to_string(label));
+                }
+                auto op = std::make_unique<PathCountPhysicalOp>(
+                    std::move(cr.op), store, static_cast<uint32_t>(src_col), std::move(prev_cols), v.edge_label_ids,
+                    v.direction, v.dst_label_ids, std::move(dst_label_names), v.edge_reuse_impossible);
                 op->setEvalContext(ctx.eval_ctx);
                 op->setOutputSchema(output_schema, output_types);
                 op->setSlotLayout(layout);

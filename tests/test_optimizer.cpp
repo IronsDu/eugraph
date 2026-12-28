@@ -4,7 +4,9 @@
 #include "query/catalog/catalog.hpp"
 #include "query/function/function_def.hpp"
 #include "query/optimizer/analysis/expand_strategy.hpp"
+#include "query/optimizer/analysis/fixed_path_count.hpp"
 #include "query/optimizer/analysis/index_condition.hpp"
+#include "query/optimizer/analysis/logical_plan_walk.hpp"
 #include "query/optimizer/analysis/materialization_req.hpp"
 #include "query/optimizer/analysis/order_analysis.hpp"
 #include "query/optimizer/analysis/physical_properties.hpp"
@@ -15,6 +17,7 @@
 #include "query/optimizer/analysis/slot_validation.hpp"
 #include "query/optimizer/analysis/topn_boundary.hpp"
 #include "query/optimizer/analysis/varlen_direction.hpp"
+#include "query/optimizer/analysis/varlen_endpoint_prune.hpp"
 #include "query/optimizer/analysis/varlen_or_conditions.hpp"
 #include "query/optimizer/extraction/materialization_boundary.hpp"
 #include "query/optimizer/extraction/requirement_collection.hpp"
@@ -46,11 +49,18 @@
 #include "query/optimizer/rules/logical/split_varlen_or_by_index.hpp"
 #include "query/optimizer/rules/physical/impl_rules.hpp"
 #include "query/physical_plan/explain/explain_symbols.hpp"
+#include "query/planner/bound_expression/bound_binary_op.hpp"
+#include "query/planner/bound_expression/bound_column_ref.hpp"
 #include "query/planner/bound_expression/bound_dynamic_property_ref.hpp"
+#include "query/planner/bound_expression/bound_function_call.hpp"
+#include "query/planner/bound_expression/bound_literal.hpp"
 #include "query/planner/bound_logical_plan.hpp"
+#include "query/planner/logical_plan/operator/bound_aggregate_op.hpp"
 #include "query/planner/logical_plan/operator/bound_correlated_source_op.hpp"
 #include "query/planner/logical_plan/operator/bound_create_node_op.hpp"
+#include "query/planner/logical_plan/operator/bound_expand_op.hpp"
 #include "query/planner/logical_plan/operator/bound_index_probe_op.hpp"
+#include "query/planner/logical_plan/operator/bound_project_op.hpp"
 
 #include "test_platform.hpp"
 #include <algorithm>
@@ -88,6 +98,55 @@ static BoundLogicalOperator makeLabelScanWithLabel(const std::string& var, uint3
     scan.label_ids = {lid};
     scan.label_names = {"L" + std::to_string(lid)};
     return scan;
+}
+
+static function::FunctionDef& testLabelsFunction() {
+    static function::FunctionDef def = [] {
+        function::FunctionDef out;
+        out.name = "labels";
+        out.return_type = BoundType::List(BoundType::String());
+        return out;
+    }();
+    return def;
+}
+
+static BoundExpression makeLabelPredicate(const std::string& var, uint32_t col, SlotId slot, const std::string& label) {
+    auto call = std::make_unique<BoundFunctionCall>();
+    call->func_def = &testLabelsFunction();
+    call->args.push_back(BoundExpression(BoundColumnRef(col, BoundType::Vertex(), var, slot)));
+    call->return_type = BoundType::List(BoundType::String());
+
+    auto membership = std::make_unique<BoundBinaryOp>();
+    membership->op = cypher::BinaryOperator::IN;
+    membership->left = BoundExpression(BoundLiteral(label));
+    membership->right = BoundExpression(std::move(call));
+    membership->result_type = BoundType::Bool();
+    return BoundExpression(std::move(membership));
+}
+
+static BoundExpression makeConstantTruePredicate() {
+    auto eq = std::make_unique<BoundBinaryOp>();
+    eq->op = cypher::BinaryOperator::EQ;
+    eq->left = BoundExpression(BoundLiteral(int64_t{1}));
+    eq->right = BoundExpression(BoundLiteral(int64_t{1}));
+    eq->result_type = BoundType::Bool();
+    return BoundExpression(std::move(eq));
+}
+
+static BoundExpression makeAndPredicate(BoundExpression left, BoundExpression right) {
+    auto conjunction = std::make_unique<BoundBinaryOp>();
+    conjunction->op = cypher::BinaryOperator::AND;
+    conjunction->left = std::move(left);
+    conjunction->right = std::move(right);
+    conjunction->result_type = BoundType::Bool();
+    return BoundExpression(std::move(conjunction));
+}
+
+static BoundLogicalOperator makeLabelFilterOver(BoundExpression predicate, BoundLogicalOperator child) {
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = std::move(predicate);
+    filter->child = std::move(child);
+    return BoundLogicalOperator(std::move(filter));
 }
 
 // ==================== Memo Tests ====================
@@ -265,6 +324,87 @@ TEST(OperatorEqTest, PatternComprehensionForkDescriptor) {
     b = make_fork();
     fork_of(b).correlation[0].left_slot = 999;
     EXPECT_FALSE(equalBoundLogicalOperator(a, b));
+}
+
+TEST(OperatorEqTest, PathCountLabeledDescriptor) {
+    auto make_op = []() {
+        auto op = std::make_unique<BoundPathCountOp>();
+        op->source_variable = "b";
+        op->dst_variable = "c";
+        op->previous_edge_variables = {"e0"};
+        op->edge_label_ids = {EdgeLabelId{4}};
+        op->dst_label_ids = {LabelId{2}};
+        op->edge_reuse_impossible = true;
+        op->direction = cypher::RelationshipDirection::RIGHT_TO_LEFT;
+        op->output_name = "cnt";
+        return BoundLogicalOperator(std::move(op));
+    };
+    BoundLogicalOperator a = make_op();
+    BoundLogicalOperator b = make_op();
+    EXPECT_TRUE(equalBoundLogicalOperator(a, b));
+    EXPECT_EQ(hashBoundLogicalOperator(a), hashBoundLogicalOperator(b));
+
+    auto cloned = cloneBoundLogicalOperator(a);
+    auto& cloned_op = std::get<std::unique_ptr<BoundPathCountOp>>(cloned);
+    ASSERT_TRUE(cloned_op);
+    EXPECT_EQ(cloned_op->dst_label_ids, (std::vector<LabelId>{LabelId{2}}));
+    EXPECT_TRUE(cloned_op->edge_reuse_impossible);
+    EXPECT_EQ(cloned_op->direction, cypher::RelationshipDirection::RIGHT_TO_LEFT);
+
+    auto c = make_op();
+    std::get<std::unique_ptr<BoundPathCountOp>>(c)->dst_label_ids = {LabelId{3}};
+    EXPECT_FALSE(equalBoundLogicalOperator(a, c));
+    EXPECT_NE(hashBoundLogicalOperator(a), hashBoundLogicalOperator(c));
+
+    auto d = make_op();
+    std::get<std::unique_ptr<BoundPathCountOp>>(d)->edge_reuse_impossible = false;
+    EXPECT_FALSE(equalBoundLogicalOperator(a, d));
+    EXPECT_NE(hashBoundLogicalOperator(a), hashBoundLogicalOperator(d));
+
+    auto e = make_op();
+    std::get<std::unique_ptr<BoundPathCountOp>>(e)->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    EXPECT_FALSE(equalBoundLogicalOperator(a, e));
+    EXPECT_NE(hashBoundLogicalOperator(a), hashBoundLogicalOperator(e));
+}
+
+TEST(PathCountAnalysisTest, TransparentProjectionRequiresForwardedColumns) {
+    auto make_item = [](const char* source, const char* alias, SlotId slot) {
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundColumnRef(0, BoundType::Any(), source, slot);
+        item.alias = alias;
+        item.result_type = BoundType::Any();
+        item.slot = slot;
+        return item;
+    };
+
+    BoundProjectOp transparent;
+    transparent.items.push_back(make_item("a", "a", SlotId{1}));
+    transparent.items.push_back(make_item("b", "b", SlotId{2}));
+    EXPECT_TRUE(isTransparentPathCountProjection(transparent));
+
+    BoundProjectOp reordered;
+    reordered.items.push_back(make_item("b", "b", SlotId{2}));
+    reordered.items.push_back(make_item("a", "a", SlotId{1}));
+    EXPECT_TRUE(isTransparentPathCountProjection(reordered));
+
+    BoundProjectOp renamed;
+    renamed.items.push_back(make_item("a", "b", SlotId{1}));
+    EXPECT_FALSE(isTransparentPathCountProjection(renamed));
+
+    BoundProjectOp slot_changed;
+    auto changed = make_item("a", "a", SlotId{1});
+    changed.slot = SlotId{2};
+    slot_changed.items.push_back(std::move(changed));
+    EXPECT_FALSE(isTransparentPathCountProjection(slot_changed));
+
+    BoundProjectOp non_column;
+    BoundProjectOp::ProjectItem variable;
+    variable.expr = BoundExpression(BoundVariableRef("a", BoundType::Any()));
+    variable.alias = "a";
+    variable.result_type = BoundType::Any();
+    variable.slot = SlotId{1};
+    non_column.items.push_back(std::move(variable));
+    EXPECT_FALSE(isTransparentPathCountProjection(non_column));
 }
 
 // ==================== IndexProbe / ProbeJoin Tests ====================
@@ -5560,15 +5700,27 @@ TEST(ExpandStrategyTest, FullEdgeScanEligibilityIsLogicalShape) {
     ASSERT_EQ(strategy.full_edge_scan_labels.count(e->get()), 1u);
     EXPECT_EQ(strategy.full_edge_scan_labels.at(e->get()), (std::vector<EdgeLabelId>{EdgeLabelId{3}}));
 
-    // A destination label filter needs the labelled Expand path.
+    // A directed OUT destination label is enforced by the edge scan's
+    // destination-label filter.
     (*e)->dst_label_ids = {LabelId{7}};
+    EXPECT_EQ(analyzeExpandStrategy(plan, /*read_only=*/true).full_edge_scan_labels.count(e->get()), 1u);
+    // An undirected scan emits reversed copies, so its destination label is
+    // not kept on this generic edge-scan path.
+    (*e)->direction = cypher::RelationshipDirection::UNDIRECTED;
     EXPECT_TRUE(analyzeExpandStrategy(plan, /*read_only=*/true).full_edge_scan_labels.empty());
+    (*e)->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
     (*e)->dst_label_ids.clear();
 
-    // A named source means the child scan is not a bare all-node scan.
+    // A named source is still a bare AllNodeScan; the edge scan supplies it.
     (*e)->src_variable = "n";
-    EXPECT_TRUE(analyzeExpandStrategy(plan, /*read_only=*/true).full_edge_scan_labels.empty());
+    EXPECT_EQ(analyzeExpandStrategy(plan, /*read_only=*/true).full_edge_scan_labels.count(e->get()), 1u);
     (*e)->src_variable = "__anon_0";
+
+    // A directed untyped relationship still keeps the normal Expand path.
+    const std::vector<EdgeLabelId> typed = (*e)->edge_label_ids;
+    (*e)->edge_label_ids.clear();
+    EXPECT_TRUE(analyzeExpandStrategy(plan, /*read_only=*/true).full_edge_scan_labels.empty());
+    (*e)->edge_label_ids = typed;
 
     // A labelled child scan is not the AllNodeScan shape the path replaces.
     (*e)->child = makeLabelScanWithLabel("n", 0, LabelId{2});
@@ -6883,6 +7035,424 @@ TEST(VarLenDirectionDescriptorTest, CloneAndEqualityCarryDescriptor) {
     const auto* anchored_clone_vle = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&anchored_clone);
     ASSERT_TRUE(anchored_clone_vle != nullptr && *anchored_clone_vle);
     EXPECT_TRUE((*anchored_clone_vle)->anchor_at_destination) << "clone must not drop the descriptor (AGENTS §5.3)";
+}
+
+TEST(VarLenPathTopologyDescriptorTest, CloneAndEqualityCarryDescriptor) {
+    auto vle = std::make_unique<BoundVarLenExpandOp>();
+    vle->path_variable = "p";
+    vle->path_handled_by_varlen = true;
+    vle->path_topology_only = true;
+    vle->edge_variable_internal = true;
+    vle->prune_unique_endpoints = true;
+    vle->path_node_predicate = std::make_shared<BoundExpression>(BoundLiteral(int64_t{2783}));
+    vle->path_node_loop_column = 7;
+    vle->path_node_intermediate_only = true;
+    BoundLogicalOperator forward(std::move(vle));
+
+    BoundLogicalOperator clone = cloneBoundLogicalOperator(forward);
+    const auto* clone_vle = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&clone);
+    ASSERT_TRUE(clone_vle != nullptr && *clone_vle);
+    const auto* forward_vle = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&forward);
+    ASSERT_TRUE(forward_vle != nullptr && *forward_vle);
+    EXPECT_TRUE((*clone_vle)->path_topology_only);
+    EXPECT_TRUE((*clone_vle)->edge_variable_internal);
+    EXPECT_TRUE((*clone_vle)->prune_unique_endpoints);
+    EXPECT_EQ((*clone_vle)->path_node_predicate.get(), (*forward_vle)->path_node_predicate.get());
+    EXPECT_EQ((*clone_vle)->path_node_loop_column, 7u);
+    EXPECT_TRUE((*clone_vle)->path_node_intermediate_only);
+    EXPECT_TRUE(equalBoundLogicalOperator(forward, clone));
+
+    (*clone_vle)->path_topology_only = false;
+    EXPECT_FALSE(equalBoundLogicalOperator(forward, clone));
+    (*clone_vle)->path_topology_only = true;
+    (*clone_vle)->edge_variable_internal = false;
+    EXPECT_FALSE(equalBoundLogicalOperator(forward, clone));
+    (*clone_vle)->edge_variable_internal = true;
+    (*clone_vle)->prune_unique_endpoints = false;
+    EXPECT_FALSE(equalBoundLogicalOperator(forward, clone));
+    (*clone_vle)->prune_unique_endpoints = true;
+    (*clone_vle)->path_node_loop_column = 8;
+    EXPECT_FALSE(equalBoundLogicalOperator(forward, clone));
+    (*clone_vle)->path_node_loop_column = 7;
+    (*clone_vle)->path_node_intermediate_only = false;
+    EXPECT_FALSE(equalBoundLogicalOperator(forward, clone));
+    (*clone_vle)->path_node_intermediate_only = true;
+    (*clone_vle)->path_node_predicate = std::make_shared<BoundExpression>(BoundLiteral(int64_t{1}));
+    EXPECT_FALSE(equalBoundLogicalOperator(forward, clone));
+}
+
+TEST(NormalizationTest, MarksLengthOnlyVarlenPathAsTopologyOnly) {
+    static const function::FunctionDef length_def = [] {
+        function::FunctionDef def;
+        def.name = "length";
+        def.return_type = BoundType::Int64();
+        return def;
+    }();
+
+    auto make_vle = [] {
+        auto vle = std::make_unique<BoundVarLenExpandOp>();
+        vle->src_variable = "a";
+        vle->src_slot_id = SlotId{1};
+        vle->dst_variable = "b";
+        vle->dst_slot_id = SlotId{2};
+        vle->path_variable = "p";
+        vle->path_slot_id = SlotId{3};
+        vle->path_handled_by_varlen = true;
+        vle->edge_variable = "__anon_edge_7";
+        vle->edge_variable_internal = true;
+        vle->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+        vle->min_hops = 1;
+        vle->max_hops = 2;
+        vle->child = makeLabelScanWithLabel("a", 0, LabelId{1});
+        return vle;
+    };
+
+    {
+        auto call = std::make_unique<BoundFunctionCall>();
+        call->func_def = &length_def;
+        call->args.push_back(BoundColumnRef(0, BoundType::Path(), "p", SlotId{3}));
+        auto project = std::make_unique<BoundProjectOp>();
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundExpression(std::move(call));
+        item.alias = "n";
+        item.result_type = BoundType::Int64();
+        item.slot = SlotId{4};
+        project->items.push_back(std::move(item));
+        project->child = BoundLogicalOperator(make_vle());
+        BoundLogicalOperator root(std::move(project));
+
+        NormalizationContext ctx;
+        AnnotateVarlenPathTopologyNormalization pass;
+        pass.apply(root, ctx);
+
+        auto& out_project = std::get<std::unique_ptr<BoundProjectOp>>(root);
+        ASSERT_TRUE(out_project != nullptr);
+        auto* vle = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&out_project->child);
+        ASSERT_TRUE(vle != nullptr && *vle);
+        EXPECT_TRUE((*vle)->path_topology_only);
+        EXPECT_TRUE((*vle)->edge_list_unused);
+    }
+
+    {
+        auto project = std::make_unique<BoundProjectOp>();
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundExpression(BoundColumnRef(0, BoundType::Path(), "p", SlotId{3}));
+        item.alias = "p";
+        item.result_type = BoundType::Path();
+        item.slot = SlotId{4};
+        project->items.push_back(std::move(item));
+        project->child = BoundLogicalOperator(make_vle());
+        BoundLogicalOperator root(std::move(project));
+
+        NormalizationContext ctx;
+        AnnotateVarlenPathTopologyNormalization pass;
+        pass.apply(root, ctx);
+
+        auto& out_project = std::get<std::unique_ptr<BoundProjectOp>>(root);
+        ASSERT_TRUE(out_project != nullptr);
+        auto* vle = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&out_project->child);
+        ASSERT_TRUE(vle != nullptr && *vle);
+        EXPECT_FALSE((*vle)->path_topology_only);
+        EXPECT_TRUE((*vle)->edge_list_unused);
+    }
+}
+
+TEST(NormalizationTest, MarksDistinctEndpointVarlenAggregateForPrune) {
+    auto make_vle = [](bool with_path) {
+        auto vle = std::make_unique<BoundVarLenExpandOp>();
+        vle->src_variable = "a";
+        vle->src_slot_id = SlotId{1};
+        vle->dst_variable = "b";
+        vle->dst_slot_id = SlotId{2};
+        if (with_path) {
+            vle->path_variable = "p";
+            vle->path_slot_id = SlotId{3};
+            vle->path_handled_by_varlen = true;
+        }
+        vle->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+        vle->min_hops = 1;
+        vle->max_hops = 2;
+        vle->child = makeLabelScanWithLabel("a", 0, LabelId{1});
+        return vle;
+    };
+
+    auto make_agg = [&](bool distinct, bool observe_path) {
+        auto agg = std::make_unique<BoundAggregateOp>();
+        BoundAggregateOp::AggregateItem item;
+        item.function_name = "count";
+        item.distinct = distinct;
+        item.result_type = BoundType::Int64();
+        item.alias = "c";
+        item.arguments.push_back(BoundColumnRef(1, BoundType::Any(), "b", SlotId{2}));
+        agg->aggregates.push_back(std::move(item));
+        agg->output_names.push_back("c");
+        if (observe_path)
+            agg->group_keys.push_back(BoundColumnRef(2, BoundType::Path(), "p", SlotId{3}));
+        agg->child = BoundLogicalOperator(make_vle(observe_path));
+        return agg;
+    };
+
+    {
+        BoundLogicalOperator root(make_agg(/*distinct=*/true, /*observe_path=*/false));
+        NormalizationContext ctx;
+        AnnotateVarlenEndpointPruneNormalization pass;
+        pass.apply(root, ctx);
+        auto& agg = std::get<std::unique_ptr<BoundAggregateOp>>(root);
+        ASSERT_TRUE(agg != nullptr);
+        auto* vle = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&agg->child);
+        ASSERT_TRUE(vle != nullptr && *vle);
+        EXPECT_TRUE((*vle)->prune_unique_endpoints);
+    }
+    {
+        BoundLogicalOperator root(make_agg(/*distinct=*/false, /*observe_path=*/false));
+        NormalizationContext ctx;
+        AnnotateVarlenEndpointPruneNormalization pass;
+        pass.apply(root, ctx);
+        auto& agg = std::get<std::unique_ptr<BoundAggregateOp>>(root);
+        ASSERT_TRUE(agg != nullptr);
+        auto* vle = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&agg->child);
+        ASSERT_TRUE(vle != nullptr && *vle);
+        EXPECT_FALSE((*vle)->prune_unique_endpoints);
+    }
+    {
+        BoundLogicalOperator root(make_agg(/*distinct=*/true, /*observe_path=*/true));
+        NormalizationContext ctx;
+        AnnotateVarlenEndpointPruneNormalization pass;
+        pass.apply(root, ctx);
+        auto& agg = std::get<std::unique_ptr<BoundAggregateOp>>(root);
+        ASSERT_TRUE(agg != nullptr);
+        auto* vle = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&agg->child);
+        ASSERT_TRUE(vle != nullptr && *vle);
+        EXPECT_FALSE((*vle)->prune_unique_endpoints);
+    }
+}
+
+TEST(NormalizationTest, MarksChainedDistinctEndpointVarlenAggregateForPrune) {
+    auto make_vle = []() {
+        auto vle = std::make_unique<BoundVarLenExpandOp>();
+        vle->src_variable = "a";
+        vle->src_slot_id = SlotId{1};
+        vle->dst_variable = "b";
+        vle->dst_slot_id = SlotId{2};
+        vle->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+        vle->min_hops = 1;
+        vle->max_hops = 2;
+        vle->child = makeLabelScanWithLabel("a", 0, LabelId{1});
+        return vle;
+    };
+    auto make_expand = [](std::unique_ptr<BoundVarLenExpandOp> vle) {
+        auto expand = std::make_unique<BoundExpandOp>();
+        expand->src_variable = "b";
+        expand->src_slot_id = SlotId{2};
+        expand->dst_variable = "c";
+        expand->dst_slot_id = SlotId{4};
+        expand->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+        expand->dst_label_ids = {LabelId{1}};
+        expand->child = BoundLogicalOperator(std::move(vle));
+        return expand;
+    };
+    auto make_agg = [](BoundLogicalOperator child, bool distinct) {
+        auto agg = std::make_unique<BoundAggregateOp>();
+        BoundAggregateOp::AggregateItem item;
+        item.function_name = "count";
+        item.distinct = distinct;
+        item.result_type = BoundType::Int64();
+        item.alias = "c";
+        item.arguments.push_back(BoundColumnRef(2, BoundType::Any(), "c", SlotId{4}));
+        agg->aggregates.push_back(std::move(item));
+        agg->output_names.push_back("c");
+        agg->child = std::move(child);
+        return agg;
+    };
+    auto make_project = [](BoundLogicalOperator child) {
+        auto project = std::make_unique<BoundProjectOp>();
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundColumnRef(2, BoundType::Any(), "c", SlotId{4});
+        item.alias = "c";
+        item.result_type = BoundType::Any();
+        item.slot = SlotId{4};
+        project->items.push_back(std::move(item));
+        project->child = std::move(child);
+        return project;
+    };
+    auto make_filter = [](BoundLogicalOperator child, BoundExpression predicate) {
+        auto filter = std::make_unique<BoundFilterOp>();
+        filter->predicate = std::move(predicate);
+        filter->child = std::move(child);
+        return filter;
+    };
+    auto make_limit = [](BoundLogicalOperator child) {
+        auto limit = std::make_unique<BoundLimitOp>();
+        limit->constant = 1;
+        limit->child = std::move(child);
+        return limit;
+    };
+    auto make_sort = [](BoundLogicalOperator child) {
+        auto sort = std::make_unique<BoundSortOp>();
+        sort->child = std::move(child);
+        return sort;
+    };
+    auto find_vle = [](auto&& self, const BoundLogicalOperator& node) -> const BoundVarLenExpandOp* {
+        if (const auto* holder = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&node); holder && *holder)
+            return holder->get();
+        const BoundVarLenExpandOp* found = nullptr;
+        forEachLogicalChild(node, [&](const BoundLogicalOperator& child) {
+            if (!found)
+                found = self(self, child);
+        });
+        return found;
+    };
+    auto apply_and_get = [&](BoundLogicalOperator root) {
+        NormalizationContext ctx;
+        AnnotateVarlenEndpointPruneNormalization pass;
+        pass.apply(root, ctx);
+        const BoundVarLenExpandOp* vle = find_vle(find_vle, root);
+        EXPECT_NE(vle, nullptr);
+        return vle != nullptr && vle->prune_unique_endpoints;
+    };
+
+    const auto chain = [&](auto&& wrap, bool distinct) {
+        return BoundLogicalOperator(make_agg(wrap(BoundLogicalOperator(make_expand(make_vle()))), distinct));
+    };
+
+    // Positive: VLE -> Expand -> Aggregate(count(DISTINCT c)).
+    EXPECT_TRUE(apply_and_get(chain([&](BoundLogicalOperator child) { return std::move(child); },
+                                    /*distinct=*/true)));
+    // Non-DISTINCT aggregate observes row multiplicity.
+    EXPECT_FALSE(apply_and_get(chain([&](BoundLogicalOperator child) { return std::move(child); },
+                                     /*distinct=*/false)));
+    // Positive: deterministic Projection and Filter preserve the duplicate rows.
+    EXPECT_TRUE(apply_and_get(
+        chain([&](BoundLogicalOperator child) { return BoundLogicalOperator(make_project(std::move(child))); },
+              /*distinct=*/true)));
+    EXPECT_TRUE(apply_and_get(chain(
+        [&](BoundLogicalOperator child) {
+            return BoundLogicalOperator(make_filter(std::move(child), BoundLiteral(true)));
+        },
+        /*distinct=*/true)));
+    // A volatile predicate can drop different duplicate rows and must block prune.
+    function::FunctionDef volatile_def;
+    volatile_def.name = "rand";
+    volatile_def.return_type = BoundType::Double();
+    volatile_def.is_volatile = true;
+    auto volatile_expr = [&]() {
+        auto call = std::make_unique<BoundFunctionCall>();
+        call->func_def = &volatile_def;
+        call->return_type = BoundType::Double();
+        return BoundExpression(std::move(call));
+    };
+    EXPECT_FALSE(apply_and_get(chain(
+        [&](BoundLogicalOperator child) {
+            return BoundLogicalOperator(make_filter(std::move(child), volatile_expr()));
+        },
+        /*distinct=*/true)));
+    // LIMIT and Sort observe or reorder multiplicity before the aggregate.
+    EXPECT_FALSE(apply_and_get(
+        chain([&](BoundLogicalOperator child) { return BoundLogicalOperator(make_limit(std::move(child))); },
+              /*distinct=*/true)));
+    EXPECT_FALSE(apply_and_get(
+        chain([&](BoundLogicalOperator child) { return BoundLogicalOperator(make_sort(std::move(child))); },
+              /*distinct=*/true)));
+
+    // Incomplete plan references cannot prove that path/edge consumers are absent.
+    BoundLogicalOperator root = chain([&](BoundLogicalOperator child) { return std::move(child); },
+                                      /*distinct=*/true);
+    PlanRefIndex incomplete;
+    incomplete.complete = false;
+    EXPECT_TRUE(analyzeVarlenEndpointPrune(root, incomplete).varlens.empty());
+}
+
+TEST(NormalizationTest, PrunesRedundantGroupedEndpointDistinct) {
+    auto make_schema = [](bool with_unique_index, bool primary_key) {
+        auto schema = std::make_shared<GraphSchema>();
+        LabelDef person;
+        person.id = LabelId{5};
+        person.name = "Person";
+        PropertyDef id_prop;
+        id_prop.id = 0;
+        id_prop.name = "id";
+        id_prop.type = PropertyType::INT64;
+        person.properties.push_back(id_prop);
+        if (primary_key)
+            person.pk_prop_ids.push_back(0);
+        if (with_unique_index) {
+            LabelDef::IndexDef index;
+            index.index_id = 77;
+            index.name = "idx_Person_id_unique";
+            index.unique = true;
+            index.state = IndexState::PUBLIC;
+            index.encoding_version = 3;
+            IndexAccessorDef accessor;
+            accessor.is_strong = true;
+            accessor.source_label_id = LabelId{5};
+            accessor.property_name = "id";
+            index.accessors.push_back(accessor);
+            person.indexes.push_back(index);
+        }
+        schema->labels[LabelId{5}] = person;
+        schema->label_name_to_id["Person"] = LabelId{5};
+        return schema;
+    };
+
+    const auto run = [&](bool with_unique_index, bool primary_key, const std::string& group_property,
+                         bool prune_endpoint, bool input_scan, bool count_distinct) {
+        auto schema = make_schema(with_unique_index, primary_key);
+        catalog::Catalog catalog;
+        catalog.load(schema);
+
+        auto vle = std::make_unique<BoundVarLenExpandOp>();
+        vle->src_variable = "a";
+        vle->src_slot_id = SlotId{1};
+        vle->dst_variable = "b";
+        vle->dst_slot_id = SlotId{2};
+        vle->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+        vle->min_hops = 1;
+        vle->max_hops = 2;
+        vle->prune_unique_endpoints = prune_endpoint;
+        vle->dst_label_ids = {LabelId{5}};
+        if (input_scan)
+            vle->child = makeLabelScanWithLabel("a", 0, LabelId{5});
+        else
+            vle->child = BoundScanOp{};
+
+        auto agg = std::make_unique<BoundAggregateOp>();
+        auto group_key = std::make_unique<BoundPropertyRef>();
+        group_key->property_name = group_property;
+        group_key->object = BoundVariableRef("a", BoundType::Any());
+        agg->group_keys.emplace_back(std::move(group_key));
+        BoundAggregateOp::AggregateItem item;
+        item.function_name = count_distinct ? "count" : "collect";
+        item.distinct = true;
+        item.func_def = nullptr;
+        item.result_type = BoundType::Int64();
+        item.alias = "c";
+        item.arguments.push_back(BoundColumnRef(1, BoundType::Any(), "b", SlotId{2}));
+        agg->aggregates.push_back(std::move(item));
+        agg->output_names.push_back("c");
+        agg->child = std::move(vle);
+
+        BoundLogicalOperator root(std::move(agg));
+        NormalizationContext ctx;
+        PruneRedundantVarlenEndpointDistinctNormalization pass(&catalog);
+        pass.apply(root, ctx);
+        auto& out_agg = std::get<std::unique_ptr<BoundAggregateOp>>(root);
+        return out_agg->aggregates[0].distinct;
+    };
+
+    // Non-null unique key in the group key makes the endpoint count unique.
+    EXPECT_FALSE(run(/*with_unique_index=*/true, /*primary_key=*/true, "id", true, true, true));
+    // The same unique index without non-null coverage must not be assumed unique.
+    EXPECT_TRUE(run(/*with_unique_index=*/true, /*primary_key=*/false, "id", true, true, true));
+    // No PUBLIC unique index means no functional dependency is available.
+    EXPECT_TRUE(run(/*with_unique_index=*/false, /*primary_key=*/true, "id", true, true, true));
+    // Grouping by a non-key property does not determine the vertex.
+    EXPECT_TRUE(run(/*with_unique_index=*/true, /*primary_key=*/true, "name", true, true, true));
+    // A non-row-unique VLE input cannot use endpoint-pair uniqueness.
+    EXPECT_TRUE(run(/*with_unique_index=*/true, /*primary_key=*/true, "id", true, false, true));
+    // The endpoint-prune proof is required.
+    EXPECT_TRUE(run(/*with_unique_index=*/true, /*primary_key=*/true, "id", false, true, true));
+    // Only count(DISTINCT ...) is covered by this normalization.
+    EXPECT_TRUE(run(/*with_unique_index=*/true, /*primary_key=*/true, "id", true, true, false));
 }
 
 // ==================== TopN dynamic boundary analysis (P9a v1) ====================
@@ -8542,6 +9112,184 @@ struct ScopedEnv {
 
 } // namespace
 
+static std::shared_ptr<GraphSchema> makeLabelPredicateSchema() {
+    auto schema = std::make_shared<GraphSchema>();
+    const std::pair<LabelId, const char*> labels[] = {{LabelId{1}, "Person"}, {LabelId{2}, "Tag"}};
+    for (const auto& [id, name] : labels) {
+        LabelDef label;
+        label.id = id;
+        label.name = name;
+        schema->labels[id] = label;
+        schema->label_name_to_id[name] = id;
+    }
+    EdgeLabelDef edge;
+    edge.id = EdgeLabelId{3};
+    edge.name = "R";
+    schema->edge_labels[EdgeLabelId{3}] = edge;
+    schema->edge_label_name_to_id["R"] = EdgeLabelId{3};
+    return schema;
+}
+
+static std::unique_ptr<BoundExpandOp> makeLabelTestExpand() {
+    BoundScanOp scan;
+    scan.variable = "a";
+    scan.column_index = 0;
+    scan.slot_id = SlotId{1};
+    auto expand = std::make_unique<BoundExpandOp>();
+    expand->src_variable = "a";
+    expand->src_column_index = 0;
+    expand->src_slot_id = SlotId{1};
+    expand->edge_variable = "r";
+    expand->edge_column_index = 1;
+    expand->edge_slot_id = SlotId{2};
+    expand->dst_variable = "b";
+    expand->dst_column_index = 2;
+    expand->dst_slot_id = SlotId{3};
+    expand->edge_label_ids = {EdgeLabelId{3}};
+    expand->direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    expand->child = BoundLogicalOperator(scan);
+    return expand;
+}
+
+TEST(PushLabelPredicateNormalizationTest, AbsorbsSourceLabelIntoLabelScan) {
+    auto schema = makeLabelPredicateSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    BoundScanOp scan;
+    scan.variable = "a";
+    scan.column_index = 0;
+    scan.slot_id = SlotId{1};
+    BoundLogicalOperator plan =
+        makeLabelFilterOver(makeLabelPredicate("a", 0, SlotId{1}, "Person"), BoundLogicalOperator(scan));
+
+    PushLabelPredicateNormalization normalization(&catalog);
+    NormalizationContext ctx;
+    normalization.apply(plan, ctx);
+    const auto* label_scan = std::get_if<BoundLabelScanOp>(&plan);
+    ASSERT_NE(label_scan, nullptr);
+    EXPECT_EQ(label_scan->variable, "a");
+    EXPECT_EQ(label_scan->slot_id, SlotId{1});
+    EXPECT_EQ(label_scan->label_ids, (std::vector<LabelId>{LabelId{1}}));
+}
+
+TEST(PushLabelPredicateNormalizationTest, AbsorbsDestinationLabelIntoExpand) {
+    auto schema = makeLabelPredicateSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    BoundLogicalOperator plan =
+        makeLabelFilterOver(makeLabelPredicate("b", 2, SlotId{3}, "Tag"), BoundLogicalOperator(makeLabelTestExpand()));
+
+    PushLabelPredicateNormalization normalization(&catalog);
+    NormalizationContext ctx;
+    normalization.apply(plan, ctx);
+    const auto* expand_out = std::get_if<std::unique_ptr<BoundExpandOp>>(&plan);
+    ASSERT_TRUE(expand_out != nullptr && *expand_out);
+    EXPECT_EQ((*expand_out)->dst_label_ids, (std::vector<LabelId>{LabelId{2}}));
+}
+
+TEST(PushLabelPredicateNormalizationTest, AbsorbsSourceThroughExpandAndDestinationTogether) {
+    auto schema = makeLabelPredicateSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    BoundExpression predicate =
+        makeAndPredicate(makeLabelPredicate("a", 0, SlotId{1}, "Person"), makeLabelPredicate("b", 2, SlotId{3}, "Tag"));
+    BoundLogicalOperator plan = makeLabelFilterOver(std::move(predicate), BoundLogicalOperator(makeLabelTestExpand()));
+
+    PushLabelPredicateNormalization normalization(&catalog);
+    NormalizationContext ctx;
+    normalization.apply(plan, ctx);
+    const auto* expand_out = std::get_if<std::unique_ptr<BoundExpandOp>>(&plan);
+    ASSERT_TRUE(expand_out != nullptr && *expand_out);
+    EXPECT_EQ((*expand_out)->dst_label_ids, (std::vector<LabelId>{LabelId{2}}));
+    const auto* label_scan = std::get_if<BoundLabelScanOp>(&(*expand_out)->child);
+    ASSERT_NE(label_scan, nullptr);
+    EXPECT_EQ(label_scan->variable, "a");
+    EXPECT_EQ(label_scan->label_ids, (std::vector<LabelId>{LabelId{1}}));
+
+    // Binder splits two label conjuncts into nested Filters when an Expand is
+    // below. The bottom-up pass must still fold both into the pattern.
+    BoundLogicalOperator nested =
+        makeLabelFilterOver(makeLabelPredicate("b", 2, SlotId{3}, "Tag"),
+                            makeLabelFilterOver(makeLabelPredicate("a", 0, SlotId{1}, "Person"),
+                                                BoundLogicalOperator(makeLabelTestExpand())));
+    normalization.apply(nested, ctx);
+    const auto* nested_expand = std::get_if<std::unique_ptr<BoundExpandOp>>(&nested);
+    ASSERT_TRUE(nested_expand != nullptr && *nested_expand);
+    EXPECT_EQ((*nested_expand)->dst_label_ids, (std::vector<LabelId>{LabelId{2}}));
+    const auto* nested_scan = std::get_if<BoundLabelScanOp>(&(*nested_expand)->child);
+    ASSERT_NE(nested_scan, nullptr);
+    EXPECT_EQ(nested_scan->label_ids, (std::vector<LabelId>{LabelId{1}}));
+}
+
+TEST(PushLabelPredicateNormalizationTest, KeepsResidualConjunctsAsFilter) {
+    auto schema = makeLabelPredicateSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    BoundScanOp scan;
+    scan.variable = "a";
+    scan.column_index = 0;
+    scan.slot_id = SlotId{1};
+    BoundExpression predicate =
+        makeAndPredicate(makeLabelPredicate("a", 0, SlotId{1}, "Person"), makeConstantTruePredicate());
+    BoundLogicalOperator plan = makeLabelFilterOver(std::move(predicate), BoundLogicalOperator(scan));
+
+    PushLabelPredicateNormalization normalization(&catalog);
+    NormalizationContext ctx;
+    normalization.apply(plan, ctx);
+    const auto* filter_out = std::get_if<std::unique_ptr<BoundFilterOp>>(&plan);
+    ASSERT_TRUE(filter_out != nullptr && *filter_out);
+    const auto* label_scan = std::get_if<BoundLabelScanOp>(&(*filter_out)->child);
+    ASSERT_NE(label_scan, nullptr);
+    EXPECT_EQ(label_scan->label_ids, (std::vector<LabelId>{LabelId{1}}));
+}
+
+TEST(PushLabelPredicateNormalizationTest, RejectsUnknownLabelAndMismatchedSlot) {
+    auto schema = makeLabelPredicateSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+
+    auto run = [&](BoundExpression predicate) {
+        BoundScanOp scan;
+        scan.variable = "a";
+        scan.column_index = 0;
+        scan.slot_id = SlotId{1};
+        BoundLogicalOperator plan = makeLabelFilterOver(std::move(predicate), BoundLogicalOperator(scan));
+        PushLabelPredicateNormalization normalization(&catalog);
+        NormalizationContext ctx;
+        normalization.apply(plan, ctx);
+        return std::holds_alternative<std::unique_ptr<BoundFilterOp>>(plan);
+    };
+
+    EXPECT_TRUE(run(makeLabelPredicate("a", 0, SlotId{1}, "NoSuchLabel")));
+    EXPECT_TRUE(run(makeLabelPredicate("a", 0, SlotId{9}, "Person")));
+}
+
+TEST(PushLabelPredicateNormalizationTest, KillSwitchDisablesNormalization) {
+    auto schema = makeLabelPredicateSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    BoundScanOp scan;
+    scan.variable = "a";
+    scan.column_index = 0;
+    scan.slot_id = SlotId{1};
+    BoundLogicalOperator plan =
+        makeLabelFilterOver(makeLabelPredicate("a", 0, SlotId{1}, "Person"), BoundLogicalOperator(scan));
+
+    PushLabelPredicateNormalization normalization(&catalog);
+    NormalizationContext ctx;
+    {
+        ScopedEnv off(config::kEnvLabelPredicatePushdownOff, "1");
+        normalization.apply(plan, ctx);
+        EXPECT_TRUE(std::holds_alternative<std::unique_ptr<BoundFilterOp>>(plan));
+    }
+    normalization.apply(plan, ctx);
+    EXPECT_TRUE(std::holds_alternative<BoundLabelScanOp>(plan));
+}
+
 TEST(BoundDstJoinTest, CboKeepsHashJoinFeasibleWhenBuildBudgetIsTight) {
     auto schema = makeBoundDstJoinSchema();
     catalog::Catalog catalog;
@@ -8808,10 +9556,27 @@ TEST(GenerateFixedChainDestinationAnchorTest, RefusesLargerOrUnknownDestination)
     EXPECT_TRUE(refuses(unknown, makeFixedChainPlan()));
     EXPECT_TRUE(refuses(catalog, makeFixedChainPlan(/*undirected=*/true)));
     EXPECT_TRUE(refuses(catalog, makeFixedChainPlan(false, /*index_source=*/true)));
-    EXPECT_TRUE(refuses(catalog, makeFixedChainPlan(false, false, /*single_hop=*/true)));
 
     ScopedEnv off(config::kEnvFixedChainAnchorOff, "1");
     EXPECT_TRUE(refuses(catalog, makeFixedChainPlan()));
+}
+
+TEST(GenerateFixedChainDestinationAnchorTest, RefusesSingleHop) {
+    auto schema = makeFixedChainSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{1}, 1000);
+    catalog.setLabelStats(LabelId{2}, 100);
+    catalog.setLabelStats(LabelId{3}, 10);
+    GenerateFixedChainDestinationAnchorRule rule;
+
+    Memo memo;
+    memo.setCatalog(&catalog);
+    memo.setCommuteSafe(true);
+    BoundLogicalOperator single_hop_root = makeFixedChainPlan(false, false, true);
+    GroupId gid = memo.copyIn(single_hop_root);
+    GroupExpr& root = memo.getExpr(memo.getGroup(gid).logical_exprs.front());
+    EXPECT_TRUE(rule.substitute(root, memo).empty());
 }
 
 TEST(GenerateFixedChainDestinationAnchorTest, CboSelectsTheDestinationAnchoredChain) {
@@ -8841,4 +9606,519 @@ TEST(GenerateFixedChainDestinationAnchorTest, CboSelectsTheDestinationAnchoredCh
     auto fallback = fallback_optimizer.optimize(fallback_plan, &catalog, &semantics);
     ASSERT_TRUE(fallback);
     EXPECT_EQ(fallback->tag, PhysicalOpTag::Expand);
+}
+
+TEST(PathCountAnalysisTest, LabelProofChecksEveryPrefixAlternative) {
+    auto schema = makeFixedChainSchema();
+    catalog::Catalog catalog;
+    catalog.load(schema);
+    catalog.setLabelStats(LabelId{1}, 1000);
+    catalog.setLabelStats(LabelId{2}, 100);
+    catalog.setLabelStats(LabelId{3}, 10);
+
+    auto analyze_with_alternative = [&](bool untyped_alternative, bool overlapping_alternative) {
+        Memo memo;
+        memo.setCatalog(&catalog);
+        memo.setCommuteSafe(true);
+        BoundLogicalOperator root = makeFixedChainPlan();
+        GroupId root_group = memo.copyIn(root);
+        GroupExpr& outer = memo.getExpr(memo.getGroup(root_group).logical_exprs.front());
+        auto safe = analyzeFixedPathCount(memo, outer, {"e0", "e1"});
+        if (!untyped_alternative && !overlapping_alternative)
+            return safe;
+
+        GroupId prefix_group = outer.child_groups.front();
+        GroupExpr& inner = memo.getExpr(memo.getGroup(prefix_group).logical_exprs.front());
+        auto copied = cloneBoundLogicalOperator(inner.op);
+        auto* expand = std::get_if<std::unique_ptr<BoundExpandOp>>(&copied);
+        if (expand == nullptr || !*expand)
+            return std::optional<FixedPathCountFact>{};
+        if (untyped_alternative) {
+            (*expand)->all_edge_labels = true;
+            (*expand)->edge_label_ids.clear();
+        } else {
+            (*expand)->all_edge_labels = false;
+            (*expand)->edge_label_ids = {EdgeLabelId{8}}; // overlaps final e1
+        }
+        auto alternative = std::make_unique<GroupExpr>(INVALID_EXPR_ID, prefix_group,
+                                                       BoundLogicalOperator(std::move(copied)), inner.child_groups);
+        memo.insertExpr(std::move(alternative), prefix_group);
+        return analyzeFixedPathCount(memo, outer, {"e0", "e1"});
+    };
+
+    auto safe = analyze_with_alternative(false, false);
+    ASSERT_TRUE(safe.has_value());
+    EXPECT_TRUE(safe->edge_reuse_impossible);
+    EXPECT_FALSE(analyze_with_alternative(true, false).has_value());
+    EXPECT_FALSE(analyze_with_alternative(false, true).has_value());
+}
+
+// ============================================================
+// Tautological path-node pattern quantifier pruning
+// ============================================================
+
+namespace {
+
+const function::FunctionDef& testNodesFunctionDef() {
+    static const function::FunctionDef def = [] {
+        function::FunctionDef d;
+        d.name = "nodes";
+        d.return_type = BoundType::List(BoundType::Vertex());
+        return d;
+    }();
+    return def;
+}
+
+const function::FunctionDef& testSizeFunctionDef() {
+    static const function::FunctionDef def = [] {
+        function::FunctionDef d;
+        d.name = "size";
+        d.return_type = BoundType::Int64();
+        return d;
+    }();
+    return def;
+}
+
+const function::FunctionDef& testLengthFunctionDef() {
+    static const function::FunctionDef def = [] {
+        function::FunctionDef d;
+        d.name = "length";
+        d.return_type = BoundType::Int64();
+        return d;
+    }();
+    return def;
+}
+
+const function::FunctionDef& testCollectFunctionDef() {
+    static const function::FunctionDef def = [] {
+        function::FunctionDef d;
+        d.name = "collect";
+        d.is_aggregate = true;
+        return d;
+    }();
+    return def;
+}
+
+BoundExpression makeTestNodesPathExpr(bool intermediate_slice, SlotId path_slot) {
+    auto call = std::make_unique<BoundFunctionCall>();
+    call->func_def = &testNodesFunctionDef();
+    call->args.push_back(BoundExpression(BoundColumnRef(0, BoundType::Path(), "path", path_slot)));
+    call->return_type = BoundType::List(BoundType::Vertex());
+    if (!intermediate_slice)
+        return BoundExpression(std::move(call));
+    auto slice = std::make_unique<BoundSlice>();
+    slice->list = BoundExpression(std::move(call));
+    slice->from = BoundExpression(BoundLiteral(int64_t{1}));
+    slice->to = BoundExpression(BoundLiteral(int64_t{-1}));
+    slice->result_type = BoundType::List(BoundType::Vertex());
+    return BoundExpression(std::move(slice));
+}
+
+BoundExpression makeTestSizeCall(BoundExpression arg) {
+    auto call = std::make_unique<BoundFunctionCall>();
+    call->func_def = &testSizeFunctionDef();
+    call->args.push_back(std::move(arg));
+    call->return_type = BoundType::Int64();
+    return BoundExpression(std::move(call));
+}
+
+BoundExpression makeTestSizeOfColumn(SlotId slot, const std::string& name) {
+    return makeTestSizeCall(BoundExpression(BoundColumnRef(0, BoundType::List(BoundType::Bool()), name, slot)));
+}
+
+BoundExpression makeTestSizeOfNodesPath(bool intermediate_slice, SlotId path_slot) {
+    return makeTestSizeCall(makeTestNodesPathExpr(intermediate_slice, path_slot));
+}
+
+BoundExpression makeTestSizeEquality(bool intermediate_slice, SlotId list_slot, const std::string& list_name,
+                                     SlotId path_slot) {
+    auto bin = std::make_unique<BoundBinaryOp>();
+    bin->op = cypher::BinaryOperator::EQ;
+    bin->left = makeTestSizeOfColumn(list_slot, list_name);
+    bin->right = makeTestSizeOfNodesPath(intermediate_slice, path_slot);
+    bin->result_type = BoundType::Bool();
+    return BoundExpression(std::move(bin));
+}
+
+BoundExpression makeTestSizeGreaterThanZero(SlotId list_slot, const std::string& list_name) {
+    auto bin = std::make_unique<BoundBinaryOp>();
+    bin->op = cypher::BinaryOperator::GT;
+    bin->left = makeTestSizeOfColumn(list_slot, list_name);
+    bin->right = BoundExpression(BoundLiteral(int64_t{0}));
+    bin->result_type = BoundType::Bool();
+    return BoundExpression(std::move(bin));
+}
+
+struct HoistedPathPatternOptions {
+    int64_t min_hops = 1;
+    int64_t max_hops = 3;
+    bool intermediate_slice = false;
+    cypher::RelationshipDirection vle_direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    cypher::RelationshipDirection pattern_direction = cypher::RelationshipDirection::UNDIRECTED;
+    std::vector<EdgeLabelId> vle_labels = {EdgeLabelId{7}};
+    std::vector<EdgeLabelId> pattern_labels = {EdgeLabelId{7}};
+    bool vle_all_labels = false;
+    bool pattern_all_labels = false;
+    bool constrain_other_node_label = false;
+    bool bind_other_endpoint = false;
+    bool add_residual = false;
+    bool add_extra_list_consumer = false;
+};
+
+/// Build the binder-hoisted shape:
+/// Project(length(path)) -> Filter(size(lc)=size(nodes(path)) [+ residual])
+///   -> PatternComprehensionApply( left=VLE(path),
+///        right=Aggregate(collect(true)) -> Filter(size(inner)>0)
+///          -> PatternComprehensionApply(left=Unwind(nodes(path)),
+///               right=Aggregate(collect, groupBy=batch) -> Project
+///                 -> Expand(src=loop_var, labels=[7], direction=UNDIRECTED)
+///                    -> CorrelatedSource) )
+///
+/// The optional switches make individual proof guards fail.
+BoundLogicalOperator buildHoistedPathPatternPlan(const HoistedPathPatternOptions& opts = {}) {
+    constexpr SlotId kVLESrcSlot{1};
+    constexpr SlotId kVLEDstSlot{2};
+    constexpr SlotId kPathSlot{3};
+    constexpr SlotId kLoopSlot{4};
+    constexpr SlotId kOtherSlot{5};
+    constexpr SlotId kEdgeSlot{6};
+    constexpr SlotId kListSlot{10};
+    constexpr SlotId kInnerListSlot{11};
+    constexpr SlotId kBatchSlot{12};
+    constexpr SlotId kProjectionSlot{13};
+    constexpr SlotId kRootSlot{20};
+    constexpr SlotId kExtraSlot{21};
+
+    auto vle = std::make_unique<BoundVarLenExpandOp>();
+    vle->src_variable = "a";
+    vle->src_column_index = 0;
+    vle->src_slot_id = kVLESrcSlot;
+    vle->dst_variable = "b";
+    vle->dst_column_index = 1;
+    vle->dst_slot_id = kVLEDstSlot;
+    vle->path_variable = "path";
+    vle->path_slot_id = kPathSlot;
+    vle->path_handled_by_varlen = true;
+    vle->direction = opts.vle_direction;
+    vle->min_hops = opts.min_hops;
+    vle->max_hops = opts.max_hops;
+    vle->all_edge_labels = opts.vle_all_labels;
+    vle->edge_label_ids = opts.vle_all_labels ? std::vector<EdgeLabelId>{} : opts.vle_labels;
+    vle->child = makeLabelScan("a", 0);
+
+    BoundCorrelatedSourceOp path_source;
+    path_source.variables = {"path"};
+    path_source.types = {BoundType::Path()};
+    path_source.column_indices = {0};
+    path_source.slot_ids = {kPathSlot};
+
+    auto unwind = std::make_unique<BoundUnwindOp>();
+    unwind->list_expr = makeTestNodesPathExpr(opts.intermediate_slice, kPathSlot);
+    unwind->variable = "p";
+    unwind->variable_column_index = 0;
+    unwind->variable_slot_id = kLoopSlot;
+    unwind->child = BoundLogicalOperator(std::move(path_source));
+
+    BoundCorrelatedSourceOp pattern_source;
+    pattern_source.variables = {"p"};
+    pattern_source.types = {BoundType::Vertex()};
+    pattern_source.column_indices = {0};
+    pattern_source.slot_ids = {kLoopSlot};
+    if (opts.bind_other_endpoint) {
+        pattern_source.variables.push_back("q");
+        pattern_source.types.push_back(BoundType::Vertex());
+        pattern_source.column_indices.push_back(1);
+        pattern_source.slot_ids.push_back(kOtherSlot);
+    }
+
+    auto expand = std::make_unique<BoundExpandOp>();
+    expand->src_variable = "p";
+    expand->src_column_index = 0;
+    expand->src_slot_id = kLoopSlot;
+    expand->edge_variable = "__anon_edge_1";
+    expand->edge_column_index = 1;
+    expand->edge_slot_id = kEdgeSlot;
+    expand->dst_variable = "q";
+    expand->dst_column_index = 2;
+    expand->dst_slot_id = kOtherSlot;
+    expand->direction = opts.pattern_direction;
+    expand->all_edge_labels = opts.pattern_all_labels;
+    expand->edge_label_ids = opts.pattern_all_labels ? std::vector<EdgeLabelId>{} : opts.pattern_labels;
+    expand->dst_label_ids = opts.constrain_other_node_label ? std::vector<LabelId>{LabelId{9}} : std::vector<LabelId>{};
+    expand->child = BoundLogicalOperator(std::move(pattern_source));
+
+    auto inner_project = std::make_unique<BoundProjectOp>();
+    {
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundExpression(BoundLiteral(int64_t{1}));
+        item.alias = "__pc_proj";
+        item.result_type = BoundType::Int64();
+        item.slot = kProjectionSlot;
+        inner_project->items.push_back(std::move(item));
+
+        BoundProjectOp::ProjectItem batch_item;
+        batch_item.expr = BoundExpression(BoundColumnRef(0, BoundType::Int64(), "__pc_batch_1", kBatchSlot));
+        batch_item.alias = "__pc_batch_1";
+        batch_item.result_type = BoundType::Int64();
+        batch_item.slot = kBatchSlot;
+        inner_project->items.push_back(std::move(batch_item));
+    }
+    inner_project->child = BoundLogicalOperator(std::move(expand));
+
+    auto inner_agg = std::make_unique<BoundAggregateOp>();
+    inner_agg->group_keys.push_back(BoundExpression(BoundColumnRef(0, BoundType::Int64(), "__pc_batch_1", kBatchSlot)));
+    {
+        BoundAggregateOp::AggregateItem item;
+        item.func_def = &testCollectFunctionDef();
+        item.function_name = "collect";
+        item.arguments.push_back(BoundExpression(BoundColumnRef(0, BoundType::Int64(), "__pc_proj", kProjectionSlot)));
+        item.alias = "__pc_list";
+        item.result_type = BoundType::List(BoundType::Int64());
+        item.keeps_nulls = true;
+        inner_agg->aggregates.push_back(std::move(item));
+    }
+    inner_agg->output_names = {"__pc_batch_1", "__pc_list"};
+    inner_agg->child = BoundLogicalOperator(std::move(inner_project));
+
+    auto inner_apply = std::make_unique<BoundPatternComprehensionApplyOp>();
+    inner_apply->left = BoundLogicalOperator(std::move(unwind));
+    inner_apply->right = BoundLogicalOperator(std::move(inner_agg));
+    {
+        BoundPatternComprehensionApplyOp::Correlation corr;
+        corr.left_slot = kLoopSlot;
+        corr.left_column = 0;
+        corr.left_var = "p";
+        corr.right_slot = kLoopSlot;
+        inner_apply->correlation.push_back(std::move(corr));
+        BoundPatternComprehensionApplyOp::Output out;
+        out.slot_id = kInnerListSlot;
+        out.name = "__pc_1";
+        out.element_type = BoundType::Int64();
+        inner_apply->outputs.push_back(std::move(out));
+    }
+    inner_apply->existence_only = true;
+    inner_apply->batch_enabled = true;
+    inner_apply->batch_slot_id = kBatchSlot;
+    inner_apply->batch_var = "__pc_batch_1";
+
+    auto inner_filter = std::make_unique<BoundFilterOp>();
+    inner_filter->predicate = makeTestSizeGreaterThanZero(kInnerListSlot, "__pc_1");
+    inner_filter->child = BoundLogicalOperator(std::move(inner_apply));
+
+    auto outer_agg = std::make_unique<BoundAggregateOp>();
+    {
+        BoundAggregateOp::AggregateItem item;
+        item.func_def = &testCollectFunctionDef();
+        item.function_name = "collect";
+        item.arguments.push_back(BoundExpression(BoundLiteral(true)));
+        item.alias = "__lc_agg";
+        item.result_type = BoundType::List(BoundType::Bool());
+        item.keeps_nulls = true;
+        outer_agg->aggregates.push_back(std::move(item));
+    }
+    outer_agg->output_names = {"__lc_agg"};
+    outer_agg->child = BoundLogicalOperator(std::move(inner_filter));
+
+    auto apply = std::make_unique<BoundPatternComprehensionApplyOp>();
+    apply->left = BoundLogicalOperator(std::move(vle));
+    apply->right = BoundLogicalOperator(std::move(outer_agg));
+    {
+        BoundPatternComprehensionApplyOp::Correlation corr;
+        corr.left_slot = kPathSlot;
+        corr.left_column = 0;
+        corr.left_var = "path";
+        corr.right_slot = kPathSlot;
+        apply->correlation.push_back(std::move(corr));
+        BoundPatternComprehensionApplyOp::Output out;
+        out.slot_id = kListSlot;
+        out.name = "__lc_1";
+        out.element_type = BoundType::Bool();
+        apply->outputs.push_back(std::move(out));
+    }
+
+    auto filter = std::make_unique<BoundFilterOp>();
+    if (opts.add_residual) {
+        auto and_op = std::make_unique<BoundBinaryOp>();
+        and_op->op = cypher::BinaryOperator::AND;
+        and_op->left = makeTestSizeEquality(opts.intermediate_slice, kListSlot, "__lc_1", kPathSlot);
+        and_op->right = BoundExpression(BoundLiteral(true));
+        and_op->result_type = BoundType::Bool();
+        filter->predicate = BoundExpression(std::move(and_op));
+    } else {
+        filter->predicate = makeTestSizeEquality(opts.intermediate_slice, kListSlot, "__lc_1", kPathSlot);
+    }
+    filter->child = BoundLogicalOperator(std::move(apply));
+
+    auto root_project = std::make_unique<BoundProjectOp>();
+    {
+        auto length_call = std::make_unique<BoundFunctionCall>();
+        length_call->func_def = &testLengthFunctionDef();
+        length_call->args.push_back(BoundExpression(BoundColumnRef(0, BoundType::Path(), "path", kPathSlot)));
+        length_call->return_type = BoundType::Int64();
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundExpression(std::move(length_call));
+        item.alias = "hops";
+        item.result_type = BoundType::Int64();
+        item.slot = kRootSlot;
+        root_project->items.push_back(std::move(item));
+    }
+    if (opts.add_extra_list_consumer) {
+        BoundProjectOp::ProjectItem item;
+        item.expr = BoundExpression(BoundColumnRef(0, BoundType::List(BoundType::Bool()), "__lc_1", kListSlot));
+        item.alias = "lc_copy";
+        item.result_type = BoundType::List(BoundType::Bool());
+        item.slot = kExtraSlot;
+        root_project->items.push_back(std::move(item));
+    }
+    root_project->child = BoundLogicalOperator(std::move(filter));
+    return BoundLogicalOperator(std::move(root_project));
+}
+
+void runPathPatternPrune(BoundLogicalOperator& root) {
+    NormalizationContext ctx;
+    PruneVarlenPathPatternQuantifierNormalization pass;
+    pass.apply(root, ctx);
+}
+
+void runPathTopology(BoundLogicalOperator& root) {
+    NormalizationContext ctx;
+    AnnotateVarlenPathTopologyNormalization pass;
+    pass.apply(root, ctx);
+}
+
+bool rootStillHasHoistedFilter(const BoundLogicalOperator& root) {
+    const auto* project_holder = std::get_if<std::unique_ptr<BoundProjectOp>>(&root);
+    if (project_holder == nullptr || !*project_holder)
+        return false;
+    const auto* filter_holder = std::get_if<std::unique_ptr<BoundFilterOp>>(&(*project_holder)->child);
+    if (filter_holder == nullptr || !*filter_holder)
+        return false;
+    return std::holds_alternative<std::unique_ptr<BoundPatternComprehensionApplyOp>>((*filter_holder)->child);
+}
+
+} // namespace
+
+TEST(VarlenPathPatternQuantifierTest, PrunesTautologicalAllNodesAndTopologizesPath) {
+    BoundLogicalOperator root = buildHoistedPathPatternPlan();
+
+    const PlanRefIndex refs = collectPlanRefs(root);
+    ASSERT_TRUE(refs.complete);
+    EXPECT_EQ(refs.slot_refs.at(SlotId{10}), 1);
+
+    runPathPatternPrune(root);
+    auto* project = std::get_if<std::unique_ptr<BoundProjectOp>>(&root);
+    ASSERT_TRUE(project != nullptr && *project);
+    auto* vle = std::get_if<std::unique_ptr<BoundVarLenExpandOp>>(&(*project)->child);
+    ASSERT_TRUE(vle != nullptr && *vle);
+
+    runPathTopology(root);
+    EXPECT_TRUE((*vle)->path_topology_only);
+}
+
+TEST(VarlenPathPatternQuantifierTest, KeepsResidualConjunctButRemovesApply) {
+    HoistedPathPatternOptions opts;
+    opts.add_residual = true;
+    BoundLogicalOperator root = buildHoistedPathPatternPlan(opts);
+    runPathPatternPrune(root);
+
+    auto* project = std::get_if<std::unique_ptr<BoundProjectOp>>(&root);
+    ASSERT_TRUE(project != nullptr && *project);
+    auto* filter = std::get_if<std::unique_ptr<BoundFilterOp>>(&(*project)->child);
+    ASSERT_TRUE(filter != nullptr && *filter);
+    EXPECT_TRUE(std::holds_alternative<std::unique_ptr<BoundVarLenExpandOp>>((*filter)->child));
+    const auto* residual = std::get_if<BoundLiteral>(&(*filter)->predicate);
+    ASSERT_TRUE(residual != nullptr);
+    const auto* value = std::get_if<bool>(&residual->value);
+    ASSERT_TRUE(value != nullptr);
+    EXPECT_TRUE(*value);
+}
+
+TEST(VarlenPathPatternQuantifierTest, SupportsIntermediateSliceAndDirectedPath) {
+    HoistedPathPatternOptions opts;
+    opts.intermediate_slice = true;
+    opts.min_hops = 0;
+    opts.pattern_direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    BoundLogicalOperator root = buildHoistedPathPatternPlan(opts);
+    runPathPatternPrune(root);
+
+    auto* project = std::get_if<std::unique_ptr<BoundProjectOp>>(&root);
+    ASSERT_TRUE(project != nullptr && *project);
+    EXPECT_TRUE(std::holds_alternative<std::unique_ptr<BoundVarLenExpandOp>>((*project)->child));
+}
+
+TEST(VarlenPathPatternQuantifierTest, RequiresPatternLabelsCoveredByVle) {
+    HoistedPathPatternOptions opts;
+    opts.pattern_labels = {EdgeLabelId{8}}; // VLE remains [7]
+    BoundLogicalOperator root = buildHoistedPathPatternPlan(opts);
+    runPathPatternPrune(root);
+    EXPECT_TRUE(rootStillHasHoistedFilter(root));
+}
+
+TEST(VarlenPathPatternQuantifierTest, RejectsDirectedPatternOverAllPathNodes) {
+    HoistedPathPatternOptions opts;
+    opts.pattern_direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    BoundLogicalOperator root = buildHoistedPathPatternPlan(opts);
+    runPathPatternPrune(root);
+    EXPECT_TRUE(rootStillHasHoistedFilter(root));
+}
+
+TEST(VarlenPathPatternQuantifierTest, RejectsZeroHopAllNodeList) {
+    HoistedPathPatternOptions opts;
+    opts.min_hops = 0;
+    BoundLogicalOperator root = buildHoistedPathPatternPlan(opts);
+    runPathPatternPrune(root);
+    EXPECT_TRUE(rootStillHasHoistedFilter(root));
+}
+
+TEST(VarlenPathPatternQuantifierTest, RejectsDirectedPatternOverUndirectedIntermediateSlice) {
+    HoistedPathPatternOptions opts;
+    opts.intermediate_slice = true;
+    opts.vle_direction = cypher::RelationshipDirection::UNDIRECTED;
+    opts.pattern_direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+    BoundLogicalOperator root = buildHoistedPathPatternPlan(opts);
+    runPathPatternPrune(root);
+    EXPECT_TRUE(rootStillHasHoistedFilter(root));
+}
+
+TEST(VarlenPathPatternQuantifierTest, RejectsWhenInternalListColumnHasOtherConsumer) {
+    HoistedPathPatternOptions opts;
+    opts.add_extra_list_consumer = true;
+    BoundLogicalOperator root = buildHoistedPathPatternPlan(opts);
+    const PlanRefIndex refs = collectPlanRefs(root);
+    ASSERT_TRUE(refs.complete);
+    EXPECT_EQ(refs.slot_refs.at(SlotId{10}), 2);
+    runPathPatternPrune(root);
+    EXPECT_TRUE(rootStillHasHoistedFilter(root));
+}
+
+TEST(VarlenPathPatternQuantifierTest, RejectsConstrainedOtherEndpoint) {
+    {
+        HoistedPathPatternOptions opts;
+        opts.constrain_other_node_label = true;
+        BoundLogicalOperator root = buildHoistedPathPatternPlan(opts);
+        runPathPatternPrune(root);
+        EXPECT_TRUE(rootStillHasHoistedFilter(root));
+    }
+    {
+        HoistedPathPatternOptions opts;
+        opts.bind_other_endpoint = true;
+        BoundLogicalOperator root = buildHoistedPathPatternPlan(opts);
+        runPathPatternPrune(root);
+        EXPECT_TRUE(rootStillHasHoistedFilter(root));
+    }
+}
+
+TEST(VarlenPathPatternQuantifierTest, RejectsPatternLabelsWhenVleAllowsAllLabels) {
+    HoistedPathPatternOptions opts;
+    opts.vle_all_labels = true;
+    BoundLogicalOperator root = buildHoistedPathPatternPlan(opts);
+    runPathPatternPrune(root);
+    EXPECT_TRUE(rootStillHasHoistedFilter(root));
+}
+
+TEST(VarlenPathPatternQuantifierTest, KillSwitchKeepsOriginalPlan) {
+    ScopedEnv off(config::kEnvVlePathPatternQuantifierOff, "1");
+    BoundLogicalOperator root = buildHoistedPathPatternPlan();
+    runPathPatternPrune(root);
+    EXPECT_TRUE(rootStillHasHoistedFilter(root));
 }

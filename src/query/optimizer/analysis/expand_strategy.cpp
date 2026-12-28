@@ -1,10 +1,13 @@
 #include "query/optimizer/analysis/expand_strategy.hpp"
 
+#include "common/config/env_vars.hpp"
 #include "query/catalog/catalog.hpp"
 #include "query/optimizer/analysis/expand_predicate_pushdown.hpp"
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
 #include "query/planner/logical_plan/operator/bound_pattern_comprehension_apply_op.hpp"
 #include "query/planner/logical_plan/operator/bound_pattern_comprehension_fork_op.hpp"
+
+#include <cstdlib>
 
 namespace eugraph {
 namespace optimizer {
@@ -83,19 +86,29 @@ bool walk(const binder::BoundLogicalOperator& op, bool read_only, const catalog:
         }
 
         // Full-edge-scan access path. Eligibility is a logical shape fact:
-        // a bare AllNodeScan source, fresh endpoints, and a childless untyped
-        // edge scan. Lowering instantiates a childless Expand; it does not
-        // re-check or derive the shape.
-        const bool anon_src = (*expand)->src_variable.empty() || (*expand)->src_variable.starts_with("__anon_");
+        // a bare AllNodeScan source (named or anonymous), fresh endpoints, and
+        // a childless edge-type scan. A destination label is enforced by the
+        // same per-neighbour label filter as the normal Expand path, but only
+        // for a directed OUT traversal where the pattern destination stays the
+        // physical destination; an undirected scan emits reversed copies, so
+        // keeping its destination-label constraint out of this generic path
+        // avoids giving the two directions different label rules.
+        // Lowering instantiates a childless Expand; it does not re-check or
+        // derive the shape.
         const auto* child_scan = std::get_if<binder::BoundScanOp>(&(*expand)->child);
-        const bool directed_single_label =
+        const bool anon_src = (*expand)->src_variable.empty() || (*expand)->src_variable.starts_with("__anon_");
+        const bool extend_edge_scan = std::getenv(config::kEnvExpandEdgeScanExtOff) == nullptr;
+        const bool directed_typed =
             (*expand)->direction == cypher::RelationshipDirection::LEFT_TO_RIGHT && !(*expand)->edge_label_ids.empty();
+        const bool undirected = (*expand)->direction == cypher::RelationshipDirection::UNDIRECTED;
+        const bool dst_label_supported = (*expand)->dst_label_ids.empty() || directed_typed;
+        const bool old_eligibility = anon_src && (*expand)->dst_label_ids.empty();
+        const bool extension_ok = extend_edge_scan ? dst_label_supported : old_eligibility;
         const bool endpoint_rebound = child_scan != nullptr && (child_scan->variable == (*expand)->dst_variable ||
                                                                 child_scan->variable == (*expand)->edge_variable);
-        const bool full_edge_scan_shape =
-            ((*expand)->direction == cypher::RelationshipDirection::UNDIRECTED || directed_single_label) &&
-            (*expand)->dst_label_ids.empty() && anon_src && child_scan != nullptr &&
-            !(*expand)->edge_variable.empty() && !(*expand)->dst_variable.empty() && !endpoint_rebound;
+        const bool full_edge_scan_shape = (undirected || directed_typed) && extension_ok && child_scan != nullptr &&
+                                          !(*expand)->edge_variable.empty() && !(*expand)->dst_variable.empty() &&
+                                          !endpoint_rebound;
         if (full_edge_scan_shape) {
             if (!(*expand)->edge_label_ids.empty()) {
                 out.full_edge_scan_labels[expand->get()] = (*expand)->edge_label_ids;
@@ -128,6 +141,8 @@ ExpandStrategy analyzeExpandStrategy(const binder::BoundLogicalOperator& root, b
     for (const auto& [expand, labels] : strategy.full_edge_scan_labels) {
         (void)labels;
         strategy.pushed_predicates.erase(expand);
+        strategy.defer_dst_label_filter.erase(expand);
+        strategy.neighbor_cache.erase(expand);
     }
     return strategy;
 }

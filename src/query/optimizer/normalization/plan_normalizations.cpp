@@ -1,7 +1,13 @@
 #include "query/optimizer/normalization/plan_normalizations.hpp"
 
+#include "common/config/env_vars.hpp"
+#include "query/catalog/catalog.hpp"
+#include "query/optimizer/analysis/label_predicate.hpp"
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
 #include "query/optimizer/analysis/plan_refs.hpp"
+#include "query/optimizer/analysis/varlen_endpoint_distinct.hpp"
+#include "query/optimizer/analysis/varlen_endpoint_prune.hpp"
+#include "query/optimizer/analysis/varlen_path_predicate.hpp"
 #include "query/optimizer/framework/memo.hpp"
 #include "query/planner/bound_expression/bound_column_ref.hpp"
 #include "query/planner/bound_expression/bound_dynamic_property_ref.hpp"
@@ -9,11 +15,13 @@
 #include "query/planner/bound_expression/bound_function_call.hpp"
 #include "query/planner/bound_expression/bound_property_ref.hpp"
 #include "query/planner/bound_expression/bound_variable_ref.hpp"
+#include "query/planner/logical_plan/operator/bound_aggregate_op.hpp"
 #include "query/planner/logical_plan/operator/bound_binary_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_correlated_source_op.hpp"
 #include "query/planner/logical_plan/operator/bound_create_edge_op.hpp"
 #include "query/planner/logical_plan/operator/bound_create_node_op.hpp"
 #include "query/planner/logical_plan/operator/bound_delete_op.hpp"
+#include "query/planner/logical_plan/operator/bound_expand_op.hpp"
 #include "query/planner/logical_plan/operator/bound_filter_op.hpp"
 #include "query/planner/logical_plan/operator/bound_foreach_op.hpp"
 #include "query/planner/logical_plan/operator/bound_label_scan_op.hpp"
@@ -30,6 +38,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <cstdlib>
@@ -86,6 +95,122 @@ void collectOpVars(const BoundLogicalOperator& op, std::unordered_set<std::strin
         },
         op);
     forEachLogicalChild(op, [&](const BoundLogicalOperator& c) { collectOpVars(c, out); });
+}
+
+bool labelBindingMatches(const std::string& name, binder::SlotId slot, const std::string& target_name,
+                         binder::SlotId target_slot) {
+    if (slot != binder::INVALID_SLOT_ID && target_slot != binder::INVALID_SLOT_ID)
+        return slot == target_slot;
+    return !name.empty() && name == target_name;
+}
+
+bool sameLabelBinding(const LabelMembership& a, const LabelMembership& b) {
+    if (a.slot != binder::INVALID_SLOT_ID && b.slot != binder::INVALID_SLOT_ID)
+        return a.slot == b.slot;
+    return a.variable == b.variable;
+}
+
+bool absorbLabelIntoBinding(BoundLogicalOperator& node, const std::string& variable, binder::SlotId slot,
+                            const std::vector<LabelId>& labels, const catalog::Catalog& catalog) {
+    if (auto* scan = std::get_if<binder::BoundScanOp>(&node)) {
+        if (!labelBindingMatches(scan->variable, scan->slot_id, variable, slot))
+            return false;
+        binder::BoundLabelScanOp label_scan;
+        label_scan.variable = scan->variable;
+        label_scan.column_index = scan->column_index;
+        label_scan.slot_id = scan->slot_id;
+        label_scan.label_ids = labels;
+        label_scan.label_names.reserve(labels.size());
+        for (LabelId label : labels) {
+            const LabelDef* def = catalog.lookupLabel(label);
+            label_scan.label_names.push_back(def != nullptr ? def->name : std::string{});
+        }
+        node = BoundLogicalOperator(std::move(label_scan));
+        return true;
+    }
+    if (auto* scan = std::get_if<binder::BoundLabelScanOp>(&node)) {
+        if (!labelBindingMatches(scan->variable, scan->slot_id, variable, slot))
+            return false;
+        // Do not merge into an already-labelled scan: a multi-label LabelScan
+        // is not an index access-path candidate today, so absorbing a second
+        // label could make an existing property index unreachable. Only a
+        // redundant filter (all labels already enforced) is removed.
+        for (LabelId label : labels) {
+            if (std::find(scan->label_ids.begin(), scan->label_ids.end(), label) == scan->label_ids.end())
+                return false;
+        }
+        return true;
+    }
+    if (auto* expand_ptr = std::get_if<std::unique_ptr<binder::BoundExpandOp>>(&node)) {
+        if (expand_ptr == nullptr || !*expand_ptr)
+            return false;
+        binder::BoundExpandOp& expand = **expand_ptr;
+        // Prefer the binding that already exists below this Expand (source or
+        // an earlier pattern node). Only when the variable is not provided by
+        // the child is it the destination introduced here.
+        if (absorbLabelIntoBinding(expand.child, variable, slot, labels, catalog))
+            return true;
+        if (!expand.dst_variable.empty() &&
+            labelBindingMatches(expand.dst_variable, expand.dst_slot_id, variable, slot)) {
+            for (LabelId label : labels) {
+                if (std::find(expand.dst_label_ids.begin(), expand.dst_label_ids.end(), label) ==
+                    expand.dst_label_ids.end())
+                    expand.dst_label_ids.push_back(label);
+            }
+            return true;
+        }
+        return false;
+    }
+    if (auto* filter_ptr = std::get_if<std::unique_ptr<binder::BoundFilterOp>>(&node)) {
+        if (filter_ptr == nullptr || !*filter_ptr)
+            return false;
+        // A relationship-uniqueness filter is an internal semantic boundary;
+        // do not move a label check across it.
+        if ((*filter_ptr)->uniqueness_scope != binder::BoundFilterOp::UniquenessScope::None)
+            return false;
+        return absorbLabelIntoBinding((*filter_ptr)->child, variable, slot, labels, catalog);
+    }
+    return false;
+}
+
+void normalizeLabelPredicates(BoundLogicalOperator& node, const catalog::Catalog& catalog) {
+    forEachLogicalChild(node, [&](BoundLogicalOperator& child) { normalizeLabelPredicates(child, catalog); });
+
+    auto* filter_ptr = std::get_if<std::unique_ptr<binder::BoundFilterOp>>(&node);
+    if (filter_ptr == nullptr || !*filter_ptr ||
+        (*filter_ptr)->uniqueness_scope != binder::BoundFilterOp::UniquenessScope::None)
+        return;
+
+    for (;;) {
+        binder::BoundFilterOp& filter = **filter_ptr;
+        const std::vector<LabelMembership> memberships = collectPositiveLabelMemberships(filter.predicate, catalog);
+        if (memberships.empty())
+            return;
+
+        std::vector<LabelMembership> targets;
+        for (const LabelMembership& membership : memberships) {
+            if (std::none_of(targets.begin(), targets.end(),
+                             [&](const LabelMembership& target) { return sameLabelBinding(membership, target); }))
+                targets.push_back(membership);
+        }
+
+        bool progressed = false;
+        for (const LabelMembership& target : targets) {
+            auto fact = extractLabelPredicates(filter.predicate, catalog, target.variable, target.slot);
+            if (!fact || !absorbLabelIntoBinding(filter.child, target.variable, target.slot, fact->labels, catalog))
+                continue;
+            if (fact->fullyConsumed()) {
+                BoundLogicalOperator replacement = std::move(filter.child);
+                node = std::move(replacement);
+                return;
+            }
+            filter.predicate = std::move(*fact->residual);
+            progressed = true;
+            break;
+        }
+        if (!progressed)
+            return;
+    }
 }
 
 void splitAnd(const binder::BoundExpression& expr, std::vector<const binder::BoundExpression*>& out) {
@@ -438,6 +563,183 @@ void AnnotateTopNNormalization::apply(binder::BoundLogicalOperator& root, Normal
     if (std::getenv("EUGRAPH_TOPN_OFF") != nullptr)
         return;
     annotateTopN(root);
+}
+
+namespace {
+
+void annotateVarlenPathTopology(binder::BoundLogicalOperator& node, const PlanRefIndex& refs) {
+    if (auto* vle = std::get_if<std::unique_ptr<binder::BoundVarLenExpandOp>>(&node); vle && *vle) {
+        auto& op = **vle;
+        if (!op.path_variable.empty() && op.path_handled_by_varlen && !op.shortest_path && !op.all_shortest_paths &&
+            !op.anchor_at_destination) {
+            const auto total_it = refs.expr_refs.find(op.path_variable);
+            const int total_refs = total_it == refs.expr_refs.end() ? 0 : total_it->second;
+            const auto length_it = refs.length_arg_refs.find(op.path_variable);
+            const int length_refs = length_it == refs.length_arg_refs.end() ? 0 : length_it->second;
+            const auto nodes_it = refs.path_nodes_quantifier_refs.find(op.path_variable);
+            const int nodes_refs = nodes_it == refs.path_nodes_quantifier_refs.end() ? 0 : nodes_it->second;
+            // `nodes(path)` inside a boolean quantifier can stay topology-only:
+            // the quantifier consumes each vertex only through identity/property
+            // reads that the evaluator's lazy vertex-data prefetch serves. Any
+            // other use (returned path, nodes(p) result, order key, ...) or a
+            // correlated reference still requires full PathValue materialization.
+            if (total_refs == length_refs + nodes_refs && refs.correlation_refs.count(op.path_variable) == 0)
+                op.path_topology_only = true;
+        }
+        // A named path on a single VLE already builds its edges inside the
+        // VLE; the binder's anonymous edge-list column is only needed when a
+        // PathBuild or a hidden uniqueness filter observes it.
+        if (!op.edge_variable.empty() && !op.path_variable.empty() && op.path_handled_by_varlen &&
+            !op.bound_edge_list && op.edge_variable_internal && refs.correlation_refs.count(op.edge_variable) == 0) {
+            const auto ref_it = refs.expr_refs.find(op.edge_variable);
+            if (ref_it == refs.expr_refs.end() || ref_it->second == 0)
+                op.edge_list_unused = true;
+        }
+    }
+    forEachLogicalChild(node, [&](binder::BoundLogicalOperator& child) { annotateVarlenPathTopology(child, refs); });
+}
+
+void pruneRedundantEndpointDistinctNormalization(binder::BoundLogicalOperator& node, const catalog::Catalog& catalog) {
+    if (auto* agg = std::get_if<std::unique_ptr<binder::BoundAggregateOp>>(&node); agg && *agg) {
+        const auto fact = analyzeVarlenEndpointDistinct(**agg, catalog);
+        if (fact) {
+            for (const size_t index : fact->redundant_aggregate_indices) {
+                if (index < (*agg)->aggregates.size())
+                    (*agg)->aggregates[index].distinct = false;
+            }
+        }
+    }
+    forEachLogicalChild(node, [&](binder::BoundLogicalOperator& child) {
+        pruneRedundantEndpointDistinctNormalization(child, catalog);
+    });
+}
+
+void markVarlenEndpointPrune(binder::BoundLogicalOperator& node, const VarlenEndpointPruneFact& fact) {
+    if (auto* holder = std::get_if<std::unique_ptr<binder::BoundVarLenExpandOp>>(&node); holder && *holder) {
+        if (fact.varlens.count(holder->get()) != 0)
+            (*holder)->prune_unique_endpoints = true;
+    }
+    forEachLogicalChild(node, [&](binder::BoundLogicalOperator& child) { markVarlenEndpointPrune(child, fact); });
+}
+
+struct RemoveConjunctResult {
+    bool removed = false;
+    std::optional<binder::BoundExpression> residual;
+};
+
+binder::BoundExpression combineAnd(binder::BoundExpression left, binder::BoundExpression right,
+                                   const binder::BoundBinaryOp& like) {
+    auto bin = std::make_unique<binder::BoundBinaryOp>();
+    bin->op = cypher::BinaryOperator::AND;
+    bin->left = std::move(left);
+    bin->right = std::move(right);
+    bin->result_type = like.result_type;
+    bin->fallback_fn = like.fallback_fn;
+    return binder::BoundExpression(std::move(bin));
+}
+
+/// Remove the top-level AND conjunct at `target`, cloning the residual
+/// predicate. Returns `removed=false` when `target` is not in the predicate.
+RemoveConjunctResult removeConjunct(const binder::BoundExpression& expr, const binder::BoundExpression* target) {
+    if (&expr == target)
+        return {true, std::nullopt};
+    const auto* bin = std::get_if<std::unique_ptr<binder::BoundBinaryOp>>(&expr);
+    if (bin && *bin && (*bin)->op == cypher::BinaryOperator::AND) {
+        RemoveConjunctResult left = removeConjunct((*bin)->left, target);
+        RemoveConjunctResult right = removeConjunct((*bin)->right, target);
+        if (!left.removed && !right.removed)
+            return {false, cloneBoundExpression(expr)};
+        if (!left.residual)
+            return {true, std::move(right.residual)};
+        if (!right.residual)
+            return {true, std::move(left.residual)};
+        return {true, combineAnd(std::move(*left.residual), std::move(*right.residual), **bin)};
+    }
+    return {false, cloneBoundExpression(expr)};
+}
+
+bool tryPruneTautologicalPathPatternFilter(binder::BoundLogicalOperator& node, const PlanRefIndex& refs) {
+    auto* filter_holder = std::get_if<std::unique_ptr<binder::BoundFilterOp>>(&node);
+    if (filter_holder == nullptr || !*filter_holder)
+        return false;
+    auto& filter = **filter_holder;
+    const auto fact = proveVarlenPathPatternQuantifierTautology(filter, filter.child);
+    if (!fact)
+        return false;
+    if (refs.correlation_refs.count(fact->list_column) != 0)
+        return false;
+    const auto slot_it = refs.slot_refs.find(fact->list_slot);
+    if (slot_it == refs.slot_refs.end() || slot_it->second != 1)
+        return false;
+    const auto name_it = refs.expr_refs.find(fact->list_column);
+    if (name_it == refs.expr_refs.end() || name_it->second != 1)
+        return false;
+    auto* apply_holder = std::get_if<std::unique_ptr<binder::BoundPatternComprehensionApplyOp>>(&filter.child);
+    if (apply_holder == nullptr || !*apply_holder)
+        return false;
+    RemoveConjunctResult removal = removeConjunct(filter.predicate, fact->tautological_conjunct);
+    if (!removal.removed)
+        return false;
+    binder::BoundLogicalOperator replacement = std::move((*apply_holder)->left);
+    if (removal.residual) {
+        filter.predicate = std::move(*removal.residual);
+        filter.child = std::move(replacement);
+    } else {
+        node = std::move(replacement);
+    }
+    return true;
+}
+
+void pruneTautologicalPathPatternFilters(binder::BoundLogicalOperator& node, const PlanRefIndex& refs) {
+    tryPruneTautologicalPathPatternFilter(node, refs);
+    forEachLogicalChild(node,
+                        [&](binder::BoundLogicalOperator& child) { pruneTautologicalPathPatternFilters(child, refs); });
+}
+
+} // namespace
+
+void AnnotateVarlenPathTopologyNormalization::apply(binder::BoundLogicalOperator& root,
+                                                    NormalizationContext& /*ctx*/) const {
+    if (std::getenv(config::kEnvVlePathTopologyOff) != nullptr)
+        return;
+    const PlanRefIndex refs = collectPlanRefs(root);
+    if (!refs.complete)
+        return;
+    annotateVarlenPathTopology(root, refs);
+}
+
+void PruneVarlenPathPatternQuantifierNormalization::apply(binder::BoundLogicalOperator& root,
+                                                          NormalizationContext& /*ctx*/) const {
+    if (std::getenv(config::kEnvVlePathPatternQuantifierOff) != nullptr)
+        return;
+    const PlanRefIndex refs = collectPlanRefs(root);
+    if (!refs.complete)
+        return;
+    pruneTautologicalPathPatternFilters(root, refs);
+}
+
+void AnnotateVarlenEndpointPruneNormalization::apply(binder::BoundLogicalOperator& root,
+                                                     NormalizationContext& /*ctx*/) const {
+    if (std::getenv(config::kEnvVleEndpointPruneOff) != nullptr)
+        return;
+    const PlanRefIndex refs = collectPlanRefs(root);
+    const VarlenEndpointPruneFact fact = analyzeVarlenEndpointPrune(root, refs);
+    if (fact.varlens.empty())
+        return;
+    markVarlenEndpointPrune(root, fact);
+}
+
+void PruneRedundantVarlenEndpointDistinctNormalization::apply(binder::BoundLogicalOperator& root,
+                                                              NormalizationContext& /*ctx*/) const {
+    if (catalog_ == nullptr || std::getenv(config::kEnvVleGroupedDistinctOff) != nullptr)
+        return;
+    pruneRedundantEndpointDistinctNormalization(root, *catalog_);
+}
+
+void PushLabelPredicateNormalization::apply(binder::BoundLogicalOperator& root, NormalizationContext& /*ctx*/) const {
+    if (catalog_ == nullptr || std::getenv(config::kEnvLabelPredicatePushdownOff) != nullptr)
+        return;
+    normalizeLabelPredicates(root, *catalog_);
 }
 
 } // namespace optimizer

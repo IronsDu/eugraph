@@ -1104,6 +1104,9 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
                 c->dst_variable = val->dst_variable;
                 c->previous_edge_variables = val->previous_edge_variables;
                 c->edge_label_ids = val->edge_label_ids;
+                c->dst_label_ids = val->dst_label_ids;
+                c->edge_reuse_impossible = val->edge_reuse_impossible;
+                c->direction = val->direction;
                 c->output_name = val->output_name;
                 return c;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPathBuildOp>>) {
@@ -1133,11 +1136,18 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
                 c->path_column_index = val->path_column_index;
                 c->path_slot_id = val->path_slot_id;
                 c->path_handled_by_varlen = val->path_handled_by_varlen;
+                c->path_topology_only = val->path_topology_only;
+                c->edge_list_unused = val->edge_list_unused;
+                c->prune_unique_endpoints = val->prune_unique_endpoints;
+                c->path_node_predicate = val->path_node_predicate;
+                c->path_node_loop_column = val->path_node_loop_column;
+                c->path_node_intermediate_only = val->path_node_intermediate_only;
                 c->shortest_path = val->shortest_path;
                 c->all_shortest_paths = val->all_shortest_paths;
                 c->edge_variable = val->edge_variable;
                 c->edge_column_index = val->edge_column_index;
                 c->edge_slot_id = val->edge_slot_id;
+                c->edge_variable_internal = val->edge_variable_internal;
                 c->bound_edge_list = val->bound_edge_list;
                 c->bound_edge_list_col_index = val->bound_edge_list_col_index;
                 c->prev_edge_var = val->prev_edge_var;

@@ -647,7 +647,7 @@ See [src/query/optimizer/README.md](../../../../src/query/optimizer/README.md).
 - `rules/logical/` — `FilterPushdown`、`EdgeUniquenessPushdown`、`PathCountFusion`、
   `JoinCommute`、`JoinAssociate`、`GenerateIndexScan`、`GenerateIndexJoin`、
   `GenerateIndexProbe`、`GenerateBoundDstJoin`、`GenerateSharedAnchorExpand`、`ResolveIndexProbe`、`PruneExpandEdgeLabels`、
-  `PruneVarlenOrFilters`、`PatternComprehensionSharedPrefix`（stacked pattern
+  `PruneVarlenOrFilters`、`PushVarlenPathNodeFilter`、`PatternComprehensionSharedPrefix`（stacked pattern
   comprehension 的共享前缀 fork 候选，纯结构等价 + CBO 选择）；不包含按 LDBC
   label/关系名特判的规则。
 - `rules/physical/` — implementation rules.

@@ -33,6 +33,7 @@ public:
     std::string toString() const override {
         return "HashJoin";
     }
+    std::string profileDetails() const override;
     std::vector<const PhysicalOperator*> children() const override {
         return {left_.get(), right_.get()};
     }
@@ -59,6 +60,9 @@ public:
     }
 
 private:
+    /// Shared build/probe implementation for the selected hash-table backend.
+    template <typename HashTable> folly::coro::AsyncGenerator<DataChunk> executeChunkWithTable();
+
     std::unique_ptr<PhysicalOperator> left_;
     std::unique_ptr<PhysicalOperator> right_;
     std::vector<uint32_t> left_key_cols_;
@@ -69,6 +73,8 @@ private:
     bool build_left_ = false;
     /// 0 = 不限；>0 时构建行数超限直接失败，避免无界内存（planner 应先用估算拦截）。
     size_t max_build_rows_ = 0;
+    /// Execution-time backend choice; also reported by PROFILE.
+    bool flat_table_ = true;
 };
 
 } // namespace compute

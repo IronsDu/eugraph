@@ -499,6 +499,20 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                     return false;
                 if (av->path_handled_by_varlen != bv->path_handled_by_varlen)
                     return false;
+                if (av->path_topology_only != bv->path_topology_only)
+                    return false;
+                if (av->edge_list_unused != bv->edge_list_unused)
+                    return false;
+                if (av->prune_unique_endpoints != bv->prune_unique_endpoints)
+                    return false;
+                if (av->path_node_loop_column != bv->path_node_loop_column ||
+                    av->path_node_intermediate_only != bv->path_node_intermediate_only)
+                    return false;
+                if (av->path_node_predicate != nullptr || bv->path_node_predicate != nullptr) {
+                    if (!av->path_node_predicate || !bv->path_node_predicate ||
+                        !equalBoundExpression(*av->path_node_predicate, *bv->path_node_predicate))
+                        return false;
+                }
                 if (av->shortest_path != bv->shortest_path || av->all_shortest_paths != bv->all_shortest_paths)
                     return false;
                 if (av->edge_variable != bv->edge_variable)
@@ -506,6 +520,8 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                 if (av->edge_column_index != bv->edge_column_index)
                     return false;
                 if (av->edge_slot_id != bv->edge_slot_id)
+                    return false;
+                if (av->edge_variable_internal != bv->edge_variable_internal)
                     return false;
                 if (av->bound_edge_list != bv->bound_edge_list)
                     return false;
@@ -541,7 +557,9 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                     return !av && !bv;
                 return av->source_variable == bv->source_variable && av->dst_variable == bv->dst_variable &&
                        av->previous_edge_variables == bv->previous_edge_variables &&
-                       av->edge_label_ids == bv->edge_label_ids && av->output_name == bv->output_name;
+                       av->edge_label_ids == bv->edge_label_ids && av->dst_label_ids == bv->dst_label_ids &&
+                       av->edge_reuse_impossible == bv->edge_reuse_impossible && av->direction == bv->direction &&
+                       av->output_name == bv->output_name;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPathBuildOp>>) {
                 if (!av || !bv)
                     return !av && !bv;

@@ -1,7 +1,7 @@
-# VLE 方向/锚点与 c9 早停
+# VLE 方向/锚点、length-only 路径物化与 c9 早停
 
 > 状态：当前设计。
-> 本文内容：VLE 方向/锚点的 Cascades 规则化、c9 order-driven early stop（case study）。
+> 本文内容：VLE 方向/锚点的 Cascades 规则化、命名路径的拓扑化与路径节点谓词下推、c9 order-driven early stop（case study）。
 
 ## VLE 方向/锚点的 Cascades 规则化
 
@@ -98,6 +98,7 @@ VLE 的 local cost 保持 `output` 不变：方向差异全部由 anchor child �
 | `ImplVarLenExpand` | 实现 | 按 descriptor 产出物理候选 | 不判断方向 |
 | `SplitVarlenOrByIndex` | 保留在当前实现 | OR 专用 union 候选 | 单表达式门禁改为"定位唯一 forward VLE"；后续能力 重组 |
 | `PruneVarlenOrFilters` | 保留 | allow-set 剪枝候选 | 同上 |
+| `PushVarlenPathNodeFilter` | exploration，Filter group | `VLE(path_node_predicate=..., path_topology_only=true)`，消费顶层 `ALL(nodes(path))` Filter | 资格由 `extractVarlenPathNodeFilter` 判定；不解析执行策略、不直接读存储 |
 
 组合性：
 
@@ -198,6 +199,261 @@ Probe 规则额外要求：Filter 的 top-level AND 合取中至少有一个
 - [module-responsibilities.md](../module-responsibilities.md)：方向/锚点归属 optimizer，
   physical 只 lowering；
 - 反向重写被移除的历史决策：见 Git 历史。
+
+## 命名路径的拓扑化与路径节点谓词下推
+
+`MATCH p = ...` 的命名路径变量如果只被 `length(p)`，或只被安全布尔 quantifier 的
+`nodes(p)` 列表观察，完整 `PathValue`（逐路径加载每个顶点/边对象及其属性）是不必要的。normalization
+`AnnotateVarlenPathTopologyNormalization` 在完整遍历计划后，当且仅当该路径变量的
+**全部直接表达式引用**都是 `length(p)` 的参数或安全布尔 quantifier over
+`nodes(p)` / `nodes(p)[slice]`（loop var 只通过属性/id 读取；quantifier 结果为
+Boolean，vertex 不逃逸），且没有被相关子计划通过 `CorrelatedSource`/correlation
+注入时，写 optimizer-owned
+`BoundVarLenExpandOp.path_topology_only = true`；字段参与 clone/eq/hash。
+
+- physical lowering 据此把 path 列类型从 `PATH` 改为 `PATH_TOPOLOGY`，并把
+  descriptor 传给 `VarLenExpandPhysicalOp`；
+- VLE 直接从 DFS 栈构造 `PathTopology`（只含 id/edges，不调用 `loadEdge`/
+  `loadVertex`），`length()` 同时接受 `PathValue` 与 `PathTopology`；
+- 路径被返回、`nodes(p)`/`relationships(p)` 作为结果逃逸、排序键、labels/label
+  cast、pattern comprehension 或相关子计划观察时保持完整 `PathValue`，不改变语义；
+- 安全 quantifier 的 loop var 属性访问由 evaluator 的按需 vertex-data prefetch
+  提供：`ExpressionEvaluator::prefetch` 只为确实访问路径节点属性的
+  `PATH_TOPOLOGY` 列加载 vertex data；仅 `length(p)`/identity 使用不触发加载；
+- named path 在单 VLE 上由 VLE 自己组装路径；binder 为路径生成的匿名
+  `__anon_edge_*` 列表列带有 `edge_variable_internal=true`，如果没有表达式/
+  相关子计划/`__edge_unique` 观察，也置 `edge_list_unused=true`，physical 跳过
+  逐边加载并保留未使用列，EXPLAIN 显示 `edgeList=skipped`；
+- EXPLAIN/PROFILE 显示 `pathTopology=1`；`EUGRAPH_VLE_PATH_TOPOLOGY_OFF`
+  （非空）可关闭该优化做同二进制 A/B；
+- 计划遍历不完整（写算子/CALL 等未枚举字段）时保守回退完整 `PathValue`。
+
+### 路径节点属性谓词下推
+
+`MATCH path = ... WHERE ALL(n IN nodes(path)[1..-1] WHERE n.prop <op> constant)`
+（#36 第一阶段）即使路径满足上述拓扑化条件，让 Filter 在每个 path 上构建
+`nodes(path)` 并预取顶点属性，在 SF10 的 5M 路径级别仍然很贵。该形状按以下
+optimizer 归属实现：
+
+- **optimizer/analysis** `extractVarlenPathNodeFilter` 只读提取事实：VLE 已
+  `path_topology_only`，Filter 谓词恰好是 `ALL`，列表是直接的 `nodes(path)` 或
+  精确 `nodes(path)[1..-1]`，loop var 只读属性/id，且 `where` 不引用其他列；
+  返回 `where` 的独立副本、loop column index 与 scope（all / intermediate）；
+- **optimizer/rules** `PushVarlenPathNodeFilterRule` 在 Filter 的同一个 group 产出
+  等价候选：克隆 VLE，写入 optimizer-owned descriptor
+  `path_node_predicate` / `path_node_loop_column` /
+  `path_node_intermediate_only`，移除 Filter；`cost_cardinality_hint` 取原 Filter
+  group 的 LogProp cardinality，由 CBO 与原 Filter 候选比较，不在 physical 选策略；
+- **physical VLE** 只消费 descriptor：对每个 distinct 节点加载
+  VertexValue（labels/properties）并缓存一次谓词结果，在 DFS 扩展时剪掉不满足
+  `ALL` 的分支；`[1..-1]` 只检查真正的中间节点，`nodes(path)` 还检查起点/终点。
+  EXPLAIN/PROFILE 显示 `pathFilter=1`（配合 `pathTopology=1`）；无 Filter 残留；
+- 规则未选中或 `EUGRAPH_VLE_PATH_NODE_FILTER_OFF`（非空）时，原 Filter 保留，
+  拓扑化 quantifier 继续通过 evaluator 的按需 prefetch 正确执行，只是更慢；
+- 第一阶段的边界：只支持直接 `ALL`、直接 `nodes(path)` / `nodes(path)[1..-1]`、
+  不引用外部列、不含易变（volatile）函数、Filter 无其他残余合取；
+  `prune_unique_endpoints`、anchored/shortest path 形状不产候选。`#38` 的
+  pattern predicate（`EXISTS`）仍走原路径，不在本阶段扩大。
+- SF10 实测（AMD Ryzen 7 5825U，release server，两份 SF10 数据拷贝，
+  `--compute-threads 8 --storage-io-threads 4 --wt-cache-size-mb 2048 --wt-txn-sync none`，
+  3 warmup + 10 轮交替顺序，查询使用 `PROFILE`）：#36 的 `pathFilter` off
+  min/p50 为 **32.47s / 33.44s**，on 为 **7.98s / 8.09s**；两侧结果行一致，
+  `RETURN count(*)` 同为 5,011,522；on 侧冷首查 17.33s。历史完整 `PathValue`
+  基线（#407）为 389.2s。
+
+### 路径节点模式谓词恒真剪枝（#38 第二阶段）
+
+`ALL(p IN nodes(path)[1..-1] WHERE <pattern predicate>)` 里的 pattern predicate
+（`EXISTS((p)-[:R]-())` 等）在 binder 中会被
+`hoistQuantifierPatternPredicates` 提升为相关 `PatternComprehensionApply`：
+Filter 谓词变成 `size(lc) = size(nodes(path))`，右侧是
+`Aggregate(collect(true)) -> Filter(size(inner_lc) > 0) -> Apply(Unwind(nodes(path)), pattern)`。
+该 Apply 把 `path` 作为相关变量注入，导致 VLE 无法 `pathTopology`；同时每个路径节点
+都要执行一次 pattern 检查。
+
+当 VLE 路径本身保证每个被枚举节点都满足该 pattern 时，整个 Filter/Apply 是无条件
+恒真的。该剪枝按以下归属实现：
+
+- **optimizer/analysis** `proveVarlenPathPatternQuantifierTautology` 只读证明：
+  Filter 是顶层合取中的 `size(lc) = size(nodes(path))`，子节点是上述 hoisted shape；
+  VLE 是 forward 单 VLE、`path_handled_by_varlen`、非 shortest/anchored/bound-edge-list；
+  pattern 是单条固定长度 relationship，无节点/边属性或节点 label 约束，另一端点未被
+  外层绑定；VLE 的显式 edge label 集被 pattern 标签集覆盖（pattern 无类型时任意路径边
+  均可）；
+  - `nodes(path)` 全节点要求 `min_hops >= 1`（0-hop 路径只有锚点，不保证有边）；
+  - `nodes(path)[1..-1]` 允许 `min_hops >= 0`（0-hop 时切片为空，`ALL` 为空列表）；
+  - pattern 无向时任意 VLE 方向成立；pattern 有向时仅中间节点切片 + 有向 VLE 成立
+    （中间节点沿路径既有入边也有出边）；全节点或有向 pattern + 无向 VLE 回退；
+  - 所有路径节点/slot/内部 list 列都用 `SlotId` 校验，不按变量名/标签名/查询文本/固定 id
+    判断。
+- **optimizer/normalization** `PruneVarlenPathPatternQuantifierNormalization` 在 memo
+  前做确定性剪枝：用完整 `PlanRefIndex` 的 slot 级引用计数确认被删的内部 list 列只有
+  该合取一个消费者；删除该顶层合取，若没有残余 predicate 则把
+  `Filter(Apply(left,right))` 替换为 `Apply.left`，否则保留
+  `Filter(residual) -> Apply.left`。随后 `AnnotateVarlenPathTopology` 重新计算路径需求，
+  只有剩余引用安全时 VLE 才切到 `PathTopology`；path 被返回或被其他表达式观察时保持
+  完整 `PathValue`。该剪枝是无条件语义等价，不产生 CBO 候选，也不在 physical 判断。
+- **回退**：`WITH *`/`WITH DISTINCT *` 等会显式投影内部 list 列的计划因 slot 引用计数
+  不为 1 而保留原计划；标签不被 VLE 覆盖、全节点 0-hop、有向 pattern + 无向 VLE、
+  pattern 带节点/边约束、另一端点已绑定、PlanRefIndex 不完整等形状全部回退。
+  `EUGRAPH_VLE_PATH_PATTERN_QUANTIFIER_OFF`（非空）可强制关闭该剪枝做同二进制 A/B；
+- 生效计划不再有该 Filter/PatternComprehensionApply，EXPLAIN/PROFILE 显示
+  `pathTopology=1`（`path` 只剩 `length()` 消费者时）。
+- 验证（2026-12-23，AMD Ryzen 7 5825U，16 逻辑核，powersave 模式，release server，
+  `--compute-threads 8 --storage-io-threads 4 --wt-cache-size-mb 2048 --wt-txn-sync none`）：
+  - SF10 #38 原句 vs 等价无过滤句，plain query、3 warmup + 10 轮交错：原句
+    min/p50 **6.296s / 6.429s**，等价句 **6.218s / 6.442s**；两侧 10 行一致，
+    `RETURN count(*)` 同为 5,011,522；#428 记录的优化前原句为 **>180s cap**。
+  - SF1（`default` 库，id 8599）同一 binary 的 on/off 单次对照（off 用
+    `EUGRAPH_VLE_PATH_PATTERN_QUANTIFIER_OFF=1`；off 单次约 90s，未做多轮交错）：
+    on 0.281s（另一次 0.284s）、等价句 0.277s，off 89.734s；10 行一致。
+  - 回归：`optimizer_tests` 288/288、`query_executor_tests` 843/843、受影响 TCK
+    子集 1503 scenarios（1494 passed，9 个既有 property-ownership/show-indexes 失败）。
+
+## 唯一 endpoint 需求（DISTINCT 聚合）
+
+`MATCH (p1)-[:KNOWS*2..4]->(p2) RETURN count(DISTINCT p2)` 这类查询只消费
+endpoint 集合，不观察 path/edge；同一输入行内到达同一 endpoint 的多条路径对
+DISTINCT 聚合不可见。optimizer/analysis 的 `analyzeVarlenEndpointPrune` 产出只读
+资格 fact：VLE 是 bounded `min_hops >= 1`、`2 <= max_hops <= 64`、无
+shortestPath/bound-edge-list/prev-edge/OR-filter/inline edge-property-filter 的
+普通遍历，path/edge 输出没有表达式/相关子计划引用，且这些重复遍历行（只差
+path/edge 列）只经过**确定性、保持行数**的算子链（`Projection` / `Filter` /
+`Expand`）到达第一个 `Aggregate`；该 Aggregate 的所有聚合都是 DISTINCT、group
+key/aggregate 参数不含 volatile 函数。`count(DISTINCT c)` 的上游先做 LIKES Expand
+的形状（例如 SF10 #18/#19）因此可以直接在 VLE 内去重，不再把重复路径放大到下游。
+直接 child 的旧形状等价于中间链为空。中间链出现 `LIMIT`/`SKIP`/`TopN`/`Sort`/
+`Join`/`Apply`/`Distinct`/非 DISTINCT 聚合、volatile 表达式、path/edge 引用，或
+`PlanRefIndex.complete=false` 时拒绝。normalization
+`AnnotateVarlenEndpointPruneNormalization` 只消费该 fact 并写 optimizer-owned
+`BoundVarLenExpandOp.prune_unique_endpoints = true`；字段参与 clone/eq/hash。
+
+- physical VLE 对每个输入行输出每个可达 endpoint 一次，使用 per-node
+  full-expand-depth 状态保留 relationship-uniqueness（不是节点 visited set）；
+  路径/edge 列虽然仍在 schema 中，但在该需求下不可观察，保持未物化；
+- `max_hops` 有界是该 pruning 状态的前提；`count(*)`、链上非 DISTINCT 聚合、
+  per-hop `length(path)`、group-by path 等会观察路径多重性或路径列的查询保持全路径
+  枚举；
+- EXPLAIN/PROFILE 显示 `endpointPrune=1`；`EUGRAPH_VLE_ENDPOINT_PRUNE_OFF`（非空）
+  可关闭该 descriptor 做同二进制 A/B；
+- 该裁剪只删除“同一输入行、同一 endpoint 的 path-only 重复行”，不跨输入行去重，
+  因此 `MATCH (p1)-[:KNOWS*2]->(p2) RETURN p1.id, count(DISTINCT p2)` 仍按锚点
+  保留 endpoint 唯一性。
+
+### 验证（链式 endpoint prune，#18/#19）
+
+2026-12-24，AMD Ryzen 7 5825U（16 逻辑核，powersave），release server，
+`--compute-threads 8 --storage-io-threads 4 --wt-cache-size-mb 2048
+--wt-txn-sync none`；on/off 使用同一二进制和两份独立的 SF10 数据拷贝，3 轮
+warmup + 5 轮 on/off 交错：
+
+| 查询 | on min / p50 | off min / p50 | min 加速比 | 结果（两侧/Neo4j） |
+|---|---:|---:|---:|---:|
+| #18 `count(DISTINCT c)` after KNOWS*1..2 + LIKES | **12.223s / 12.552s** | 47.152s / 47.633s | **3.86×** | 537020 |
+| #19 同形（KNOWS*2） | **12.199s / 12.926s** | 47.320s / 48.775s | **3.88×** | 535286 |
+
+- on 侧 EXPLAIN/PROFILE：`endpointPrune=1`；#18 VLE rows 28854、下游 Expand rows
+  13033897、Aggregate self 3.49s；#19 VLE rows 28528、Expand rows 12965151、
+  Aggregate self 3.37s；off 侧无 `endpointPrune=1`，VLE 分别枚举 76022/74567 条路径；
+- 结果与 #412 同机 Neo4j 历史基线（#18 537020 / 11.3055s，#19 535286 / 11.5056s）
+  一致，on 侧为 Neo4j 的约 1.08× / 1.06×；feature 期望值 537021/535287 比两引擎实际
+  大 1（#410 已记录，未修改查询/期望值）；
+- 回归：`optimizer_tests` 290/290、`query_executor_tests` 857/857；
+  受影响 TCK 子集（`clauses/match`、`expressions/aggregation`、
+  `useCases/countingSubgraphMatches`、`tests/tck/features-eugraph`）595 scenarios
+  / 2631 steps，586 passed、9 failed；9 个失败均为既有 property-ownership /
+  show-indexes 失败，与本轮 #431 基线一致。
+
+## 根输入源点邻接批量预取（#430）
+
+`MATCH (c1:Comment)-[:REPLY_OF*1..5]->(c2:Comment) RETURN count(*)` 这类普通 VLE
+枚举从 label scan 接收大量根输入行；旧执行路径对每个根 source 单独调用一次
+`scanEdges`（cursor/IO dispatch 固定成本随源点数线性增长），而子节点邻接已经有
+`scanEdgesBatch` 预取。VLE 现在对 read-only 语句的普通枚举路径增加根源点邻接
+批量预取：
+
+- 仅当语句 `PlanContext::read_only` 为真、存在 source 列、且不是
+  `prune_unique_endpoints`/anchored/`dst_bound`/`edge_list_bound`/prev-edge/
+  source/destination OR-filter/`path_node_predicate` 等复杂形状时启用；写计划
+  保持逐源点扫描，避免提前预取跨越写语句的读窗口；
+- 按输入行窗口收集唯一、有效的根 `VertexId`（默认窗口
+  `EUGRAPH_VLE_ROOT_PREFETCH_ROWS=256`），用现有 `scanEdgesBatch` 按原 label/
+  direction 填充 `adjacency_cache`，并批量 `preloadDstLabels`；仅当窗口内有效源行
+  多于 1 时才执行批量预取，单源窗口回退逐源点扫描以避免批处理固定成本；随后逐行
+  DFS 从同一 cache 取邻接，保持每个源点的边顺序、路径多重性和输出顺序；
+- 预取窗口有界，避免下游早停（例如 LIMIT）迫使整个 label-scan chunk 提前读取；
+  批量扫描只改变访问调度，不改变计划形状、访问路径选择、join 或物化边界，也不做
+  跨语句/跨查询缓存或结果预计算；`adjacency_cache` 仍随 VLE operator/语句销毁；
+- `EUGRAPH_VLE_ROOT_PREFETCH_OFF`（非空）强制回退逐源点 `scanEdges` 做同二进制
+  A/B；EXPLAIN/PROFILE 显示 `rootPrefetch=1`，PROFILE 附带
+  `rootBatches`/`rootSources` 计数；
+- 验证（2026-12-23，AMD Ryzen 7 5825U，powersave，release server，8 compute /
+  4 storage IO / 2 GiB WT cache / `--wt-txn-sync none`；测量开始时 CPU scaling
+  ~65%、load ~2.6）：
+  - SF10 #29 同二进制 on/off：warmup 各一次 `PROFILE`，随后 plain 实测
+    **on 89.478s / off 193.972s**（约 2.17×），两边结果都是
+    `count(*)=15,736,278`；
+  - PROFILE（warmup）on：VLE self **87.292s**，`wtSearchNear=23,949,473`、
+    `wtSearch=6,787,648`、`ioDispatches=2,256,745`，`rootPrefetch=1`、
+    `rootBatches=85,413`、`rootSources=21,865,475`；off：VLE self **199.009s**、
+    `ioDispatches=30,737,121`，`wtSearchNear`/`wtSearch` 不变；
+  - 回归：`optimizer_tests` 288/288、`query_executor_tests` 855/855；受影响 TCK
+    子集 643 scenarios（634 passed，9 个既有 property-ownership/show-indexes 失败）。
+- 标准 LDBC SNB Interactive 21 条的 SF0.1/SF1（on/off/Neo4j）与 SF10（on/Neo4j）
+  回归检查见 [SF0.1](../../../benchmark/ldbc-snb-sf0.1-comparison.md)、
+  [SF1](../../../benchmark/ldbc-snb-sf1-comparison.md)、
+  [SF10](../../../benchmark/ldbc-snb-sf10-comparison.md)；单源守卫后该 21 条只有
+  `short-2` 实际执行预取（SF10 profile `rootSources=10`），其余 VLE 查询
+  `rootBatches=0`，on/off 差异在噪声内。
+### 分组 endpoint DISTINCT 的冗余消除（#431）
+
+endpoint-pruned VLE 的每个 `(anchor, endpoint)` 对已经唯一；若 Aggregate 的 group
+key 通过 PUBLIC unique index 唯一确定一侧 VLE 变量，并且该 unique index 的列由
+`required` 属性或声明的主键保证非空，则同一组内另一侧变量也不再重复，
+`count(DISTINCT other_side)` 等价于 `count(other_side)`。
+只读判定由 `optimizer/analysis/varlen_endpoint_distinct.*` 的
+`analyzeVarlenEndpointDistinct` 产出 `VarlenEndpointDistinctFact`（哪些 aggregate
+item 可以去 DISTINCT）；normalization
+`PruneRedundantVarlenEndpointDistinctNormalization` 只消费该 fact 并应用改写，
+在 `AnnotateVarlenEndpointPruneNormalization` 之后执行，只处理：
+
+- endpoint-pruned VLE 的直接 Aggregate child；
+- VLE 输入是 **plain label scan**（普通 label scan 每个顶点只输出一次；带
+  index-value 的 scan 可能因重复值放大输入，不作为唯一性事实）；
+- group key 覆盖了源端或目的端标签上某个 PUBLIC unique index 的全部列，且这些列
+  非空。这里的 unique index 事实来自 catalog，不按标签名/属性名/固定 id 特判；
+- 聚合是 `count(DISTINCT x)`，`x` 是 VLE 的另一侧变量、不是 `internal` 聚合。
+
+不满足任一条件（无唯一索引、索引列可为空且不是主键、group key 未覆盖索引列、
+VLE 输入不是 plain label scan、其它聚合/表达式）时完全不改计划。`DISTINCT`
+不是被跳过，而是由上述函数依赖 + endpoint pair 唯一性证明为冗余；因此结果保持
+相同。EXPLAIN 上可见 Aggregate 从 `count DISTINCT(...)` 变为 `count(...)`，VLE
+仍显示 `endpointPrune=1`；`EUGRAPH_VLE_GROUPED_DISTINCT_OFF`（非空）可关闭该
+normalization 做同二进制 A/B。
+
+### 验证（#431）
+
+- SF1 #14 同二进制 on/off（`EUGRAPH_VLE_GROUPED_DISTINCT_OFF` 切换；3 warmup +
+  5 轮交错）：on min/p50 **7.417s / 7.455s**、off min/p50 **13.052s / 13.237s**，
+  on/off 为 **1.76× / 1.78×**；两侧 10 行完全一致。单次 PROFILE：on wall 8.89s、
+  Aggregate self 1.83s、`queryMemPeak=4.04MB`；off wall 12.13s、Aggregate self
+  6.39s、`queryMemPeak=571.32MB`。on 计划 `Aggregate(aggs=[count(p2)])`，off
+  计划 `aggs=[count DISTINCT(p2)]`；两侧 VLE 均为 `endpointPrune=1`。
+- SF0.1 21 条 on/off：21/21 结果行数一致；complex-14 25.35/26.94ms vs
+  24.98/27.13ms（噪声内），其余查询差异在噪声/亚毫秒级。
+- SF10 #14 单次 PROFILE on（off 基线见 #431：>600s、2.7GB distinct-set spill）：
+  wall **271.17s**，VLE rows **111,805,934**；VLE self 63.15s、
+  ProjectionExtract self 127.27s、Aggregate self 80.73s；`queryMemPeak=28.12MB`，
+  `spillPeakBytes=0`。>600s DNF 已消除，但 VLE/PE/Aggregate 仍是后续优化对象。
+- 定向回归：`VarLenExpandGroupedDistinctPrunesUniqueGroupKey` 覆盖重复同名顶点
+  （group by `id` 必须触发，group by `name` 不得触发）、VLE endpoint prune、
+  on/off 结果逐行一致；normalization 单测覆盖无索引/非主键/非唯一输入/非 count
+  等回退。
+- 全量回归：`optimizer_tests` **289/289**、`query_executor_tests` **856/856**
+  （2026-12-23）。
+- 受影响 TCK 子集（`clauses/match`、`expressions/aggregation`、
+  `useCases/countingSubgraphMatches`、`tests/tck/features-eugraph`）595 scenarios：
+  **586 passed**，9 个既有 property-ownership/show-indexes 失败。
 
 ## c9 order-driven early stop（case study）
 
