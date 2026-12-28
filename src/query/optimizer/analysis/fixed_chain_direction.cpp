@@ -89,6 +89,14 @@ std::optional<FixedChainDirectionFact> analyzeFixedChainDirection(Memo& memo, Gr
         if (expands.back()->src_variable != scan->variable)
             return std::nullopt;
 
+        // Keep this candidate to multi-hop chains: for a single Expand the
+        // destination-bound and edge-scan candidates already own the plan
+        // choice, and reversing one step adds a schema-restoring Project with
+        // no general win. A reversed single-hop Expand can also scan a much
+        // broader neighbor label before applying its label filter.
+        if (expands.size() < 2)
+            return std::nullopt;
+
         const catalog::Catalog* catalog = memo.getCatalog();
         if (catalog == nullptr)
             return std::nullopt;

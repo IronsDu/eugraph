@@ -946,7 +946,7 @@ bound-dst Expand 的 `wtSearchNear` 为 **4,466,850**（self 约 1.65 s），修
 
 ## Fixed-chain 目的端锚定候选（#408/#445）
 
-`GenerateFixedChainDestinationAnchor` 处理线性固定长度 Expand 链（含单跳）：
+`GenerateFixedChainDestinationAnchor` 处理线性固定长度 Expand 链（至少两跳）：
 起点必须是单一 plain `LabelScan`；每条 Expand 都是有向、显式边类型、单一目的
 标签且绑定/slot 唯一；目的标签顶点数必须小于源标签顶点数。规则只生成等价
 CBO 候选，不强制替换：
@@ -1018,13 +1018,12 @@ parser 生成的 `'Label' IN labels(v)`（即 `v:Label`），等价于把它写�
 - 这是与 inline label 等价的语义规范化，不参与 CBO 选择；
   `EUGRAPH_LABEL_PREDICATE_PUSHDOWN_OFF` 关闭。
 
-### 单跳反向 Expand 候选
+### 单跳固定链不生成反向候选
 
-`GenerateFixedChainDestinationAnchor` 现包含单跳候选（仍要求源端是单一标签
-LabelScan，且目的标签顶点数更小）。未标注源端点不生成反向候选：现有 CBO 对
-`AllNodeScan` 的固定估计会让它无法胜出，同时会放大与 label 谓词下推组合的搜索
-空间；这类形状由 full-edge-scan 覆盖。资格守卫使用现有 `Catalog::getVertexCount`，
-未新增统计；根 `Project` 继续恢复 binder 输出列序/slot。
+单跳链保留 binder 方向，不生成目的端反向候选。单跳反转没有中间节点来摊薄
+成本，且目的端标签过滤可能先扫描大量非匹配邻居；实测会把部分正向单跳计划
+拖慢约 2–3×。#445/#448 的 full-edge-scan、WHERE label 下推和 LIMIT 早停
+不依赖该候选：SF1 关键查询开启/关闭固定链锚定时计划完全相同。
 `EUGRAPH_FIXED_CHAIN_ANCHOR_OFF` 继续作为 A/B/回退开关。
 
 ### 普通 Expand 消费 LIMIT hint
