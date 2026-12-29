@@ -379,8 +379,11 @@ RUN 只负责把查询编译成算子流水线并返回 `fields`；真正的结�
 - **Windows 启停生命周期**：启动中途失败时，先在 primary EventBase 上停止接收并等待已注册
   回调确认 `acceptStopped()`，再释放 callback/退出循环（避免队列中的通知打到已释放对象）；
   `stop()` 在同一把锁下关闭接收并快照活动连接，迟到连接由所属 worker EventBase 直接关闭；
-  `acceptStopped()` 超时的 listener 状态保留在进程级容器中，避免 EventBase 停止后析构
-  `AsyncServerSocket`。
+  在途消息用随异步任务传递的 RAII guard 计数，`stop()` 初始等 5s 后记录剩余数量并继续等待
+  所有完成回调退出（含 `abandonStream(true)`）才停止 EventBase 循环，避免完成回调投递到已停止
+  循环造成连接/会话泄漏；`acceptStopped()` 超时的 listener 状态保留在进程级容器中，避免
+  EventBase 停止后析构 `AsyncServerSocket`。bookmark 生成器按值捕获共享原子计数器，晚到
+  COMMIT 在 server 停止/析构后仍可安全生成单调 bookmark。
 
 **为什么难发现**：耗尽时间只取决于"每次执行的字节数"，与查询语义无关。
 实测（64 KiB 缓冲）：`RETURN 1`（约 78 B/次）在第 **~840** 次断开，

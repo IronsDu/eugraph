@@ -1075,6 +1075,23 @@ std::vector<uint8_t> makePullMessage(int64_t n) {
     return wrapBoltChunked(enc.release());
 }
 
+std::vector<uint8_t> makeBeginMessage() {
+    using eugraph::service::bolt::packstream::Encoder;
+    using eugraph::service::bolt::tags::BEGIN;
+    Encoder enc;
+    enc.writeStructHeader(BEGIN, 1);
+    enc.writeDictHeader(0);
+    return wrapBoltChunked(enc.release());
+}
+
+std::vector<uint8_t> makeCommitMessage() {
+    using eugraph::service::bolt::packstream::Encoder;
+    using eugraph::service::bolt::tags::COMMIT;
+    Encoder enc;
+    enc.writeStructHeader(COMMIT, 0);
+    return wrapBoltChunked(enc.release());
+}
+
 std::vector<uint8_t> recvChunkedBoltMessage(TestSocket fd) {
     std::vector<uint8_t> out;
     while (true) {
@@ -1325,6 +1342,248 @@ TEST_F(RpcIntegrationTest, BoltServerStopDrainsInFlightQuery) {
     expectPeerClosed(active);
     closeTestSocket(active);
     server.setPullStartedHookForTest({});
+}
+
+TEST_F(RpcIntegrationTest, BoltServerStopWithAcceptAndMessageDrainTimeout) {
+    using eugraph::service::bolt::tags::RECORD;
+    using eugraph::service::bolt::tags::SUCCESS;
+
+    const uint16_t port = findFreeLoopbackPort();
+    ASSERT_NE(port, 0u);
+    service::bolt::BoltServer server(*graph_service_, port, 2, std::chrono::milliseconds(0));
+    server.setAcceptStoppedDelayForTest(std::chrono::milliseconds(100));
+    server.setMessageDrainTimeoutForTest(std::chrono::milliseconds(50));
+
+    struct PauseState {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool entered = false;
+        bool release = false;
+    };
+    const auto pause = std::make_shared<PauseState>();
+    server.setPullStartedHookForTest([pause]() {
+        std::unique_lock<std::mutex> lock(pause->mu);
+        pause->entered = true;
+        pause->cv.notify_all();
+        pause->cv.wait_for(lock, std::chrono::seconds(10), [&]() { return pause->release; });
+    });
+
+    struct FinishState {
+        std::mutex mu;
+        std::condition_variable cv;
+        int count = 0;
+    };
+    const auto finished = std::make_shared<FinishState>();
+    server.setMessageFinishedHookForTest([finished]() {
+        std::lock_guard<std::mutex> lock(finished->mu);
+        ++finished->count;
+        finished->cv.notify_all();
+    });
+
+    struct QueueState {
+        std::mutex mu;
+        std::condition_variable cv;
+        int count = 0;
+    };
+    const auto queued = std::make_shared<QueueState>();
+    server.setQueuedMessageHookForTest([queued]() {
+        std::lock_guard<std::mutex> lock(queued->mu);
+        ++queued->count;
+        queued->cv.notify_all();
+    });
+
+    ASSERT_NO_THROW(server.start());
+    const TestSocket active = connectLoopback(port);
+    ASSERT_NE(active, kInvalidTestSocket);
+    ASSERT_TRUE(sendBoltHandshake51(active));
+
+    const auto hello = makeHelloMessage();
+    ASSERT_TRUE(sendAll(active, hello.data(), hello.size()));
+    const auto hello_response = recvChunkedBoltMessage(active);
+    ASSERT_GE(hello_response.size(), 2u);
+    EXPECT_EQ(hello_response[1], SUCCESS);
+
+    const auto run = makeRunMessage("UNWIND range(1, 5000000) AS x RETURN x");
+    ASSERT_TRUE(sendAll(active, run.data(), run.size()));
+    const auto run_response = recvChunkedBoltMessage(active);
+    ASSERT_GE(run_response.size(), 2u);
+    EXPECT_EQ(run_response[1], SUCCESS);
+
+    {
+        std::unique_lock<std::mutex> lock(finished->mu);
+        ASSERT_TRUE(finished->cv.wait_for(lock, std::chrono::seconds(5), [&]() { return finished->count >= 2; }));
+        finished->count = 0;
+    }
+
+    const auto pull = makePullMessage(-1);
+    ASSERT_TRUE(sendAll(active, pull.data(), pull.size()));
+    {
+        std::unique_lock<std::mutex> lock(pause->mu);
+        ASSERT_TRUE(pause->cv.wait_for(lock, std::chrono::seconds(5), [&]() { return pause->entered; }));
+    }
+
+    const auto queued_run = makeRunMessage("RETURN 424242 AS q");
+    ASSERT_TRUE(sendAll(active, queued_run.data(), queued_run.size()));
+    {
+        std::unique_lock<std::mutex> lock(queued->mu);
+        ASSERT_TRUE(queued->cv.wait_for(lock, std::chrono::seconds(5), [&]() { return queued->count >= 1; }));
+    }
+
+    std::thread stopper([&]() { server.stop(); });
+    const auto timeout_deadline = Clock::now() + std::chrono::seconds(5);
+    while (!(server.stopTimedOut() && server.messageDrainTimedOut()) && Clock::now() < timeout_deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    EXPECT_TRUE(server.stopTimedOut());
+    EXPECT_TRUE(server.messageDrainTimedOut());
+    EXPECT_EQ(server.pendingMessageCountForTest(), 1u);
+
+    {
+        std::lock_guard<std::mutex> lock(pause->mu);
+        pause->release = true;
+    }
+    pause->cv.notify_all();
+    stopper.join();
+
+    EXPECT_EQ(server.pendingMessageCountForTest(), 0u);
+    {
+        std::lock_guard<std::mutex> lock(finished->mu);
+        EXPECT_EQ(finished->count, 1);
+    }
+    const auto live_deadline = Clock::now() + std::chrono::seconds(2);
+    while (server.liveConnectionCountForTest() != 0 && Clock::now() < live_deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    EXPECT_EQ(server.liveConnectionCountForTest(), 0u);
+    expectPeerClosed(active);
+    closeTestSocket(active);
+
+    // Same server object must restart and stop idle without a drain timeout.
+    server.setPullStartedHookForTest({});
+    server.setQueuedMessageHookForTest({});
+    server.setAcceptStoppedDelayForTest(std::chrono::milliseconds(0));
+    ASSERT_NO_THROW(server.start());
+    const TestSocket fd = connectLoopback(port);
+    ASSERT_NE(fd, kInvalidTestSocket);
+    ASSERT_TRUE(sendBoltHandshake51(fd));
+    ASSERT_TRUE(sendAll(fd, hello.data(), hello.size()));
+    const auto hello2 = recvChunkedBoltMessage(fd);
+    ASSERT_GE(hello2.size(), 2u);
+    EXPECT_EQ(hello2[1], SUCCESS);
+    const auto simple_run = makeRunMessage("RETURN 1 AS x");
+    ASSERT_TRUE(sendAll(fd, simple_run.data(), simple_run.size()));
+    const auto run2 = recvChunkedBoltMessage(fd);
+    ASSERT_GE(run2.size(), 2u);
+    EXPECT_EQ(run2[1], SUCCESS);
+    ASSERT_TRUE(sendAll(fd, pull.data(), pull.size()));
+    const auto record = recvChunkedBoltMessage(fd);
+    ASSERT_GE(record.size(), 2u);
+    EXPECT_EQ(record[1], RECORD);
+    const auto success = recvChunkedBoltMessage(fd);
+    ASSERT_GE(success.size(), 2u);
+    EXPECT_EQ(success[1], SUCCESS);
+    closeBoltConnection(fd);
+    const auto idle_deadline = Clock::now() + std::chrono::seconds(2);
+    while ((server.pendingMessageCountForTest() != 0 || server.liveConnectionCountForTest() != 0) &&
+           Clock::now() < idle_deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_EQ(server.pendingMessageCountForTest(), 0u);
+    ASSERT_EQ(server.liveConnectionCountForTest(), 0u);
+
+    server.setMessageFinishedHookForTest({});
+    const auto idle_stop_begin = Clock::now();
+    ASSERT_NO_THROW(server.stop());
+    EXPECT_LT(Clock::now() - idle_stop_begin, std::chrono::seconds(1));
+    EXPECT_FALSE(server.messageDrainTimedOut());
+    EXPECT_EQ(server.pendingMessageCountForTest(), 0u);
+}
+
+TEST_F(RpcIntegrationTest, BoltServerStopSlowCommitUsesSharedBookmark) {
+    using eugraph::service::bolt::tags::RECORD;
+    using eugraph::service::bolt::tags::SUCCESS;
+
+    const uint16_t port = findFreeLoopbackPort();
+    ASSERT_NE(port, 0u);
+    service::bolt::BoltServer server(*graph_service_, port, 2);
+    server.setMessageDrainTimeoutForTest(std::chrono::milliseconds(50));
+
+    struct PauseState {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool entered = false;
+        bool release = false;
+    };
+    const auto pause = std::make_shared<PauseState>();
+    server.setCommitStartedHookForTest([pause]() {
+        std::unique_lock<std::mutex> lock(pause->mu);
+        pause->entered = true;
+        pause->cv.notify_all();
+        pause->cv.wait_for(lock, std::chrono::seconds(10), [&]() { return pause->release; });
+    });
+
+    ASSERT_NO_THROW(server.start());
+    const TestSocket fd = connectLoopback(port);
+    ASSERT_NE(fd, kInvalidTestSocket);
+    ASSERT_TRUE(sendBoltHandshake51(fd));
+
+    const auto hello = makeHelloMessage();
+    ASSERT_TRUE(sendAll(fd, hello.data(), hello.size()));
+    const auto hello_response = recvChunkedBoltMessage(fd);
+    ASSERT_GE(hello_response.size(), 2u);
+    EXPECT_EQ(hello_response[1], SUCCESS);
+
+    const auto begin = makeBeginMessage();
+    ASSERT_TRUE(sendAll(fd, begin.data(), begin.size()));
+    const auto begin_response = recvChunkedBoltMessage(fd);
+    ASSERT_GE(begin_response.size(), 2u);
+    EXPECT_EQ(begin_response[1], SUCCESS);
+
+    const auto run = makeRunMessage("RETURN 1 AS x");
+    ASSERT_TRUE(sendAll(fd, run.data(), run.size()));
+    const auto run_response = recvChunkedBoltMessage(fd);
+    ASSERT_GE(run_response.size(), 2u);
+    EXPECT_EQ(run_response[1], SUCCESS);
+
+    const auto pull = makePullMessage(-1);
+    ASSERT_TRUE(sendAll(fd, pull.data(), pull.size()));
+    const auto record = recvChunkedBoltMessage(fd);
+    ASSERT_GE(record.size(), 2u);
+    EXPECT_EQ(record[1], RECORD);
+    const auto pull_success = recvChunkedBoltMessage(fd);
+    ASSERT_GE(pull_success.size(), 2u);
+    EXPECT_EQ(pull_success[1], SUCCESS);
+
+    const auto pending_deadline = Clock::now() + std::chrono::seconds(2);
+    while (server.pendingMessageCountForTest() != 0 && Clock::now() < pending_deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_EQ(server.pendingMessageCountForTest(), 0u);
+
+    const uint64_t prior_bookmark = server.nextBookmark();
+    const auto commit = makeCommitMessage();
+    ASSERT_TRUE(sendAll(fd, commit.data(), commit.size()));
+    {
+        std::unique_lock<std::mutex> lock(pause->mu);
+        ASSERT_TRUE(pause->cv.wait_for(lock, std::chrono::seconds(5), [&]() { return pause->entered; }));
+    }
+
+    std::thread stopper([&]() { server.stop(); });
+    const auto timeout_deadline = Clock::now() + std::chrono::seconds(5);
+    while (!server.messageDrainTimedOut() && Clock::now() < timeout_deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    EXPECT_TRUE(server.messageDrainTimedOut());
+
+    {
+        std::lock_guard<std::mutex> lock(pause->mu);
+        pause->release = true;
+    }
+    pause->cv.notify_all();
+    stopper.join();
+
+    EXPECT_EQ(server.pendingMessageCountForTest(), 0u);
+    const auto live_deadline = Clock::now() + std::chrono::seconds(2);
+    while (server.liveConnectionCountForTest() != 0 && Clock::now() < live_deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    EXPECT_EQ(server.liveConnectionCountForTest(), 0u);
+    EXPECT_EQ(server.nextBookmark(), prior_bookmark + 2);
+    closeTestSocket(fd);
 }
 
 TEST_F(RpcIntegrationTest, BoltServerStartRollbackWaitsForAcceptCallbacks) {

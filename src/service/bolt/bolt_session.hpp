@@ -44,6 +44,10 @@ public:
     void setPullStartedHookForTest(std::function<void()> hook) {
         pull_started_hook_for_test_ = std::move(hook);
     }
+    /// Test hook: called on the compute thread when a COMMIT starts executing.
+    void setCommitStartedHookForTest(std::function<void()> hook) {
+        commit_started_hook_for_test_ = std::move(hook);
+    }
 #endif
 
     /// Lets the owning connection tell a running PULL that the client is gone, so
@@ -180,6 +184,7 @@ private:
     std::shared_ptr<const std::atomic<bool>> connection_closed_;
 #if defined(_WIN32)
     std::function<void()> pull_started_hook_for_test_;
+    std::function<void()> commit_started_hook_for_test_;
 #endif
     /// Re-armed after RESET; shared with the running statement so an out-of-band
     /// RESET can cancel it before the queued RESET message is handled.

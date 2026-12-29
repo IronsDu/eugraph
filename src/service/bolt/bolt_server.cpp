@@ -63,6 +63,10 @@ BoltConnection::BoltConnection(folly::AsyncSocket::UniquePtr socket, service::Gr
 }
 
 BoltConnection::~BoltConnection() {
+#if defined(_WIN32)
+    if (live_connections_counter_)
+        live_connections_counter_->fetch_sub(1, std::memory_order_relaxed);
+#endif
     spdlog::debug("[bolt] connection destroyed");
 }
 
@@ -274,6 +278,10 @@ void BoltConnection::processMessage() {
                     session_.requestCancel();
                 }
                 pending_messages_.push_back(std::move(message));
+#if defined(_WIN32)
+                if (queued_message_hook_for_test_)
+                    queued_message_hook_for_test_();
+#endif
             } else {
                 dispatchMessage(std::move(message));
             }
@@ -313,8 +321,10 @@ void BoltConnection::processMessage() {
 void BoltConnection::dispatchMessage(std::vector<uint8_t> message) {
     message_processing_ = true;
 #if defined(_WIN32)
-    if (pending_messages_counter_)
-        pending_messages_counter_->fetch_add(1, std::memory_order_relaxed);
+    PendingMessageGuard pending_guard(message_drain_tracker_);
+#else
+    struct NoopPendingGuard {};
+    NoopPendingGuard pending_guard;
 #endif
     auto self = shared_from_this();
 
@@ -340,40 +350,70 @@ void BoltConnection::dispatchMessage(std::vector<uint8_t> message) {
                 co_return self->session_.makeFailureFor(e);
             }
         });
-    std::move(task)
-        .scheduleOn(std::move(compute_ka))
-        .start()
-        .via(socket_->getEventBase())
-        .thenTry([self](folly::Try<std::vector<uint8_t>>&& result) {
-            std::vector<uint8_t> response;
-            if (result.hasValue()) {
-                response = std::move(result.value());
-            } else if (result.hasException()) {
-                spdlog::error("[bolt] async message failed: {}", result.exception().what());
-            }
-            self->finishMessage(std::move(response));
-        });
+    try {
+        std::move(task)
+            .scheduleOn(std::move(compute_ka))
+            .start()
+            .via(socket_->getEventBase())
+            .thenTry(
+                [self, pending_guard = std::move(pending_guard)](folly::Try<std::vector<uint8_t>>&& result) mutable {
+                    std::vector<uint8_t> response;
+                    if (result.hasValue()) {
+                        response = std::move(result.value());
+                    } else if (result.hasException()) {
+                        spdlog::error("[bolt] async message failed: {}", result.exception().what());
+                    }
+                    try {
+                        self->finishMessage(std::move(response));
+                    } catch (const std::exception& e) {
+                        spdlog::error("[bolt] message completion failed: {}", e.what());
+                        self->message_processing_ = false;
+                        self->pending_messages_.clear();
+                        self->session_.abandonStream(true);
+                        self->closeConnection();
+                    }
+                });
+    } catch (...) {
+        message_processing_ = false;
+        pending_messages_.clear();
+        session_.abandonStream(true);
+        closeConnection();
+        throw;
+    }
 }
 
 void BoltConnection::finishMessage(std::vector<uint8_t> response) {
 #if defined(_WIN32)
-    if (pending_messages_counter_)
-        pending_messages_counter_->fetch_sub(1, std::memory_order_relaxed);
+    auto notify_finished = [this]() {
+        if (message_finished_hook_for_test_)
+            message_finished_hook_for_test_();
+    };
 #endif
     if (phase_ == Phase::CLOSED) {
         // The socket is gone and the in-flight message has just finished, so no
         // coroutine is running: this is the safe moment to drop the stream. Both
         // this and closeConnection() run on the EventBase thread, so
-        // message_processing_ needs no synchronisation.
+        // message_processing_ needs no synchronisation. The pending guard is
+        // released by the completion callback after this returns, so the drain
+        // count decrements only after the stream has been abandoned.
+        pending_messages_.clear();
         message_processing_ = false;
         session_.abandonStream(true);
+#if defined(_WIN32)
+        notify_finished();
+#endif
         return;
     }
 
     if (session_.isClosed()) {
         if (!response.empty())
             sendResponse(std::move(response));
+        pending_messages_.clear();
+        message_processing_ = false;
         closeConnection();
+#if defined(_WIN32)
+        notify_finished();
+#endif
         return;
     }
 
@@ -385,6 +425,9 @@ void BoltConnection::finishMessage(std::vector<uint8_t> response) {
         pending_messages_.pop_front();
         dispatchMessage(std::move(next));
     }
+#if defined(_WIN32)
+    notify_finished();
+#endif
 }
 
 void BoltConnection::sendResponse(std::vector<uint8_t> data) {
@@ -455,6 +498,7 @@ void BoltConnection::closeConnection() {
         return;
     phase_ = Phase::CLOSED;
     message_accumulator_.clear();
+    pending_messages_.clear();
     // Let a PULL that is still draining a result notice that nobody is listening.
     if (closed_) {
         closed_->store(true, std::memory_order_relaxed);
@@ -670,7 +714,8 @@ BoltServer::BoltServer(service::GraphService& service, uint16_t port, size_t io_
                                   ? std::chrono::milliseconds::zero()
                                   : accept_stopped_timeout) {
 #if defined(_WIN32)
-    pending_messages_counter_ = std::make_shared<std::atomic<size_t>>(0);
+    message_drain_tracker_ = std::make_shared<MessageDrainTracker>();
+    live_connections_counter_ = std::make_shared<std::atomic<size_t>>(0);
 #endif
 }
 
@@ -752,7 +797,7 @@ void BoltServer::preserveOrClearListeners(bool preserve_on_timeout) {
 void BoltServer::start() {
     if (running_.exchange(true))
         return;
-    stop_timed_out_ = false;
+    stop_timed_out_.store(false, std::memory_order_relaxed);
 
 #if defined(_WIN32)
     bool any_thread_started = false;
@@ -827,7 +872,7 @@ void BoltServer::start() {
             // until those callbacks confirm stopped before releasing them;
             // otherwise a queued notification can fire into a freed callback.
             const bool all_accept_stopped = waitForAcceptCallbacksStopped(registered_callbacks);
-            stop_timed_out_ = !all_accept_stopped;
+            stop_timed_out_.store(!all_accept_stopped, std::memory_order_relaxed);
             if (all_accept_stopped)
                 releaseListenerResourcesOnPrimary();
             terminateAndJoinListenerThreads();
@@ -872,6 +917,7 @@ void BoltServer::stop() {
         return;
 
 #if defined(_WIN32)
+    message_drain_timed_out_.store(false, std::memory_order_relaxed);
     // Atomically stop accepting and snapshot connections: a connection already
     // dispatched to a worker (including one delayed by a timeout) either lands
     // in this snapshot and is closed on its EventBase, or observes
@@ -885,36 +931,63 @@ void BoltServer::stop() {
     }
 
     bool all_accept_stopped = true;
-    if (!listeners_.empty() && listeners_.front() && listeners_.front()->evb) {
+    const bool has_primary_listener =
+        !listeners_.empty() && listeners_.front() && listeners_.front()->evb && listeners_.front()->socket;
+    if (has_primary_listener) {
         auto* primary = listeners_.front()->evb.get();
         primary->runInEventBaseThreadAndWait([this]() {
             if (!listeners_.empty() && listeners_.front()->socket)
                 listeners_.front()->socket->stopAccepting();
         });
+    }
+
+    // Ask every connection EventBase to close socket / drop queued messages /
+    // request cancellation. Posting (not AndWait) keeps the acceptStopped wait
+    // after it from being delayed by a slow accept callback on the same loop;
+    // we still wait for every posted close below before draining messages.
+    std::vector<std::shared_ptr<folly::Baton<>>> close_batons;
+    close_batons.reserve(conns.size());
+    for (auto& conn : conns) {
+        if (!conn)
+            continue;
+        if (!conn->connection_event_base_) {
+            conn->server_ = nullptr;
+            continue;
+        }
+        auto done = std::make_shared<folly::Baton<>>();
+        conn->connection_event_base_->runInEventBaseThread([conn, done]() {
+            conn->server_ = nullptr;
+            conn->closeConnection();
+            done->post();
+        });
+        close_batons.push_back(std::move(done));
+    }
+
+    if (has_primary_listener) {
         all_accept_stopped = waitForAcceptCallbacksStopped(listeners_.size());
         // Only release callbacks/socket before stopping the loops once every
         // callback reported stopped; a timed-out callback may still be invoked.
         if (all_accept_stopped)
             releaseListenerResourcesOnPrimary();
     }
-    stop_timed_out_ = !all_accept_stopped;
+    stop_timed_out_.store(!all_accept_stopped, std::memory_order_relaxed);
 
-    for (auto& conn : conns) {
-        if (!conn->connection_event_base_)
-            continue;
-        conn->connection_event_base_->runInEventBaseThreadAndWait([conn]() {
-            conn->server_ = nullptr;
-            conn->closeConnection();
-        });
-    }
-    if (pending_messages_counter_) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (pending_messages_counter_->load(std::memory_order_relaxed) > 0 &&
-               std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    for (auto& done : close_batons)
+        done->wait();
+
+    // Wait for every in-flight message's completion callback to run and finish
+    // its cleanup before stopping any EventBase loop. If the initial window
+    // expires (for example acceptStopped + a slow compute task both timed out),
+    // log and keep the loops alive until the count actually reaches zero rather
+    // than leaking completion callbacks on a dead EventBase.
+    if (message_drain_tracker_) {
+        if (!message_drain_tracker_->waitForZero(message_drain_timeout_)) {
+            message_drain_timed_out_.store(true, std::memory_order_relaxed);
+            spdlog::error("[bolt] {} in-flight message(s) did not finish within {}ms during shutdown; waiting for "
+                          "cleanup",
+                          message_drain_tracker_->count(), message_drain_timeout_.count());
+            message_drain_tracker_->waitForZero();
         }
-        if (const size_t remaining = pending_messages_counter_->load(std::memory_order_relaxed); remaining > 0)
-            spdlog::error("[bolt] {} in-flight message(s) did not finish within 5s during shutdown", remaining);
     }
 
     terminateAndJoinListenerThreads();
@@ -971,10 +1044,19 @@ void BoltServer::handleAccepted(folly::NetworkSocket fd, const folly::SocketAddr
     auto conn = std::make_shared<BoltConnection>(std::move(async_socket), service_);
     conn->server_ = this;
 #if defined(_WIN32)
-    conn->pending_messages_counter_ = pending_messages_counter_;
+    conn->message_drain_tracker_ = message_drain_tracker_;
+    conn->message_finished_hook_for_test_ = message_finished_hook_for_test_;
+    conn->queued_message_hook_for_test_ = queued_message_hook_for_test_;
+    conn->live_connections_counter_ = live_connections_counter_;
+    if (conn->live_connections_counter_)
+        conn->live_connections_counter_->fetch_add(1, std::memory_order_relaxed);
     conn->session_.setPullStartedHookForTest(pull_started_hook_for_test_);
+    conn->session_.setCommitStartedHookForTest(commit_started_hook_for_test_);
 #endif
-    conn->setBookmarkGenerator([this]() { return nextBookmark(); });
+    // Capture the shared counter, not `this`: a late compute completion may
+    // still generate a bookmark after the server is stopping or destroyed.
+    auto bookmark_counter = bookmark_counter_;
+    conn->setBookmarkGenerator([bookmark_counter]() { return bookmark_counter->fetch_add(1) + 1; });
     conn->setBoltPort(port_);
 #if defined(_WIN32)
     if (accepted_connection_hook_for_test_)

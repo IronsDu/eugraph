@@ -900,6 +900,10 @@ folly::coro::Task<std::vector<uint8_t>> BoltSession::handleCommit() {
     if (state_ != SessionState::TX_READY) {
         co_return makeFailure("ProtocolError", "Unexpected COMMIT in current state");
     }
+#if defined(_WIN32)
+    if (commit_started_hook_for_test_)
+        commit_started_hook_for_test_();
+#endif
 
     if (explicit_txn_) {
         bool committed = false;
