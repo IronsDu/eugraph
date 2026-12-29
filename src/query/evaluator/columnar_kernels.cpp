@@ -349,20 +349,41 @@ void genericSubBatch(const Column& left, const Column& right, Column& result, si
     }
 }
 
+/// Dispatch Duration × numeric for both generic and temporal kernels. Integer
+/// factors stay int64_t so hard cases use the checked 128-bit implementation
+/// instead of losing precision through double (e.g. 1s * 9007199254740993).
+bool tryMultiplyDuration(const Value& lv, const Value& rv, Value& out) {
+    if (std::holds_alternative<DurationValue>(lv)) {
+        const auto& dur = std::get<DurationValue>(lv);
+        if (const auto* factor = std::get_if<int64_t>(&rv)) {
+            out = Value(mulDuration(dur, *factor));
+            return true;
+        }
+        if (const auto* factor = std::get_if<double>(&rv)) {
+            out = Value(mulDuration(dur, *factor));
+            return true;
+        }
+    } else if (std::holds_alternative<DurationValue>(rv)) {
+        const auto& dur = std::get<DurationValue>(rv);
+        if (const auto* factor = std::get_if<int64_t>(&lv)) {
+            out = Value(mulDuration(dur, *factor));
+            return true;
+        }
+        if (const auto* factor = std::get_if<double>(&lv)) {
+            out = Value(mulDuration(dur, *factor));
+            return true;
+        }
+    }
+    return false;
+}
+
 void genericMulBatch(const Column& left, const Column& right, Column& result, size_t count) {
     for (size_t i = 0; i < count; ++i) {
         Value lv = left.getValue(i);
         Value rv = right.getValue(i);
-        if (std::holds_alternative<DurationValue>(lv) && std::holds_alternative<double>(rv)) {
-            result.setValue(i, Value(mulDuration(std::get<DurationValue>(lv), std::get<double>(rv))));
-        } else if (std::holds_alternative<double>(lv) && std::holds_alternative<DurationValue>(rv)) {
-            result.setValue(i, Value(mulDuration(std::get<DurationValue>(rv), std::get<double>(lv))));
-        } else if (std::holds_alternative<DurationValue>(lv) && std::holds_alternative<int64_t>(rv)) {
-            result.setValue(
-                i, Value(mulDuration(std::get<DurationValue>(lv), static_cast<double>(std::get<int64_t>(rv)))));
-        } else if (std::holds_alternative<int64_t>(lv) && std::holds_alternative<DurationValue>(rv)) {
-            result.setValue(
-                i, Value(mulDuration(std::get<DurationValue>(rv), static_cast<double>(std::get<int64_t>(lv)))));
+        Value product;
+        if (tryMultiplyDuration(lv, rv, product)) {
+            result.setValue(i, std::move(product));
         } else if (std::holds_alternative<int64_t>(lv) && std::holds_alternative<int64_t>(rv)) {
             result.setValue(i, Value(detail::checkedMul(std::get<int64_t>(lv), std::get<int64_t>(rv))));
         } else {
@@ -1093,47 +1114,10 @@ void temporalMulBatch(const Column& left, const Column& right, Column& result, s
     for (size_t i = 0; i < count; ++i) {
         Value lv = left.getValue(i);
         Value rv = right.getValue(i);
-        bool got = false;
-        bool use_double = false;
-        double dbl_factor = 0;
-        int64_t int_factor = 0;
-
-        // Try Duration * number
-        if (std::holds_alternative<DurationValue>(lv)) {
-            if (std::holds_alternative<int64_t>(rv)) {
-                int_factor = std::get<int64_t>(rv);
-                got = true;
-            } else if (std::holds_alternative<double>(rv)) {
-                dbl_factor = std::get<double>(rv);
-                use_double = true;
-                got = true;
-            }
-            if (got) {
-                if (use_double)
-                    result.setValue(i, Value(mulDuration(std::get<DurationValue>(lv), dbl_factor)));
-                else
-                    result.setValue(i, Value(mulDuration(std::get<DurationValue>(lv), int_factor)));
-                continue;
-            }
-        }
-
-        // Try number * Duration
-        if (std::holds_alternative<DurationValue>(rv)) {
-            if (std::holds_alternative<int64_t>(lv)) {
-                int_factor = std::get<int64_t>(lv);
-                got = true;
-            } else if (std::holds_alternative<double>(lv)) {
-                dbl_factor = std::get<double>(lv);
-                use_double = true;
-                got = true;
-            }
-            if (got) {
-                if (use_double)
-                    result.setValue(i, Value(mulDuration(std::get<DurationValue>(rv), dbl_factor)));
-                else
-                    result.setValue(i, Value(mulDuration(std::get<DurationValue>(rv), int_factor)));
-                continue;
-            }
+        Value product;
+        if (tryMultiplyDuration(lv, rv, product)) {
+            result.setValue(i, std::move(product));
+            continue;
         }
 
         // Not a Duration operation: fall back to generic numeric multiplication

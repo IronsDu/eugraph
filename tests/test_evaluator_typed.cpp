@@ -5,7 +5,9 @@
 #include <memory>
 
 #include "common/types/query_error.hpp"
+#include "common/types/temporal_value.hpp"
 #include "query/dataset/data_chunk.hpp"
+#include "query/evaluator/columnar_kernels.hpp"
 #include "query/evaluator/expression_evaluator.hpp"
 #include "query/function/function_registry.hpp"
 #include "query/function/scalar/endpoint_ref_function.hpp"
@@ -1344,4 +1346,95 @@ TEST(EvaluatorTypedKernelTest, ListComprehensionTypedLoopColumnAndFilteredProjec
     EXPECT_EQ(std::get<int64_t>(result.elements.back().value), 300);
     for (const auto& elem : result.elements)
         EXPECT_FALSE(isNull(elem.value));
+}
+
+TEST(ColumnarKernelDurationMul, GenericAndTemporalKeepInt64FactorPrecision) {
+    constexpr int64_t kExactFactor = 9007199254740993LL;
+    auto duration = [](int64_t seconds, int64_t nanos = 0) {
+        DurationValue d;
+        d.seconds = seconds;
+        d.nanos = nanos;
+        return d;
+    };
+    auto build = [&](bool swap) {
+        Column left = Column::flat(BoundTypeKind::ANY, 8);
+        Column right = Column::flat(BoundTypeKind::ANY, 8);
+        auto set = [&](size_t row, Value l, Value r) {
+            if (swap) {
+                left.setValue(row, std::move(r));
+                right.setValue(row, std::move(l));
+            } else {
+                left.setValue(row, std::move(l));
+                right.setValue(row, std::move(r));
+            }
+        };
+        set(0, Value(duration(1)), Value(kExactFactor));
+        set(1, Value(duration(1, 900'000'000)), Value(int64_t{-2}));
+        set(2, Value(duration(2, 900'000'000)), Value(1.5));
+        set(3, Value(DurationValue{}), Value(int64_t{0}));
+        set(4, Value(duration(5)), Value(std::monostate{}));
+        left.setNull(5);
+        right.setNull(5);
+        set(6, Value(int64_t{7}), Value(std::string{"x"}));
+        set(7, Value(duration(2, 500'000'000)), Value(int64_t{2}));
+        return std::make_pair(std::move(left), std::move(right));
+    };
+
+    auto check = [&](auto&& kernel) {
+        for (bool swap : {false, true}) {
+            auto [left, right] = build(swap);
+            Column result = Column::flat(BoundTypeKind::ANY, 8);
+            kernel(left, right, result, 8);
+            {
+                const auto& d = std::get<DurationValue>(result.getValue(0));
+                EXPECT_EQ(d.seconds, kExactFactor);
+                EXPECT_EQ(d.nanos, 0);
+            }
+            {
+                const auto& d = std::get<DurationValue>(result.getValue(1));
+                EXPECT_EQ(d.seconds, -4);
+                EXPECT_EQ(d.nanos, 200'000'000);
+            }
+            {
+                const auto& d = std::get<DurationValue>(result.getValue(2));
+                EXPECT_EQ(d.seconds, 4);
+                EXPECT_EQ(d.nanos, 350'000'000);
+            }
+            {
+                const auto& d = std::get<DurationValue>(result.getValue(3));
+                EXPECT_EQ(d.seconds, 0);
+                EXPECT_EQ(d.nanos, 0);
+            }
+            EXPECT_TRUE(isNull(result.getValue(4)));
+            EXPECT_TRUE(isNull(result.getValue(5)));
+            EXPECT_TRUE(isNull(result.getValue(6)));
+            {
+                const auto& d = std::get<DurationValue>(result.getValue(7));
+                EXPECT_EQ(d.seconds, 5);
+                EXPECT_EQ(d.nanos, 0);
+            }
+        }
+    };
+    check(detail::genericMulBatch);
+    check(detail::temporalMulBatch);
+
+    for (bool swap : {false, true}) {
+        Column left = Column::flat(BoundTypeKind::ANY, 1);
+        Column right = Column::flat(BoundTypeKind::ANY, 1);
+        Value dur = Value(duration(int64_t{1} << 60));
+        Value huge = Value(int64_t{1} << 60);
+        if (swap) {
+            left.setValue(0, std::move(huge));
+            right.setValue(0, std::move(dur));
+        } else {
+            left.setValue(0, std::move(dur));
+            right.setValue(0, std::move(huge));
+        }
+        using KernelFn = void (*)(const Column&, const Column&, Column&, size_t);
+        for (KernelFn kernel :
+             {static_cast<KernelFn>(detail::genericMulBatch), static_cast<KernelFn>(detail::temporalMulBatch)}) {
+            Column result = Column::flat(BoundTypeKind::ANY, 1);
+            EXPECT_THROW(kernel(left, right, result, 1), QueryException);
+        }
+    }
 }

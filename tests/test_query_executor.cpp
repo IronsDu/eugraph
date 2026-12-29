@@ -10406,6 +10406,49 @@ TEST_F(QueryExecutorTest, TemporalDurationIntegerMultiplicationWideAndBoundary) 
     EXPECT_EQ(temporalRepr(*executor_, "duration({seconds: -3, nanoseconds: 500000000}) * -2"), "PT5S");
 }
 
+TEST_F(QueryExecutorTest, TemporalDurationAnyMultiplicationKeepsInt64Factor) {
+    const std::string dur1 = "(CASE WHEN true THEN duration({seconds: 1}) END)";
+    const std::string dur19 = "(CASE WHEN true THEN duration({seconds: 1, nanoseconds: 900000000}) END)";
+    const std::string dur29 = "(CASE WHEN true THEN duration({seconds: 2, nanoseconds: 900000000}) END)";
+    auto expect_duration = [&](const std::string& left, const std::string& right, int64_t seconds, int64_t nanos) {
+        for (bool swapped : {false, true}) {
+            const std::string expr = swapped ? right + " * " + left : left + " * " + right;
+            auto result = execSync(*executor_, "RETURN " + expr + " AS d");
+            ASSERT_TRUE(result.error.empty()) << result.error;
+            ASSERT_EQ(result.rows.size(), 1u);
+            ASSERT_TRUE(std::holds_alternative<DurationValue>(result.rows[0][0]));
+            const auto& d = std::get<DurationValue>(result.rows[0][0]);
+            EXPECT_EQ(d.seconds, seconds) << expr;
+            EXPECT_EQ(d.nanos, nanos) << expr;
+        }
+    };
+
+    // 2^53 + 1 is not exactly representable as double; ANY x ANY must keep the
+    // int64 factor and route through mulDuration(DurationValue, int64_t).
+    expect_duration(dur1, "(CASE WHEN true THEN 9007199254740993 END)", 9007199254740993LL, 0);
+    expect_duration(dur19, "(CASE WHEN true THEN -2 END)", -4, 200'000'000);
+    expect_duration(dur29, "(CASE WHEN true THEN 1.5 END)", 4, 350'000'000);
+    expect_duration(dur1, "(CASE WHEN true THEN 0 END)", 0, 0);
+
+    for (bool swapped : {false, true}) {
+        const std::string huge = "(CASE WHEN true THEN 1152921504606846976 END)";
+        const std::string huge_dur = "(CASE WHEN true THEN duration({seconds: 1152921504606846976}) END)";
+        const std::string expr = swapped ? huge + " * " + huge_dur : huge_dur + " * " + huge;
+        auto result = execSync(*executor_, "RETURN " + expr + " AS d");
+        EXPECT_FALSE(result.error.empty());
+        EXPECT_NE(result.error.find("out of range"), std::string::npos) << result.error;
+    }
+
+    for (bool swapped : {false, true}) {
+        const std::string null_factor = "(CASE WHEN true THEN null END)";
+        const std::string expr = swapped ? null_factor + " * " + dur1 : dur1 + " * " + null_factor;
+        auto result = execSync(*executor_, "RETURN " + expr + " AS d");
+        ASSERT_TRUE(result.error.empty()) << result.error;
+        ASSERT_EQ(result.rows.size(), 1u);
+        EXPECT_TRUE(std::holds_alternative<std::monostate>(result.rows[0][0]));
+    }
+}
+
 TEST_F(QueryExecutorTest, TemporalDurationOrderingMatchesNeo4j) {
     // ORDER BY 按"近似长度"比较：1 个月 = 365.2425/12 天 = 30 天 + 37'746 秒（neo4j 的取值，
     // 此前按整 30 天算，P1Y 会被排到 P365D 前面）；长度还必须按 128 位算，否则极值 duration
