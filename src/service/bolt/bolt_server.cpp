@@ -326,31 +326,31 @@ void BoltConnection::dispatchMessage(std::vector<uint8_t> message) {
     struct NoopPendingGuard {};
     NoopPendingGuard pending_guard;
 #endif
-    auto self = shared_from_this();
-
-    // Run BoltSession/query evaluation on the graph compute pool so the
-    // socket EventBase stays free for other connections. Responses and
-    // per-connection bookkeeping are marshalled back to this socket's
-    // EventBase via SemiFuture::via.
-    folly::Executor* compute = service_.computeExecutor();
-    folly::Executor* fallback = socket_->getEventBase();
-    if (!compute)
-        compute = fallback;
-    folly::Executor::KeepAlive<> compute_ka = compute;
-
-    auto task = folly::coro::co_invoke(
-        [self, message = std::move(message)]() mutable -> folly::coro::Task<std::vector<uint8_t>> {
-            try {
-                co_return co_await self->session_.processMessage(message.data(), message.size());
-            } catch (const packstream::DecodeError& e) {
-                spdlog::error("[bolt] decode error: {}", e.what());
-                co_return self->session_.makeFailure("ProtocolError", e.what());
-            } catch (const std::exception& e) {
-                spdlog::error("[bolt] session error: {}", e.what());
-                co_return self->session_.makeFailureFor(e);
-            }
-        });
     try {
+        auto self = shared_from_this();
+
+        // Run BoltSession/query evaluation on the graph compute pool so the
+        // socket EventBase stays free for other connections. Responses and
+        // per-connection bookkeeping are marshalled back to this socket's
+        // EventBase via SemiFuture::via.
+        folly::Executor* compute = service_.computeExecutor();
+        folly::Executor* fallback = socket_->getEventBase();
+        if (!compute)
+            compute = fallback;
+        folly::Executor::KeepAlive<> compute_ka = compute;
+
+        auto task = folly::coro::co_invoke(
+            [self, message = std::move(message)]() mutable -> folly::coro::Task<std::vector<uint8_t>> {
+                try {
+                    co_return co_await self->session_.processMessage(message.data(), message.size());
+                } catch (const packstream::DecodeError& e) {
+                    spdlog::error("[bolt] decode error: {}", e.what());
+                    co_return self->session_.makeFailure("ProtocolError", e.what());
+                } catch (const std::exception& e) {
+                    spdlog::error("[bolt] session error: {}", e.what());
+                    co_return self->session_.makeFailureFor(e);
+                }
+            });
         std::move(task)
             .scheduleOn(std::move(compute_ka))
             .start()
@@ -956,8 +956,14 @@ void BoltServer::stop() {
         }
         auto done = std::make_shared<folly::Baton<>>();
         conn->connection_event_base_->runInEventBaseThread([conn, done]() {
-            conn->server_ = nullptr;
-            conn->closeConnection();
+            try {
+                conn->server_ = nullptr;
+                conn->closeConnection();
+            } catch (const std::exception& e) {
+                spdlog::error("[bolt] closeConnection failed during shutdown: {}", e.what());
+            } catch (...) {
+                spdlog::error("[bolt] closeConnection failed during shutdown");
+            }
             done->post();
         });
         close_batons.push_back(std::move(done));
@@ -1055,8 +1061,7 @@ void BoltServer::handleAccepted(folly::NetworkSocket fd, const folly::SocketAddr
 #endif
     // Capture the shared counter, not `this`: a late compute completion may
     // still generate a bookmark after the server is stopping or destroyed.
-    auto bookmark_counter = bookmark_counter_;
-    conn->setBookmarkGenerator([bookmark_counter]() { return bookmark_counter->fetch_add(1) + 1; });
+    conn->setBookmarkGenerator(makeBookmarkGenerator());
     conn->setBoltPort(port_);
 #if defined(_WIN32)
     if (accepted_connection_hook_for_test_)

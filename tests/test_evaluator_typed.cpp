@@ -1386,22 +1386,22 @@ TEST(ColumnarKernelDurationMul, GenericAndTemporalKeepInt64FactorPrecision) {
             Column result = Column::flat(BoundTypeKind::ANY, 8);
             kernel(left, right, result, 8);
             {
-                const auto& d = std::get<DurationValue>(result.getValue(0));
+                const DurationValue d = std::get<DurationValue>(result.getValue(0));
                 EXPECT_EQ(d.seconds, kExactFactor);
                 EXPECT_EQ(d.nanos, 0);
             }
             {
-                const auto& d = std::get<DurationValue>(result.getValue(1));
+                const DurationValue d = std::get<DurationValue>(result.getValue(1));
                 EXPECT_EQ(d.seconds, -4);
                 EXPECT_EQ(d.nanos, 200'000'000);
             }
             {
-                const auto& d = std::get<DurationValue>(result.getValue(2));
+                const DurationValue d = std::get<DurationValue>(result.getValue(2));
                 EXPECT_EQ(d.seconds, 4);
                 EXPECT_EQ(d.nanos, 350'000'000);
             }
             {
-                const auto& d = std::get<DurationValue>(result.getValue(3));
+                const DurationValue d = std::get<DurationValue>(result.getValue(3));
                 EXPECT_EQ(d.seconds, 0);
                 EXPECT_EQ(d.nanos, 0);
             }
@@ -1409,7 +1409,7 @@ TEST(ColumnarKernelDurationMul, GenericAndTemporalKeepInt64FactorPrecision) {
             EXPECT_TRUE(isNull(result.getValue(5)));
             EXPECT_TRUE(isNull(result.getValue(6)));
             {
-                const auto& d = std::get<DurationValue>(result.getValue(7));
+                const DurationValue d = std::get<DurationValue>(result.getValue(7));
                 EXPECT_EQ(d.seconds, 5);
                 EXPECT_EQ(d.nanos, 0);
             }

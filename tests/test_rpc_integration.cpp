@@ -1254,6 +1254,16 @@ TEST_F(RpcIntegrationTest, BoltWebSocketHandshakeRejectsUnsupportedVersion) {
     EXPECT_NO_THROW(server.stop());
 }
 
+TEST_F(RpcIntegrationTest, BoltServerBookmarkGeneratorOutlivesServer) {
+    auto server = std::make_unique<service::bolt::BoltServer>(*graph_service_, 0, 1);
+    auto generator = server->makeBookmarkGenerator();
+    const uint64_t first = server->nextBookmark();
+    EXPECT_EQ(generator(), first + 1);
+    const uint64_t last = generator();
+    server.reset();
+    EXPECT_EQ(generator(), last + 1);
+}
+
 #if defined(_WIN32)
 
 TEST_F(RpcIntegrationTest, BoltServerRepeatedStartPortConflictAndActiveConnectionStop) {

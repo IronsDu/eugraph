@@ -284,6 +284,13 @@ public:
         return bookmark_counter_->fetch_add(1) + 1;
     }
 
+    /// Returns a generator sharing the same atomic bookmark state as
+    /// nextBookmark(); safe to call after this server is destroyed.
+    std::function<uint64_t()> makeBookmarkGenerator() const {
+        auto counter = bookmark_counter_;
+        return [counter]() { return counter->fetch_add(1) + 1; };
+    }
+
     /// Validator for browser WebSocket Origins. An empty validator accepts all
     /// origins (the historical behaviour); eugraph-server installs a loopback +
     /// explicit allow-list policy.
