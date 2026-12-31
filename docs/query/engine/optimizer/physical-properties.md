@@ -46,7 +46,7 @@ LIMIT 3
 已完成：
 
 - `analysis/order_analysis.*`：column/property OrderKey、sort/index order、schema containment；
-- `analysis/physical_properties.*`：`inputReqdProp` / `findPhysProp`；
+- `physical_model/physical_properties.*`：`inputReqdProp` / `findPhysProp`（经 `PhysicalOpDescriptor` 注册表派发）；
 - Winner exact（required property key）+ `getWinner`；`getSatisfyingWinner` 已删除；
 - O_INPUTS 在 child 无 exact winner 时请求一次 child context；
 - Sort normal/pass-through 双候选，删除 `childGroupProvidesOrder` gate；

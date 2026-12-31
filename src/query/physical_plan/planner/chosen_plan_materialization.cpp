@@ -8,30 +8,22 @@ namespace eugraph {
 namespace compute {
 
 // Materialize a ChosenPlan tree into a fresh BoundLogicalOperator tree by
-// cloning each node's source op and recursively attaching materialized
-// children through LogicalOpDescriptor::attach_children.
+// cloning each node's source op, forwarding typed physical strategy payloads
+// into lowering context, and recursively attaching materialized children
+// through LogicalOpDescriptor::attach_children.
 //
-// Enricher / PropertyExtract nodes only carry CBO physical properties
-// (enrich_output, tags, build side). They are not executable and are skipped;
-// their enrich_output is intentionally NOT folded into the logical tree.
-// Property demand is collected uniformly by optimizer/extraction from the
-// expression tree, so lowering consumes an immutable logical tree and the
-// CBO enforcer does not become a second lowering channel.
+// Property demand and LateMaterialize boundaries are computed uniformly by the
+// SlotId-based optimizer/extraction pipeline from the materialized tree.
 binder::BoundLogicalOperator materializeChosen(const optimizer::ChosenPlan& chosen, PlanContext& ctx) {
-    if (chosen.tag == optimizer::PhysicalOpTag::VertexEnrich || chosen.tag == optimizer::PhysicalOpTag::EdgeEnrich ||
-        chosen.tag == optimizer::PhysicalOpTag::PathEnrich ||
-        chosen.tag == optimizer::PhysicalOpTag::VertexPropertyExtract ||
-        chosen.tag == optimizer::PhysicalOpTag::EdgePropertyExtract ||
-        chosen.tag == optimizer::PhysicalOpTag::PathPropertyExtract) {
-        return materializeChosen(*chosen.children[0], ctx);
-    }
-
     binder::BoundLogicalOperator result = optimizer::cloneBoundLogicalOperator(chosen.op);
+
     // Physical descriptor → logical lowering annotation. The RBO path does not
     // have a ChosenPlan and keeps the default (false).
     if (auto* sort = std::get_if<std::unique_ptr<binder::BoundSortOp>>(&result); sort && *sort) {
-        (*sort)->input_ordered = chosen.input_ordered;
-        (*sort)->input_ordered_prefix = chosen.input_ordered_prefix;
+        if (const auto* sp = chosen.payloadAs<optimizer::SortPayload>()) {
+            (*sort)->input_ordered = (sp->mode == optimizer::SortStreamMode::FullStreaming);
+            (*sort)->input_ordered_prefix = (sp->mode == optimizer::SortStreamMode::PrefixStreaming);
+        }
     }
 
     if (!chosen.children.empty()) {
@@ -46,17 +38,21 @@ binder::BoundLogicalOperator materializeChosen(const optimizer::ChosenPlan& chos
 
     if (auto* probe_join = std::get_if<std::unique_ptr<binder::BoundIndexProbeJoinOp>>(&result);
         probe_join && *probe_join) {
-        ctx.chosen_probe_join_build_left[probe_join->get()] = chosen.build_left;
+        const auto* build = chosen.payloadAs<optimizer::HashBuildPayload>();
+        ctx.chosen_probe_join_build_left[probe_join->get()] = build != nullptr && build->build_left;
     }
     if (auto* sj = std::get_if<std::unique_ptr<binder::BoundSemiJoinOp>>(&result); sj && *sj) {
-        if (chosen.exists_probe)
-            ctx.chosen_exists_probes[sj->get()] = *chosen.exists_probe;
+        if (const auto* probe = chosen.payloadAs<optimizer::ExistsProbeDesc>())
+            ctx.chosen_exists_probes[sj->get()] = *probe;
     }
     if (auto* join = std::get_if<std::unique_ptr<binder::BoundBinaryJoinOp>>(&result); join && *join) {
-        ctx.chosen_join_attrs[join->get()] = PlanContext::ChosenJoinAttr{chosen.tag, chosen.build_left};
+        const auto* build = chosen.payloadAs<optimizer::HashBuildPayload>();
+        ctx.chosen_join_attrs[join->get()] =
+            PlanContext::ChosenJoinAttr{chosen.tag, build != nullptr && build->build_left};
     }
     if (auto* vle = std::get_if<std::unique_ptr<binder::BoundVarLenExpandOp>>(&result); vle && *vle) {
-        ctx.chosen_varlen_batch[vle->get()] = chosen.batch_shortest_path;
+        const auto* vle_payload = chosen.payloadAs<optimizer::VarLenExpandPayload>();
+        ctx.chosen_varlen_batch[vle->get()] = vle_payload != nullptr && vle_payload->batch_shortest_path;
     }
     return result;
 }

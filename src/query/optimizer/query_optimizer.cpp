@@ -2,7 +2,6 @@
 #include "common/config/env_vars.hpp"
 
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
-#include "query/optimizer/analysis/requirement_collector.hpp"
 #include "query/optimizer/framework/cbo.hpp"
 #include "query/optimizer/normalization/plan_normalizations.hpp"
 #include "query/optimizer/rules/logical/decorrelate_left_join_count.hpp"
@@ -86,15 +85,10 @@ std::unique_ptr<ChosenPlan> QueryOptimizer::optimize(binder::BoundLogicalPlan& p
 
     auto root_gid = memo_.copyIn(plan.root);
 
-    // CBO: root physical property carries the query's required materialisation.
-    // The binder has only recorded semantic references; this is the Cascades
-    // required-physical-property side of property demand.
-    VarRequirements root_reqs;
-    if (catalog != nullptr)
-        root_reqs = collectOpRequirements(plan.root, catalog, /*query_output=*/true);
-    PhysProp root_prop;
-    root_prop.setMaterializations(std::move(root_reqs));
-    Context root_ctx(std::move(root_prop), Cost::infinity());
+    // CBO: optimize under the unconstrained root physical property (PhysProp{}).
+    // Property materialization & LateMaterialize boundaries are decided cleanly
+    // by the SlotId-based optimizer/extraction pipeline after CBO extraction.
+    Context root_ctx(PhysProp{}, Cost::infinity());
     int root_ctx_id = memo_.addContext(std::move(root_ctx));
 
     TaskQueue queue;
@@ -123,11 +117,9 @@ std::unique_ptr<ChosenPlan> QueryOptimizer::optimize(binder::BoundLogicalPlan& p
     if (!chosen)
         spdlog::debug("[optimizer] no CBO winner; using RBO logical plan");
 
-    // Always populate plan.root as RBO fallback. The RBO tree is not inside
-    // the Enricher mechanism, so apply the binder's property demand to it
-    // explicitly; the CBO chosen path gets this through PhysProp/PropertyExtract.
+    // Always populate plan.root as RBO fallback. Both CBO and RBO trees flow
+    // through the unified SlotId-based optimizer/extraction pipeline.
     plan.root = memo_.copyOut(root_gid, PhysProp{});
-    // TODO experiment: no fallback property pushdown
     return chosen;
 }
 

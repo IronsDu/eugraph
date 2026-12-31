@@ -1,4 +1,3 @@
-#include "query/optimizer/analysis/requirement_collector.hpp"
 #include "query/optimizer/framework/chosen_plan.hpp"
 #include "query/optimizer/framework/logical_op_descriptor.hpp"
 #include "query/optimizer/framework/memo.hpp"
@@ -354,10 +353,6 @@ template <size_t Index> LogicalOpDescriptor makeDescriptorForIndex() {
                                            const catalog::Catalog* catalog) -> double {
         LogPropDeriver deriver(catalog);
         return deriver.deriveCandidateCardinality(op, group_lp, input_cards);
-    };
-    desc.collect_requirements = [](const binder::BoundLogicalOperator& op,
-                                   const catalog::Catalog* catalog) -> VarRequirements {
-        return collectOpRequirements(op, catalog);
     };
     return desc;
 }

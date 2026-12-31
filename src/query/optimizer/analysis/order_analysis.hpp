@@ -1,7 +1,6 @@
 #pragma once
 
 #include "query/catalog/catalog.hpp"
-#include "query/optimizer/framework/cost_model.hpp"
 #include "query/optimizer/framework/log_prop.hpp"
 #include "query/optimizer/framework/order_key.hpp"
 #include "query/planner/bound_logical_plan_fwd.hpp"
@@ -34,15 +33,6 @@ std::vector<OrderKey> indexAccessorOrder(const LabelDef& label, const LabelDef::
 /// child's provided key at that position.
 std::vector<OrderKey> sortKeysOf(const binder::BoundSortOp& sort, const std::vector<OrderKey>* child_order = nullptr,
                                  const binder::SlotSemanticMap* semantics = nullptr);
-
-/// True for operators whose output is the input rows in the same order: the
-/// parent's required order can be passed to the (left/anchor) input.
-bool isOrderPreservingTag(PhysicalOpTag tag);
-
-/// True for joins/expands where the left/anchor side is streamed per row and
-/// its order survives. HashJoin is handled separately because its probe side
-/// depends on build_left.
-bool isLeftOrderPreservingJoinTag(PhysicalOpTag tag);
 
 /// Whether every order key's slot is present in the input schema. Used by
 /// InputReqdProp's `possible` check: an operator cannot promise order on a

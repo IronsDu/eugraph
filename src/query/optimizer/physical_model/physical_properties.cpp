@@ -1,6 +1,6 @@
-#include "query/optimizer/analysis/physical_properties.hpp"
-#include "query/catalog/catalog.hpp"
+#include "query/optimizer/physical_model/physical_properties.hpp"
 
+#include "query/catalog/catalog.hpp"
 #include "query/optimizer/analysis/order_analysis.hpp"
 #include "query/optimizer/framework/chosen_plan.hpp"
 #include "query/optimizer/framework/memo.hpp"
@@ -10,12 +10,45 @@
 #include "query/planner/logical_plan/operator/bound_label_scan_op.hpp"
 #include "query/planner/logical_plan/operator/bound_project_op.hpp"
 #include "query/planner/logical_plan/operator/bound_sort_op.hpp"
+
 #include <cstdlib>
 
 namespace eugraph {
 namespace optimizer {
 
 namespace {
+
+bool isOrderPreservingTag(PhysicalOpTag tag) {
+    switch (tag) {
+    case PhysicalOpTag::Filter:
+    case PhysicalOpTag::Project:
+    case PhysicalOpTag::Limit:
+    case PhysicalOpTag::Skip:
+    case PhysicalOpTag::PathBuild:
+    case PhysicalOpTag::Expand:
+    case PhysicalOpTag::VarLenExpand:
+    case PhysicalOpTag::MultiExpand:
+    case PhysicalOpTag::PatternComprehensionApply:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool isLeftOrderPreservingJoinTag(PhysicalOpTag tag) {
+    switch (tag) {
+    case PhysicalOpTag::NestedLoopJoin:
+    case PhysicalOpTag::CrossProduct:
+    case PhysicalOpTag::LeftJoin:
+    case PhysicalOpTag::SemiJoin:
+    case PhysicalOpTag::IndexJoin:
+    case PhysicalOpTag::IndexProbeJoin:
+    case PhysicalOpTag::CorrelatedVertexProbe:
+        return true;
+    default:
+        return false;
+    }
+}
 
 std::vector<OrderKey> sortKeysOfSource(const binder::BoundLogicalOperator& source, const Memo& memo) {
     const auto* sort = std::get_if<std::unique_ptr<binder::BoundSortOp>>(&source);
@@ -121,9 +154,14 @@ std::vector<OrderKey> projectInputOrder(const binder::BoundProjectOp& project, c
     return result;
 }
 
+bool hashBuildLeft(const PhysicalExpr& phys) {
+    const auto* build = phys.payloadAs<HashBuildPayload>();
+    return build != nullptr && build->build_left;
+}
+
 int probeInput(const PhysicalExpr& phys) {
     // HashJoin output follows the probe side. build_left=true => probe=right.
-    return phys.build_left ? 1 : 0;
+    return hashBuildLeft(phys) ? 1 : 0;
 }
 
 } // namespace
@@ -134,16 +172,18 @@ InputPropResult PhysicalProperties::inputReqdProp(const PhysicalExpr& phys, cons
     const auto required_order = required.order();
 
     if (phys.tag == PhysicalOpTag::Sort) {
-        if (!phys.sort_streaming && !phys.sort_prefix_streaming)
+        const auto* sp = phys.payloadAs<SortPayload>();
+        const SortStreamMode mode = sp != nullptr ? sp->mode : SortStreamMode::Full;
+        if (mode == SortStreamMode::Full)
             return result; // normal Sort accepts any child order
-        if (phys.sort_prefix_streaming && phys.sort_prefix_unchecked)
+        if (mode == SortStreamMode::PrefixStreaming && sp->prefix_unchecked)
             return result; // rule-verified probe order; no second order search
         auto keys = sortKeysOfSource(phys.source, memo);
         if (keys.empty()) {
             result.possible = false;
             return result;
         }
-        if (phys.sort_prefix_streaming)
+        if (mode == SortStreamMode::PrefixStreaming)
             keys.resize(1);
         if (input_no != 0 || !orderKeysInSchema(keys, input_lp, memo.getSlotSemantics())) {
             result.possible = false;
@@ -210,7 +250,6 @@ InputPropResult PhysicalProperties::inputReqdProp(const PhysicalExpr& phys, cons
 PhysProp PhysicalProperties::findPhysProp(const PhysicalExpr& phys, const std::vector<const PhysProp*>& input_props,
                                           const Memo& memo) {
     PhysProp provided;
-    provided.setMaterializations(phys.output_mat);
     std::vector<OrderKey> order;
     switch (phys.tag) {
     case PhysicalOpTag::IndexScan:
@@ -224,7 +263,7 @@ PhysProp PhysicalProperties::findPhysProp(const PhysicalExpr& phys, const std::v
         // anchor (left) is the build side. With the probe as build, the join
         // output follows the anchor and must not claim the probe order.
         const auto* probe_join = std::get_if<std::unique_ptr<binder::BoundIndexProbeJoinOp>>(&phys.source);
-        if (phys.build_left && probe_join != nullptr && *probe_join && memo.getCatalog() != nullptr) {
+        if (hashBuildLeft(phys) && probe_join != nullptr && *probe_join && memo.getCatalog() != nullptr) {
             const auto& probe = (*probe_join)->probe;
             if (probe.index_id != 0 && probe.target_slot_id != binder::INVALID_SLOT_ID &&
                 probe.target_label_ids.size() == 1 && !probe.index_property_name.empty()) {
@@ -275,24 +314,36 @@ PhysProp PhysicalProperties::findPhysProp(const PhysicalExpr& phys, const std::v
 }
 
 void PhysicalProperties::applyPostExtractSortFallback(ChosenPlan& plan, const Memo& memo) {
-    if (plan.tag != PhysicalOpTag::Sort || plan.input_ordered || std::getenv("EUGRAPH_INDEX_ORDER_OFF") != nullptr ||
-        plan.children.empty()) {
+    if (plan.tag != PhysicalOpTag::Sort || std::getenv("EUGRAPH_INDEX_ORDER_OFF") != nullptr || plan.children.empty()) {
+        return;
+    }
+    const auto* existing = plan.payloadAs<SortPayload>();
+    if (existing != nullptr && existing->mode == SortStreamMode::FullStreaming) {
         return;
     }
     const auto* sort = std::get_if<std::unique_ptr<binder::BoundSortOp>>(&plan.op);
     if (sort == nullptr || !*sort)
         return;
     auto required = sortKeysOf(**sort, &plan.children[0]->provided_order, memo.getSlotSemantics());
-    plan.input_ordered = orderCoversResolved(plan.children[0]->provided_order, required, memo.getSlotSemantics());
-    if (!plan.input_ordered && (*sort)->top_n.has_value() && !required.empty() &&
+    if (orderCoversResolved(plan.children[0]->provided_order, required, memo.getSlotSemantics())) {
+        SortPayload updated = existing != nullptr ? *existing : SortPayload{};
+        updated.mode = SortStreamMode::FullStreaming;
+        plan.payload = updated;
+        return;
+    }
+    if ((existing == nullptr || existing->mode == SortStreamMode::Full) && (*sort)->top_n.has_value() &&
+        !required.empty() &&
         orderCoversResolved(plan.children[0]->provided_order, std::vector<OrderKey>{required.front()},
                             memo.getSlotSemantics())) {
-        plan.input_ordered_prefix = true;
+        SortPayload updated = existing != nullptr ? *existing : SortPayload{};
+        updated.mode = SortStreamMode::PrefixStreaming;
+        plan.payload = updated;
     }
 }
 
 double PhysicalProperties::topNCapacity(const PhysicalExpr& phys) {
-    if (phys.tag != PhysicalOpTag::Sort || !phys.sort_prefix_streaming)
+    const auto* sp = phys.payloadAs<SortPayload>();
+    if (phys.tag != PhysicalOpTag::Sort || sp == nullptr || sp->mode != SortStreamMode::PrefixStreaming)
         return 0.0;
     const auto* sort = std::get_if<std::unique_ptr<binder::BoundSortOp>>(&phys.source);
     if (sort != nullptr && *sort && (*sort)->top_n.has_value())

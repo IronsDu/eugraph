@@ -1,6 +1,5 @@
 #pragma once
 
-#include "query/optimizer/analysis/materialization_req.hpp"
 #include "query/optimizer/framework/order_key.hpp"
 
 #include <cstdint>
@@ -75,47 +74,24 @@ private:
 };
 
 // ============================================================
-// PhysProp — required physical properties (Columbia: PHYS_PROP)
+// PhysProp — required/provided physical properties (Columbia: PHYS_PROP)
 //
-// Models two orthogonal property dimensions:
-//   1. Sort order on a single property (Columbia-style).
-//   2. Per-variable materialization requirements (Enricher-driven):
-//      a subplan whose output PhysProp carries
-//      materializations_["v"] = {need_labels=true, need_props[Person]={age,name}}
-//      guarantees that variable v is materialised as a full VERTEX with
-//      labels and at least the listed properties already loaded into
-//      the column buffer.
-//
-// Sort order is satisfied by SortEnforcer; materialization requirements
-// are satisfied by VertexEnrich/EdgeEnrich/PathEnrich enforcers.
+// Models physical execution properties tracked by Cascades search (currently
+// sort order via `OrderKey` lists; extensible to distribution / factorization).
+// Property materialization & LateMaterialize boundaries are owned exclusively
+// by the SlotId-based `optimizer/extraction/` pipeline.
 // ============================================================
-enum class SortOrder {
-    any,
-    ascending,
-    descending
-};
-
 class PhysProp {
 public:
-    // "any" property — no requirements
-    PhysProp() : order_(SortOrder::any) {}
+    // "any" property — no physical requirements
+    PhysProp() = default;
 
-    // Sorted property requirement
-    PhysProp(uint16_t prop_id, SortOrder order) : order_(order), prop_id_(prop_id) {}
-
-    SortOrder getOrder() const {
-        return order_;
-    }
     bool isAny() const {
-        return order_ == SortOrder::any && order_keys_.empty() && materializations_.empty();
-    }
-    uint16_t propId() const {
-        return prop_id_;
+        return order_keys_.empty();
     }
 
     /// Ordered key list used by the physical-property search. Empty = no order
-    /// requirement/provision. Legacy single-key fields above are kept for
-    /// compatibility and existing diagnostics.
+    /// requirement/provision.
     void setOrder(std::vector<OrderKey> keys) {
         order_keys_ = std::move(keys);
     }
@@ -126,35 +102,12 @@ public:
         return !order_keys_.empty();
     }
 
-    // --- Materialization accessors ---
-
-    const VarRequirements& materializations() const {
-        return materializations_;
-    }
-    void setMaterializations(VarRequirements reqs) {
-        materializations_ = std::move(reqs);
-    }
-    bool hasMaterializations() const {
-        for (const auto& [_, req] : materializations_) {
-            if (!req.empty())
-                return true;
-        }
-        return false;
-    }
-
-    // Does this PhysProp, as a provider, satisfy `required`?
-    // Sort provider must match exactly; materialization provider must
-    // be a superset (satisfiesVarRequirements semantics).
+    /// Does this PhysProp (as a provider) satisfy `required`?
+    /// Provider order must cover the required order prefix.
     bool satisfies(const PhysProp& required) const;
 
     bool operator==(const PhysProp& o) const {
-        if (order_ != o.order_)
-            return false;
-        if (order_ != SortOrder::any && prop_id_ != o.prop_id_)
-            return false;
-        if (order_keys_ != o.order_keys_)
-            return false;
-        return materializations_ == o.materializations_;
+        return order_keys_ == o.order_keys_;
     }
     bool operator!=(const PhysProp& o) const {
         return !(*this == o);
@@ -163,10 +116,7 @@ public:
     std::string dump() const;
 
 private:
-    SortOrder order_ = SortOrder::any;
-    uint16_t prop_id_ = 0;
     std::vector<OrderKey> order_keys_;
-    VarRequirements materializations_;
 };
 
 // ============================================================

@@ -380,7 +380,8 @@ add_library(eugraph_query_engine STATIC
     src/query/executor/query_executor.cpp
     src/query/optimizer/analysis/order_analysis.cpp
     src/query/optimizer/analysis/endpoint_ref.cpp
-    src/query/optimizer/analysis/physical_properties.cpp
+    src/query/optimizer/physical_model/physical_op_registry.cpp
+    src/query/optimizer/physical_model/physical_properties.cpp
     src/query/optimizer/framework/memo.cpp
     src/query/optimizer/extraction/slot_resolution.cpp
     src/query/optimizer/extraction/endpoint_ref_plan.cpp
@@ -394,7 +395,6 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/framework/opt_rule.cpp
     src/query/optimizer/framework/task.cpp
     src/query/optimizer/query_optimizer.cpp
-    src/query/optimizer/framework/cost_model.cpp
     src/query/optimizer/framework/physical_expr.cpp
     src/query/optimizer/logical_model/log_prop_deriver.cpp
     src/query/optimizer/logical_model/logical_op_registry.cpp
@@ -402,7 +402,6 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/logical_model/operator_hash.cpp
     src/query/optimizer/logical_model/operator_eq.cpp
     src/query/optimizer/analysis/index_condition.cpp
-    src/query/optimizer/analysis/requirement_collector.cpp
     src/query/optimizer/analysis/property_demand.cpp
     src/query/optimizer/analysis/plan_analysis.cpp
     src/query/optimizer/analysis/plan_refs.cpp

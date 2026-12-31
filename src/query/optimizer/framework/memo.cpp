@@ -1,36 +1,13 @@
 #include "query/optimizer/framework/memo.hpp"
 
-#include "query/catalog/catalog.hpp"
-#include "query/optimizer/analysis/order_analysis.hpp"
-#include "query/optimizer/analysis/physical_properties.hpp"
 #include "query/optimizer/framework/logical_op_descriptor.hpp"
+#include "query/optimizer/framework/physical_op_descriptor.hpp"
 
 #include <algorithm>
 #include <spdlog/spdlog.h>
-#include <unordered_set>
 
 namespace eugraph {
 namespace optimizer {
-
-namespace {
-
-bool isEnricherTag(PhysicalOpTag tag) {
-    return tag == PhysicalOpTag::VertexEnrich || tag == PhysicalOpTag::EdgeEnrich || tag == PhysicalOpTag::PathEnrich ||
-           tag == PhysicalOpTag::VertexPropertyExtract || tag == PhysicalOpTag::EdgePropertyExtract ||
-           tag == PhysicalOpTag::PathPropertyExtract;
-}
-
-void mergeOnlyVariablesProducedBy(VarRequirements& dst, const VarRequirements& src, const LogProp& input_lp) {
-    std::unordered_set<std::string> produced;
-    for (const auto& col : input_lp.columns)
-        produced.insert(col.variable);
-    for (const auto& [var, req] : src) {
-        if (produced.count(var))
-            dst[var].merge(req);
-    }
-}
-
-} // namespace
 
 // ============================================================
 // Memo — global hash (Columbia: SSP::HashTbl)
@@ -111,9 +88,6 @@ GroupId Memo::copyIn(binder::BoundLogicalOperator& op) {
     GroupId gid = newGroupId();
     ExprId eid = newExprId();
     auto expr = makeLogicalGroupExpr(eid, gid, op, std::move(child_groups));
-    if (desc.collect_requirements) {
-        groups_[gid]->setRequirements(desc.collect_requirements(expr->op, catalog_));
-    }
     groups_[gid]->logical_exprs.push_back(eid);
     exprs_.push_back(std::move(expr));
     registerInHash(eid);
@@ -156,8 +130,7 @@ LogicalOpPtr Memo::copyOutBoxed(GroupId root_gid, const PhysProp& prop) {
         const auto& desc = logicalOpDescriptorForOp(src);
         LogicalOpPtr result = desc.clone_payload(src);
 
-        // copyOut feeds the planBound RBO fallback path, which re-derives all
-        // materialization requirements itself. Keep child recursion at "any".
+        // copyOut feeds the planBound RBO fallback path; keep child recursion at "any".
         if (!expr.child_groups.empty() && desc.attach_children) {
             std::vector<LogicalOpPtr> children;
             children.reserve(expr.child_groups.size());
@@ -203,56 +176,29 @@ std::unique_ptr<ChosenPlan> Memo::extractChosen(GroupId root_gid, const PhysProp
         return nullptr;
     }
 
+    const PhysicalExpr& phys = expr.physOp();
+    const PhysicalOpDescriptor& pdesc = physicalOpDescriptor(phys.tag);
+
     auto plan = std::make_unique<ChosenPlan>();
-    plan->tag = expr.physOp().tag;
-    plan->build_left = expr.physOp().build_left;
-    plan->batch_shortest_path = expr.physOp().batch_shortest_path;
-    plan->exists_probe = expr.physOp().exists_probe;
-    plan->input_ordered = expr.physOp().sort_streaming;
-    plan->input_ordered_prefix = expr.physOp().sort_prefix_streaming;
-    const auto& src_desc = logicalOpDescriptorForOp(expr.physOp().source);
+    plan->tag = phys.tag;
+    plan->payload = phys.payload;
+    const auto& src_desc = logicalOpDescriptorForOp(phys.source);
     if (src_desc.clone_payload_into)
-        src_desc.clone_payload_into(expr.physOp().source, plan->op);
-    plan->enrich_variable = expr.physOp().enrich_variable;
-    plan->enrich_output = expr.physOp().output_mat;
+        src_desc.clone_payload_into(phys.source, plan->op);
 
     for (size_t i = 0; i < expr.child_groups.size(); ++i) {
         GroupId child_gid = expr.child_groups[i];
-        VarRequirements child_mat;
         const LogProp& child_lp = getGroup(child_gid).getLogProp(*this, catalog_);
-        if (i < expr.physOp().required_input_mat.size())
-            mergeOnlyVariablesProducedBy(child_mat, expr.physOp().required_input_mat[i], child_lp);
-        mergeOnlyVariablesProducedBy(child_mat, prop.materializations(), child_lp);
 
-        bool is_enricher = isEnricherTag(expr.physOp().tag);
-        if (is_enricher) {
-            child_mat.clear();
-        }
-
-        if (is_enricher && child_gid == root_gid) {
-            Winner* topology = group.getWinner(PhysProp{});
-            if (!topology || !topology->done() || topology->plan() == INVALID_EXPR_ID || topology->plan() == expr.id) {
-                return nullptr;
-            }
-            auto child_plan = extractChosen(child_gid, PhysProp{}, topology->plan());
-            if (!child_plan)
-                return nullptr;
-            plan->children.push_back(std::move(child_plan));
-            continue;
-        }
-
-        PhysProp child_prop;
-        child_prop.setMaterializations(std::move(child_mat));
-        auto order = PhysicalProperties::inputReqdProp(expr.physOp(), prop, i, child_lp, *this);
+        InputPropResult order = pdesc.input_reqd_prop
+                                    ? pdesc.input_reqd_prop(phys, prop, static_cast<int>(i), child_lp, *this)
+                                    : InputPropResult{};
         if (!order.possible)
             return nullptr;
+
+        PhysProp child_prop;
         child_prop.setOrder(std::move(order.order));
         auto child_plan = extractChosen(child_gid, child_prop);
-        if (!child_plan && !child_prop.order().empty()) {
-            PhysProp order_only;
-            order_only.setOrder(child_prop.order());
-            child_plan = extractChosen(child_gid, order_only);
-        }
         if (!child_plan && child_prop.order().empty())
             child_plan = extractChosen(child_gid, PhysProp{});
         if (!child_plan)
@@ -271,10 +217,11 @@ std::unique_ptr<ChosenPlan> Memo::extractChosen(GroupId root_gid, const PhysProp
     child_prop_ptrs.reserve(child_props.size());
     for (const auto& p : child_props)
         child_prop_ptrs.push_back(&p);
-    PhysProp provided = PhysicalProperties::findPhysProp(expr.physOp(), child_prop_ptrs, *this);
+    PhysProp provided = pdesc.find_phys_prop ? pdesc.find_phys_prop(phys, child_prop_ptrs, *this) : PhysProp{};
     plan->provided_order = provided.order();
 
-    PhysicalProperties::applyPostExtractSortFallback(*plan, *this);
+    if (pdesc.post_extract)
+        pdesc.post_extract(*plan, *this);
     return plan;
 }
 
@@ -376,16 +323,6 @@ GroupId Memo::mergeGroups(GroupId g1, GroupId g2) {
     }
     from_group.winners.clear();
 
-    if (from_group.requirementsValid()) {
-        if (!to_group.requirementsValid()) {
-            to_group.setRequirements(from_group.requirements());
-        } else {
-            VarRequirements merged = to_group.requirements();
-            mergeVarRequirements(merged, from_group.requirements());
-            to_group.setRequirements(std::move(merged));
-        }
-    }
-
     for (ExprId eid : from_group.logical_exprs) {
         exprs_[eid]->group_id = g1;
         to_group.logical_exprs.push_back(eid);
@@ -437,122 +374,16 @@ GroupExpr* Memo::insertPhysExpr(std::unique_ptr<GroupExpr> expr, GroupId target_
     return raw;
 }
 
-ExprId Memo::insertEnricherEnforcer(GroupId g, const VarRequirements& req_mat) {
-    bool any_needed = false;
-    for (const auto& [_, req] : req_mat) {
-        if (!req.empty()) {
-            any_needed = true;
-            break;
-        }
-    }
-    if (!any_needed)
-        return INVALID_EXPR_ID;
-
-    Group& group = getGroup(g);
-    Winner* any_w = group.getWinner(PhysProp{});
-    if (!any_w || !any_w->done() || any_w->plan() == INVALID_EXPR_ID)
-        return INVALID_EXPR_ID;
-
-    const LogProp& lp = group.getLogProp(*this, catalog_);
-
-    auto baseTagFor = [&](const std::string& var) {
-        for (const auto& col : lp.columns) {
-            if (col.variable != var)
-                continue;
-            if (col.type_kind == binder::BoundTypeKind::EDGE || col.type_kind == binder::BoundTypeKind::EDGE_KEY)
-                return PhysicalOpTag::EdgeEnrich;
-            if (col.type_kind == binder::BoundTypeKind::PATH || col.type_kind == binder::BoundTypeKind::PATH_TOPOLOGY)
-                return PhysicalOpTag::PathEnrich;
-            break;
-        }
-        return PhysicalOpTag::VertexEnrich;
-    };
-
-    auto expandNeedEntire = [&](MaterializationReq req) {
-        if (!req.need_entire || !catalog_)
-            return req;
-        const auto& labels = catalog_->allLabels();
-        for (const auto& [lid, ldef] : labels) {
-            for (const auto& pd : ldef.properties)
-                req.need_props[lid].insert(pd.id);
-        }
-        return req;
-    };
-
-    auto makeTag = [&](PhysicalOpTag base, bool need_entire) {
-        if (need_entire)
-            return base;
-        if (base == PhysicalOpTag::EdgeEnrich)
-            return PhysicalOpTag::EdgePropertyExtract;
-        if (base == PhysicalOpTag::PathEnrich)
-            return PhysicalOpTag::PathPropertyExtract;
-        return PhysicalOpTag::VertexPropertyExtract;
-    };
-
-    std::vector<std::pair<std::string, MaterializationReq>> needed;
-    for (const auto& [var, req] : req_mat) {
-        if (!req.empty())
-            needed.emplace_back(var, expandNeedEntire(req));
-    }
-    if (needed.empty())
-        return INVALID_EXPR_ID;
-
-    PhysicalOpTag tag;
-    VarRequirements output;
-    if (needed.size() == 1) {
-        const auto& [var, req] = needed.front();
-        PhysicalOpTag base = baseTagFor(var);
-        tag = makeTag(base, req.need_entire);
-        output[var] = req;
-
-        auto phys = std::make_unique<PhysicalExpr>();
-        phys->tag = tag;
-        phys->enrich_variable = var;
-        phys->output_mat = output;
-        auto gexpr = std::make_unique<GroupExpr>(INVALID_EXPR_ID, g, std::move(phys), std::vector<GroupId>{g});
-        return insertPhysExpr(std::move(gexpr), g)->id;
-    }
-
-    bool any_entire = false;
-    bool any_edge = false;
-    bool any_path = false;
-    for (const auto& [var, req] : needed) {
-        any_entire = any_entire || req.need_entire;
-        PhysicalOpTag base = baseTagFor(var);
-        any_edge = any_edge || base == PhysicalOpTag::EdgeEnrich;
-        any_path = any_path || base == PhysicalOpTag::PathEnrich;
-        output[var] = req;
-    }
-
-    PhysicalOpTag base = PhysicalOpTag::VertexEnrich;
-    if (any_edge && !any_path)
-        base = PhysicalOpTag::EdgeEnrich;
-    else if (any_path && !any_edge)
-        base = PhysicalOpTag::PathEnrich;
-    tag = makeTag(base, any_entire);
-
-    auto phys = std::make_unique<PhysicalExpr>();
-    phys->tag = tag;
-    phys->enrich_variable.clear();
-    phys->output_mat = std::move(output);
-    auto gexpr = std::make_unique<GroupExpr>(INVALID_EXPR_ID, g, std::move(phys), std::vector<GroupId>{g});
-    return insertPhysExpr(std::move(gexpr), g)->id;
-}
-
 GroupExpr* Memo::createGroupWithExprBoxed(LogicalOpPtr op, std::vector<GroupId> child_groups) {
     if (!op)
         return nullptr;
     if (auto* dup = findDuplicate(*op, child_groups))
         return dup;
 
-    const auto& desc = logicalOpDescriptorForOp(*op);
     GroupId gid = newGroupId();
     ExprId eid = newExprId();
     auto expr = makeLogicalGroupExprFromBox(eid, gid, std::move(op), std::move(child_groups));
     GroupExpr* raw = expr.get();
-    if (desc.collect_requirements) {
-        groups_[gid]->setRequirements(desc.collect_requirements(expr->op, catalog_));
-    }
     groups_[gid]->logical_exprs.push_back(eid);
     exprs_.push_back(std::move(expr));
     registerInHash(eid);
@@ -641,17 +472,6 @@ const LogProp& Group::getLogProp(Memo& memo, const catalog::Catalog* catalog) {
         return log_prop_;
 
     if (logical_exprs.empty()) {
-        if (!physical_exprs.empty()) {
-            GroupExpr& pe = memo.getExpr(physical_exprs.front());
-            if (isEnricherTag(pe.physOp().tag) && pe.child_groups.size() == 1) {
-                Group& child = memo.getGroup(pe.child_groups[0]);
-                log_prop_ = child.getLogProp(memo, catalog);
-                child.parents_.insert(id);
-                log_prop_valid_ = true;
-                return log_prop_;
-            }
-        }
-
         log_prop_.cardinality = 0.0;
         log_prop_.columns.clear();
         log_prop_.valid = true;
@@ -701,56 +521,29 @@ std::string Cost::dump() const {
 }
 
 std::string PhysProp::dump() const {
-    if (isAny())
+    if (order_keys_.empty())
         return "any";
-    std::string out;
-    if (order_ != SortOrder::any) {
-        std::string dir = (order_ == SortOrder::ascending) ? "asc" : "desc";
-        out = "sort(prop=" + std::to_string(prop_id_) + "," + dir + ")";
-    }
-    if (hasMaterializations()) {
-        if (!out.empty())
-            out += "+";
-        out += "mat{";
-        bool first = true;
-        for (const auto& [var, req] : materializations_) {
-            if (req.empty())
-                continue;
-            if (!first)
-                out += ",";
-            first = false;
-            out += var;
-            out += ":";
-            if (req.need_labels)
-                out += "L";
-            for (const auto& [lid, props] : req.need_props) {
-                out += "[label=" + std::to_string(lid) + ":";
-                bool pfirst = true;
-                for (uint16_t pid : props) {
-                    if (!pfirst)
-                        out += ",";
-                    pfirst = false;
-                    out += std::to_string(pid);
-                }
-                out += "]";
-            }
+    std::string out = "order[";
+    for (size_t i = 0; i < order_keys_.size(); ++i) {
+        if (i > 0)
+            out += ",";
+        const auto& key = order_keys_[i];
+        out += "slot=" + std::to_string(key.slot_id);
+        if (key.has_property) {
+            if (!key.property_name.empty())
+                out += "." + key.property_name;
+            else
+                out += ".p" + std::to_string(key.prop_id);
         }
-        out += "}";
+        out += key.ascending ? " ASC" : " DESC";
     }
-    return out.empty() ? "any" : out;
+    out += "]";
+    return out;
 }
 
 bool PhysProp::satisfies(const PhysProp& required) const {
     if (!required.order_keys_.empty()) {
-        if (!orderCovers(order_keys_, required.order_keys_)) {
-            return false;
-        }
-    } else if (required.order_ != SortOrder::any) {
-        if (order_ != required.order_ || prop_id_ != required.prop_id_)
-            return false;
-    }
-    if (!satisfiesVarRequirements(materializations_, required.materializations_)) {
-        return false;
+        return orderCovers(order_keys_, required.order_keys_);
     }
     return true;
 }

@@ -4,18 +4,19 @@ This directory follows the Columbia/Cascades split between the search
 framework, read-only analyses, extraction/lowering, and rules.
 
 ```text
-framework/     Cascades search core (no concrete Bound*Op includes)
+framework/     Cascades search core (no concrete Bound*Op / analysis/ / PhysicalOpTag::* dispatch)
   memo.*                  Memo / Group / GroupExpr / Winner / copy-in/out
   task.*                  OGroupTask, EGroupTask, BuildDoneTask, CostContextTask,
                           OExprTask, OInputsTask, ApplyRuleTask
   opt_node_type.hpp       OptNodeType enum
-  logical_op_descriptor.hpp LogicalOpDescriptor table contract + LogicalOpPtr
+  logical_op_descriptor.hpp  LogicalOpDescriptor table contract + LogicalOpPtr
+  physical_op_descriptor.hpp PhysicalOpTag, PhysicalOpPayload variant, PhysicalOpDescriptor contract
   opt_rule.*              OptRule pattern/condition/substitute + RuleSet
-  cbo.hpp                 Context, PhysProp, Cost, winner search helpers
+  cbo.hpp                 Context, PhysProp (order), Cost, winner search helpers
   log_prop.hpp            LogProp / ColumnInfo data structures
-  cost_model.*            operator cost functions (pending physical_model/ split)
-  physical_expr.*         physical-expression representation
-  chosen_plan.hpp         CBO-extracted physical plan tree
+  cost_model.hpp          thin findLocalCost dispatch + joinBuildRowBudget
+  physical_expr.*         physical-expression representation (tag + typed payload)
+  chosen_plan.hpp         CBO-extracted physical plan tree (tag + typed payload)
 
 logical_model/ Concrete BoundLogicalOperator / BoundExpression model
   logical_op_registry.cpp Compile-time exhaustive LogicalOpTraits<T> + descriptor table
@@ -24,9 +25,12 @@ logical_model/ Concrete BoundLogicalOperator / BoundExpression model
   operator_hash.*         structural payload hashing (compile-time exhaustive)
   log_prop_deriver.*      cardinality & schema derivation per logical operator
 
+physical_model/ Concrete PhysicalOpTag cost, property, and hook model
+  physical_op_registry.cpp Compile-time exhaustive PhysicalOpTraits<Tag> + cost formulas +
+                           child-cost hooks (correlated LeftJoin, PrefixStreaming Sort)
+  physical_properties.*   InputReqdProp, FindPhysProp, Sort post-extract fallback
+
 analysis/      Read-only passes that inspect the logical tree
-  requirement_collector.*  VarRequirements for Cascades Enrichers
-  materialization_req.hpp  materialization property model
   index_condition.*        indexable conditions / range merge / resolvers
   property_demand.*        output-only / required property demand
   plan_analysis.*          unified PlanAnalysis (property + label facts)
@@ -97,11 +101,9 @@ query_optimizer.*  pipeline entry: copy-in, task queue, CBO extract, RBO fallbac
 - `lowering/` rewrites a plan whose decisions are already made (PE plans, alias
   map, materialization boundaries) into slot references. It produces no
   candidate, reads no cost, and must not be included by `optimizer/`.
-- `analysis/requirement_collector` and `extraction/requirement_collection` are
-  intentionally different: the former computes logical materialization demand
-  for Cascades Enrichers; the latter computes physical flat-property demand/PE
-  columns. They must not be merged without first unifying their output
-  contracts.
+- Property materialization and LateMaterialize boundaries are owned exclusively
+  by the SlotId-based `optimizer/extraction/` pipeline (the legacy variable-name
+  Enricher/VarRequirements path in CBO has been retired).
 
 ## Adding a normalization
 
