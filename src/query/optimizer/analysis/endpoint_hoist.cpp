@@ -1,4 +1,5 @@
 #include "query/optimizer/analysis/endpoint_hoist.hpp"
+#include "query/optimizer/logical_model/operator_clone.hpp"
 
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
 #include "query/optimizer/framework/memo.hpp"

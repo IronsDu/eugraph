@@ -1,4 +1,6 @@
 #include "query/optimizer/rules/logical/split_varlen_or_by_index.hpp"
+#include "query/optimizer/logical_model/operator_clone.hpp"
+#include "query/planner/bound_logical_plan.hpp"
 
 #include "common/config/env_vars.hpp"
 #include "query/catalog/catalog.hpp"
@@ -6,6 +8,7 @@
 #include "query/optimizer/analysis/varlen_or_conditions.hpp"
 #include "query/optimizer/framework/log_prop.hpp"
 #include "query/optimizer/framework/memo.hpp"
+#include "query/optimizer/logical_model/log_prop_deriver.hpp"
 #include "query/planner/bound_expression/bound_binary_op.hpp"
 #include "query/planner/bound_expression/bound_column_ref.hpp"
 #include "query/planner/bound_expression/bound_unary_op.hpp"

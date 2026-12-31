@@ -394,11 +394,13 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/framework/opt_rule.cpp
     src/query/optimizer/framework/task.cpp
     src/query/optimizer/query_optimizer.cpp
-    src/query/optimizer/framework/log_prop.cpp
     src/query/optimizer/framework/cost_model.cpp
     src/query/optimizer/framework/physical_expr.cpp
-    src/query/optimizer/framework/operator_hash.cpp
-    src/query/optimizer/framework/operator_eq.cpp
+    src/query/optimizer/logical_model/log_prop_deriver.cpp
+    src/query/optimizer/logical_model/logical_op_registry.cpp
+    src/query/optimizer/logical_model/operator_clone.cpp
+    src/query/optimizer/logical_model/operator_hash.cpp
+    src/query/optimizer/logical_model/operator_eq.cpp
     src/query/optimizer/analysis/index_condition.cpp
     src/query/optimizer/analysis/requirement_collector.cpp
     src/query/optimizer/analysis/property_demand.cpp

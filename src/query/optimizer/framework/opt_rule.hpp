@@ -1,57 +1,18 @@
 #pragma once
 
 #include "query/optimizer/framework/memo.hpp"
+#include "query/optimizer/framework/opt_node_type.hpp"
 
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace eugraph {
 namespace optimizer {
 
-// Maps BoundLogicalOperator variant indices to operator type enum.
-enum class OptNodeType {
-    Singleton,                 // 0
-    CorrelatedSource,          // 1
-    Scan,                      // 2
-    LabelScan,                 // 3
-    Expand,                    // 4
-    Filter,                    // 5
-    Project,                   // 6
-    Aggregate,                 // 7
-    Sort,                      // 8
-    Skip,                      // 9
-    Limit,                     // 10
-    Distinct,                  // 11
-    CreateNode,                // 12
-    CreateEdge,                // 13
-    Set,                       // 14
-    Remove,                    // 15
-    Delete,                    // 16
-    PathBuild,                 // 17
-    VarLenExpand,              // 18
-    BinaryJoin,                // 19
-    LeftJoin,                  // 20
-    SemiJoin,                  // 21
-    Unwind,                    // 22
-    Union,                     // 23
-    Merge,                     // 24
-    PatternComprehensionApply, // 25
-    Call,                      // 26
-    Foreach,                   // 27
-    PathCount,                 // 28
-    IndexJoin,                 // 29
-    IndexProbe,                // 30
-    IndexProbeJoin,            // 31
-    PatternComprehensionFork,  // 32 (optimizer-produced shared-prefix fork)
-    Unknown                    // out-of-range / future operator
-};
-
-// Convert BoundLogicalOperator variant index to OptNodeType.
-//
-// The mapping is positional, so BoundLogicalOperator's alternative order and the
-// table in opt_rule.cpp must stay in lockstep: new operators are appended at the
-// END of the variant (and of the table). A static_assert there enforces the size.
+// Convert BoundLogicalOperator variant index to OptNodeType via the
+// LogicalOpDescriptor registry (auto-generated from LogicalOpTraits<T>).
 OptNodeType nodeTypeFromVariantIndex(size_t index);
 
 // Pattern node for rule matching — describes the tree structure to match.
@@ -126,6 +87,8 @@ private:
 class RuleSet {
 public:
     void addRule(std::unique_ptr<OptRule> rule) {
+        if (rules_.size() >= GroupExpr::kMaxRules)
+            throw std::logic_error("RuleSet exceeds GroupExpr::kMaxRules");
         rule->setIndex(static_cast<int>(rules_.size()));
         rules_.push_back(std::move(rule));
     }

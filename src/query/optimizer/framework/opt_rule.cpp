@@ -1,56 +1,12 @@
 #include "query/optimizer/framework/opt_rule.hpp"
 
-#include "query/planner/bound_logical_plan.hpp"
+#include "query/optimizer/framework/logical_op_descriptor.hpp"
 
 namespace eugraph {
 namespace optimizer {
 
 OptNodeType nodeTypeFromVariantIndex(size_t index) {
-    static constexpr OptNodeType mapping[] = {
-        OptNodeType::Singleton,                 // 0
-        OptNodeType::CorrelatedSource,          // 1
-        OptNodeType::Scan,                      // 2
-        OptNodeType::LabelScan,                 // 3
-        OptNodeType::Expand,                    // 4
-        OptNodeType::Filter,                    // 5
-        OptNodeType::Project,                   // 6
-        OptNodeType::Aggregate,                 // 7
-        OptNodeType::Sort,                      // 8
-        OptNodeType::Skip,                      // 9
-        OptNodeType::Limit,                     // 10
-        OptNodeType::Distinct,                  // 11
-        OptNodeType::CreateNode,                // 12
-        OptNodeType::CreateEdge,                // 13
-        OptNodeType::Set,                       // 14
-        OptNodeType::Remove,                    // 15
-        OptNodeType::Delete,                    // 16
-        OptNodeType::PathBuild,                 // 17
-        OptNodeType::VarLenExpand,              // 18
-        OptNodeType::BinaryJoin,                // 19
-        OptNodeType::LeftJoin,                  // 20
-        OptNodeType::SemiJoin,                  // 21
-        OptNodeType::Unwind,                    // 22
-        OptNodeType::Union,                     // 23
-        OptNodeType::Merge,                     // 24
-        OptNodeType::PatternComprehensionApply, // 25
-        OptNodeType::Call,                      // 26
-        OptNodeType::Foreach,                   // 27
-        OptNodeType::PathCount,                 // 28
-        OptNodeType::IndexJoin,                 // 29
-        OptNodeType::IndexProbe,                // 30
-        OptNodeType::IndexProbeJoin,            // 31
-        OptNodeType::PatternComprehensionFork   // 32
-    };
-    // The table is positional. Adding an operator in the middle of
-    // BoundLogicalOperator used to shift every later entry silently -- FOREACH
-    // landed on Union, so the rule matcher typed it (and mis-typed the operators
-    // after it) without any diagnostic. Assert the two orders stay in lockstep.
-    static_assert(std::variant_size_v<binder::BoundLogicalOperator> == sizeof(mapping) / sizeof(mapping[0]),
-                  "nodeTypeFromVariantIndex is out of sync with BoundLogicalOperator: append new operators at the "
-                  "END of both");
-    if (index >= sizeof(mapping) / sizeof(mapping[0]))
-        return OptNodeType::Unknown;
-    return mapping[index];
+    return logicalOpDescriptorForIndex(index).node_type;
 }
 
 bool OptRule::topMatch(const GroupExpr& expr) const {
@@ -58,10 +14,7 @@ bool OptRule::topMatch(const GroupExpr& expr) const {
     // Always compare root type. The "empty children = wildcard" semantics
     // applies only when a pattern node is used as a CHILD of another pattern
     // (handled in matchNode); a top-level pattern must match its declared
-    // operator type. Previously this returned true for any leaf pattern
-    // (e.g. {CorrelatedSource, {}}), which caused every leaf-source impl
-    // rule to fire on every expression and pollute groups with wrong-tag
-    // physical expressions.
+    // operator type.
     OptNodeType actual = nodeTypeFromVariantIndex(expr.op.index());
     return actual == p.type;
 }

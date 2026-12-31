@@ -1,4 +1,4 @@
-#include "query/optimizer/framework/operator_eq.hpp"
+#include "query/optimizer/logical_model/operator_eq.hpp"
 #include "query/planner/logical_plan/operator/bound_index_probe_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_index_probe_op.hpp"
 
@@ -17,6 +17,7 @@
 #include "query/planner/logical_plan/operator/bound_expand_op.hpp"
 #include "query/planner/logical_plan/operator/bound_filter_op.hpp"
 #include "query/planner/logical_plan/operator/bound_foreach_op.hpp"
+#include "query/planner/logical_plan/operator/bound_index_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_label_scan_op.hpp"
 #include "query/planner/logical_plan/operator/bound_left_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_limit_op.hpp"
@@ -46,6 +47,8 @@
 namespace eugraph {
 namespace optimizer {
 namespace {
+
+template <typename> inline constexpr bool kAlwaysFalse = false;
 
 bool eqBoundType(const binder::BoundType& a, const binder::BoundType& b) {
     if (a.kind != b.kind)
@@ -280,8 +283,22 @@ bool equalBoundExpression(const binder::BoundExpression& a, const binder::BoundE
                 if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundListComprehension>>)
                     return equalBoundExpression(av->projection, bv->projection);
                 return true;
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundReduceExpr>>) {
+                if (!av || !bv)
+                    return !av && !bv;
+                if (av->accumulator != bv->accumulator ||
+                    av->accumulator_column_index != bv->accumulator_column_index ||
+                    av->accumulator_slot != bv->accumulator_slot || av->variable != bv->variable ||
+                    av->loop_column_index != bv->loop_column_index || av->loop_slot != bv->loop_slot ||
+                    av->index_slot != bv->index_slot)
+                    return false;
+                if (!equalBoundExpression(av->init, bv->init) || !equalBoundExpression(av->list_expr, bv->list_expr) ||
+                    !equalBoundExpression(av->expr, bv->expr))
+                    return false;
+                return eqBoundType(av->result_type, bv->result_type);
+            } else {
+                static_assert(kAlwaysFalse<T>, "Unhandled BoundExpression variant in equalBoundExpression");
             }
-            return false;
         },
         a);
 }
@@ -900,8 +917,29 @@ bool equalBoundLogicalOperator(const binder::BoundLogicalOperator& a, const bind
                     if (!eqSetItem(av->on_match_items[i], bv->on_match_items[i]))
                         return false;
                 return true;
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundIndexJoinOp>>) {
+                if (!av || !bv)
+                    return !av && !bv;
+                if (av->source_variable != bv->source_variable || av->target_variable != bv->target_variable ||
+                    av->target_label != bv->target_label || av->index_id != bv->index_id ||
+                    av->index_prop != bv->index_prop || av->index_property_name != bv->index_property_name ||
+                    av->equality != bv->equality || av->lower != bv->lower || av->upper != bv->upper ||
+                    av->lower_inclusive != bv->lower_inclusive || av->upper_inclusive != bv->upper_inclusive ||
+                    av->dynamic_key != bv->dynamic_key || av->dynamic_key_variable != bv->dynamic_key_variable ||
+                    av->build_left != bv->build_left || av->chain.size() != bv->chain.size())
+                    return false;
+                for (size_t i = 0; i < av->chain.size(); ++i) {
+                    const auto& sa = av->chain[i];
+                    const auto& sb = bv->chain[i];
+                    if (sa.src_variable != sb.src_variable || sa.dst_variable != sb.dst_variable ||
+                        sa.edge_variable != sb.edge_variable || sa.edge_label_ids != sb.edge_label_ids ||
+                        sa.direction != sb.direction || sa.dst_label_ids != sb.dst_label_ids)
+                        return false;
+                }
+                return true;
+            } else {
+                static_assert(kAlwaysFalse<T>, "Unhandled BoundLogicalOperator variant in equalBoundLogicalOperator");
             }
-            return false;
         },
         a);
 }

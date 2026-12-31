@@ -3,10 +3,8 @@
 #include "query/optimizer/analysis/exists_probe.hpp"
 #include "query/optimizer/analysis/materialization_req.hpp"
 #include "query/optimizer/framework/cost_model.hpp"
-// Full bound_logical_plan.hpp needed because ChosenPlan holds BoundLogicalOperator
-// by value, which requires complete operator alternative types.
 #include "query/optimizer/framework/order_key.hpp"
-#include "query/planner/bound_logical_plan.hpp"
+#include "query/planner/bound_logical_plan_fwd.hpp"
 
 #include <memory>
 #include <string>
@@ -33,6 +31,13 @@ namespace optimizer {
 //   enrich_output   — the materializations the enforcer provides.
 // ============================================================
 struct ChosenPlan {
+    ChosenPlan();
+    ~ChosenPlan();
+    ChosenPlan(ChosenPlan&&) noexcept;
+    ChosenPlan& operator=(ChosenPlan&&) noexcept;
+    ChosenPlan(const ChosenPlan&) = delete;
+    ChosenPlan& operator=(const ChosenPlan&) = delete;
+
     PhysicalOpTag tag = PhysicalOpTag::NodeScan;
     /// HashJoin only: build side chosen by the optimizer (cost/memory model).
     bool build_left = false;

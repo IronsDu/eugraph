@@ -1,4 +1,7 @@
 #include "query/optimizer/rules/logical/prune_expand_edge_labels.hpp"
+#include "query/catalog/catalog.hpp"
+#include "query/optimizer/logical_model/operator_clone.hpp"
+#include "query/planner/bound_logical_plan.hpp"
 
 #include "query/optimizer/framework/memo.hpp"
 #include "query/planner/logical_plan/operator/bound_expand_op.hpp"

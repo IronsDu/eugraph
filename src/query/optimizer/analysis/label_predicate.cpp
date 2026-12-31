@@ -1,4 +1,5 @@
 #include "query/optimizer/analysis/label_predicate.hpp"
+#include "query/optimizer/logical_model/operator_clone.hpp"
 
 #include "query/catalog/catalog.hpp"
 #include "query/optimizer/framework/memo.hpp"

@@ -4,6 +4,7 @@
 
 #include "query/optimizer/framework/log_prop.hpp"
 #include "query/optimizer/framework/physical_expr.hpp"
+#include "query/optimizer/logical_model/log_prop_deriver.hpp"
 #include "query/planner/logical_plan/operator/bound_binary_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_label_scan_op.hpp"
 

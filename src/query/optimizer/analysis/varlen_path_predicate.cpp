@@ -1,4 +1,5 @@
 #include "query/optimizer/analysis/varlen_path_predicate.hpp"
+#include "query/optimizer/logical_model/operator_clone.hpp"
 
 #include "query/optimizer/analysis/plan_refs.hpp"
 #include "query/optimizer/framework/memo.hpp"

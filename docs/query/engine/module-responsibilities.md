@@ -15,7 +15,8 @@
 | `query/optimizer/normalization` | memo 前的语义规范化/标注（join conditions、endpoint probe、join safety）；不改选择、不读成本 | 产生 alternative、比成本、决定 access path |
 | `query/optimizer/extraction` | PE 列/物化边界决策、需求归并、internal PE slot 分配 | 创建 PhysicalOperator、决定 access path/join tag；**当前仍含 expression lowering，待拆** |
 | `query/lowering` | 消费已决定的 PE/alias/边界，把 bound tree 机械改写为 slot 引用（alias passthrough、column-index lowering） | 产生候选/比较成本/选择 access path；分配用户 slot；实例化物理算子 |
-| `query/optimizer/framework` | Memo/GroupExpr/Task/RuleSet、cost model、LogProp、ChosenPlan 类型 | 具体业务规则策略、physical lowering |
+| `query/optimizer/framework` | Memo/GroupExpr/Task/RuleSet、`LogicalOpDescriptor` 接口、LogProp 数据类型、ChosenPlan 类型（不 include 具体 `Bound*Op`） | 具体业务规则策略、concrete `Bound*Op` 分发、physical lowering |
+| `query/optimizer/logical_model` | 编译期穷举的 `LogicalOpTraits<T>` / `LogicalOpDescriptor` 注册表、`operator_clone/eq/hash`、`LogPropDeriver` | 搜索循环控制、物理算子实例化 |
 | `query/physical_plan` | `ChosenPlan` → PhysicalOperator：schema/layout、column_index、表达式编译、PE/enforcer 实例化、internal PE slot | 选择 forward/reverse、决定 join tag、重新推断 property 语义、重新规划 access path |
 | `storage/data` | KV/index 编码、range cursor 的 start/end 与 inclusive 语义、IO/事务 | Cypher 语义、Filter 拆分、优化决策 |
 | `explain` | 只读展示：SlotSemantics + PEPlan + Catalog → 可读文本 | 改变计划/执行、隐藏实际算子/Filter |

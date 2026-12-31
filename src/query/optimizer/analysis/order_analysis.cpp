@@ -1,4 +1,5 @@
 #include "query/optimizer/analysis/order_analysis.hpp"
+#include "query/catalog/catalog.hpp"
 
 #include "query/planner/bound_expression/bound_column_ref.hpp"
 #include "query/planner/bound_expression/bound_property_ref.hpp"

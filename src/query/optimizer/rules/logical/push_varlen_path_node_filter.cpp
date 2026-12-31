@@ -1,4 +1,6 @@
 #include "query/optimizer/rules/logical/push_varlen_path_node_filter.hpp"
+#include "query/optimizer/logical_model/operator_clone.hpp"
+#include "query/planner/bound_logical_plan.hpp"
 
 #include "common/config/env_vars.hpp"
 #include "query/optimizer/analysis/varlen_direction.hpp"

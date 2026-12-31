@@ -1,4 +1,5 @@
 #include "query/optimizer/rules/logical/generate_index_probe.hpp"
+#include "query/planner/bound_logical_plan.hpp"
 
 #include "query/optimizer/analysis/index_condition.hpp"
 #include "query/optimizer/framework/memo.hpp"

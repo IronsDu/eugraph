@@ -1,4 +1,5 @@
 #include "query/optimizer/rules/logical/generate_index_join.hpp"
+#include "query/catalog/catalog.hpp"
 
 #include "query/optimizer/framework/memo.hpp"
 #include "query/planner/bound_logical_plan.hpp"

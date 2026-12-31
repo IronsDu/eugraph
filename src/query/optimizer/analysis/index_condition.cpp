@@ -1,4 +1,5 @@
 #include "query/optimizer/analysis/index_condition.hpp"
+#include "query/optimizer/logical_model/operator_clone.hpp"
 
 #include "query/optimizer/framework/memo.hpp"
 #include "query/planner/slot_semantics.hpp"

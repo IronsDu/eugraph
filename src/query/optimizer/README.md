@@ -4,16 +4,25 @@ This directory follows the Columbia/Cascades split between the search
 framework, read-only analyses, extraction/lowering, and rules.
 
 ```text
-framework/     Cascades search core
-  memo.*          Memo / Group / GroupExpr / Winner / copy-in/out
-  task.*          EGraphTask, OGroupTask, OExprTask, OInputsTask, ApplyRuleTask
-  opt_rule.*      OptRule pattern/condition/substitute + RuleSet
-  cbo.*           Context, PhysProp, Cost, winner search helpers
-  cost_model.*    operator cost functions
-  log_prop.*      cardinality/schema derivation
-  physical_expr.* physical-expression representation
-  operator_eq/hash.* memo expression identity
-  chosen_plan.hpp CBO-extracted physical plan tree
+framework/     Cascades search core (no concrete Bound*Op includes)
+  memo.*                  Memo / Group / GroupExpr / Winner / copy-in/out
+  task.*                  OGroupTask, EGroupTask, BuildDoneTask, CostContextTask,
+                          OExprTask, OInputsTask, ApplyRuleTask
+  opt_node_type.hpp       OptNodeType enum
+  logical_op_descriptor.hpp LogicalOpDescriptor table contract + LogicalOpPtr
+  opt_rule.*              OptRule pattern/condition/substitute + RuleSet
+  cbo.hpp                 Context, PhysProp, Cost, winner search helpers
+  log_prop.hpp            LogProp / ColumnInfo data structures
+  cost_model.*            operator cost functions (pending physical_model/ split)
+  physical_expr.*         physical-expression representation
+  chosen_plan.hpp         CBO-extracted physical plan tree
+
+logical_model/ Concrete BoundLogicalOperator / BoundExpression model
+  logical_op_registry.cpp Compile-time exhaustive LogicalOpTraits<T> + descriptor table
+  operator_clone.*        deep payload clone + setChild / getChildCount
+  operator_eq.*           structural payload equality (compile-time exhaustive)
+  operator_hash.*         structural payload hashing (compile-time exhaustive)
+  log_prop_deriver.*      cardinality & schema derivation per logical operator
 
 analysis/      Read-only passes that inspect the logical tree
   requirement_collector.*  VarRequirements for Cascades Enrichers

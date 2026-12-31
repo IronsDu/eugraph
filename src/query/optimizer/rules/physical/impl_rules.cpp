@@ -1,4 +1,6 @@
 #include "query/optimizer/rules/physical/impl_rules.hpp"
+#include "query/optimizer/logical_model/operator_clone.hpp"
+#include "query/planner/bound_logical_plan.hpp"
 
 #include <cstdlib>
 

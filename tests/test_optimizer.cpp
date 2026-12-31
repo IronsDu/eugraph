@@ -25,11 +25,14 @@
 #include "query/optimizer/extraction/slot_resolution.hpp"
 #include "query/optimizer/framework/cost_model.hpp"
 #include "query/optimizer/framework/log_prop.hpp"
+#include "query/optimizer/framework/logical_op_descriptor.hpp"
 #include "query/optimizer/framework/memo.hpp"
-#include "query/optimizer/framework/operator_eq.hpp"
-#include "query/optimizer/framework/operator_hash.hpp"
 #include "query/optimizer/framework/opt_rule.hpp"
 #include "query/optimizer/framework/physical_expr.hpp"
+#include "query/optimizer/logical_model/log_prop_deriver.hpp"
+#include "query/optimizer/logical_model/operator_clone.hpp"
+#include "query/optimizer/logical_model/operator_eq.hpp"
+#include "query/optimizer/logical_model/operator_hash.hpp"
 #include "query/optimizer/normalization/plan_normalizations.hpp"
 #include "query/optimizer/query_optimizer.hpp"
 #include "query/optimizer/rules/logical/decorrelate_left_join_count.hpp"
@@ -10120,4 +10123,402 @@ TEST(VarlenPathPatternQuantifierTest, KillSwitchKeepsOriginalPlan) {
     BoundLogicalOperator root = buildHoistedPathPatternPlan();
     runPathPatternPrune(root);
     EXPECT_TRUE(rootStillHasHoistedFilter(root));
+}
+
+// ============================================================================
+// OptimizerCorrectnessRegressionTest — Issue #456 fail-before regression suite
+// ============================================================================
+
+TEST(OptimizerCorrectnessRegressionTest, BoundIndexJoinOpHashEqAndLogProp) {
+    auto make_op = [](uint32_t index_id, const std::string& dst_var) -> BoundLogicalOperator {
+        auto op = std::make_unique<BoundIndexJoinOp>();
+        op->source_variable = "a";
+        op->target_variable = dst_var;
+        op->target_label = LabelId{1};
+        op->index_id = index_id;
+        op->index_prop = 2;
+        op->index_property_name = "name";
+        op->equality = PropertyValue(std::string("Alice"));
+        op->dynamic_key = true;
+        op->dynamic_key_variable = "k";
+        op->build_left = true;
+        BoundIndexJoinOp::EdgeStep step;
+        step.src_variable = "a";
+        step.dst_variable = dst_var;
+        step.edge_variable = "r";
+        step.edge_label_ids = {EdgeLabelId{3}};
+        step.direction = cypher::RelationshipDirection::LEFT_TO_RIGHT;
+        step.dst_label_ids = {LabelId{1}};
+        op->chain.push_back(std::move(step));
+        return op;
+    };
+
+    BoundLogicalOperator op1 = make_op(10, "b");
+    BoundLogicalOperator op2 = make_op(10, "b");
+    BoundLogicalOperator op_diff = make_op(20, "c");
+
+    EXPECT_TRUE(equalBoundLogicalOperator(op1, op2));
+    EXPECT_FALSE(equalBoundLogicalOperator(op1, op_diff));
+    EXPECT_EQ(hashBoundLogicalOperator(op1), hashBoundLogicalOperator(op2));
+    EXPECT_NE(hashBoundLogicalOperator(op1), hashBoundLogicalOperator(op_diff));
+
+    LogProp left_lp;
+    left_lp.cardinality = 42.0;
+    left_lp.valid = true;
+    left_lp.columns.push_back(optimizer::ColumnInfo{"a", 0, BoundTypeKind::VERTEX_REF, {LabelId{1}}});
+
+    LogPropDeriver deriver(nullptr);
+    LogProp derived = deriver.derive(op1, {left_lp});
+    EXPECT_TRUE(derived.valid);
+    EXPECT_GT(derived.cardinality, 0.0);
+    bool has_a = false, has_r = false, has_b = false;
+    for (const auto& col : derived.columns) {
+        if (col.variable == "a")
+            has_a = true;
+        if (col.variable == "r")
+            has_r = true;
+        if (col.variable == "b")
+            has_b = true;
+    }
+    EXPECT_TRUE(has_a);
+    EXPECT_TRUE(has_r);
+    EXPECT_TRUE(has_b);
+}
+
+TEST(OptimizerCorrectnessRegressionTest, BoundReduceExprHashEqAndFilterPushdownGuard) {
+    auto make_reduce = [](const std::string& list_var) -> BoundExpression {
+        auto red = std::make_unique<BoundReduceExpr>();
+        red->accumulator = "acc";
+        red->accumulator_column_index = 10;
+        red->accumulator_slot = 10;
+        red->variable = "x";
+        red->loop_column_index = 11;
+        red->loop_slot = 11;
+        red->index_slot = 12;
+        red->init = BoundLiteral(int64_t{0});
+        auto list = std::make_unique<BoundList>();
+        list->elements.push_back(BoundColumnRef(1, BoundType::Vertex(), list_var));
+        list->element_type = BoundType::Vertex();
+        list->result_type = BoundType::List(BoundType::Vertex());
+        red->list_expr = std::move(list);
+        auto add = std::make_unique<BoundBinaryOp>();
+        add->op = cypher::BinaryOperator::ADD;
+        add->left = BoundColumnRef(10, BoundType::Int64(), "acc");
+        add->right = BoundLiteral(int64_t{1});
+        add->result_type = BoundType::Int64();
+        red->expr = std::move(add);
+        red->result_type = BoundType::Int64();
+        return red;
+    };
+
+    BoundExpression r1 = make_reduce("b");
+    BoundExpression r2 = make_reduce("b");
+    BoundExpression r_diff = make_reduce("c");
+
+    EXPECT_TRUE(equalBoundExpression(r1, r2));
+    EXPECT_FALSE(equalBoundExpression(r1, r_diff));
+    EXPECT_EQ(hashBoundExpression(r1), hashBoundExpression(r2));
+    EXPECT_NE(hashBoundExpression(r1), hashBoundExpression(r_diff));
+
+    // Filter(reduce(acc=0, x IN [b] | acc + 1) > 0) over Expand(src=a, dst=b)
+    // must NOT be pushed below Expand because `b` is introduced by Expand.
+    auto gt = std::make_unique<BoundBinaryOp>();
+    gt->op = cypher::BinaryOperator::GT;
+    gt->left = make_reduce("b");
+    gt->right = BoundLiteral(int64_t{0});
+    gt->result_type = BoundType::Bool();
+
+    auto expand = std::make_unique<BoundExpandOp>();
+    expand->src_variable = "a";
+    expand->edge_variable = "r";
+    expand->dst_variable = "b";
+    expand->child = makeLabelScan("a", 0);
+
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = std::move(gt);
+    filter->child = std::move(expand);
+
+    BoundLogicalOperator root = std::move(filter);
+    Memo memo;
+    GroupId root_gid = memo.copyIn(root);
+    GroupExpr& root_expr = memo.getExpr(memo.getGroup(root_gid).logical_exprs.front());
+
+    FilterPushdownRule rule;
+    EXPECT_FALSE(rule.condition(root_expr, memo));
+}
+
+TEST(OptimizerCorrectnessRegressionTest, BoundIndexProbeOpIsLeafInMemoCopyIn) {
+    auto probe = std::make_unique<BoundIndexProbeOp>();
+    probe->source_variable = "a";
+    probe->target_variable = "b";
+    probe->edge_variable = "r";
+    probe->target_label_ids = {LabelId{1}};
+    probe->index_id = 7;
+    probe->index_prop = 1;
+    probe->index_property_name = "id";
+    BoundLogicalOperator op = std::move(probe);
+
+    EXPECT_EQ(getChildCount(op), 0);
+
+    Memo memo;
+    GroupId gid = memo.copyIn(op);
+    EXPECT_EQ(memo.groupCount(), 1u);
+    const GroupExpr& ge = memo.getExpr(memo.getGroup(gid).logical_exprs.front());
+    EXPECT_TRUE(ge.child_groups.empty());
+}
+
+TEST(OptimizerCorrectnessRegressionTest, RuleMaskSupportsMoreThan64Rules) {
+    BoundLogicalOperator op = makeLabelScan("n", 0);
+    GroupExpr ge(0, 0, std::move(op), {});
+    EXPECT_TRUE(ge.canFire(0));
+    EXPECT_TRUE(ge.canFire(64));
+    EXPECT_TRUE(ge.canFire(100));
+
+    ge.markRuleFired(64);
+    EXPECT_FALSE(ge.canFire(64));
+    EXPECT_TRUE(ge.canFire(0));
+    EXPECT_TRUE(ge.canFire(100));
+
+    ge.markRuleFired(100);
+    EXPECT_FALSE(ge.canFire(100));
+    EXPECT_TRUE(ge.canFire(36));
+}
+
+TEST(OptimizerCorrectnessRegressionTest, JoinCommuteRejectsUnsafeChildGroupInMemo) {
+    auto create = std::make_unique<BoundCreateNodeOp>();
+    create->variable = "x";
+
+    auto join = std::make_unique<BoundBinaryJoinOp>();
+    join->join_type = JoinType::Cross;
+    join->left = std::move(create);
+    join->right = makeLabelScan("y", 1);
+
+    BoundLogicalOperator root = std::move(join);
+    Memo memo;
+    memo.setCommuteSafe(true);
+    GroupId gid = memo.copyIn(root);
+    GroupExpr& join_expr = memo.getExpr(memo.getGroup(gid).logical_exprs.front());
+
+    JoinCommuteRule rule;
+    EXPECT_FALSE(rule.condition(join_expr, memo));
+}
+
+TEST(OptimizerCorrectnessRegressionTest, ApplyRuleTransfersLastFlagWhenFirstSubstituteIsDuplicate) {
+    class DupThenNewRule : public OptRule {
+    public:
+        std::string name() const override {
+            return "DupThenNew";
+        }
+        PatternNode pattern() const override {
+            return {OptNodeType::LabelScan, {}};
+        }
+        std::vector<std::unique_ptr<GroupExpr>> substitute(GroupExpr& expr, Memo&) const override {
+            std::vector<std::unique_ptr<GroupExpr>> out;
+            // [0]: exact duplicate of expr (will be skipped by ApplyRuleTask)
+            out.push_back(std::make_unique<GroupExpr>(INVALID_EXPR_ID, expr.group_id,
+                                                      cloneBoundLogicalOperator(expr.op), expr.child_groups));
+            // [1]: distinct new logical expression (must inherit last_)
+            BoundLabelScanOp alt;
+            alt.variable = "n_alt";
+            alt.column_index = 0;
+            out.push_back(std::make_unique<GroupExpr>(INVALID_EXPR_ID, expr.group_id, BoundLogicalOperator(alt),
+                                                      expr.child_groups));
+            return out;
+        }
+    };
+
+    Memo memo;
+    BoundLogicalOperator scan = makeLabelScan("n", 0);
+    GroupId gid = memo.copyIn(scan);
+    ExprId eid = memo.getGroup(gid).logical_exprs.front();
+    memo.getGroup(gid).exploring = true;
+    memo.getGroup(gid).explored = false;
+
+    RuleSet rules;
+    rules.addRule(std::make_unique<DupThenNewRule>());
+
+    TaskQueue queue;
+    {
+        ApplyRuleTask task(0, eid, /*explore=*/true, /*context_id=*/0, /*last=*/true);
+        task.perform(memo, rules, queue);
+    }
+    // ApplyRuleTask must have handed `last_` to the OExprTask for substitute[1],
+    // NOT closed the group prematurely when substitute[0] was deduplicated.
+    EXPECT_FALSE(memo.getGroup(gid).explored);
+    EXPECT_FALSE(queue.empty());
+
+    while (!queue.empty()) {
+        auto t = queue.pop();
+        t->perform(memo, rules, queue);
+    }
+    EXPECT_TRUE(memo.getGroup(gid).explored);
+    EXPECT_FALSE(memo.getGroup(gid).exploring);
+}
+
+TEST(OptimizerCorrectnessRegressionTest, OInputsTaskPrunesWhenTotalCostExceedsUpperBound) {
+    Memo memo;
+    BoundLogicalOperator left = makeLabelScan("a", 0);
+    BoundLogicalOperator right = makeLabelScan("b", 1);
+    auto join = std::make_unique<BoundBinaryJoinOp>();
+    join->join_type = JoinType::Cross;
+    join->left = std::move(left);
+    join->right = std::move(right);
+    BoundLogicalOperator root = std::move(join);
+    GroupId root_gid = memo.copyIn(root);
+    GroupExpr& root_log = memo.getExpr(memo.getGroup(root_gid).logical_exprs.front());
+    GroupId left_gid = root_log.child_groups[0];
+
+    // Child 0 already has a done winner costing 100.
+    auto left_phys = std::make_unique<PhysicalExpr>();
+    left_phys->tag = PhysicalOpTag::LabelScan;
+    left_phys->source = makeLabelScan("a", 0);
+    GroupExpr* left_pe = memo.insertPhysExpr(
+        std::make_unique<GroupExpr>(INVALID_EXPR_ID, left_gid, std::move(left_phys), std::vector<GroupId>{}), left_gid);
+    memo.getGroup(left_gid).newWinner(PhysProp{}, left_pe->id, Cost(100.0), /*done=*/true, 100.0);
+
+    // Parent physical CrossProduct under a context whose upper bound is already 50.
+    auto join_phys = std::make_unique<PhysicalExpr>();
+    join_phys->tag = PhysicalOpTag::CrossProduct;
+    join_phys->source = cloneBoundLogicalOperator(root_log.op);
+    GroupExpr* join_pe = memo.insertPhysExpr(
+        std::make_unique<GroupExpr>(INVALID_EXPR_ID, root_gid, std::move(join_phys), root_log.child_groups), root_gid);
+
+    int ctx_id = memo.addContext(Context(PhysProp{}, Cost(50.0)));
+    size_t contexts_before = memo.contexts().size();
+
+    RuleSet rules;
+    TaskQueue queue;
+    OInputsTask task(join_pe->id, ctx_id, /*last=*/false);
+    task.perform(memo, rules, queue);
+
+    // Child 0 alone costs 100 >= upper_bound 50; must prune instead of pushing
+    // an OGroupTask for child 1 with Cost::infinity().
+    EXPECT_TRUE(queue.empty());
+    EXPECT_EQ(memo.contexts().size(), contexts_before);
+}
+
+TEST(OptimizerCorrectnessRegressionTest, CreateGroupWithExprPopulatesRequirements) {
+    auto schema = std::make_shared<GraphSchema>();
+    LabelDef person;
+    person.id = LabelId{1};
+    person.name = "Person";
+    PropertyDef age_prop;
+    age_prop.id = 1;
+    age_prop.name = "age";
+    age_prop.type = PropertyType::INT64;
+    person.properties.push_back(age_prop);
+    schema->labels[person.id] = person;
+    catalog::Catalog cat;
+    cat.load(schema);
+
+    Memo memo;
+    memo.setCatalog(&cat);
+    BoundLogicalOperator scan = makeLabelScan("n", 0);
+    GroupId scan_gid = memo.copyIn(scan);
+
+    auto prop_ref = std::make_unique<BoundPropertyRef>();
+    prop_ref->property_name = "age";
+    prop_ref->object = BoundColumnRef(0, BoundType::Vertex(), "n");
+    prop_ref->candidates.push_back(BoundPropertyRef::ResolvedProperty{LabelId{1}, 1, BoundType::Int64()});
+    prop_ref->result_type = BoundType::Int64();
+
+    auto cmp = std::make_unique<BoundBinaryOp>();
+    cmp->op = cypher::BinaryOperator::GT;
+    cmp->left = std::move(prop_ref);
+    cmp->right = BoundLiteral(int64_t{18});
+    cmp->result_type = BoundType::Bool();
+
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = std::move(cmp);
+
+    GroupExpr* filter_ge = memo.createGroupWithExpr(BoundLogicalOperator(std::move(filter)), {scan_gid});
+    ASSERT_NE(filter_ge, nullptr);
+    const Group& filter_group = memo.getGroup(filter_ge->group_id);
+    EXPECT_TRUE(filter_group.requirementsValid());
+    ASSERT_TRUE(filter_group.requirements().contains("n"));
+    EXPECT_TRUE(filter_group.requirements().at("n").need_props.contains(LabelId{1}));
+}
+
+// ============================================================================
+// LogicalOpRegistryTest — Issue #293 descriptor table & decoupling tests
+// ============================================================================
+
+TEST(LogicalOpRegistryTest, EveryVariantAlternativeHasCompleteBijectiveDescriptor) {
+    constexpr size_t kCount = std::variant_size_v<BoundLogicalOperator>;
+    std::set<OptNodeType> seen_types;
+    for (size_t i = 0; i < kCount; ++i) {
+        const LogicalOpDescriptor& desc = logicalOpDescriptorForIndex(i);
+        EXPECT_NE(desc.node_type, OptNodeType::Unknown) << "variant index " << i;
+        EXPECT_TRUE(seen_types.insert(desc.node_type).second) << "duplicate OptNodeType at index " << i;
+        EXPECT_NE(desc.child_count, nullptr);
+        EXPECT_NE(desc.extract_children, nullptr);
+        EXPECT_NE(desc.attach_children, nullptr);
+        EXPECT_NE(desc.clone_payload, nullptr);
+        EXPECT_NE(desc.clone_payload_into, nullptr);
+        EXPECT_NE(desc.equals_payload, nullptr);
+        EXPECT_NE(desc.hash_payload, nullptr);
+        EXPECT_NE(desc.derive_log_prop, nullptr);
+        EXPECT_NE(desc.derive_candidate_cardinality, nullptr);
+        EXPECT_NE(desc.collect_requirements, nullptr);
+
+        EXPECT_EQ(nodeTypeFromVariantIndex(i), desc.node_type);
+        EXPECT_EQ(logicalOpDescriptorForType(desc.node_type), &desc);
+    }
+
+    EXPECT_EQ(logicalOpDescriptorForIndex(kCount).node_type, OptNodeType::Unknown);
+    EXPECT_EQ(logicalOpDescriptorForType(OptNodeType::Unknown), nullptr);
+
+    // CBO-only alternatives must remain marked RBO-ineligible.
+    ASSERT_NE(logicalOpDescriptorForType(OptNodeType::IndexProbeJoin), nullptr);
+    EXPECT_FALSE(logicalOpDescriptorForType(OptNodeType::IndexProbeJoin)->rbo_eligible);
+    ASSERT_NE(logicalOpDescriptorForType(OptNodeType::PatternComprehensionFork), nullptr);
+    EXPECT_FALSE(logicalOpDescriptorForType(OptNodeType::PatternComprehensionFork)->rbo_eligible);
+    ASSERT_NE(logicalOpDescriptorForType(OptNodeType::Filter), nullptr);
+    EXPECT_TRUE(logicalOpDescriptorForType(OptNodeType::Filter)->rbo_eligible);
+}
+
+TEST(LogicalOpRegistryTest, ExtractAndAttachChildrenRoundTripAcrossShapes) {
+    // 1. N-ary PatternComprehensionFork: left + anchor + 2 branches = 4 children.
+    auto fork = std::make_unique<BoundPatternComprehensionForkOp>();
+    fork->left = makeLabelScan("l", 0);
+    fork->anchor = makeLabelScan("a", 1);
+    fork->branches.push_back(makeLabelScan("b0", 2));
+    fork->branches.push_back(makeLabelScan("b1", 3));
+    BoundLogicalOperator fork_op = std::move(fork);
+
+    const auto& fork_desc = logicalOpDescriptorForOp(fork_op);
+    EXPECT_EQ(fork_desc.child_count(fork_op), 4);
+    std::vector<LogicalOpPtr> extracted;
+    fork_desc.extract_children(fork_op, extracted);
+    ASSERT_EQ(extracted.size(), 4u);
+
+    LogicalOpPtr cloned = fork_desc.clone_payload(fork_op);
+    fork_desc.attach_children(*cloned, std::move(extracted));
+    const auto* rebuilt = std::get_if<std::unique_ptr<BoundPatternComprehensionForkOp>>(cloned.get());
+    ASSERT_TRUE(rebuilt && *rebuilt);
+    ASSERT_EQ((*rebuilt)->branches.size(), 2u);
+    EXPECT_EQ(std::get<BoundLabelScanOp>((*rebuilt)->left).variable, "l");
+    EXPECT_EQ(std::get<BoundLabelScanOp>((*rebuilt)->anchor).variable, "a");
+    EXPECT_EQ(std::get<BoundLabelScanOp>((*rebuilt)->branches[0]).variable, "b0");
+    EXPECT_EQ(std::get<BoundLabelScanOp>((*rebuilt)->branches[1]).variable, "b1");
+
+    // 2. BoundIndexProbeJoinOp: anchor + inline probe descriptor extracted as 2 children.
+    auto pj = std::make_unique<BoundIndexProbeJoinOp>();
+    pj->anchor = makeLabelScan("src", 0);
+    pj->probe.source_variable = "src";
+    pj->probe.target_variable = "dst";
+    pj->probe.index_id = 42;
+    BoundLogicalOperator pj_op = std::move(pj);
+    const auto& pj_desc = logicalOpDescriptorForOp(pj_op);
+    EXPECT_EQ(pj_desc.child_count(pj_op), 2);
+    std::vector<LogicalOpPtr> pj_children;
+    pj_desc.extract_children(pj_op, pj_children);
+    ASSERT_EQ(pj_children.size(), 2u);
+    EXPECT_TRUE(std::holds_alternative<std::unique_ptr<BoundIndexProbeOp>>(*pj_children[1]));
+    LogicalOpPtr pj_cloned = pj_desc.clone_payload(pj_op);
+    pj_desc.attach_children(*pj_cloned, std::move(pj_children));
+    const auto* pj_rebuilt = std::get_if<std::unique_ptr<BoundIndexProbeJoinOp>>(pj_cloned.get());
+    ASSERT_TRUE(pj_rebuilt && *pj_rebuilt);
+    EXPECT_EQ(std::get<BoundLabelScanOp>((*pj_rebuilt)->anchor).variable, "src");
+    EXPECT_EQ((*pj_rebuilt)->probe.index_id, 42u);
 }
