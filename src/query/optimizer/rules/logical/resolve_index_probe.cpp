@@ -1,4 +1,6 @@
 #include "query/optimizer/rules/logical/resolve_index_probe.hpp"
+#include "query/catalog/catalog.hpp"
+#include "query/planner/bound_logical_plan.hpp"
 
 #include "query/optimizer/framework/memo.hpp"
 #include "query/planner/logical_plan/operator/bound_index_probe_op.hpp"

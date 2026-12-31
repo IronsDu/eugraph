@@ -5,11 +5,7 @@
 #include "query/catalog/catalog.hpp"
 #include "query/optimizer/analysis/order_analysis.hpp"
 #include "query/optimizer/analysis/physical_properties.hpp"
-#include "query/planner/bound_expression/bound_column_ref.hpp"
-#include "query/planner/bound_expression/bound_property_ref.hpp"
-#include "query/planner/logical_plan/operator/bound_correlated_source_op.hpp"
-#include "query/planner/logical_plan/operator/bound_label_scan_op.hpp"
-#include "query/planner/logical_plan/operator/bound_sort_op.hpp"
+#include "query/optimizer/framework/logical_op_descriptor.hpp"
 
 #include "common/config/env_vars.hpp"
 
@@ -54,7 +50,7 @@ bool groupSubtreeHasCorrelatedSource(Memo& memo, GroupId gid, std::unordered_set
     Group& group = memo.getGroup(gid);
     for (ExprId eid : group.logical_exprs) {
         GroupExpr& candidate = memo.getExpr(eid);
-        if (std::holds_alternative<binder::BoundCorrelatedSourceOp>(candidate.op))
+        if (nodeTypeFromVariantIndex(candidate.op.index()) == OptNodeType::CorrelatedSource)
             return true;
         for (GroupId child : candidate.child_groups) {
             if (groupSubtreeHasCorrelatedSource(memo, child, seen))
@@ -62,43 +58,6 @@ bool groupSubtreeHasCorrelatedSource(Memo& memo, GroupId gid, std::unordered_set
         }
     }
     return false;
-}
-
-bool isOrderPreservingTag(PhysicalOpTag tag) {
-    switch (tag) {
-    case PhysicalOpTag::Filter:
-    case PhysicalOpTag::Project:
-    case PhysicalOpTag::Limit:
-    case PhysicalOpTag::Skip:
-    case PhysicalOpTag::VertexEnrich:
-    case PhysicalOpTag::EdgeEnrich:
-    case PhysicalOpTag::PathEnrich:
-    case PhysicalOpTag::VertexPropertyExtract:
-    case PhysicalOpTag::EdgePropertyExtract:
-    case PhysicalOpTag::PathPropertyExtract:
-        return true;
-    default:
-        return false;
-    }
-}
-
-std::vector<OrderKey> sortKeysUnambiguous(const binder::BoundLogicalOperator& source) {
-    const auto* sort = std::get_if<std::unique_ptr<binder::BoundSortOp>>(&source);
-    if (sort == nullptr || !*sort)
-        return {};
-    std::vector<OrderKey> keys;
-    for (const auto& item : (*sort)->items) {
-        const auto* prop = std::get_if<std::unique_ptr<binder::BoundPropertyRef>>(&item.expr);
-        if (prop == nullptr || !*prop || (*prop)->candidates.size() != 1)
-            return {};
-        const auto* object = std::get_if<binder::BoundColumnRef>(&(*prop)->object);
-        if (object == nullptr || object->slot_id == binder::INVALID_SLOT_ID)
-            return {};
-        const auto& candidate = (*prop)->candidates[0];
-        keys.push_back(OrderKey{object->slot_id, candidate.label_id, candidate.prop_id,
-                                item.direction == cypher::OrderBy::Direction::ASC});
-    }
-    return keys;
 }
 
 void mergeOnlyVariablesProducedBy(VarRequirements& dst, const VarRequirements& src, const LogProp& input_lp) {
@@ -502,8 +461,11 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
         LogProp group_lp = group.getLogProp(memo, memo.getCatalog());
         Cost localCost = findLocalCost(expr.physOp().tag, group_lp, {}, &expr.physOp());
         PhysProp provided = PhysicalProperties::findPhysProp(expr.physOp(), {}, memo);
-        LogPropDeriver deriver(memo.getCatalog());
-        const double out_card = deriver.deriveCandidateCardinality(expr.physOp().source, group_lp, {});
+        const auto& src_desc = logicalOpDescriptorForOp(expr.physOp().source);
+        const double out_card =
+            src_desc.derive_candidate_cardinality
+                ? src_desc.derive_candidate_cardinality(expr.physOp().source, group_lp, {}, memo.getCatalog())
+                : group_lp.cardinality;
         const bool satisfies = provided.satisfies(localReqdProp);
         if (satisfies) {
             // Register under the exact required property; the candidate's
@@ -587,12 +549,7 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
     // descriptor is produced by the optimizer (ImplSortRule) and the ordering
     // contract is checked by inputReqdProp, so lowering still only forwards it.
     const bool prefix_topn = expr.physOp().tag == PhysicalOpTag::Sort && expr.physOp().sort_prefix_streaming;
-    double prefix_capacity = 0.0;
-    if (prefix_topn) {
-        if (const auto* sort = std::get_if<std::unique_ptr<binder::BoundSortOp>>(&expr.physOp().source);
-            sort != nullptr && *sort && (*sort)->top_n.has_value())
-            prefix_capacity = static_cast<double>((*sort)->top_n->capacity);
-    }
+    const double prefix_capacity = PhysicalProperties::topNCapacity(expr.physOp());
     auto multiplyCorrelatedChild = [&](Cost cost, int child_index) {
         if (correlated_left_join && child_index == 1 && !cost.isInfinity()) {
             double left_rows = (!input_cards.empty() && input_cards[0] > 0.0)
@@ -738,8 +695,11 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
             // Enrichers/extractors wrap the same group's topology winner.
             out_card = arity > 0 ? input_cards[0] : -1.0;
         } else {
-            LogPropDeriver deriver(memo.getCatalog());
-            out_card = deriver.deriveCandidateCardinality(expr.physOp().source, group_lp, input_cards);
+            const auto& src_desc = logicalOpDescriptorForOp(expr.physOp().source);
+            out_card = src_desc.derive_candidate_cardinality
+                           ? src_desc.derive_candidate_cardinality(expr.physOp().source, group_lp, input_cards,
+                                                                   memo.getCatalog())
+                           : group_lp.cardinality;
         }
     }
 

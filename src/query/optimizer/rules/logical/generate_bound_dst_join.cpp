@@ -1,4 +1,5 @@
 #include "query/optimizer/rules/logical/generate_bound_dst_join.hpp"
+#include "query/planner/bound_logical_plan.hpp"
 
 #include "common/config/env_vars.hpp"
 #include "query/catalog/catalog.hpp"

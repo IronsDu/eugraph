@@ -4,6 +4,7 @@
 #include "query/optimizer/framework/cost_model.hpp"
 #include "query/optimizer/framework/log_prop.hpp"
 #include "query/optimizer/framework/order_key.hpp"
+#include "query/planner/bound_logical_plan_fwd.hpp"
 #include "query/planner/slot_semantics.hpp"
 
 #include <vector>

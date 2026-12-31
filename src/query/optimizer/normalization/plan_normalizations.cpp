@@ -1,4 +1,5 @@
 #include "query/optimizer/normalization/plan_normalizations.hpp"
+#include "query/optimizer/logical_model/operator_clone.hpp"
 
 #include "common/config/env_vars.hpp"
 #include "query/catalog/catalog.hpp"

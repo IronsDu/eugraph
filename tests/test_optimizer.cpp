@@ -25,11 +25,14 @@
 #include "query/optimizer/extraction/slot_resolution.hpp"
 #include "query/optimizer/framework/cost_model.hpp"
 #include "query/optimizer/framework/log_prop.hpp"
+#include "query/optimizer/framework/logical_op_descriptor.hpp"
 #include "query/optimizer/framework/memo.hpp"
-#include "query/optimizer/framework/operator_eq.hpp"
-#include "query/optimizer/framework/operator_hash.hpp"
 #include "query/optimizer/framework/opt_rule.hpp"
 #include "query/optimizer/framework/physical_expr.hpp"
+#include "query/optimizer/logical_model/log_prop_deriver.hpp"
+#include "query/optimizer/logical_model/operator_clone.hpp"
+#include "query/optimizer/logical_model/operator_eq.hpp"
+#include "query/optimizer/logical_model/operator_hash.hpp"
 #include "query/optimizer/normalization/plan_normalizations.hpp"
 #include "query/optimizer/query_optimizer.hpp"
 #include "query/optimizer/rules/logical/decorrelate_left_join_count.hpp"
@@ -10434,4 +10437,88 @@ TEST(OptimizerCorrectnessRegressionTest, CreateGroupWithExprPopulatesRequirement
     EXPECT_TRUE(filter_group.requirementsValid());
     ASSERT_TRUE(filter_group.requirements().contains("n"));
     EXPECT_TRUE(filter_group.requirements().at("n").need_props.contains(LabelId{1}));
+}
+
+// ============================================================================
+// LogicalOpRegistryTest — Issue #293 descriptor table & decoupling tests
+// ============================================================================
+
+TEST(LogicalOpRegistryTest, EveryVariantAlternativeHasCompleteBijectiveDescriptor) {
+    constexpr size_t kCount = std::variant_size_v<BoundLogicalOperator>;
+    std::set<OptNodeType> seen_types;
+    for (size_t i = 0; i < kCount; ++i) {
+        const LogicalOpDescriptor& desc = logicalOpDescriptorForIndex(i);
+        EXPECT_NE(desc.node_type, OptNodeType::Unknown) << "variant index " << i;
+        EXPECT_TRUE(seen_types.insert(desc.node_type).second) << "duplicate OptNodeType at index " << i;
+        EXPECT_NE(desc.child_count, nullptr);
+        EXPECT_NE(desc.extract_children, nullptr);
+        EXPECT_NE(desc.attach_children, nullptr);
+        EXPECT_NE(desc.clone_payload, nullptr);
+        EXPECT_NE(desc.clone_payload_into, nullptr);
+        EXPECT_NE(desc.equals_payload, nullptr);
+        EXPECT_NE(desc.hash_payload, nullptr);
+        EXPECT_NE(desc.derive_log_prop, nullptr);
+        EXPECT_NE(desc.derive_candidate_cardinality, nullptr);
+        EXPECT_NE(desc.collect_requirements, nullptr);
+
+        EXPECT_EQ(nodeTypeFromVariantIndex(i), desc.node_type);
+        EXPECT_EQ(logicalOpDescriptorForType(desc.node_type), &desc);
+    }
+
+    EXPECT_EQ(logicalOpDescriptorForIndex(kCount).node_type, OptNodeType::Unknown);
+    EXPECT_EQ(logicalOpDescriptorForType(OptNodeType::Unknown), nullptr);
+
+    // CBO-only alternatives must remain marked RBO-ineligible.
+    ASSERT_NE(logicalOpDescriptorForType(OptNodeType::IndexProbeJoin), nullptr);
+    EXPECT_FALSE(logicalOpDescriptorForType(OptNodeType::IndexProbeJoin)->rbo_eligible);
+    ASSERT_NE(logicalOpDescriptorForType(OptNodeType::PatternComprehensionFork), nullptr);
+    EXPECT_FALSE(logicalOpDescriptorForType(OptNodeType::PatternComprehensionFork)->rbo_eligible);
+    ASSERT_NE(logicalOpDescriptorForType(OptNodeType::Filter), nullptr);
+    EXPECT_TRUE(logicalOpDescriptorForType(OptNodeType::Filter)->rbo_eligible);
+}
+
+TEST(LogicalOpRegistryTest, ExtractAndAttachChildrenRoundTripAcrossShapes) {
+    // 1. N-ary PatternComprehensionFork: left + anchor + 2 branches = 4 children.
+    auto fork = std::make_unique<BoundPatternComprehensionForkOp>();
+    fork->left = makeLabelScan("l", 0);
+    fork->anchor = makeLabelScan("a", 1);
+    fork->branches.push_back(makeLabelScan("b0", 2));
+    fork->branches.push_back(makeLabelScan("b1", 3));
+    BoundLogicalOperator fork_op = std::move(fork);
+
+    const auto& fork_desc = logicalOpDescriptorForOp(fork_op);
+    EXPECT_EQ(fork_desc.child_count(fork_op), 4);
+    std::vector<LogicalOpPtr> extracted;
+    fork_desc.extract_children(fork_op, extracted);
+    ASSERT_EQ(extracted.size(), 4u);
+
+    LogicalOpPtr cloned = fork_desc.clone_payload(fork_op);
+    fork_desc.attach_children(*cloned, std::move(extracted));
+    const auto* rebuilt = std::get_if<std::unique_ptr<BoundPatternComprehensionForkOp>>(cloned.get());
+    ASSERT_TRUE(rebuilt && *rebuilt);
+    ASSERT_EQ((*rebuilt)->branches.size(), 2u);
+    EXPECT_EQ(std::get<BoundLabelScanOp>((*rebuilt)->left).variable, "l");
+    EXPECT_EQ(std::get<BoundLabelScanOp>((*rebuilt)->anchor).variable, "a");
+    EXPECT_EQ(std::get<BoundLabelScanOp>((*rebuilt)->branches[0]).variable, "b0");
+    EXPECT_EQ(std::get<BoundLabelScanOp>((*rebuilt)->branches[1]).variable, "b1");
+
+    // 2. BoundIndexProbeJoinOp: anchor + inline probe descriptor extracted as 2 children.
+    auto pj = std::make_unique<BoundIndexProbeJoinOp>();
+    pj->anchor = makeLabelScan("src", 0);
+    pj->probe.source_variable = "src";
+    pj->probe.target_variable = "dst";
+    pj->probe.index_id = 42;
+    BoundLogicalOperator pj_op = std::move(pj);
+    const auto& pj_desc = logicalOpDescriptorForOp(pj_op);
+    EXPECT_EQ(pj_desc.child_count(pj_op), 2);
+    std::vector<LogicalOpPtr> pj_children;
+    pj_desc.extract_children(pj_op, pj_children);
+    ASSERT_EQ(pj_children.size(), 2u);
+    EXPECT_TRUE(std::holds_alternative<std::unique_ptr<BoundIndexProbeOp>>(*pj_children[1]));
+    LogicalOpPtr pj_cloned = pj_desc.clone_payload(pj_op);
+    pj_desc.attach_children(*pj_cloned, std::move(pj_children));
+    const auto* pj_rebuilt = std::get_if<std::unique_ptr<BoundIndexProbeJoinOp>>(pj_cloned.get());
+    ASSERT_TRUE(pj_rebuilt && *pj_rebuilt);
+    EXPECT_EQ(std::get<BoundLabelScanOp>((*pj_rebuilt)->anchor).variable, "src");
+    EXPECT_EQ((*pj_rebuilt)->probe.index_id, 42u);
 }

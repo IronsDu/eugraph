@@ -1,5 +1,6 @@
-#include "query/optimizer/framework/log_prop.hpp"
+#include "query/optimizer/logical_model/log_prop_deriver.hpp"
 #include "common/config/env_vars.hpp"
+#include "query/catalog/catalog.hpp"
 #include "query/planner/logical_plan/operator/bound_index_probe_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_index_probe_op.hpp"
 

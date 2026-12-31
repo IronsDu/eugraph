@@ -40,6 +40,13 @@ namespace optimizer {
 // PhysicalExpr tree is extracted as a ChosenPlan.
 // ============================================================
 struct PhysicalExpr {
+    PhysicalExpr();
+    ~PhysicalExpr();
+    PhysicalExpr(PhysicalExpr&&) noexcept;
+    PhysicalExpr& operator=(PhysicalExpr&&) noexcept;
+    PhysicalExpr(const PhysicalExpr&) = delete;
+    PhysicalExpr& operator=(const PhysicalExpr&) = delete;
+
     PhysicalOpTag tag = PhysicalOpTag::NodeScan;
     /// HashJoin only: which child feeds the hash table (build side). The
     /// optimizer picks it as part of the candidate (cost/memory), so lowering

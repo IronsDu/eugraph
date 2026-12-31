@@ -11,6 +11,7 @@ namespace eugraph {
 namespace optimizer {
 
 class Memo;
+struct ChosenPlan;
 
 struct InputPropResult {
     std::vector<OrderKey> order;
@@ -31,6 +32,15 @@ public:
     /// Property the operator actually provides, given its inputs' properties.
     static PhysProp findPhysProp(const PhysicalExpr& phys, const std::vector<const PhysProp*>& input_props,
                                  const Memo& memo);
+
+    /// Lowering-safe fallback after CBO extraction: when CBO selected the normal
+    /// Sort candidate (e.g. a weak property key unresolved at cost time) whose
+    /// chosen child already provides the exact or prefix order, mark it streaming.
+    static void applyPostExtractSortFallback(ChosenPlan& plan, const Memo& memo);
+
+    /// Return the TopN capacity for a prefix-streaming Sort candidate, or 0.0
+    /// if the physical expression is not a TopN Sort.
+    static double topNCapacity(const PhysicalExpr& phys);
 };
 
 } // namespace optimizer

@@ -1,4 +1,7 @@
 #include "query/optimizer/rules/logical/generate_index_scan.hpp"
+#include "query/catalog/catalog.hpp"
+#include "query/optimizer/logical_model/operator_clone.hpp"
+#include "query/planner/bound_logical_plan.hpp"
 
 #include "query/optimizer/analysis/index_condition.hpp"
 #include "query/optimizer/analysis/logical_plan_walk.hpp"

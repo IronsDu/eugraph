@@ -1,4 +1,6 @@
 #include "query/optimizer/rules/logical/decorrelate_left_join_count.hpp"
+#include "query/optimizer/logical_model/operator_clone.hpp"
+#include "query/planner/bound_logical_plan.hpp"
 
 #include "common/config/env_vars.hpp"
 #include "query/optimizer/framework/log_prop.hpp"

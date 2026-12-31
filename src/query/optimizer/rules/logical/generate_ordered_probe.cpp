@@ -1,4 +1,6 @@
 #include "query/optimizer/rules/logical/generate_ordered_probe.hpp"
+#include "query/catalog/catalog.hpp"
+#include "query/optimizer/logical_model/operator_clone.hpp"
 
 #include "common/config/env_vars.hpp"
 #include "query/optimizer/analysis/index_condition.hpp"

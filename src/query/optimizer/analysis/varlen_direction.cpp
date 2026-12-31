@@ -1,4 +1,5 @@
 #include "query/optimizer/analysis/varlen_direction.hpp"
+#include "query/planner/bound_logical_plan.hpp"
 
 #include "query/planner/bound_expression/bound_binary_op.hpp"
 #include "query/planner/bound_expression/bound_column_ref.hpp"

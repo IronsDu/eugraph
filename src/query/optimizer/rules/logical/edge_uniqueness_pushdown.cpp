@@ -1,4 +1,6 @@
 #include "query/optimizer/rules/logical/edge_uniqueness_pushdown.hpp"
+#include "query/optimizer/logical_model/operator_clone.hpp"
+#include "query/planner/bound_logical_plan.hpp"
 
 #include "query/planner/bound_expression/bound_function_call.hpp"
 #include "query/planner/bound_expression/bound_property_ref.hpp"

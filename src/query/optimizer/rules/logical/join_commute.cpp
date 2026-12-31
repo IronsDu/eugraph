@@ -1,4 +1,6 @@
 #include "query/optimizer/rules/logical/join_commute.hpp"
+#include "query/optimizer/logical_model/operator_clone.hpp"
+#include "query/planner/bound_logical_plan.hpp"
 
 #include "query/optimizer/framework/memo.hpp"
 #include "query/planner/logical_plan/operator/bound_binary_join_op.hpp"

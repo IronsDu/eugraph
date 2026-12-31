@@ -1,4 +1,5 @@
 #include "query/optimizer/rules/logical/filter_pushdown.hpp"
+#include "query/optimizer/logical_model/operator_clone.hpp"
 
 #include "query/planner/bound_expression/bound_column_ref.hpp"
 #include "query/planner/bound_expression/bound_expression.hpp"

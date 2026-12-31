@@ -1,15 +1,14 @@
 #include "query/optimizer/framework/physical_expr.hpp"
 
-#include "query/optimizer/framework/memo.hpp"
-#include "query/optimizer/framework/operator_eq.hpp"
-#include "query/optimizer/framework/operator_hash.hpp"
+#include "query/optimizer/framework/logical_op_descriptor.hpp"
+
+#include <functional>
 
 namespace eugraph {
 namespace optimizer {
 
 uint64_t hashPhysicalExpr(const PhysicalExpr& phys) {
-    // Combine tag with source content hash. Mirrors Columbia's
-    // OP::hash + M_EXPR::hash pattern.
+    // Combine tag with source content hash via LogicalOpDescriptor.
     uint64_t h = static_cast<uint64_t>(phys.tag);
     h ^= phys.build_left ? 1u : 0u;
     h ^= phys.batch_shortest_path ? 2u : 0u;
@@ -22,7 +21,9 @@ uint64_t hashPhysicalExpr(const PhysicalExpr& phys) {
         for (LabelId lid : phys.exists_probe->dst_labels)
             h ^= static_cast<uint64_t>(lid);
     }
-    h ^= hashBoundLogicalOperator(phys.source);
+    const auto& desc = logicalOpDescriptorForOp(phys.source);
+    if (desc.hash_payload)
+        h ^= desc.hash_payload(phys.source);
     h *= 1099511628211ULL; // FNV prime
     h ^= std::hash<std::string>{}(phys.enrich_variable);
     h *= 1099511628211ULL;
@@ -82,7 +83,10 @@ bool equalPhysicalExpr(const PhysicalExpr& a, const PhysicalExpr& b) {
         if (a.required_input_mat[i] != b.required_input_mat[i])
             return false;
     }
-    return equalBoundLogicalOperator(a.source, b.source);
+    if (a.source.index() != b.source.index())
+        return false;
+    const auto& desc = logicalOpDescriptorForOp(a.source);
+    return desc.equals_payload ? desc.equals_payload(a.source, b.source) : false;
 }
 
 PhysicalExpr clonePhysicalExpr(const PhysicalExpr& src) {
@@ -94,9 +98,11 @@ PhysicalExpr clonePhysicalExpr(const PhysicalExpr& src) {
     result.sort_prefix_streaming = src.sort_prefix_streaming;
     result.sort_prefix_unchecked = src.sort_prefix_unchecked;
     result.exists_probe = src.exists_probe;
-    result.source = cloneBoundLogicalOperator(src.source);
+    const auto& desc = logicalOpDescriptorForOp(src.source);
+    if (desc.clone_payload_into)
+        desc.clone_payload_into(src.source, result.source);
     result.enrich_variable = src.enrich_variable;
-    result.output_mat = src.output_mat; // map/set copy
+    result.output_mat = src.output_mat;
     result.required_input_mat = src.required_input_mat;
     return result;
 }

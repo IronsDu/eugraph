@@ -1,4 +1,4 @@
-#include "query/optimizer/framework/operator_eq.hpp"
+#include "query/optimizer/logical_model/operator_eq.hpp"
 #include "query/planner/logical_plan/operator/bound_index_probe_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_index_probe_op.hpp"
 

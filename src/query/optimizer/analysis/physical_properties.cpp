@@ -1,6 +1,8 @@
 #include "query/optimizer/analysis/physical_properties.hpp"
+#include "query/catalog/catalog.hpp"
 
 #include "query/optimizer/analysis/order_analysis.hpp"
+#include "query/optimizer/framework/chosen_plan.hpp"
 #include "query/optimizer/framework/memo.hpp"
 #include "query/planner/bound_expression/bound_column_ref.hpp"
 #include "query/planner/bound_expression/bound_property_ref.hpp"
@@ -8,6 +10,7 @@
 #include "query/planner/logical_plan/operator/bound_label_scan_op.hpp"
 #include "query/planner/logical_plan/operator/bound_project_op.hpp"
 #include "query/planner/logical_plan/operator/bound_sort_op.hpp"
+#include <cstdlib>
 
 namespace eugraph {
 namespace optimizer {
@@ -269,6 +272,32 @@ PhysProp PhysicalProperties::findPhysProp(const PhysicalExpr& phys, const std::v
     }
     provided.setOrder(std::move(order));
     return provided;
+}
+
+void PhysicalProperties::applyPostExtractSortFallback(ChosenPlan& plan, const Memo& memo) {
+    if (plan.tag != PhysicalOpTag::Sort || plan.input_ordered || std::getenv("EUGRAPH_INDEX_ORDER_OFF") != nullptr ||
+        plan.children.empty()) {
+        return;
+    }
+    const auto* sort = std::get_if<std::unique_ptr<binder::BoundSortOp>>(&plan.op);
+    if (sort == nullptr || !*sort)
+        return;
+    auto required = sortKeysOf(**sort, &plan.children[0]->provided_order, memo.getSlotSemantics());
+    plan.input_ordered = orderCoversResolved(plan.children[0]->provided_order, required, memo.getSlotSemantics());
+    if (!plan.input_ordered && (*sort)->top_n.has_value() && !required.empty() &&
+        orderCoversResolved(plan.children[0]->provided_order, std::vector<OrderKey>{required.front()},
+                            memo.getSlotSemantics())) {
+        plan.input_ordered_prefix = true;
+    }
+}
+
+double PhysicalProperties::topNCapacity(const PhysicalExpr& phys) {
+    if (phys.tag != PhysicalOpTag::Sort || !phys.sort_prefix_streaming)
+        return 0.0;
+    const auto* sort = std::get_if<std::unique_ptr<binder::BoundSortOp>>(&phys.source);
+    if (sort != nullptr && *sort && (*sort)->top_n.has_value())
+        return static_cast<double>((*sort)->top_n->capacity);
+    return 0.0;
 }
 
 } // namespace optimizer

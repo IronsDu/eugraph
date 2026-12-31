@@ -3,6 +3,7 @@
 #include "query/optimizer/framework/cbo.hpp"
 #include "query/optimizer/framework/chosen_plan.hpp"
 #include "query/optimizer/framework/log_prop.hpp"
+#include "query/optimizer/framework/logical_op_descriptor.hpp"
 #include "query/optimizer/framework/physical_expr.hpp"
 #include "query/planner/bound_expression/bound_expression_fwd.hpp"
 #include "query/planner/bound_logical_plan_fwd.hpp"
@@ -201,14 +202,16 @@ private:
 // ============================================================
 class GroupExpr {
 public:
-    // Logical expression constructor
-    GroupExpr(ExprId id, GroupId group_id, binder::BoundLogicalOperator op, std::vector<GroupId> child_groups)
-        : id(id), group_id(group_id), op(std::move(op)), child_groups(std::move(child_groups)) {}
+    // Logical expression constructor (implemented out-of-line in logical_model/
+    // so framework/ never needs complete concrete Bound*Op definitions).
+    GroupExpr(ExprId id, GroupId group_id, binder::BoundLogicalOperator op, std::vector<GroupId> child_groups);
 
-    // Physical expression constructor (Phase 4)
-    GroupExpr(ExprId id, GroupId group_id, std::unique_ptr<PhysicalExpr> phys, std::vector<GroupId> child_groups)
-        : id(id), group_id(group_id), child_groups(std::move(child_groups)), is_physical_(true),
-          phys_op_(std::move(phys)) {}
+    // Physical expression constructor
+    GroupExpr(ExprId id, GroupId group_id, std::unique_ptr<PhysicalExpr> phys, std::vector<GroupId> child_groups);
+
+    ~GroupExpr();
+    GroupExpr(const GroupExpr&) = delete;
+    GroupExpr& operator=(const GroupExpr&) = delete;
 
     ExprId id;
     GroupId group_id;
@@ -258,13 +261,15 @@ public:
     GroupId copyIn(binder::BoundLogicalOperator& op);
 
     // Extract the best plan from the Memo as a BoundLogicalOperator tree.
-    // RBO fallback: takes the last logical expression in each group.
+    // RBO fallback: takes the last RBO-eligible logical expression in each group.
     binder::BoundLogicalOperator copyOut(GroupId root_gid);
+    LogicalOpPtr copyOutBoxed(GroupId root_gid);
 
     // CBO: extract the best plan for a given physical property.
     // Looks up the winner's circle in the root group; falls back to RBO
     // if no winner exists (e.g. no physical operators registered yet).
     binder::BoundLogicalOperator copyOut(GroupId root_gid, const PhysProp& prop);
+    LogicalOpPtr copyOutBoxed(GroupId root_gid, const PhysProp& prop);
 
     // Publish every fully-costed winner (see implementation comment). Called
     // once after the task queue drains, before extractChosen.
@@ -304,6 +309,7 @@ public:
 
     // Create a new group with a single GroupExpr. Returns the GroupExpr pointer.
     GroupExpr* createGroupWithExpr(binder::BoundLogicalOperator op, std::vector<GroupId> child_groups);
+    GroupExpr* createGroupWithExprBoxed(LogicalOpPtr op, std::vector<GroupId> child_groups);
 
     // Accessors
     Group& getGroup(GroupId id) {
@@ -387,21 +393,6 @@ private:
     const binder::SlotSemanticMap* slot_semantics_ = nullptr;
     bool commute_safe_ = false;
 };
-
-// ============================================================
-// Helper: set the child field of a BoundLogicalOperator.
-// The child field of leaf operators (BoundScanOp, BoundLabelScanOp) is left unchanged.
-// ============================================================
-void setChild(binder::BoundLogicalOperator& op, binder::BoundLogicalOperator child);
-
-// Get the number of children for a BoundLogicalOperator (0, 1, 2).
-int getChildCount(const binder::BoundLogicalOperator& op);
-
-// Deep clone a BoundLogicalOperator (operator data only, child field is set separately).
-binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogicalOperator& op);
-
-// Deep clone a BoundExpression tree.
-binder::BoundExpression cloneBoundExpression(const binder::BoundExpression& expr);
 
 } // namespace optimizer
 } // namespace eugraph
