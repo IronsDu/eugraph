@@ -16,6 +16,7 @@
 #include "query/planner/logical_plan/operator/bound_expand_op.hpp"
 #include "query/planner/logical_plan/operator/bound_filter_op.hpp"
 #include "query/planner/logical_plan/operator/bound_foreach_op.hpp"
+#include "query/planner/logical_plan/operator/bound_index_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_label_scan_op.hpp"
 #include "query/planner/logical_plan/operator/bound_left_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_limit_op.hpp"
@@ -46,6 +47,8 @@ namespace eugraph {
 namespace optimizer {
 
 namespace {
+
+template <typename> inline constexpr bool kAlwaysFalse = false;
 
 /// A/B diagnostic: the four log-prop fixes are independently useful, but the
 /// same binary must be able to serve the old estimates for an interleaved plan
@@ -176,6 +179,10 @@ LogProp LogPropDeriver::derive(const binder::BoundLogicalOperator& op, const std
                 if (!val || input_lps.size() < 2)
                     return LogProp{};
                 return deriveIndexProbeJoin(*val, input_lps[0], input_lps[1]);
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundIndexJoinOp>>) {
+                if (!val || input_lps.empty())
+                    return LogProp{};
+                return deriveIndexJoin(*val, input_lps[0]);
             }
             // Unary operators (held by unique_ptr)
             else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundExpandOp>>) {
@@ -263,11 +270,44 @@ LogProp LogPropDeriver::derive(const binder::BoundLogicalOperator& op, const std
                     return lp;
                 }
                 return derivePassthrough(input_lps.at(0));
+            } else {
+                static_assert(kAlwaysFalse<T>, "Unhandled BoundLogicalOperator variant in LogPropDeriver::derive");
             }
-            // Fallback: should not reach here
-            return LogProp{};
         },
         op);
+}
+
+LogProp LogPropDeriver::deriveIndexJoin(const binder::BoundIndexJoinOp& op, const LogProp& left) const {
+    LogProp lp;
+    lp.cardinality = left.cardinality;
+    lp.columns = left.columns;
+
+    auto hasColumn = [&](const std::string& var) {
+        return std::any_of(lp.columns.begin(), lp.columns.end(),
+                           [&](const ColumnInfo& c) { return c.variable == var; });
+    };
+
+    // `chain` is ordered outer-to-inner; emit columns inner-to-outer to mirror
+    // the logical Expand chain schema.
+    for (auto it = op.chain.rbegin(); it != op.chain.rend(); ++it) {
+        if (!it->edge_variable.empty() && !hasColumn(it->edge_variable)) {
+            ColumnInfo edge_col;
+            edge_col.variable = it->edge_variable;
+            edge_col.column_index = static_cast<uint32_t>(lp.columns.size());
+            edge_col.type_kind = binder::BoundTypeKind::EDGE_KEY;
+            lp.columns.push_back(std::move(edge_col));
+        }
+        if (!it->dst_variable.empty() && !hasColumn(it->dst_variable)) {
+            ColumnInfo dst_col;
+            dst_col.variable = it->dst_variable;
+            dst_col.column_index = static_cast<uint32_t>(lp.columns.size());
+            dst_col.type_kind = binder::BoundTypeKind::VERTEX_REF;
+            dst_col.label_ids = it->dst_label_ids;
+            lp.columns.push_back(std::move(dst_col));
+        }
+    }
+    lp.valid = true;
+    return lp;
 }
 
 // ============================================================

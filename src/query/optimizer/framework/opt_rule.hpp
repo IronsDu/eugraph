@@ -3,6 +3,7 @@
 #include "query/optimizer/framework/memo.hpp"
 
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -126,6 +127,8 @@ private:
 class RuleSet {
 public:
     void addRule(std::unique_ptr<OptRule> rule) {
+        if (rules_.size() >= GroupExpr::kMaxRules)
+            throw std::logic_error("RuleSet exceeds GroupExpr::kMaxRules");
         rule->setIndex(static_cast<int>(rules_.size()));
         rules_.push_back(std::move(rule));
     }

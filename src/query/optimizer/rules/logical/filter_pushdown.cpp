@@ -36,68 +36,39 @@ namespace {
 
 void collectColumnNames(const binder::BoundExpression& expr, std::unordered_set<std::string>& out) {
     std::visit(
-        [&out](const auto& val) {
+        [&](const auto& val) {
             using T = std::decay_t<decltype(val)>;
             if constexpr (std::is_same_v<T, binder::BoundColumnRef>) {
                 out.insert(val.name);
             } else if constexpr (std::is_same_v<T, binder::BoundVariableRef>) {
                 out.insert(val.name);
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundBinaryOp>>) {
-                collectColumnNames(val->left, out);
-                collectColumnNames(val->right, out);
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundUnaryOp>>) {
-                collectColumnNames(val->operand, out);
+            } else if constexpr (std::is_same_v<T, binder::BoundPatternComprehension>) {
+                if (!val.output_name.empty())
+                    out.insert(val.output_name);
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPropertyRef>>) {
-                collectColumnNames(val->object, out);
+                if (val)
+                    collectColumnNames(val->object, out);
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundDynamicPropertyRef>>) {
-                collectColumnNames(val->object, out);
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundLabelCast>>) {
-                collectColumnNames(val->object, out);
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundFunctionCall>>) {
-                for (const auto& arg : val->args)
-                    collectColumnNames(arg, out);
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundList>>) {
-                for (const auto& elem : val->elements)
-                    collectColumnNames(elem, out);
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundCase>>) {
-                if (val->subject)
-                    collectColumnNames(*val->subject, out);
-                for (const auto& [w, t] : val->when_thens) {
-                    collectColumnNames(w, out);
-                    collectColumnNames(t, out);
+                if (val)
+                    collectColumnNames(val->object, out);
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundReduceExpr>>) {
+                if (val) {
+                    if (!val->accumulator.empty())
+                        out.insert(val->accumulator);
+                    if (!val->variable.empty())
+                        out.insert(val->variable);
                 }
-                if (val->else_expr)
-                    collectColumnNames(*val->else_expr, out);
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundSubscript>>) {
-                collectColumnNames(val->list, out);
-                collectColumnNames(val->index, out);
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundSlice>>) {
-                collectColumnNames(val->list, out);
-                if (val->from)
-                    collectColumnNames(*val->from, out);
-                if (val->to)
-                    collectColumnNames(*val->to, out);
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundMap>>) {
-                for (const auto& [k, v] : val->entries) {
-                    (void)k;
-                    collectColumnNames(v, out);
-                }
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundListComprehension>>) {
-                if (!val->variable.empty())
-                    out.insert(val->variable);
-                collectColumnNames(val->list_expr, out);
-                if (val->where_pred)
-                    collectColumnNames(*val->where_pred, out);
-                collectColumnNames(val->projection, out);
-            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundAllExpr>> ||
+                binder::forEachSubExpr(expr, [&](const binder::BoundExpression& c) { collectColumnNames(c, out); });
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundListComprehension>> ||
+                                 std::is_same_v<T, std::unique_ptr<binder::BoundAllExpr>> ||
                                  std::is_same_v<T, std::unique_ptr<binder::BoundAnyExpr>> ||
                                  std::is_same_v<T, std::unique_ptr<binder::BoundNoneExpr>> ||
                                  std::is_same_v<T, std::unique_ptr<binder::BoundSingleExpr>>) {
-                if (!val->variable.empty())
+                if (val && !val->variable.empty())
                     out.insert(val->variable);
-                collectColumnNames(val->list_expr, out);
-                if (val->where_pred)
-                    collectColumnNames(*val->where_pred, out);
+                binder::forEachSubExpr(expr, [&](const binder::BoundExpression& c) { collectColumnNames(c, out); });
+            } else {
+                binder::forEachSubExpr(expr, [&](const binder::BoundExpression& c) { collectColumnNames(c, out); });
             }
         },
         expr);

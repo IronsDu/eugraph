@@ -8,6 +8,8 @@
 #include "query/planner/bound_logical_plan_fwd.hpp"
 #include "query/planner/slot_semantics.hpp"
 
+#include <bitset>
+#include <cassert>
 #include <cstdint>
 #include <memory>
 #include <set>
@@ -217,13 +219,19 @@ public:
     std::vector<GroupId> child_groups;
 
     // Bit mask tracking which rules have been applied to avoid re-firing.
-    uint64_t rule_mask = 0;
+    static constexpr size_t kMaxRules = 128;
+    std::bitset<kMaxRules> rule_mask;
 
     void markRuleFired(int rule_idx) {
-        rule_mask |= (uint64_t{1} << rule_idx);
+        assert(rule_idx >= 0 && static_cast<size_t>(rule_idx) < kMaxRules);
+        if (rule_idx >= 0 && static_cast<size_t>(rule_idx) < kMaxRules)
+            rule_mask.set(static_cast<size_t>(rule_idx));
     }
     bool canFire(int rule_idx) const {
-        return (rule_mask & (uint64_t{1} << rule_idx)) == 0;
+        assert(rule_idx >= 0 && static_cast<size_t>(rule_idx) < kMaxRules);
+        if (rule_idx < 0 || static_cast<size_t>(rule_idx) >= kMaxRules)
+            return false;
+        return !rule_mask.test(static_cast<size_t>(rule_idx));
     }
 
     // CBO: is this expression a physical operator?

@@ -138,6 +138,7 @@ private:
     /// Probe leaf: index scan over the target label, then one edge step back to
     /// the source (join-key) variable. Expands the probe's own schema.
     LogProp deriveIndexProbe(const binder::BoundIndexProbeOp& op) const;
+    LogProp deriveIndexJoin(const binder::BoundIndexJoinOp& op, const LogProp& left) const;
     /// ProbeJoin: anchor schema plus the probe's output columns (target + edge).
     /// Logical row count is bounded by the probe side (vertex-key join).
     LogProp deriveIndexProbeJoin(const binder::BoundIndexProbeJoinOp& op, const LogProp& anchor,

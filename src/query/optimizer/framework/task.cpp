@@ -392,21 +392,23 @@ void ApplyRuleTask::perform(Memo& memo, RuleSet& rules, TaskQueue& queue) {
             inserted = memo.insertExpr(std::move(new_expr), target_group);
         }
 
-        bool is_first_new = (i == 0) && last_;
-        if (is_first_new)
+        bool pass_last = false;
+        if (last_) {
             last_ = false;
+            pass_last = true;
+        }
 
         // Columbia APPLY_RULE lines 1656-1722:
         //   explore → O_EXPR(explore=true) for logical
         //   optimize → logical: O_EXPR(explore=false); physical: O_INPUTS
         if (explore_) {
-            queue.push(std::make_unique<OExprTask>(inserted->id, true, memo, context_id_, is_first_new));
+            queue.push(std::make_unique<OExprTask>(inserted->id, true, memo, context_id_, pass_last));
         } else {
             if (is_physical) {
                 if (!memo.getGroup(inserted->group_id).building)
-                    queue.push(std::make_unique<OInputsTask>(inserted->id, context_id_, is_first_new));
+                    queue.push(std::make_unique<OInputsTask>(inserted->id, context_id_, pass_last));
             } else {
-                queue.push(std::make_unique<OExprTask>(inserted->id, false, memo, context_id_, is_first_new));
+                queue.push(std::make_unique<OExprTask>(inserted->id, false, memo, context_id_, pass_last));
             }
         }
     }
@@ -615,15 +617,26 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
     };
 
     auto pushInputContext = [&](int i, const PhysProp& prop) {
+        Cost inputBound = Cost::infinity();
+        if (!prefix_topn && !localUpperBound.isInfinity()) {
+            // totalCost sums completed children; effectiveLocal is always >= 0,
+            // so totalCost >= localUpperBound is a 100% sound prune condition.
+            if (totalCost >= localUpperBound) {
+                finishChain();
+                return;
+            }
+            Cost costSoFar = localCost + totalCost;
+            if (costSoFar < localUpperBound) {
+                inputBound = localUpperBound - costSoFar;
+            } else {
+                // Pre-child localCost uses group LogProp and may exceed the
+                // post-child effectiveLocal (e.g. a selective IndexScan child).
+                // Keep a sound finite upper bound instead of falling back to INF.
+                inputBound = localUpperBound - totalCost;
+            }
+        }
         queue.push(std::make_unique<OInputsTask>(expr_id_, context_id_, last_, i, next_physical_));
         last_ = false;
-        Cost inputBound = localUpperBound;
-        if (!inputBound.isInfinity()) {
-            Cost costSoFar = localCost + totalCost;
-            inputBound = inputBound - costSoFar;
-            if (inputBound < Cost(0.0))
-                inputBound = Cost::infinity();
-        }
         Context inputCtx(prop, inputBound);
         int inputCtxId = memo.addContext(std::move(inputCtx));
         queue.push(std::make_unique<OGroupTask>(expr.child_groups[i], inputCtxId, /*last=*/true));
@@ -658,6 +671,10 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
         Winner* w = ig.getWinner(inputProp);
         if (w && w->done() && w->plan() != INVALID_EXPR_ID) {
             addChildCost(w->cost(), w->outputCardinality(), i);
+            if (!prefix_topn && !localUpperBound.isInfinity() && totalCost >= localUpperBound) {
+                impossible = true;
+                break;
+            }
             input_cards[static_cast<size_t>(i)] = w->outputCardinality();
             input_winners[static_cast<size_t>(i)] = w;
             input_props[static_cast<size_t>(i)] = w->physProp();

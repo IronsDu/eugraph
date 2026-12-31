@@ -18,6 +18,7 @@
 #include "query/planner/logical_plan/operator/bound_expand_op.hpp"
 #include "query/planner/logical_plan/operator/bound_filter_op.hpp"
 #include "query/planner/logical_plan/operator/bound_foreach_op.hpp"
+#include "query/planner/logical_plan/operator/bound_index_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_label_scan_op.hpp"
 #include "query/planner/logical_plan/operator/bound_left_join_op.hpp"
 #include "query/planner/logical_plan/operator/bound_limit_op.hpp"
@@ -50,6 +51,8 @@
 namespace eugraph {
 namespace optimizer {
 namespace {
+
+template <typename> inline constexpr bool kAlwaysFalse = false;
 
 uint64_t combine(uint64_t seed, uint64_t v) {
     // FNV-1a
@@ -305,6 +308,22 @@ uint64_t hashBoundExpression(const binder::BoundExpression& expr) {
                 seed = hashBoundType(seed, val->result_type);
                 if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundListComprehension>>)
                     seed = combine(seed, hashBoundExpression(val->projection));
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundReduceExpr>>) {
+                if (!val)
+                    return;
+                seed = hashBytes(seed, val->accumulator);
+                seed = combine(seed, val->accumulator_column_index);
+                seed = combine(seed, val->accumulator_slot);
+                seed = hashBytes(seed, val->variable);
+                seed = combine(seed, val->loop_column_index);
+                seed = combine(seed, val->loop_slot);
+                seed = combine(seed, val->index_slot);
+                seed = combine(seed, hashBoundExpression(val->init));
+                seed = combine(seed, hashBoundExpression(val->list_expr));
+                seed = combine(seed, hashBoundExpression(val->expr));
+                seed = hashBoundType(seed, val->result_type);
+            } else {
+                static_assert(kAlwaysFalse<T>, "Unhandled BoundExpression variant in hashBoundExpression");
             }
         },
         expr);
@@ -761,6 +780,37 @@ uint64_t hashBoundLogicalOperator(const binder::BoundLogicalOperator& op) {
                     seed = hashSetItem(seed, item);
                 for (const auto& item : val->on_match_items)
                     seed = hashSetItem(seed, item);
+            } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundIndexJoinOp>>) {
+                if (!val)
+                    return;
+                seed = hashBytes(seed, val->source_variable);
+                seed = hashBytes(seed, val->target_variable);
+                seed = combine(seed, static_cast<uint64_t>(val->target_label));
+                seed = combine(seed, val->index_id);
+                seed = combine(seed, val->index_prop);
+                seed = hashBytes(seed, val->index_property_name);
+                if (val->equality)
+                    seed = hashPropertyValue(seed, *val->equality);
+                if (val->lower)
+                    seed = hashPropertyValue(seed, *val->lower);
+                if (val->upper)
+                    seed = hashPropertyValue(seed, *val->upper);
+                seed = combine(seed, (val->lower_inclusive ? 1u : 0u) | (val->upper_inclusive ? 2u : 0u));
+                seed = combine(seed, val->dynamic_key ? 1u : 0u);
+                seed = hashBytes(seed, val->dynamic_key_variable);
+                seed = combine(seed, val->build_left ? 1u : 0u);
+                for (const auto& step : val->chain) {
+                    seed = hashBytes(seed, step.src_variable);
+                    seed = hashBytes(seed, step.dst_variable);
+                    seed = hashBytes(seed, step.edge_variable);
+                    for (auto l : step.edge_label_ids)
+                        seed = combine(seed, static_cast<uint64_t>(l));
+                    seed = combine(seed, static_cast<uint64_t>(step.direction));
+                    for (auto l : step.dst_label_ids)
+                        seed = combine(seed, static_cast<uint64_t>(l));
+                }
+            } else {
+                static_assert(kAlwaysFalse<T>, "Unhandled BoundLogicalOperator variant in hashBoundLogicalOperator");
             }
         },
         op);

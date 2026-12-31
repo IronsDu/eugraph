@@ -30,6 +30,8 @@ namespace optimizer {
 
 namespace {
 
+template <typename> inline constexpr bool kAlwaysFalse = false;
+
 bool isEnricherTag(PhysicalOpTag tag) {
     return tag == PhysicalOpTag::VertexEnrich || tag == PhysicalOpTag::EdgeEnrich || tag == PhysicalOpTag::PathEnrich ||
            tag == PhysicalOpTag::VertexPropertyExtract || tag == PhysicalOpTag::EdgePropertyExtract ||
@@ -155,6 +157,7 @@ int getChildCount(const binder::BoundLogicalOperator& op) {
             if constexpr (std::is_same_v<T, binder::BoundSingletonOp> ||
                           std::is_same_v<T, binder::BoundCorrelatedSourceOp> ||
                           std::is_same_v<T, binder::BoundScanOp> || std::is_same_v<T, binder::BoundLabelScanOp> ||
+                          std::is_same_v<T, std::unique_ptr<binder::BoundIndexProbeOp>> ||
                           std::is_same_v<T, std::unique_ptr<binder::BoundCallOp>>) {
                 return 0;
             } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundBinaryJoinOp>> ||
@@ -999,6 +1002,7 @@ GroupExpr* Memo::createGroupWithExpr(binder::BoundLogicalOperator op, std::vecto
     ExprId eid = newExprId();
     auto expr = std::make_unique<GroupExpr>(eid, gid, std::move(op), std::move(child_groups));
     GroupExpr* raw = expr.get();
+    groups_[gid]->setRequirements(collectOpRequirements(expr->op, catalog_));
     groups_[gid]->logical_exprs.push_back(eid);
     exprs_.push_back(std::move(expr));
     registerInHash(eid);
@@ -1046,7 +1050,7 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
             // All unique_ptr types below — child/left/right fields intentionally skipped
 
             // Operators with no BoundExpression — copy scalar fields only
-            if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundExpandOp>>) {
+            else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundExpandOp>>) {
                 if (!val)
                     return binder::BoundScanOp{};
                 auto c = std::make_unique<binder::BoundExpandOp>();
@@ -1396,9 +1400,9 @@ binder::BoundLogicalOperator cloneBoundLogicalOperator(const binder::BoundLogica
                 c->output_names = val->output_names;
                 c->output_types = val->output_types;
                 return c;
+            } else {
+                static_assert(kAlwaysFalse<T>, "Unhandled BoundLogicalOperator variant in cloneBoundLogicalOperator");
             }
-            // This line reached only if variant type not handled — compile error preferred
-            return binder::BoundScanOp{};
         },
         op);
 }
@@ -1596,10 +1600,7 @@ binder::BoundExpression cloneBoundExpression(const binder::BoundExpression& expr
                 c->result_type = val->result_type;
                 return c;
             } else {
-                // Fallback for any type not explicitly handled above
-                if (!val)
-                    return binder::BoundLiteral{};
-                return std::make_unique<std::decay_t<decltype(*val)>>(*val);
+                static_assert(kAlwaysFalse<T>, "Unhandled BoundExpression variant in cloneBoundExpression");
             }
         },
         expr);
