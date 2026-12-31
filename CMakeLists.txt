@@ -392,6 +392,7 @@ add_library(eugraph_query_engine STATIC
     src/query/optimizer/extraction/endpoint_hoist_plan.cpp
     src/query/lowering/slot_lowering.cpp
     src/query/lowering/endpoint_hoist_lowering.cpp
+    src/query/optimizer/framework/bindery.cpp
     src/query/optimizer/framework/opt_rule.cpp
     src/query/optimizer/framework/task.cpp
     src/query/optimizer/query_optimizer.cpp

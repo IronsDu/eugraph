@@ -1,5 +1,6 @@
 #include "query/optimizer/framework/opt_rule.hpp"
 
+#include "query/optimizer/framework/bindery.hpp"
 #include "query/optimizer/framework/logical_op_descriptor.hpp"
 
 namespace eugraph {
@@ -11,59 +12,54 @@ OptNodeType nodeTypeFromVariantIndex(size_t index) {
 
 bool OptRule::topMatch(const GroupExpr& expr) const {
     const PatternNode& p = pattern();
-    // Always compare root type. The "empty children = wildcard" semantics
-    // applies only when a pattern node is used as a CHILD of another pattern
-    // (handled in matchNode); a top-level pattern must match its declared
-    // operator type.
+    if (p.isWildcard())
+        return true;
     OptNodeType actual = nodeTypeFromVariantIndex(expr.op.index());
     return actual == p.type;
 }
 
 bool OptRule::fullMatch(const GroupExpr& expr, Memo& memo) const {
-    return matchNode(pattern(), expr, memo);
+    Bindery bindery(expr, pattern(), memo);
+    return bindery.advance();
 }
 
-bool OptRule::matchNode(const PatternNode& pattern, const GroupExpr& expr, Memo& memo) const {
-    // A default-constructed PatternNode (Singleton, no children) is the
-    // subtree wildcard used by `PatternNode{T, {{}}}`. It must match any child
-    // operator, not only a literal Singleton child.
-    if (pattern.children.empty() && pattern.type == OptNodeType::Singleton)
-        return true;
-
-    // Root operator must match
-    OptNodeType actual = nodeTypeFromVariantIndex(expr.op.index());
-    if (actual != pattern.type)
+bool OptRule::condition(const BoundMatch& match, Memo& memo) const {
+    if (match.expr_id == INVALID_EXPR_ID)
         return false;
+    return condition(memo.getExpr(match.expr_id), memo);
+}
 
-    // If pattern is a leaf (no children), match any subtree (wildcard)
-    if (pattern.children.empty())
-        return true;
+std::vector<std::unique_ptr<GroupExpr>> OptRule::substitute(const BoundMatch& match, Memo& memo) const {
+    if (match.expr_id == INVALID_EXPR_ID)
+        return {};
+    return substitute(memo.getExpr(match.expr_id), memo);
+}
 
-    // Pattern has children — must match child groups
-    if (expr.child_groups.size() < pattern.children.size())
-        return false;
+void RuleSet::addRule(std::unique_ptr<OptRule> rule) {
+    if (rules_.size() >= GroupExpr::kMaxRules)
+        throw std::logic_error("RuleSet exceeds GroupExpr::kMaxRules");
+    const int idx = static_cast<int>(rules_.size());
+    const std::string added_name = rule->name();
+    rule->setIndex(idx);
+    name_to_index_[added_name] = idx;
 
-    // For each pattern child, check if the corresponding child group
-    // contains at least one expression matching the pattern child.
-    // (Columbia: BINDERY creates group binderys for each input)
-    for (size_t i = 0; i < pattern.children.size(); ++i) {
-        const auto& child_pattern = pattern.children[i];
-        GroupId child_gid = expr.child_groups[i];
-        Group& child_group = memo.getGroup(child_gid);
-
-        bool found_match = false;
-        for (ExprId child_eid : child_group.logical_exprs) {
-            GroupExpr& child_expr = memo.getExpr(child_eid);
-            if (matchNode(child_pattern, child_expr, memo)) {
-                found_match = true;
-                break;
-            }
-        }
-        if (!found_match)
-            return false;
+    // Resolve the newly added rule's subsumption mask against already-registered
+    // rules (including itself for self-symmetric rules like JoinCommute).
+    for (const auto& target : rule->subsumedRuleNames()) {
+        auto it = name_to_index_.find(target);
+        if (it != name_to_index_.end())
+            rule->addSubsumedRule(it->second);
     }
 
-    return true;
+    // Back-fill any earlier rule whose subsumedRuleNames() referenced this rule.
+    for (auto& existing : rules_) {
+        for (const auto& target : existing->subsumedRuleNames()) {
+            if (target == added_name)
+                existing->addSubsumedRule(idx);
+        }
+    }
+
+    rules_.push_back(std::move(rule));
 }
 
 } // namespace optimizer

@@ -1,6 +1,7 @@
 #include "query/optimizer/framework/task.hpp"
 
 #include "common/config/env_vars.hpp"
+#include "query/optimizer/framework/bindery.hpp"
 #include "query/optimizer/framework/logical_op_descriptor.hpp"
 #include "query/optimizer/framework/physical_op_descriptor.hpp"
 
@@ -15,8 +16,7 @@ namespace optimizer {
 namespace {
 
 /// CBO cost trace (EUGRAPH_CBO_TRACE): one line per candidate registration /
-/// rejection. The cascade's cost decisions were previously unobservable; this
-/// is the diagnosis path for access-path / join-algorithm regressions.
+/// rejection.
 bool cboTrace() {
     static const bool enabled = std::getenv(config::kEnvCboTrace) != nullptr;
     return enabled;
@@ -25,22 +25,26 @@ bool cboTrace() {
 } // namespace
 
 // ============================================================
-// OGroupTask — matches Columbia O_GROUP::perform
+// OGroupTask — unified two-phase Cascades group optimizer
 //
-// CBO logic (Columbia lines 195-275):
-//   1. If group is const → register winner with cost 0, terminate
-//   2. search_circle → if satisfying winner exists, terminate
-//   3. If not yet optimized:
-//      a. Create winner with null plan (case 3)
-//      b. Push O_EXPR on every logical expression (see below)
-//   4. RBO path: push O_EXPR on every logical expression
+// Gatekeeper: consults Group::searchCircle (Columbia 4-case) first:
+//   Case (1)/(2) [moreSearch == false] -> terminate immediately in O(1).
+//   Case (3)/(4) [moreSearch == true]:
+//     Phase 1 (if group.needsBuild()):
+//       Enumerate logical + physical rules on unbuilt logical_exprs via
+//       OExprTask + BuildDoneTask; defer pending contexts.
+//     Phase 2 (once built):
+//       Initialize/update winner placeholder, guard re-entrancy via
+//       costing_props, and schedule CostContextTask.
 // ============================================================
 void OGroupTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
-    Group& group = memo.getGroup(group_id_);
+    const GroupId gid = memo.resolveGroup(group_id_);
+    Group& group = memo.getGroup(gid);
 
     if (group.logical_exprs.empty())
         return;
 
+    // RBO-only invocation (no valid CBO context): fire O_EXPR on every logical expr.
     if (context_id_ < 0 || context_id_ >= static_cast<int>(memo.contexts().size())) {
         for (size_t i = group.logical_exprs.size(); i > 0; --i) {
             ExprId eid = group.logical_exprs[i - 1];
@@ -50,99 +54,120 @@ void OGroupTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
         return;
     }
 
-    const Context& ctx = memo.contexts()[context_id_];
-    auto& state = group.contextState(context_id_);
-    if (state.optimized)
-        return;
-    if (group.getWinner(ctx.getPhysProp()) == nullptr)
-        group.newWinner(ctx.getPhysProp(), INVALID_EXPR_ID, Cost(ctx.getUpperBound()), /*done=*/false);
+    // Copy context values upfront — memo.addContext() below may reallocate contexts_.
+    const Context ctx = memo.contexts()[context_id_];
 
-    if (!group.physical_built) {
-        if (group.building) {
-            if (std::find(group.pending_contexts.begin(), group.pending_contexts.end(), context_id_) ==
-                group.pending_contexts.end())
-                group.pending_contexts.push_back(context_id_);
-            return;
+    if (group.building) {
+        if (std::find(group.pending_contexts.begin(), group.pending_contexts.end(), context_id_) ==
+            group.pending_contexts.end()) {
+            group.pending_contexts.push_back(context_id_);
         }
+        return;
+    }
 
+    if (group.needsBuild()) {
         group.building = true;
-        group.changed = false;
         int build_ctx_id = context_id_;
         if (ctx.getPhysProp().hasOrder()) {
             Context any_ctx(PhysProp{}, Cost::infinity());
             build_ctx_id = memo.addContext(std::move(any_ctx));
             if (std::find(group.pending_contexts.begin(), group.pending_contexts.end(), context_id_) ==
-                group.pending_contexts.end())
+                group.pending_contexts.end()) {
                 group.pending_contexts.push_back(context_id_);
+            }
         }
 
-        queue.push(std::make_unique<BuildDoneTask>(group_id_, build_ctx_id, group.logical_exprs.size(),
-                                                   /*last=*/true));
-        for (size_t i = group.logical_exprs.size(); i > 0; --i) {
+        const size_t start = group.built_logical_count;
+        const size_t count = group.logical_exprs.size();
+        const size_t prev_phys = group.physical_exprs.size();
+        queue.push(std::make_unique<BuildDoneTask>(gid, build_ctx_id, count, start, prev_phys, /*last=*/true));
+        for (size_t i = count; i > start; --i) {
             ExprId eid = group.logical_exprs[i - 1];
             queue.push(std::make_unique<OExprTask>(eid, /*explore=*/false, memo, build_ctx_id, /*last=*/false));
         }
         return;
     }
 
-    if (state.optimizing)
+    bool moreSearch = false;
+    group.searchCircle(ctx, moreSearch);
+    if (!moreSearch) {
+        // Case (1): impossible under ctx UB, or Case (2): done winner satisfies ctx UB.
         return;
-    queue.push(std::make_unique<CostContextTask>(group_id_, context_id_, /*next_expr=*/0, /*last=*/true));
+    }
+
+    // Phase 2: group's logical/physical expressions are enumerated; cost under ctx.
+    if (group.isCosting(ctx.getPhysProp()))
+        return;
+
+    Winner* existing = group.getWinner(ctx.getPhysProp());
+    if (existing == nullptr ||
+        (existing->done() && existing->plan() == INVALID_EXPR_ID && existing->cost() < ctx.getUpperBound())) {
+        // Case (3): initialize null-plan placeholder with ctx UB;
+        // Case (4): widen previous failed bound to the looser ctx UB.
+        group.newWinner(ctx.getPhysProp(), INVALID_EXPR_ID, Cost(ctx.getUpperBound()), /*done=*/false);
+    }
+
+    group.markCosting(ctx.getPhysProp());
+    queue.push(std::make_unique<CostContextTask>(gid, context_id_, /*next_expr=*/0, /*last=*/true));
 }
 
 void BuildDoneTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
-    Group& group = memo.getGroup(group_id_);
+    const GroupId gid = memo.resolveGroup(group_id_);
+    Group& group = memo.getGroup(gid);
     group.building = false;
+    group.built_logical_count = std::min(logical_count_, group.logical_exprs.size());
 
-    if (group.logical_exprs.size() != logical_count_) {
-        group.changed = false;
-        group.physical_built = false;
-        if (std::find(group.pending_contexts.begin(), group.pending_contexts.end(), context_id_) ==
-            group.pending_contexts.end())
-            group.pending_contexts.push_back(context_id_);
-        for (int ctx : group.pending_contexts)
-            queue.push(std::make_unique<OGroupTask>(group_id_, ctx, /*last=*/true));
-        group.pending_contexts.clear();
-        return;
+    // If an incremental build (late-arriving logical exprs via rules or
+    // mergeGroups) produced new physical candidates, reopen existing done
+    // winners (keeping their incumbent plan & cost) so the new candidates can
+    // compete under CostContextTask.
+    if (prev_built_count_ > 0 && group.physical_exprs.size() > prev_phys_count_) {
+        for (Winner& w : group.winners) {
+            if (w.done())
+                w.setDone(false);
+        }
     }
 
-    group.changed = false;
-    group.physical_built = true;
+    if (group.needsBuild()) {
+        // New logical expressions arrived during enumeration (rules or mergeGroups):
+        // keep pending contexts queued and run an incremental build pass for the delta.
+        if (std::find(group.pending_contexts.begin(), group.pending_contexts.end(), context_id_) ==
+            group.pending_contexts.end()) {
+            group.pending_contexts.push_back(context_id_);
+        }
+        std::vector<int> deferred = std::move(group.pending_contexts);
+        group.pending_contexts.clear();
+        for (int ctx : deferred)
+            queue.push(std::make_unique<OGroupTask>(gid, ctx, /*last=*/true));
+        return;
+    }
 
     std::vector<int> deferred = std::move(group.pending_contexts);
     group.pending_contexts.clear();
-    // Push deferred contexts first, then the build/ANY context last: LIFO
-    // runs ANY first, so base winners exist before sorted contexts are costed.
+    // Re-enter OGroupTask (single searchCircle + CostContext gatekeeper).
+    // Push deferred contexts first, then the build/ANY context last: LIFO runs
+    // ANY first so base winners exist before sorted contexts are costed.
     for (int ctx : deferred) {
         if (ctx != context_id_)
-            queue.push(std::make_unique<CostContextTask>(group_id_, ctx, /*next_expr=*/0, /*last=*/true));
+            queue.push(std::make_unique<OGroupTask>(gid, ctx, /*last=*/true));
     }
-    queue.push(std::make_unique<CostContextTask>(group_id_, context_id_, /*next_expr=*/0, /*last=*/true));
+    queue.push(std::make_unique<OGroupTask>(gid, context_id_, /*last=*/true));
 }
 
 void CostContextTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
-    Group& group = memo.getGroup(group_id_);
-    auto& state = group.contextState(context_id_);
-    if (state.optimized)
-        return;
+    const GroupId gid = memo.resolveGroup(group_id_);
+    Group& group = memo.getGroup(gid);
 
     if (next_expr_ >= group.physical_exprs.size()) {
         if (context_id_ >= 0 && context_id_ < static_cast<int>(memo.contexts().size())) {
-            const Context& ctx = memo.contexts()[context_id_];
-            Winner* w = group.getWinner(ctx.getPhysProp());
-            if (w)
+            const PhysProp prop = memo.contexts()[context_id_].getPhysProp();
+            if (Winner* w = group.getWinner(prop))
                 w->setDone(true);
+            group.clearCosting(prop);
         }
-        for (Winner& w : group.winners) {
-            if (!w.done() && w.plan() != INVALID_EXPR_ID)
-                w.setDone(true);
-        }
-        state.optimizing = false;
-        state.optimized = true;
         return;
     }
 
-    state.optimizing = true;
     queue.push(std::make_unique<OInputsTask>(group.physical_exprs[next_expr_], context_id_, /*last=*/false,
                                              /*pushed_input=*/-1, /*next_physical=*/static_cast<int>(next_expr_ + 1)));
 }
@@ -151,23 +176,17 @@ void CostContextTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) 
 // EGroupTask — matches Columbia E_GROUP::perform
 // ============================================================
 void EGroupTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
-    Group& group = memo.getGroup(group_id_);
+    const GroupId gid = memo.resolveGroup(group_id_);
+    Group& group = memo.getGroup(gid);
 
-    if (group.optimized)
-        return;
-    if (group.explored)
-        return;
-    if (group.exploring)
+    if (group.explored || group.exploring)
         return;
 
     group.exploring = true;
     group.explored = false;
 
-    // Explore every logical expression. Columbia only explores the first and
-    // relies on transformation-rule confluence; eugraph's FilterPushdown is
-    // not confluent, so each expression must receive its own explore pass.
-    // The last O_EXPR of the cascade must always close E_GROUP, regardless of
-    // whether the E_GROUP task itself was marked Last.
+    // Explore every logical expression. The last O_EXPR of the cascade always
+    // closes E_GROUP regardless of whether the E_GROUP task itself was Last.
     for (size_t i = group.logical_exprs.size(); i > 0; --i) {
         ExprId eid = group.logical_exprs[i - 1];
         bool is_last = (i == group.logical_exprs.size());
@@ -177,13 +196,17 @@ void EGroupTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
 
 // ============================================================
 // OExprTask — matches Columbia O_EXPR::perform
+//
+// Filters rules using O(1) topMatch only (never calls fullMatch before
+// child groups are explored). Pushes ApplyRuleTask first and EGroupTask
+// for unexplored child groups second so LIFO explores children before
+// Bindery enumerates multi-level bindings inside ApplyRuleTask.
 // ============================================================
 void OExprTask::perform(Memo& memo, RuleSet& rules, TaskQueue& queue) {
     GroupExpr& expr = memo.getExpr(expr_id_);
+    if (expr.dead)
+        return;
 
-    // Collect applicable rules sorted by promise (descending).
-    // Columbia's O_EXPR (tasks.cpp 553-583) iterates the rule set, calls
-    // top_match + promise, and collects into a MOVE[] array.
     struct RulePromise {
         int promise;
         int index;
@@ -192,14 +215,10 @@ void OExprTask::perform(Memo& memo, RuleSet& rules, TaskQueue& queue) {
     for (const auto& rule : rules.rules()) {
         if (!expr.canFire(rule->index()))
             continue;
-        if (!rule->topMatch(expr) || !rule->fullMatch(expr, memo)) {
+        if (explore_ && rule->isImplementation())
             continue;
-        }
-
-        if (explore_ && rule->isImplementation()) {
+        if (!rule->topMatch(expr))
             continue;
-        }
-
         int p = rule->promise();
         if (p <= 0)
             continue;
@@ -207,11 +226,6 @@ void OExprTask::perform(Memo& memo, RuleSet& rules, TaskQueue& queue) {
     }
     std::sort(applicable.begin(), applicable.end(), [](const auto& a, const auto& b) { return a.promise > b.promise; });
 
-    // Push in reverse so highest-promise rule ends up on top (popped first,
-    // fires first — matches Columbia's O_EXPR::perform ordering, helps the
-    // upper-bound prune kick in early). last_ goes on the lowest-promise
-    // rule: it's pushed first (deepest), fires last, and its cascade's
-    // ~OExprTask does the group cleanup.
     bool has_last = last_;
     last_ = false;
     for (size_t i = applicable.size(); i > 0; --i) {
@@ -220,21 +234,15 @@ void OExprTask::perform(Memo& memo, RuleSet& rules, TaskQueue& queue) {
         queue.push(
             std::make_unique<ApplyRuleTask>(applicable[idx].index, expr_id_, explore_, context_id_, is_last_rule));
     }
-    // If no rules were applicable at all, re-arm last_ so the destructor
-    // still marks the group explored/optimized. Without this, groups with
-    // operators that have no matching impl rules (e.g. BoundCreateNodeOp)
-    // stay optimizing=true forever, and parent O_INPUTS loops.
     if (applicable.empty()) {
         last_ = has_last;
     }
 
-    // Push E_GROUP for child inputs that have not been explored yet. Columbia
-    // only explores non-leaf pattern inputs, but eugraph's current rule set
-    // and search-space construction rely on child exploration to complete
-    // before transformation rules fire (see WithWhere2 TCK regression).
-    for (GroupId child_gid : expr.child_groups) {
+    // Explore child groups before the scheduled ApplyRuleTasks pop (LIFO).
+    for (GroupId raw_child_gid : expr.child_groups) {
+        const GroupId child_gid = memo.resolveGroup(raw_child_gid);
         Group& child_group = memo.getGroup(child_gid);
-        if (child_group.explored || child_group.exploring || child_group.optimized)
+        if (child_group.explored || child_group.exploring)
             continue;
         queue.push(std::make_unique<EGroupTask>(child_gid, context_id_));
     }
@@ -243,69 +251,71 @@ void OExprTask::perform(Memo& memo, RuleSet& rules, TaskQueue& queue) {
 OExprTask::~OExprTask() {
     if (!last_ || !memo_)
         return;
-    Group& group = memo_->getGroup(memo_->getExpr(expr_id_).group_id);
-    if (explore_) {
-        group.explored = true;
-        group.exploring = false;
-        return;
-    }
-    // BuildDone closes the enumeration; CostContext closes each context.
+    if (!explore_)
+        return; // BuildDone closes Phase 1; CostContext closes Phase 2.
+    const GroupId gid = memo_->resolveGroup(memo_->getExpr(expr_id_).group_id);
+    Group& group = memo_->getGroup(gid);
+    group.explored = true;
+    group.exploring = false;
 }
 
 // ============================================================
 // ApplyRuleTask — matches Columbia APPLY_RULE::perform
+//
+// Uses Bindery to enumerate every concrete multi-level binding of the rule's
+// pattern, applies rule subsumption masks (Columbia: RULE::mask) to newly
+// generated expressions, and triggers Memo::mergeGroups on cross-group dups.
 // ============================================================
 void ApplyRuleTask::perform(Memo& memo, RuleSet& rules, TaskQueue& queue) {
-    memo_ = &memo; // re-arm for destructor — perform always runs before destruction
+    memo_ = &memo;
     GroupExpr& expr = memo.getExpr(expr_id_);
+    if (expr.dead)
+        return;
     const auto& rule = rules.rules()[rule_idx_];
 
     if (!expr.canFire(rule->index())) {
         return;
     }
-
     expr.markRuleFired(rule->index());
 
-    if (!rule->condition(expr, memo)) {
-        return;
-    }
-
-    auto new_exprs = rule->substitute(expr, memo);
-    for (size_t i = 0; i < new_exprs.size(); ++i) {
-        auto& new_expr = new_exprs[i];
-        GroupId target_group = expr.group_id;
-
-        GroupExpr* dup = new_expr->isPhysical() ? memo.findPhysDuplicate(new_expr->physOp(), new_expr->child_groups)
-                                                : memo.findDuplicate(new_expr->op, new_expr->child_groups);
-        if (dup) {
-            if (dup->group_id != target_group) {
-                memo.mergeGroups(target_group, dup->group_id);
-            }
+    const RuleMask subsumed = rule->subsumedMask();
+    Bindery bindery(expr, rule->pattern(), memo);
+    while (bindery.advance()) {
+        const BoundMatch match = bindery.current();
+        if (!rule->condition(match, memo))
             continue;
-        }
 
-        bool is_physical = new_expr->isPhysical();
+        auto new_exprs = rule->substitute(match, memo);
+        for (size_t i = 0; i < new_exprs.size(); ++i) {
+            auto& new_expr = new_exprs[i];
+            const GroupId target_group = memo.resolveGroup(memo.getExpr(expr_id_).group_id);
 
-        GroupExpr* inserted;
-        if (is_physical) {
-            inserted = memo.insertPhysExpr(std::move(new_expr), target_group);
-        } else {
-            inserted = memo.insertExpr(std::move(new_expr), target_group);
-        }
+            GroupExpr* dup = new_expr->isPhysical() ? memo.findPhysDuplicate(new_expr->physOp(), new_expr->child_groups)
+                                                    : memo.findDuplicate(new_expr->op, new_expr->child_groups);
+            if (dup) {
+                const GroupId dup_group = memo.resolveGroup(dup->group_id);
+                if (dup_group != target_group) {
+                    memo.mergeGroups(target_group, dup_group);
+                }
+                continue;
+            }
 
-        bool pass_last = false;
-        if (last_) {
-            last_ = false;
-            pass_last = true;
-        }
+            const bool is_physical = new_expr->isPhysical();
+            GroupExpr* inserted = is_physical ? memo.insertPhysExpr(std::move(new_expr), target_group)
+                                              : memo.insertExpr(std::move(new_expr), target_group);
 
-        // Columbia APPLY_RULE lines 1656-1722:
-        //   explore → O_EXPR(explore=true) for logical
-        //   optimize → logical: O_EXPR(explore=false); physical: O_INPUTS
-        if (explore_) {
-            queue.push(std::make_unique<OExprTask>(inserted->id, true, memo, context_id_, pass_last));
-        } else {
-            if (is_physical) {
+            // Apply rule subsumption mask (Columbia: NewMExpr->set_rule_mask(Rule->get_mask())).
+            inserted->rule_mask |= subsumed;
+
+            bool pass_last = false;
+            if (last_) {
+                last_ = false;
+                pass_last = true;
+            }
+
+            if (explore_) {
+                queue.push(std::make_unique<OExprTask>(inserted->id, true, memo, context_id_, pass_last));
+            } else if (is_physical) {
                 if (!memo.getGroup(inserted->group_id).building)
                     queue.push(std::make_unique<OInputsTask>(inserted->id, context_id_, pass_last));
             } else {
@@ -316,50 +326,37 @@ void ApplyRuleTask::perform(Memo& memo, RuleSet& rules, TaskQueue& queue) {
 }
 
 ApplyRuleTask::~ApplyRuleTask() {
-    if (!last_ || !memo_)
+    if (!last_ || !memo_ || !explore_)
         return;
-
-    Group& group = memo_->getGroup(memo_->getExpr(expr_id_).group_id);
-    if (explore_) {
-        group.explored = true;
-        group.exploring = false;
-        return;
-    }
-
-    if (group.changed) {
-        group.optimized = false;
-        group.optimizing = false;
-        group.changed = false;
-    } else {
-        if (context_id_ >= 0 && context_id_ < static_cast<int>(memo_->contexts().size())) {
-            const Context& ctx = memo_->contexts()[context_id_];
-            Winner* w = group.getWinner(ctx.getPhysProp());
-            if (w)
-                w->setDone(true);
-        }
-        for (Winner& w : group.winners) {
-            if (!w.done() && w.plan() != INVALID_EXPR_ID)
-                w.setDone(true);
-        }
-        group.optimized = true;
-        group.optimizing = false;
-    }
+    const GroupId gid = memo_->resolveGroup(memo_->getExpr(expr_id_).group_id);
+    Group& group = memo_->getGroup(gid);
+    group.explored = true;
+    group.exploring = false;
 }
 
 // ============================================================
 // OInputsTask — costs a physical expression by optimizing inputs
 //
-// All operator-specific cost, property, and child-cost adjustments are
-// dispatched through PhysicalOpDescriptor (mirrors Columbia PHYS_OP).
+// Uses Group::searchCircle on every child group so previously costed or
+// already-failed (group, prop) subproblems terminate in O(1) without
+// creating redundant child contexts or re-costing.
 // ============================================================
 void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
     memo_ = &memo;
     GroupExpr& expr = memo.getExpr(expr_id_);
-    Group& group = memo.getGroup(expr.group_id);
+    const GroupId gid = memo.resolveGroup(expr.group_id);
+    Group& group = memo.getGroup(gid);
 
-    if (context_id_ < 0 || context_id_ >= static_cast<int>(memo.contexts().size())) {
+    auto finishChain = [&]() {
+        if (next_physical_ >= 0)
+            queue.push(std::make_unique<CostContextTask>(gid, context_id_, static_cast<size_t>(next_physical_)));
+    };
+
+    if (expr.dead || context_id_ < 0 || context_id_ >= static_cast<int>(memo.contexts().size())) {
+        finishChain();
         return;
     }
+
     const Context& ctx = memo.contexts()[context_id_];
     // Copy required properties upfront — memo.addContext() may reallocate contexts_.
     PhysProp localReqdProp = ctx.getPhysProp();
@@ -367,12 +364,6 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
     const PhysicalExpr& phys = expr.physOp();
     const PhysicalOpDescriptor& pdesc = physicalOpDescriptor(phys.tag);
     int arity = static_cast<int>(expr.child_groups.size());
-
-    auto finishChain = [&]() {
-        if (next_physical_ >= 0)
-            queue.push(
-                std::make_unique<CostContextTask>(expr.group_id, context_id_, static_cast<size_t>(next_physical_)));
-    };
 
     // Zero-arity: leaf operator.
     if (arity == 0) {
@@ -404,8 +395,6 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
         return;
     }
 
-    // Local cost is needed before pushing child O_GROUP tasks so we can
-    // compute each child's remaining upper bound (Columbia InputBd).
     LogProp group_lp = group.getLogProp(memo, memo.getCatalog());
     std::vector<LogProp> input_lps;
     input_lps.reserve(arity);
@@ -422,7 +411,13 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
 
     ChildCostAdjustContext adjust_ctx{phys, expr, input_lps, input_cards, memo};
 
-    auto pushInputContext = [&](int i, const PhysProp& prop) {
+    auto computeSoundChildBound = [&]() -> Cost {
+        if (has_child_discount || localUpperBound.isInfinity())
+            return Cost::infinity();
+        return localUpperBound - totalCost;
+    };
+
+    auto pushInputContext = [&](int i, const PhysProp& prop, GroupId child_gid) {
         Cost inputBound = Cost::infinity();
         if (!has_child_discount && !localUpperBound.isInfinity()) {
             if (totalCost >= localUpperBound) {
@@ -433,9 +428,6 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
             if (costSoFar < localUpperBound) {
                 inputBound = localUpperBound - costSoFar;
             } else {
-                // Pre-child localCost uses group LogProp and may exceed the
-                // post-child effectiveLocal (e.g. a selective IndexScan child).
-                // Keep a sound finite upper bound instead of falling back to INF.
                 inputBound = localUpperBound - totalCost;
             }
         }
@@ -443,11 +435,16 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
         last_ = false;
         Context inputCtx(prop, inputBound);
         int inputCtxId = memo.addContext(std::move(inputCtx));
-        queue.push(std::make_unique<OGroupTask>(expr.child_groups[i], inputCtxId, /*last=*/true));
+        queue.push(std::make_unique<OGroupTask>(child_gid, inputCtxId, /*last=*/true));
     };
 
     for (int i = 0; i < arity; i++) {
-        Group& ig = memo.getGroup(expr.child_groups[i]);
+        if (!has_child_discount && !localUpperBound.isInfinity() && totalCost >= localUpperBound) {
+            impossible = true;
+            break;
+        }
+        const GroupId child_gid = memo.resolveGroup(expr.child_groups[i]);
+        Group& ig = memo.getGroup(child_gid);
         const LogProp& input_lp = input_lps[static_cast<size_t>(i)];
         InputPropResult req =
             pdesc.input_reqd_prop ? pdesc.input_reqd_prop(phys, localReqdProp, i, input_lp, memo) : InputPropResult{};
@@ -458,8 +455,21 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
         PhysProp inputProp;
         inputProp.setOrder(std::move(req.order));
 
-        Winner* w = ig.getWinner(inputProp);
-        if (w && w->done() && w->plan() != INVALID_EXPR_ID) {
+        // Consult child group's winner's circle via searchCircle (Columbia 4-case).
+        const Cost soundBound = computeSoundChildBound();
+        Context probeCtx(inputProp, soundBound);
+        bool moreSearch = false;
+        const bool found = ig.searchCircle(probeCtx, moreSearch);
+
+        if (!moreSearch) {
+            if (!found) {
+                // Case (1): child's optimal plan exceeds soundBound, or child
+                // already failed under >= soundBound -> prune without re-costing.
+                impossible = true;
+                break;
+            }
+            // Case (2): done winner satisfies soundBound.
+            Winner* w = ig.getWinner(inputProp);
             Cost childCost = w->cost();
             if (pdesc.adjust_child_cost)
                 childCost = pdesc.adjust_child_cost(adjust_ctx, i, childCost, w->outputCardinality());
@@ -473,8 +483,9 @@ void OInputsTask::perform(Memo& memo, RuleSet& /*rules*/, TaskQueue& queue) {
             continue;
         }
 
+        // Case (3) or Case (4): child needs optimization under a (looser) bound.
         if (pushed_input_ != i) {
-            pushInputContext(i, inputProp);
+            pushInputContext(i, inputProp, child_gid);
             return;
         }
         impossible = true;

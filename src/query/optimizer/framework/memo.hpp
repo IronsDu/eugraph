@@ -9,6 +9,7 @@
 #include "query/planner/bound_logical_plan_fwd.hpp"
 #include "query/planner/slot_semantics.hpp"
 
+#include <algorithm>
 #include <bitset>
 #include <cassert>
 #include <cstdint>
@@ -38,7 +39,13 @@ class Memo; // forward declaration (Group methods reference Memo)
 //
 // Stores the cheapest M_EXPR (by ExprId) that satisfies a given
 // PhysProp, along with its Cost and a Done flag.
-// Done=false means the winner is under construction.
+//
+// Semantics (Columbia 4-case winner's circle):
+//   - Done=false: search for this PhysProp is currently in progress.
+//   - Done=true, plan!=INVALID_EXPR_ID: optimal plan found with cost().
+//   - Done=true, plan==INVALID_EXPR_ID: search failed under upper bound
+//     cost(); any future request with UB <= cost() is impossible (Case 1),
+//     while UB > cost() may retry (Case 4).
 // ============================================================
 class Winner {
 public:
@@ -89,13 +96,20 @@ private:
 // ============================================================
 // Group — a set of logically equivalent GroupExprs
 //
-// State flags match Columbia's BIT_STATE:
-//   exploring  — E_GROUP has been pushed, exploration in progress
-//   explored   — group has been fully explored (all logical exprs generated)
-//   optimizing — O_GROUP has been pushed, CBO optimization in progress
-//   optimized  — group has been fully optimized (CBO phase)
-//
-// Winner's circle: maps physical property → best plan.
+// Unified two-phase Cascades state machine:
+//   Exploration (E_GROUP):
+//     exploring / explored — logical transformation exploration status.
+//   Phase 1 — Enumeration (O_GROUP / BuildDone):
+//     building            — currently enumerating logical & impl rules.
+//     built_logical_count — number of logical_exprs already enumerated;
+//                           whenever new logical exprs arrive (via rules or
+//                           mergeGroups), `needsBuild()` becomes true and
+//                           incremental enumeration covers the delta.
+//     pending_contexts    — context IDs waiting for the active build pass.
+//   Phase 2 — Costing (CostContext / O_INPUTS):
+//     winners             — winner's circle keyed by PhysProp (queried via
+//                           searchCircle for 4-case memoization & pruning).
+//     costing_props       — active PhysProps currently being costed (cycle guard).
 // ============================================================
 class Group {
 public:
@@ -106,53 +120,54 @@ public:
     std::vector<ExprId> logical_exprs;
     std::vector<ExprId> physical_exprs;
 
-    // State flags (Columbia: BIT_STATE)
-    bool changed = false;
+    // Exploration state (E_GROUP)
     bool exploring = false;
     bool explored = false;
-    bool optimizing = false; // CBO: is optimization in progress?
-    bool optimized = false;  // CBO: has the group been fully optimized?
-    // Two-phase CBO: physical expressions are enumerated once under an ANY
-    // context, then each required context costs the frozen set through an
-    // explicit CostContext chain.
+
+    // Phase 1: enumeration state
     bool building = false;
-    bool physical_built = false;
+    size_t built_logical_count = 0;
     std::vector<int> pending_contexts;
 
-    // ----- Per-context optimization state (Cascades CONT) -----
-    struct ContextState {
-        bool optimizing = false;
-        bool optimized = false;
-    };
-    ContextState& contextState(int context_id) {
-        return context_states[context_id];
+    bool needsBuild() const noexcept {
+        return built_logical_count < logical_exprs.size();
+    }
+
+    // Phase 2: per-PhysProp active costing guard
+    std::vector<PhysProp> costing_props;
+
+    bool isCosting(const PhysProp& prop) const {
+        return std::find(costing_props.begin(), costing_props.end(), prop) != costing_props.end();
+    }
+    void markCosting(const PhysProp& prop) {
+        if (!isCosting(prop))
+            costing_props.push_back(prop);
+    }
+    void clearCosting(const PhysProp& prop) {
+        costing_props.erase(std::remove(costing_props.begin(), costing_props.end(), prop), costing_props.end());
     }
 
     // ----- Winner's circle (CBO) -----
 
-    // Find a winner for the given physical property. Returns nullptr if none.
+    // Find a winner for the exact physical property. Returns nullptr if none.
     Winner* getWinner(const PhysProp& prop);
-
-    // Find the cheapest winner whose PhysProp SATISFIES the requested
-    // property (i.e. provides at least the required sort + materializations).
-    // Used by OInputsTask when looking up input costs — a winner that
-    // materialises more than required is still a valid input.
 
     // Create or update a winner for the given physical property.
     void newWinner(PhysProp prop, ExprId plan, Cost cost, bool done, double output_cardinality = -1.0);
 
-    // Columbia: search_circle — check winner status for a context.
-    // Returns true if a satisfying winner exists.
-    // Sets moreSearch to indicate whether more optimization is needed.
+    // Columbia: search_circle — 4-case check of winner status for a context.
+    //   Case (1): impossible under ctx UB          -> return false, moreSearch = false
+    //   Case (2): done winner satisfies ctx UB     -> return true,  moreSearch = false
+    //   Case (3): no done winner yet               -> return false, moreSearch = true
+    //   Case (4): failed winner, looser ctx UB     -> return true,  moreSearch = true
     bool searchCircle(const Context& ctx, bool& moreSearch) const;
 
     // Check if any winner is done (Columbia: CheckWinnerDone).
     bool hasDoneWinner() const;
 
     std::vector<Winner> winners;
-    std::unordered_map<int, ContextState> context_states;
 
-    // ----- LogProp (CBO Phase 3) -----
+    // ----- LogProp -----
 
     // Lazily derive and cache the group's LogProp. Uses the first logical
     // expression and recursively derives child group LogProps.
@@ -202,7 +217,12 @@ public:
     binder::BoundLogicalOperator op;
     std::vector<GroupId> child_groups;
 
-    // Bit mask tracking which rules have been applied to avoid re-firing.
+    // Set to true when a cascading mergeGroups deduplicates this expression
+    // into an existing identical GroupExpr; dead expressions are removed from
+    // their group and hash table and ignored by subsequent scans.
+    bool dead = false;
+
+    // Bit mask tracking which rules have been applied or subsumed.
     static constexpr size_t kMaxRules = 128;
     std::bitset<kMaxRules> rule_mask;
 
@@ -252,24 +272,27 @@ public:
     binder::BoundLogicalOperator copyOut(GroupId root_gid, const PhysProp& prop);
     LogicalOpPtr copyOutBoxed(GroupId root_gid, const PhysProp& prop);
 
-    // Publish every fully-costed winner (see implementation comment). Called
-    // once after the task queue drains, before extractChosen.
-    void finalizeWinners();
-
-    // CBO Phase 4: extract the chosen physical plan tree.
+    // CBO: extract the chosen physical plan tree.
     // Returns null if any group in the winner chain lacks a physical winner.
     std::unique_ptr<ChosenPlan> extractChosen(GroupId root_gid, const PhysProp& prop,
                                               ExprId preferred_winner = INVALID_EXPR_ID);
 
+    // Resolve a possibly-merged GroupId to its canonical survivor via union-find.
+    GroupId resolveGroup(GroupId id) const;
+
     // Check if an equivalent expression already exists in the Memo.
     // Matches operator content via equalBoundLogicalOperator and child_groups
     // by value (Columbia: SSP::FindDup + OP::operator==).
-    GroupExpr* findDuplicate(const binder::BoundLogicalOperator& op, const std::vector<GroupId>& child_groups);
+    GroupExpr* findDuplicate(const binder::BoundLogicalOperator& op, const std::vector<GroupId>& child_groups,
+                             ExprId exclude_eid = INVALID_EXPR_ID);
 
-    // CBO Phase 4: find duplicate physical expression.
-    GroupExpr* findPhysDuplicate(const PhysicalExpr& phys, const std::vector<GroupId>& child_groups);
+    // CBO: find duplicate physical expression.
+    GroupExpr* findPhysDuplicate(const PhysicalExpr& phys, const std::vector<GroupId>& child_groups,
+                                 ExprId exclude_eid = INVALID_EXPR_ID);
 
-    // Merge two equivalent groups (larger ID into smaller ID).
+    // Merge two equivalent groups (larger ID into smaller ID) using union-find,
+    // merging unified two-phase state, and iteratively resolving cascading
+    // parent duplicates/merges.
     GroupId mergeGroups(GroupId g1, GroupId g2);
 
     // Insert a new GroupExpr into an existing group (or a new group).
@@ -282,11 +305,21 @@ public:
     GroupExpr* createGroupWithExpr(binder::BoundLogicalOperator op, std::vector<GroupId> child_groups);
     GroupExpr* createGroupWithExprBoxed(LogicalOpPtr op, std::vector<GroupId> child_groups);
 
-    // Accessors
+    // Accessors (automatically resolve merged group IDs via union-find)
     Group& getGroup(GroupId id) {
+        return *groups_[resolveGroup(id)];
+    }
+    const Group& getGroup(GroupId id) const {
+        return *groups_[resolveGroup(id)];
+    }
+    /// Direct raw-slot lookup for tests inspecting a merged-away group slot.
+    const Group& getRawGroup(GroupId id) const {
         return *groups_[id];
     }
     GroupExpr& getExpr(ExprId id) {
+        return *exprs_[id];
+    }
+    const GroupExpr& getExpr(ExprId id) const {
         return *exprs_[id];
     }
     size_t groupCount() const {
@@ -297,14 +330,9 @@ public:
     ExprId newExprId();
 
     // Global hash: (op_type, op_content, child_groups) → ExprId
-    // Used by findDuplicate to detect duplicates across all groups.
-    // (Columbia: SSP::HashTbl). The hash combines the operator variant
-    // index with operator content (via hashBoundLogicalOperator) and the
-    // child group IDs — this is content-aware dedup, mirroring Columbia's
-    // OP::hash + M_EXPR::hash.
     uint64_t computeHash(const binder::BoundLogicalOperator& op, const std::vector<GroupId>& child_groups) const;
 
-    // CBO Phase 4: hash for physical expressions
+    // CBO: hash for physical expressions
     uint64_t computePhysHash(const PhysicalExpr& phys, const std::vector<GroupId>& child_groups) const;
     void registerInHash(ExprId eid);
     void unregisterInHash(const GroupExpr& expr);
@@ -321,10 +349,7 @@ public:
         return static_cast<int>(contexts_.size()) - 1;
     }
 
-    // Catalog for LogProp derivation. Set by QueryOptimizer::optimize so
-    // Group::getLogProp callers (e.g. OInputsTask) can fetch cardinality
-    // statistics without threading the pointer through every call site.
-    // nullptr → default estimates (LogPropDeriver::kDefaultVertexCount etc.).
+    // Catalog for LogProp derivation.
     const catalog::Catalog* getCatalog() const {
         return catalog_;
     }
@@ -348,7 +373,10 @@ public:
     }
 
 private:
+    std::vector<GroupId> canonicalizeChildren(const std::vector<GroupId>& child_groups) const;
+
     std::vector<std::unique_ptr<Group>> groups_;
+    mutable std::vector<GroupId> group_parent_;
     std::vector<std::unique_ptr<GroupExpr>> exprs_;
     GroupId next_group_id_ = 0;
     ExprId next_expr_id_ = 0;

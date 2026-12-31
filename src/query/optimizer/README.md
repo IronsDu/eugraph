@@ -11,7 +11,8 @@ framework/     Cascades search core (no concrete Bound*Op / analysis/ / Physical
   opt_node_type.hpp       OptNodeType enum
   logical_op_descriptor.hpp  LogicalOpDescriptor table contract + LogicalOpPtr
   physical_op_descriptor.hpp PhysicalOpTag, PhysicalOpPayload variant, PhysicalOpDescriptor contract
-  opt_rule.*              OptRule pattern/condition/substitute + RuleSet
+  bindery.*               Bindery multi-level pattern binding enumerator (BoundMatch)
+  opt_rule.*              OptRule pattern/wildcard/subsumption + RuleSet
   cbo.hpp                 Context, PhysProp (order), Cost, winner search helpers
   log_prop.hpp            LogProp / ColumnInfo data structures
   cost_model.hpp          thin findLocalCost dispatch + joinBuildRowBudget

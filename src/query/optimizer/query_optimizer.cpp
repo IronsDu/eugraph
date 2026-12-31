@@ -105,11 +105,8 @@ std::unique_ptr<ChosenPlan> QueryOptimizer::optimize(binder::BoundLogicalPlan& p
         }
     }
 
-    // Publish winners that the cascade registered without closing their group
-    // (root group expanded by a rule during the optimization pass).
-    memo_.finalizeWinners();
-
-    // CBO Phase 4: extract chosen physical plan. Null if any group lacks a winner.
+    // CBO: extract chosen physical plan. Winners are finalized cleanly by
+    // CostContextTask when each context closes (no finalizeWinners() patch).
     auto chosen = memo_.extractChosen(root_gid, PhysProp{});
     if (const char* force_rbo = std::getenv(config::kEnvOptimizerForceRbo); force_rbo != nullptr && *force_rbo == '1') {
         chosen.reset();

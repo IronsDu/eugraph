@@ -20,6 +20,7 @@
 #include "query/optimizer/extraction/requirement_collection.hpp"
 #include "query/optimizer/extraction/requirement_normalization.hpp"
 #include "query/optimizer/extraction/slot_resolution.hpp"
+#include "query/optimizer/framework/bindery.hpp"
 #include "query/optimizer/framework/cost_model.hpp"
 #include "query/optimizer/framework/log_prop.hpp"
 #include "query/optimizer/framework/logical_op_descriptor.hpp"
@@ -2345,17 +2346,46 @@ TEST(SearchCircleTest, WinnerExceedingUBIsImpossible) {
 }
 
 TEST(SearchCircleTest, NullWinnerWithLooserUBSignalsReoptimize) {
-    // Case (4): winner with null plan (previous search failed) and the
-    // new context UB is looser than the winner's recorded cost bound.
-    // Columbia retries optimization under the new bound.
+    // Case (4): completed failed search (plan == INVALID_EXPR_ID, done == true)
+    // and the new context UB is looser than the recorded failure bound.
+    // Columbia retries optimization under the looser bound.
     Group g(GroupId{0});
-    // Null winner with cost bound 10 (sentinel for "tried up to 10")
-    g.newWinner(PhysProp{}, INVALID_EXPR_ID, Cost(10.0), /*done=*/false);
+    g.newWinner(PhysProp{}, INVALID_EXPR_ID, Cost(10.0), /*done=*/true);
     Context ctx(PhysProp{}, Cost(100.0)); // looser UB
 
     bool more = false;
     bool found = g.searchCircle(ctx, more);
     EXPECT_TRUE(found);
+    EXPECT_TRUE(more);
+}
+
+TEST(SearchCircleTest, FailedDoneWinnerWithTighterOrEqualUBPrunes) {
+    // Case (1): completed failed search at bound 10 -> any request with UB <= 10
+    // is guaranteed impossible without re-searching.
+    Group g(GroupId{0});
+    g.newWinner(PhysProp{}, INVALID_EXPR_ID, Cost(10.0), /*done=*/true);
+
+    bool more = true;
+    EXPECT_FALSE(g.searchCircle(Context(PhysProp{}, Cost(10.0)), more));
+    EXPECT_FALSE(more);
+
+    more = true;
+    EXPECT_FALSE(g.searchCircle(Context(PhysProp{}, Cost(5.0)), more));
+    EXPECT_FALSE(more);
+
+    // Failed search at INF -> even an INF request prunes immediately.
+    Group g_inf(GroupId{1});
+    g_inf.newWinner(PhysProp{}, INVALID_EXPR_ID, Cost::infinity(), /*done=*/true);
+    more = true;
+    EXPECT_FALSE(g_inf.searchCircle(Context(PhysProp{}, Cost::infinity()), more));
+    EXPECT_FALSE(more);
+}
+
+TEST(SearchCircleTest, UndoneNullWinnerSignalsMoreSearch) {
+    Group g(GroupId{0});
+    g.newWinner(PhysProp{}, INVALID_EXPR_ID, Cost(10.0), /*done=*/false);
+    bool more = false;
+    EXPECT_FALSE(g.searchCircle(Context(PhysProp{}, Cost(5.0)), more));
     EXPECT_TRUE(more);
 }
 
@@ -2582,9 +2612,11 @@ TEST(GroupMergeTest, LogicalExprsUnionAfterMerge) {
 
     ASSERT_EQ(merged, std::min(g1, g2));
     EXPECT_EQ(memo.getGroup(merged).logical_exprs.size(), 2u);
-    // The other group is now empty
+    // Union-find forwards `other` to `merged`, while the raw merged-away slot is empty.
     GroupId other = (merged == g1) ? g2 : g1;
-    EXPECT_TRUE(memo.getGroup(other).logical_exprs.empty());
+    EXPECT_EQ(memo.resolveGroup(other), merged);
+    EXPECT_EQ(&memo.getGroup(other), &memo.getGroup(merged));
+    EXPECT_TRUE(memo.getRawGroup(other).logical_exprs.empty());
 }
 
 TEST(GroupMergeTest, FindDuplicateSurvivesAfterChildReroute) {
@@ -10158,4 +10190,387 @@ TEST(PhysicalOpRegistryTest, SortPostExtractHookUpgradesPayloadMode) {
     plan.children[0]->provided_order = {OrderKey::column(1, true), OrderKey::column(2, false)};
     sort_desc.post_extract(plan, memo);
     EXPECT_EQ(plan.payloadAs<SortPayload>()->mode, SortStreamMode::FullStreaming);
+}
+
+// ============================================================================
+// CascadesCoreTest — Issue #458 state machine, searchCircle, Bindery,
+// rule subsumption, and hardened mergeGroups tests
+// ============================================================================
+
+TEST(CascadesCoreTest, SearchCircleMemoizesFailureAndRetriesOnLooserBound) {
+    // LabelScan has default cardinality 1000. Optimizing under UB=100 fails
+    // and records a done null-plan winner with bound 100.
+    // 1) A second request with UB=50 (tighter) must terminate immediately via
+    //    Case (1) without enqueuing CostContextTask.
+    // 2) A third request with UB=2000 (looser) triggers Case (4), re-costs,
+    //    and finds the LabelScan winner.
+    Memo memo;
+    RuleSet rules;
+    rules.addRule(std::make_unique<ImplLabelScanRule>());
+
+    BoundLogicalOperator scan = makeLabelScanWithLabel("n", 0, LabelId{1});
+    GroupId gid = memo.copyIn(scan);
+
+    auto run_to_completion = [&](int ctx_id) {
+        TaskQueue queue;
+        queue.push(std::make_unique<OGroupTask>(gid, ctx_id, /*last=*/true));
+        int steps = 0;
+        while (!queue.empty() && ++steps < 128)
+            queue.pop()->perform(memo, rules, queue);
+        return steps;
+    };
+
+    // 1. Tight UB=100 -> fails cleanly and records done failure winner.
+    int tight_ctx = memo.addContext(Context(PhysProp{}, Cost(100.0)));
+    run_to_completion(tight_ctx);
+    Winner* after_tight = memo.getGroup(gid).getWinner(PhysProp{});
+    ASSERT_NE(after_tight, nullptr);
+    EXPECT_TRUE(after_tight->done());
+    EXPECT_EQ(after_tight->plan(), INVALID_EXPR_ID);
+    EXPECT_DOUBLE_EQ(after_tight->cost().value(), 100.0);
+
+    // 2. Even tighter UB=50 -> Case (1) O(1) prune: exactly 1 task popped (no CostContextTask).
+    int tighter_ctx = memo.addContext(Context(PhysProp{}, Cost(50.0)));
+    EXPECT_EQ(run_to_completion(tighter_ctx), 1);
+
+    // 3. Looser UB=5000 -> Case (4) retries and finds LabelScan (cost 1000).
+    int loose_ctx = memo.addContext(Context(PhysProp{}, Cost(5000.0)));
+    EXPECT_GT(run_to_completion(loose_ctx), 1);
+    Winner* after_loose = memo.getGroup(gid).getWinner(PhysProp{});
+    ASSERT_NE(after_loose, nullptr);
+    EXPECT_TRUE(after_loose->done());
+    EXPECT_NE(after_loose->plan(), INVALID_EXPR_ID);
+    EXPECT_DOUBLE_EQ(after_loose->cost().value(), 1000.0);
+
+    // 4. Subsequent request with UB=2000 >= 1000 -> Case (2) O(1) reuse (1 step).
+    int reuse_ctx = memo.addContext(Context(PhysProp{}, Cost(2000.0)));
+    EXPECT_EQ(run_to_completion(reuse_ctx), 1);
+}
+
+TEST(CascadesCoreTest, PatternNodeWildcardIsDistinctFromLiteralSingleton) {
+    Memo memo;
+    BoundLogicalOperator scan_op = makeLabelScan("n", 0);
+    GroupId scan_gid = memo.copyIn(scan_op);
+    BoundLogicalOperator singleton_op = BoundSingletonOp{};
+    GroupId singleton_gid = memo.copyIn(singleton_op);
+
+    auto make_filter = [&](GroupId child_gid) {
+        auto f = std::make_unique<BoundFilterOp>();
+        f->predicate = BoundLiteral(true);
+        return memo.createGroupWithExpr(BoundLogicalOperator(std::move(f)), {child_gid});
+    };
+
+    GroupExpr* filter_over_scan = make_filter(scan_gid);
+    GroupExpr* filter_over_singleton = make_filter(singleton_gid);
+
+    // Pattern requiring a literal Singleton child must NOT match Filter(LabelScan).
+    PatternNode literal_singleton_pattern{OptNodeType::Filter, {PatternNode{OptNodeType::Singleton, {}}}};
+    EXPECT_FALSE(literal_singleton_pattern.children[0].isWildcard());
+    {
+        Bindery b1(*filter_over_scan, literal_singleton_pattern, memo);
+        EXPECT_FALSE(b1.advance());
+        Bindery b2(*filter_over_singleton, literal_singleton_pattern, memo);
+        ASSERT_TRUE(b2.advance());
+        EXPECT_EQ(b2.current().children[0].expr_id, memo.getGroup(singleton_gid).logical_exprs.front());
+        EXPECT_FALSE(b2.advance());
+    }
+
+    // Wildcard pattern (both PatternNode::wildcard() and `{}`) matches BOTH.
+    PatternNode wildcard_pattern{OptNodeType::Filter, {PatternNode::wildcard()}};
+    EXPECT_TRUE(wildcard_pattern.children[0].isWildcard());
+    {
+        Bindery b1(*filter_over_scan, wildcard_pattern, memo);
+        ASSERT_TRUE(b1.advance());
+        EXPECT_TRUE(b1.current().children[0].isWildcard());
+        EXPECT_EQ(b1.current().children[0].group_id, scan_gid);
+        EXPECT_FALSE(b1.advance());
+
+        Bindery b2(*filter_over_singleton, wildcard_pattern, memo);
+        ASSERT_TRUE(b2.advance());
+        EXPECT_TRUE(b2.current().children[0].isWildcard());
+        EXPECT_EQ(b2.current().children[0].group_id, singleton_gid);
+        EXPECT_FALSE(b2.advance());
+    }
+}
+
+TEST(CascadesCoreTest, BinderyEnumeratesCartesianProductAndThreeTableJoinTrees) {
+    // (A ⋈ B) ⋈ C with JoinCommute + JoinAssociate must explore child group
+    // (A ⋈ B) first (producing B ⋈ A), then Bindery binds BOTH (A ⋈ B) and
+    // (B ⋈ A) in JoinAssociate, generating all 12 distinct 3-table join trees.
+    auto inner = std::make_unique<BoundBinaryJoinOp>();
+    inner->join_type = JoinType::Cross;
+    inner->left = makeLabelScanWithLabel("a", 0, LabelId{1});
+    inner->right = makeLabelScanWithLabel("b", 1, LabelId{2});
+
+    auto outer = std::make_unique<BoundBinaryJoinOp>();
+    outer->join_type = JoinType::Cross;
+    outer->left = BoundLogicalOperator(std::move(inner));
+    outer->right = makeLabelScanWithLabel("c", 2, LabelId{3});
+    BoundLogicalOperator root(std::move(outer));
+
+    Memo memo;
+    memo.setCommuteSafe(true);
+    GroupId root_gid = memo.copyIn(root);
+
+    RuleSet rules;
+    rules.addRule(std::make_unique<JoinCommuteRule>());
+    rules.addRule(std::make_unique<JoinAssociateRule>());
+
+    int root_ctx = memo.addContext(Context(PhysProp{}, Cost::infinity()));
+    TaskQueue queue;
+    queue.push(std::make_unique<OGroupTask>(root_gid, root_ctx, /*last=*/true));
+    int steps = 0;
+    while (!queue.empty() && ++steps < 2000)
+        queue.pop()->perform(memo, rules, queue);
+    ASSERT_LT(steps, 2000) << "3-table join exploration must terminate cleanly";
+
+    // Enumerate every distinct binary tree shape rooted at root_gid.
+    std::function<std::set<std::string>(GroupId)> collectTrees = [&](GroupId gid) -> std::set<std::string> {
+        std::set<std::string> trees;
+        const Group& g = memo.getGroup(gid);
+        for (ExprId eid : g.logical_exprs) {
+            const GroupExpr& e = memo.getExpr(eid);
+            if (e.dead)
+                continue;
+            if (const auto* scan = std::get_if<BoundLabelScanOp>(&e.op)) {
+                trees.insert(scan->variable);
+            } else if (std::holds_alternative<std::unique_ptr<BoundBinaryJoinOp>>(e.op) && e.child_groups.size() == 2) {
+                auto left_trees = collectTrees(e.child_groups[0]);
+                auto right_trees = collectTrees(e.child_groups[1]);
+                for (const auto& lt : left_trees) {
+                    for (const auto& rt : right_trees) {
+                        trees.insert("(" + lt + "," + rt + ")");
+                    }
+                }
+            }
+        }
+        return trees;
+    };
+
+    const auto trees = collectTrees(root_gid);
+    // 3 tables have 2 * C_2 * 3! / 2 = 12 distinct ordered binary join trees.
+    EXPECT_EQ(trees.size(), 12u);
+    EXPECT_TRUE(trees.contains("((a,b),c)"));
+    EXPECT_TRUE(trees.contains("((b,a),c)"));
+    EXPECT_TRUE(trees.contains("(a,(b,c))"));
+    EXPECT_TRUE(trees.contains("(b,(a,c))"));
+    EXPECT_TRUE(trees.contains("(c,(a,b))"));
+    EXPECT_TRUE(trees.contains("((b,c),a)"));
+    EXPECT_TRUE(trees.contains("((a,c),b)"));
+}
+
+TEST(CascadesCoreTest, RuleSubsumptionMaskSuppressesReverseCommuteAndResolvesAnyOrder) {
+    // Test both registration orders: JoinCommute before/after JoinAssociate.
+    RuleSet rules;
+    rules.addRule(std::make_unique<JoinAssociateRule>());
+    rules.addRule(std::make_unique<JoinCommuteRule>());
+
+    const int assoc_idx = rules.rules()[0]->index();
+    const int commute_idx = rules.rules()[1]->index();
+    EXPECT_TRUE(rules.rules()[commute_idx]->subsumedMask().test(static_cast<size_t>(commute_idx)));
+    EXPECT_FALSE(rules.rules()[commute_idx]->subsumedMask().test(static_cast<size_t>(assoc_idx)));
+
+    // Apply JoinCommute on Join(A, B) -> newly inserted Join(B, A) must have
+    // JoinCommute pre-suppressed in its rule_mask while JoinAssociate stays enabled.
+    auto join = std::make_unique<BoundBinaryJoinOp>();
+    join->join_type = JoinType::Cross;
+    join->left = makeLabelScanWithLabel("a", 0, LabelId{1});
+    join->right = makeLabelScanWithLabel("b", 1, LabelId{2});
+    BoundLogicalOperator root(std::move(join));
+
+    Memo memo;
+    memo.setCommuteSafe(true);
+    GroupId gid = memo.copyIn(root);
+    ExprId orig_eid = memo.getGroup(gid).logical_exprs.front();
+
+    TaskQueue queue;
+    ApplyRuleTask task(commute_idx, orig_eid, /*explore=*/true, /*context_id=*/0, /*last=*/true);
+    task.perform(memo, rules, queue);
+
+    ASSERT_EQ(memo.getGroup(gid).logical_exprs.size(), 2u);
+    ExprId swapped_eid = memo.getGroup(gid).logical_exprs[1];
+    const GroupExpr& swapped = memo.getExpr(swapped_eid);
+    EXPECT_FALSE(swapped.canFire(commute_idx)) << "subsumption mask must suppress immediate reverse JoinCommute";
+    EXPECT_TRUE(swapped.canFire(assoc_idx)) << "JoinAssociate must stay enabled for N>=4 completeness";
+}
+
+TEST(CascadesCoreTest, MergeGroupsUnionFindRoutesInFlightTasksAndCascadesParentMerges) {
+    Memo memo;
+    BoundLogicalOperator s1 = makeLabelScanWithLabel("a", 0, LabelId{1});
+    BoundLogicalOperator s2 = makeLabelScanWithLabel("b", 1, LabelId{2});
+    GroupId g1 = memo.copyIn(s1);
+    GroupId g2 = memo.copyIn(s2);
+
+    // Build two identical 2-level parent chains above g1 and g2:
+    //   GP1: Limit(10, P1) where P1 = Filter(true, g1)
+    //   GP2: Limit(10, P2) where P2 = Filter(true, g2)
+    auto make_filter_group = [&](GroupId child) {
+        auto f = std::make_unique<BoundFilterOp>();
+        f->predicate = BoundLiteral(true);
+        return memo.createGroupWithExpr(BoundLogicalOperator(std::move(f)), {child})->group_id;
+    };
+    auto make_limit_group = [&](GroupId child) {
+        auto lim = std::make_unique<BoundLimitOp>();
+        lim->constant = 10;
+        return memo.createGroupWithExpr(BoundLogicalOperator(std::move(lim)), {child})->group_id;
+    };
+    GroupId p1 = make_filter_group(g1);
+    GroupId p2 = make_filter_group(g2);
+    GroupId gp1 = make_limit_group(p1);
+    GroupId gp2 = make_limit_group(p2);
+    ASSERT_NE(p1, p2);
+    ASSERT_NE(gp1, gp2);
+
+    // Queue an in-flight OGroupTask referencing the soon-to-be-merged group gp2!
+    RuleSet rules;
+    rules.addRule(std::make_unique<ImplLabelScanRule>());
+    rules.addRule(std::make_unique<ImplFilterRule>());
+    rules.addRule(std::make_unique<ImplLimitRule>());
+    int ctx_id = memo.addContext(Context(PhysProp{}, Cost::infinity()));
+    TaskQueue queue;
+    queue.push(std::make_unique<OGroupTask>(gp2, ctx_id, /*last=*/true));
+
+    // Single mergeGroups(g1, g2) must cascade to P1<-P2 AND GP1<-GP2!
+    GroupId survivor = memo.mergeGroups(g1, g2);
+    EXPECT_EQ(survivor, g1);
+    EXPECT_EQ(memo.resolveGroup(g2), g1);
+    EXPECT_EQ(memo.resolveGroup(p2), p1);
+    EXPECT_EQ(memo.resolveGroup(gp2), gp1);
+    EXPECT_EQ(memo.getGroup(p1).logical_exprs.size(), 1u) << "cascading dedup must not leave duplicate Filters";
+    EXPECT_EQ(memo.getGroup(gp1).logical_exprs.size(), 1u) << "cascading dedup must not leave duplicate Limits";
+
+    // Drain the in-flight OGroupTask(gp2): union-find must route it to gp1 and
+    // produce a complete done ChosenPlan without finalizeWinners().
+    int steps = 0;
+    while (!queue.empty() && ++steps < 256)
+        queue.pop()->perform(memo, rules, queue);
+    ASSERT_LT(steps, 256);
+
+    auto chosen = memo.extractChosen(gp2, PhysProp{});
+    ASSERT_NE(chosen, nullptr);
+    EXPECT_EQ(chosen->tag, PhysicalOpTag::Limit);
+    ASSERT_EQ(chosen->children.size(), 1u);
+    EXPECT_EQ(chosen->children[0]->tag, PhysicalOpTag::Filter);
+    ASSERT_EQ(chosen->children[0]->children.size(), 1u);
+    EXPECT_EQ(chosen->children[0]->children[0]->tag, PhysicalOpTag::LabelScan);
+}
+
+TEST(CascadesCoreTest, IncrementalBuildEnumeratesLateArrivingLogicalExpr) {
+    // Optimize a group containing only a plain LabelScan (cost 1000).
+    // Then insert a selective IndexScan into the same group and re-run OGroupTask:
+    // built_logical_count < logical_exprs.size() must trigger incremental build
+    // and upgrade the winner to IndexScan.
+    Memo memo;
+    RuleSet rules;
+    rules.addRule(std::make_unique<ImplLabelScanRule>());
+    rules.addRule(std::make_unique<ImplIndexScanRule>());
+
+    BoundLogicalOperator scan = makeLabelScanWithLabel("n", 0, LabelId{1});
+    GroupId gid = memo.copyIn(scan);
+
+    auto run_opt = [&](int ctx_id) {
+        TaskQueue queue;
+        queue.push(std::make_unique<OGroupTask>(gid, ctx_id, /*last=*/true));
+        int steps = 0;
+        while (!queue.empty() && ++steps < 128)
+            queue.pop()->perform(memo, rules, queue);
+    };
+
+    int ctx1 = memo.addContext(Context(PhysProp{}, Cost::infinity()));
+    run_opt(ctx1);
+    auto chosen1 = memo.extractChosen(gid, PhysProp{});
+    ASSERT_NE(chosen1, nullptr);
+    EXPECT_EQ(chosen1->tag, PhysicalOpTag::LabelScan);
+
+    // Late-arriving logical expression (as happens after mergeGroups or a
+    // parent rule rewriting into an already-built group).
+    BoundLabelScanOp idx_scan;
+    idx_scan.variable = "n";
+    idx_scan.slot_id = 0;
+    idx_scan.label_ids = {LabelId{1}};
+    idx_scan.index_scan = true;
+    idx_scan.index_id = 7;
+    idx_scan.index_eq_values.push_back(int64_t{42});
+    memo.insertExpr(std::make_unique<GroupExpr>(INVALID_EXPR_ID, gid, BoundLogicalOperator(std::move(idx_scan)),
+                                                std::vector<GroupId>{}),
+                    gid);
+    EXPECT_TRUE(memo.getGroup(gid).needsBuild());
+
+    int ctx2 = memo.addContext(Context(PhysProp{}, Cost::infinity()));
+    run_opt(ctx2);
+    EXPECT_FALSE(memo.getGroup(gid).needsBuild());
+
+    auto chosen2 = memo.extractChosen(gid, PhysProp{});
+    ASSERT_NE(chosen2, nullptr);
+    EXPECT_EQ(chosen2->tag, PhysicalOpTag::IndexScan);
+}
+
+TEST(CascadesCoreTest, OInputsTaskUsesSearchCircleToPruneChildWithoutNewContext) {
+    // Child group already has a done winner costing 500 (or failed at bound 500).
+    // Parent Filter with UB=400 must prune immediately via child's searchCircle
+    // Case (1) without allocating a child Context or pushing OGroupTask.
+    Memo memo;
+    BoundLogicalOperator scan = makeLabelScanWithLabel("n", 0, LabelId{1});
+    GroupId child_gid = memo.copyIn(scan);
+    memo.getGroup(child_gid).newWinner(PhysProp{}, INVALID_EXPR_ID, Cost(500.0), /*done=*/true);
+
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = BoundLiteral(true);
+    GroupId parent_gid = memo.createGroupWithExpr(BoundLogicalOperator(std::move(filter)), {child_gid})->group_id;
+
+    auto phys = std::make_unique<PhysicalExpr>();
+    phys->tag = PhysicalOpTag::Filter;
+    auto src = std::make_unique<BoundFilterOp>();
+    src->predicate = BoundLiteral(true);
+    phys->source = BoundLogicalOperator(std::move(src));
+    ExprId pid = memo.insertPhysExpr(std::make_unique<GroupExpr>(INVALID_EXPR_ID, parent_gid, std::move(phys),
+                                                                 std::vector<GroupId>{child_gid}),
+                                     parent_gid)
+                     ->id;
+
+    int parent_ctx = memo.addContext(Context(PhysProp{}, Cost(400.0)));
+    const size_t contexts_before = memo.contexts().size();
+
+    RuleSet rules;
+    TaskQueue queue;
+    OInputsTask task(pid, parent_ctx, /*last=*/true);
+    task.perform(memo, rules, queue);
+
+    EXPECT_TRUE(queue.empty()) << "Case (1) child failure must prune without pushing child OGroupTask";
+    EXPECT_EQ(memo.contexts().size(), contexts_before);
+}
+
+TEST(CascadesCoreTest, BinderyEnumeratesMultiBranchCartesianProduct) {
+    // Root BinaryJoin whose left group has 2 LabelScans and right group has 3
+    // LabelScans. A 2-branch pattern Join(LabelScan, LabelScan) must yield
+    // 2 x 3 = 6 distinct (left_eid, right_eid) pairs.
+    Memo memo;
+    GroupId left_gid = memo.createGroupWithExpr(makeLabelScanWithLabel("a0", 0, LabelId{1}), {})->group_id;
+    memo.insertExpr(std::make_unique<GroupExpr>(INVALID_EXPR_ID, left_gid, makeLabelScanWithLabel("a1", 0, LabelId{2}),
+                                                std::vector<GroupId>{}),
+                    left_gid);
+
+    GroupId right_gid = memo.createGroupWithExpr(makeLabelScanWithLabel("b0", 1, LabelId{3}), {})->group_id;
+    memo.insertExpr(std::make_unique<GroupExpr>(INVALID_EXPR_ID, right_gid, makeLabelScanWithLabel("b1", 1, LabelId{4}),
+                                                std::vector<GroupId>{}),
+                    right_gid);
+    memo.insertExpr(std::make_unique<GroupExpr>(INVALID_EXPR_ID, right_gid, makeLabelScanWithLabel("b2", 1, LabelId{5}),
+                                                std::vector<GroupId>{}),
+                    right_gid);
+
+    auto join = std::make_unique<BoundBinaryJoinOp>();
+    join->join_type = JoinType::Cross;
+    GroupExpr* root =
+        memo.createGroupWithExpr(BoundLogicalOperator(std::move(join)), std::vector<GroupId>{left_gid, right_gid});
+
+    PatternNode pat{OptNodeType::BinaryJoin,
+                    {PatternNode{OptNodeType::LabelScan, {}}, PatternNode{OptNodeType::LabelScan, {}}}};
+    Bindery bindery(*root, pat, memo);
+    std::set<std::pair<ExprId, ExprId>> pairs;
+    while (bindery.advance()) {
+        const BoundMatch& m = bindery.current();
+        ASSERT_EQ(m.children.size(), 2u);
+        pairs.emplace(m.children[0].expr_id, m.children[1].expr_id);
+    }
+    EXPECT_EQ(pairs.size(), 6u);
 }

@@ -109,14 +109,18 @@ private:
 // ============================================================
 class BuildDoneTask : public Task {
 public:
-    BuildDoneTask(GroupId group_id, int context_id, size_t logical_count, bool last = true)
-        : Task(context_id, last), group_id_(group_id), logical_count_(logical_count) {}
+    BuildDoneTask(GroupId group_id, int context_id, size_t logical_count, size_t prev_built_count,
+                  size_t prev_phys_count, bool last = true)
+        : Task(context_id, last), group_id_(group_id), logical_count_(logical_count),
+          prev_built_count_(prev_built_count), prev_phys_count_(prev_phys_count) {}
 
     void perform(Memo& memo, RuleSet& rules, TaskQueue& queue) override;
 
 private:
     GroupId group_id_;
     size_t logical_count_;
+    size_t prev_built_count_;
+    size_t prev_phys_count_;
 };
 
 // ============================================================
