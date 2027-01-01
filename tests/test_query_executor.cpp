@@ -15236,6 +15236,139 @@ TEST_F(QueryExecutorTest, DeferredDestinationLabelFilterDropsRows) {
         << "deferred destination-label filter was not attached";
 }
 
+TEST_F(QueryExecutorTest, ProjectionExtractCoalesceDeduplicatesAndPreservesSemantics) {
+    // Both Person and City declare `name`, so reading `c.name` on an unlabeled
+    // destination uses LoadVertexPropCoalesce. Fan 20 people into 2 cities so
+    // the chunk repeats the same 2 VertexIds across 20 rows.
+    ASSERT_TRUE(execSync(*executor_, "CREATE (c1:City {name: 'Paris'}), (c2:City {name: 'Tokyo'})").error.empty());
+    for (int i = 0; i < 20; ++i) {
+        const std::string city = (i % 2 == 0) ? "Paris" : "Tokyo";
+        const std::string q = "MATCH (c:City {name: '" + city + "'}) CREATE (:Person {name: 'p" + std::to_string(i) +
+                              "'})-[:LIVES_IN]->(c)";
+        ASSERT_TRUE(execSync(*executor_, q).error.empty());
+    }
+    // Add one isolated Person so OPTIONAL MATCH exercises NULL vertex rows too.
+    ASSERT_TRUE(execSync(*executor_, "CREATE (:Person {name: 'lonely'})").error.empty());
+
+    auto run_profile = [&](const std::string& query) -> std::pair<std::vector<Row>, std::string> {
+        auto ctx = blockingWait(executor_->prepareStream("PROFILE " + query));
+        EXPECT_TRUE(ctx->error.empty()) << ctx->error;
+        if (!ctx->error.empty())
+            return {{}, {}};
+        ctx->startProfileExecution();
+        std::vector<Row> rows;
+        blockingWait(folly::coro::co_invoke([&]() -> folly::coro::Task<void> {
+            while (auto chunk = co_await ctx->gen.next()) {
+                auto batch = eugraph::test::chunkToRows(*chunk);
+                rows.insert(rows.end(), batch.begin(), batch.end());
+            }
+        }));
+        const auto profile = ctx->finalizeProfile(/*commit_ns=*/0);
+        std::string details;
+        std::function<void(const ProfileNode&)> walk = [&](const ProfileNode& node) {
+            if (node.operator_type == "ProjectionExtract")
+                details += node.details + "\n";
+            for (const auto& child : node.children)
+                walk(*child);
+        };
+        for (const auto& root : profile.roots)
+            walk(*root);
+        return {std::move(rows), std::move(details)};
+    };
+
+    const std::string fanin_query = "MATCH (p:Person)-[:LIVES_IN]->(c) RETURN p.name AS pn, c.name AS cn ORDER BY pn";
+    const auto [on_rows, on_details] = run_profile(fanin_query);
+    ASSERT_EQ(on_rows.size(), 20u);
+    EXPECT_NE(on_details.find("coalesceDedup=1"), std::string::npos) << on_details;
+    EXPECT_NE(on_details.find("coalesceRows=20"), std::string::npos) << on_details;
+    EXPECT_NE(on_details.find("coalesceLookups=2"), std::string::npos) << on_details;
+
+    // Cross-chunk read-only cache: UNWIND 2500 rows (> 1024-row chunk) joined
+    // with the 2 cities forces multiple chunks repeating the same 2 VertexIds.
+    const std::string multi_chunk_query =
+        "UNWIND range(1, 2500) AS i MATCH (c) WHERE c:City RETURN count(c.name) AS cnt";
+    const auto [mc_on_rows, mc_on_details] = run_profile(multi_chunk_query);
+    ASSERT_EQ(mc_on_rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(mc_on_rows[0][0]), 5000);
+    if (mc_on_details.find("coalesceDedup=1") != std::string::npos) {
+        EXPECT_NE(mc_on_details.find("coalesceLookups=2"), std::string::npos) << mc_on_details;
+        EXPECT_EQ(mc_on_details.find("coalesceCacheHits=0"), std::string::npos) << mc_on_details;
+    }
+
+    // OPTIONAL MATCH NULLs + Passthrough sharing must match the OFF path.
+    const std::string optional_query =
+        "MATCH (p:Person) OPTIONAL MATCH (p)-[:LIVES_IN]->(c) RETURN p.name AS pn, c.name AS cn ORDER BY pn";
+    const auto [opt_on_rows, opt_on_details] = run_profile(optional_query);
+    ASSERT_EQ(opt_on_rows.size(), 21u);
+
+    {
+        ScopedEnvVar off("EUGRAPH_PE_COALESCE_DEDUP_OFF", "1");
+        const auto [off_rows, off_details] = run_profile(fanin_query);
+        EXPECT_EQ(off_rows, on_rows);
+        EXPECT_NE(off_details.find("coalesceDedup=0"), std::string::npos) << off_details;
+        EXPECT_NE(off_details.find("coalesceRows=20"), std::string::npos) << off_details;
+        EXPECT_NE(off_details.find("coalesceLookups=20"), std::string::npos) << off_details;
+
+        const auto [opt_off_rows, opt_off_details] = run_profile(optional_query);
+        (void)opt_off_details;
+        EXPECT_EQ(opt_off_rows, opt_on_rows);
+    }
+}
+
+TEST_F(QueryExecutorTest, ProjectionExtractCoalesceDedupPreservesDeferredLabelFilterAndAmbiguity) {
+    auto entity_id = blockingWait(async_meta_->createLabel("Entity"));
+    ASSERT_NE(entity_id, INVALID_LABEL_ID);
+    blockingWait(async_data_->createLabel(entity_id));
+    auto tag_id = blockingWait(async_meta_->createLabel("Tag"));
+    ASSERT_NE(tag_id, INVALID_LABEL_ID);
+    blockingWait(async_meta_->addVertexLabelProperties("Tag", {{"name", PropertyType::STRING}}));
+    blockingWait(async_data_->createLabel(tag_id));
+    async_meta_->setLabelVertexCount(entity_id, 100000);
+    executor_ = std::make_unique<QueryExecutor>(*async_data_, *async_meta_, *session_pool_, QueryExecutor::Config{});
+    executor_->setSchemaGenerationTracker(std::make_shared<SchemaGenerationTracker>());
+
+    // b_ok passes Entity filter; b_dropped has both Tag and City (ambiguous
+    // `name` homes, not a Person so it is only reached as `b`) and lacks
+    // Entity, so it must be dropped BEFORE ambiguity checking throws. Repeated
+    // edges to b_ok also exercise dedup + filter.
+    ASSERT_TRUE(execSync(*executor_, "CREATE (a1:Person {name: 'a1'}), (a2:Person {name: 'a2'}), "
+                                     "(b_ok:Entity:Tag {name: 'ok'}), "
+                                     "(b_dropped:Tag:City), "
+                                     "(a1)-[:KNOWS]->(b_ok), (a2)-[:KNOWS]->(b_ok), "
+                                     "(a1)-[:KNOWS]->(b_dropped)")
+                    .error.empty());
+
+    const std::string q_filtered =
+        "MATCH (a:Person)-[:KNOWS]->(b:Entity) RETURN a.name AS an, b.name AS bn ORDER BY an";
+    auto on_res = execSync(*executor_, q_filtered);
+    ASSERT_TRUE(on_res.error.empty()) << on_res.error;
+    ASSERT_EQ(on_res.rows.size(), 2u);
+    EXPECT_EQ(std::get<std::string>(on_res.rows[0][0]), "a1");
+    EXPECT_EQ(std::get<std::string>(on_res.rows[0][1]), "ok");
+    EXPECT_EQ(std::get<std::string>(on_res.rows[1][0]), "a2");
+    EXPECT_EQ(std::get<std::string>(on_res.rows[1][1]), "ok");
+
+    {
+        ScopedEnvVar off("EUGRAPH_PE_COALESCE_DEDUP_OFF", "1");
+        auto off_res = execSync(*executor_, q_filtered);
+        ASSERT_TRUE(off_res.error.empty()) << off_res.error;
+        EXPECT_EQ(off_res.rows, on_res.rows);
+    }
+
+    // Now add an Entity vertex with two `name`-declaring labels: kept row MUST
+    // still raise AmbiguousProperty on both ON and OFF paths.
+    ASSERT_TRUE(execSync(*executor_, "MATCH (a1:Person {name: 'a1'}) "
+                                     "CREATE (b_bad:Entity:Tag:City), (a1)-[:KNOWS]->(b_bad)")
+                    .error.empty());
+    auto on_ambig = execSync(*executor_, q_filtered);
+    EXPECT_NE(on_ambig.error.find("AmbiguousProperty"), std::string::npos) << on_ambig.error;
+    {
+        ScopedEnvVar off("EUGRAPH_PE_COALESCE_DEDUP_OFF", "1");
+        auto off_ambig = execSync(*executor_, q_filtered);
+        EXPECT_NE(off_ambig.error.find("AmbiguousProperty"), std::string::npos) << off_ambig.error;
+    }
+}
+
 /// LDBC c6 tag co-occurrence: the selective knownTag anchor must drive the
 /// pattern instead of expanding every friend's posts first. The rewrite is
 /// gated by Tag << Post cardinality and a one-row friends aggregate.

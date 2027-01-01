@@ -7,6 +7,7 @@
 #include "query/planner/slot_id.hpp"
 #include "storage/data/i_async_graph_data_store.hpp"
 
+#include <folly/container/F14Map.h>
 #include <folly/coro/AsyncGenerator.h>
 
 #include <atomic>
@@ -109,6 +110,7 @@ public:
 
     folly::coro::AsyncGenerator<DataChunk> executeChunk() override;
     std::string toString() const override;
+    std::string profileDetails() const override;
     /// A deferred destination-label filter can drop rows after this operator
     /// reads them. Such a node must not propagate an ancestor LIMIT's row
     /// bound into its child: asking the child for N rows could yield fewer
@@ -160,6 +162,23 @@ private:
     /// into ~#distinct vertices.
     std::vector<std::unordered_map<VertexId, std::optional<PropertyValue>>> persistent_vertex_prop_cache_;
     static constexpr size_t kMaxPersistentPropCacheEntries = 1'000'000;
+    /// Compact per-vertex outcome for LoadVertexPropCoalesce: preserves
+    /// home-based ambiguity and deferred required-label checks without keeping
+    /// per-row vectors or std::set label copies.
+    struct CoalescedEntry {
+        std::optional<PropertyValue> value;
+        bool ambiguous = false;
+        bool passes_required = true;
+    };
+    /// Query-lifetime cache for LoadVertexPropCoalesce (read-only statements
+    /// only), matching persistent_vertex_prop_cache_ above and bounded by
+    /// kMaxPersistentPropCacheEntries.
+    std::vector<folly::F14FastMap<VertexId, CoalescedEntry>> persistent_vertex_coalesce_cache_;
+    /// PROFILE observability counters for LoadVertexPropCoalesce deduplication.
+    bool coalesce_dedup_enabled_ = true;
+    uint64_t coalesce_rows_ = 0;
+    uint64_t coalesce_storage_lookups_ = 0;
+    uint64_t coalesce_cache_hits_ = 0;
     /// vid -> materialized vertex, reused across executeChunk() calls on
     /// read-only statements (bounded; see executeChunk).
     std::unordered_map<VertexId, VertexValuePtr> persistent_ctor_cache_;

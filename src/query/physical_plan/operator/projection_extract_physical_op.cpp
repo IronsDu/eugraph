@@ -1,6 +1,10 @@
 #include "query/physical_plan/operator/projection_extract_physical_op.hpp"
+#include "common/config/env_vars.hpp"
 #include "common/types/graph_types.hpp"
+#include "query/dataset/cell_access.hpp"
 #include "query/physical_plan/operator/property_value_convert.hpp"
+
+#include <cstdlib>
 
 namespace eugraph {
 namespace compute {
@@ -104,6 +108,24 @@ std::string ProjectionExtractPhysicalOp::toString() const {
     return s;
 }
 
+std::string ProjectionExtractPhysicalOp::profileDetails() const {
+    std::string out = toString();
+    bool has_coalesce = false;
+    for (const auto& spec : specs_) {
+        if (spec.kind == ColumnSpec::Kind::LoadVertexPropCoalesce) {
+            has_coalesce = true;
+            break;
+        }
+    }
+    if (has_coalesce) {
+        out += ", coalesceDedup=" + std::string(coalesce_dedup_enabled_ ? "1" : "0");
+        out += ", coalesceRows=" + std::to_string(coalesce_rows_);
+        out += ", coalesceLookups=" + std::to_string(coalesce_storage_lookups_);
+        out += ", coalesceCacheHits=" + std::to_string(coalesce_cache_hits_);
+    }
+    return out;
+}
+
 std::atomic<uint64_t> ProjectionExtractPhysicalOp::deferred_label_filter_count_{0};
 
 uint64_t ProjectionExtractPhysicalOp::deferredLabelFilterCount() noexcept {
@@ -131,42 +153,60 @@ bool ProjectionExtractPhysicalOp::setRequiredLabels(size_t source_col, const std
 
 folly::coro::AsyncGenerator<DataChunk> ProjectionExtractPhysicalOp::executeChunk() {
     auto child_gen = cancellable(child_->executeChunkTraced());
+    const bool dedup_enabled = std::getenv(config::kEnvPeCoalesceDedupOff) == nullptr;
+    coalesce_dedup_enabled_ = dedup_enabled;
+    coalesce_rows_ = 0;
+    coalesce_storage_lookups_ = 0;
+    coalesce_cache_hits_ = 0;
+
     // Reused across chunks/specs: ConstructVertex's vid->VertexValue maps.
     std::unordered_map<VertexId, VertexValuePtr> ctor_by_vid;
     std::unordered_map<VertexId, VertexValuePtr> ctor_anon_ptrs;
     if (read_only_ && persistent_vertex_prop_cache_.size() != specs_.size())
         persistent_vertex_prop_cache_.resize(specs_.size());
+    if (read_only_ && dedup_enabled && persistent_vertex_coalesce_cache_.size() != specs_.size())
+        persistent_vertex_coalesce_cache_.resize(specs_.size());
+
+    bool has_label_filter = false;
+    for (const auto& spec : specs_) {
+        if (!spec.required_labels.empty()) {
+            has_label_filter = true;
+            break;
+        }
+    }
+
+    auto buildCoalescedEntry = [&](const ColumnSpec& spec, const ISyncGraphDataStore::CoalescedVertexData& item) {
+        CoalescedEntry entry;
+        for (LabelId need : spec.required_labels) {
+            if (!item.labels.count(need)) {
+                entry.passes_required = false;
+                break;
+            }
+        }
+        int homes = 0;
+        for (const auto& [lid, pid] : spec.coalesce_candidates) {
+            (void)pid;
+            if (lid == anon_label_id_)
+                continue; // anon keys are forced to whole-vertex upstream
+            if (item.labels.count(lid))
+                ++homes;
+        }
+        if (homes > 1) {
+            entry.ambiguous = true;
+        } else if (homes == 1 && !item.values.empty()) {
+            entry.value = item.values[0];
+        }
+        return entry;
+    };
 
     while (auto chunk = co_await child_gen.next()) {
         const size_t row_count = chunk->numRows();
         const size_t n_specs = specs_.size();
 
-        DataChunk output;
-        output.columns.reserve(n_specs);
-        for (const auto& spec : specs_) {
-            binder::BoundTypeKind kind = spec.output_type.kind;
-            if (spec.kind == ColumnSpec::Kind::Passthrough && spec.source_col < chunk->columns.size()) {
-                const Column& src = chunk->columns[spec.source_col];
-                kind = src.type;
-                // Keep a broadcast source broadcast. This operator maps input rows
-                // to output rows one for one, so a constant column stays constant;
-                // materialising it into a FLAT column instead costs row_count deep
-                // copies of the same value. When that value is a collected list --
-                // LDBC complex-5/6/9 all do `WITH collect(...) AS xs UNWIND xs AS x`
-                // and then never read xs again -- those copies are what turned a
-                // 671 MB query into one that exceeded 6 GB.
-                if (src.isConstant()) {
-                    output.columns.push_back(Column::constant(src.getValue(0)));
-                    continue;
-                }
-            }
-            output.columns.push_back(Column::flat(kind, row_count));
-        }
-        output.count = row_count;
-
         // Prefetch edge properties per LoadEdgeProp spec in one IO dispatch,
         // instead of awaiting a single-edge fetch for every row.
         std::vector<std::vector<std::optional<PropertyValue>>> edge_prop_cache(n_specs);
+        std::vector<bool> edge_prop_all_int64(n_specs, false);
         for (size_t i = 0; i < n_specs; ++i) {
             const auto& spec = specs_[i];
             if (spec.kind != ColumnSpec::Kind::LoadEdgeProp)
@@ -241,10 +281,8 @@ folly::coro::AsyncGenerator<DataChunk> ProjectionExtractPhysicalOp::executeChunk
                     break;
                 }
             }
-            if (any_value && all_int64) {
-                output.columns[i].type = binder::BoundTypeKind::INT64;
-                output.columns[i].buffer->int64_data.resize(row_count);
-            }
+            if (any_value && all_int64)
+                edge_prop_all_int64[i] = true;
         }
 
         // Batch-prefetch single-property / label reads as well: LoadVertexProp
@@ -254,23 +292,20 @@ folly::coro::AsyncGenerator<DataChunk> ProjectionExtractPhysicalOp::executeChunk
         // back out to rows.
         std::vector<std::vector<std::optional<PropertyValue>>> vertex_prop_cache(n_specs);
         std::vector<std::vector<std::optional<LabelIdSet>>> vertex_labels_cache(n_specs);
-        // Per label-filter spec: labels for the deferred destination-label filter.
+        // Legacy fallback cache (used only when EUGRAPH_PE_COALESCE_DEDUP_OFF is set).
         std::vector<std::vector<std::optional<LabelIdSet>>> label_filter_cache(n_specs);
         for (size_t i = 0; i < n_specs; ++i) {
             const auto& spec = specs_[i];
             if (spec.kind != ColumnSpec::Kind::LoadVertexProp && spec.kind != ColumnSpec::Kind::LoadVertexLabels)
                 continue;
 
+            const Column& src_col = chunk->columns[spec.source_col];
             std::vector<VertexId> ids;
             std::vector<size_t> value_for_row(row_count, SIZE_MAX);
             std::unordered_map<VertexId, size_t> index_of;
             index_of.reserve(row_count);
             for (size_t row = 0; row < row_count; ++row) {
-                // resolveVertexId caches by column only; a fresh pair per row is
-                // required here because this loop runs before the per-row cache.
-                size_t vid_cache_col = SIZE_MAX;
-                VertexId vid_cache = INVALID_VERTEX_ID;
-                VertexId vid = resolveVertexId(*chunk, spec.source_col, row, vid_cache_col, vid_cache);
+                const VertexId vid = columnVertexId(src_col, row);
                 if (vid == INVALID_VERTEX_ID)
                     continue;
                 auto [it, inserted] = index_of.try_emplace(vid, ids.size());
@@ -342,37 +377,94 @@ folly::coro::AsyncGenerator<DataChunk> ProjectionExtractPhysicalOp::executeChunk
             }
         }
 
-        // Prefetch coalesced multi-candidate vertex properties. Each row may
-        // have values from several present labels; the runtime semantics are
-        // scalar if exactly one label has the property, or a list if multiple
-        // labels on the same vertex define it.
+        // Prefetch coalesced multi-candidate vertex properties. Deduplicate
+        // VertexIds per chunk (and reuse across chunks on read-only statements,
+        // bounded by kMaxPersistentPropCacheEntries) so repeated vertices in
+        // joins/expands/VLE do not re-seek storage per row.
+        std::vector<std::vector<CoalescedEntry>> coalesce_entries(n_specs);
+        std::vector<std::vector<size_t>> coalesce_row_idx(n_specs);
         std::vector<std::vector<std::vector<PropertyValue>>> vertex_coalesce_cache(n_specs);
         for (size_t i = 0; i < n_specs; ++i) {
             const auto& spec = specs_[i];
             if (spec.kind != ColumnSpec::Kind::LoadVertexPropCoalesce)
                 continue;
-            vertex_coalesce_cache[i].resize(row_count);
 
-            std::vector<VertexId> ref_vids;
-            std::vector<size_t> ref_rows;
-            for (size_t row = 0; row < row_count; ++row) {
-                // resolveVertexId caches only by source column, so the cache
-                // must be reset for each row to avoid reusing the previous
-                // row's VertexId for every later row.
-                size_t vid_cache_col = SIZE_MAX;
-                VertexId vid_cache = INVALID_VERTEX_ID;
-                VertexId vid = resolveVertexId(*chunk, spec.source_col, row, vid_cache_col, vid_cache);
-                if (vid == INVALID_VERTEX_ID)
+            if (dedup_enabled) {
+                const Column& src_col = chunk->columns[spec.source_col];
+                std::vector<VertexId> ids;
+                auto& value_for_row = coalesce_row_idx[i];
+                value_for_row.assign(row_count, SIZE_MAX);
+                folly::F14FastMap<VertexId, size_t> index_of;
+                index_of.reserve(std::min<size_t>(row_count, 65536));
+                uint64_t non_null_rows = 0;
+                for (size_t row = 0; row < row_count; ++row) {
+                    const VertexId vid = columnVertexId(src_col, row);
+                    if (vid == INVALID_VERTEX_ID)
+                        continue;
+                    ++non_null_rows;
+                    auto [it, inserted] = index_of.try_emplace(vid, ids.size());
+                    if (inserted)
+                        ids.push_back(vid);
+                    value_for_row[row] = it->second;
+                }
+                coalesce_rows_ += non_null_rows;
+                if (ids.empty())
                     continue;
-                ref_vids.push_back(vid);
-                ref_rows.push_back(row);
-            }
-            if (ref_vids.empty())
-                continue;
 
-            {
-                // Labels are needed to count the property's homes: a declared
-                // column counts even when its value is NULL.
+                auto& entries = coalesce_entries[i];
+                entries.resize(ids.size());
+                if (read_only_) {
+                    auto& cache = persistent_vertex_coalesce_cache_[i];
+                    std::vector<VertexId> miss_ids;
+                    std::vector<size_t> miss_idx;
+                    for (size_t idx = 0; idx < ids.size(); ++idx) {
+                        auto it = cache.find(ids[idx]);
+                        if (it != cache.end()) {
+                            entries[idx] = it->second;
+                            ++coalesce_cache_hits_;
+                        } else {
+                            miss_ids.push_back(ids[idx]);
+                            miss_idx.push_back(idx);
+                        }
+                    }
+                    if (!miss_ids.empty()) {
+                        coalesce_storage_lookups_ += miss_ids.size();
+                        auto data = co_await store_.batchGetVertexCoalesceData(miss_ids, spec.coalesce_candidates);
+                        const bool insert_cache = cache.size() + miss_ids.size() <= kMaxPersistentPropCacheEntries;
+                        if (insert_cache)
+                            cache.reserve(cache.size() + miss_ids.size());
+                        for (size_t m = 0; m < miss_ids.size() && m < data.size(); ++m) {
+                            CoalescedEntry entry = buildCoalescedEntry(spec, data[m]);
+                            entries[miss_idx[m]] = entry;
+                            if (insert_cache)
+                                cache.emplace(miss_ids[m], std::move(entry));
+                        }
+                        if (!insert_cache && cache.size() > kMaxPersistentPropCacheEntries)
+                            cache.clear();
+                    }
+                } else {
+                    coalesce_storage_lookups_ += ids.size();
+                    auto data = co_await store_.batchGetVertexCoalesceData(ids, spec.coalesce_candidates);
+                    for (size_t idx = 0; idx < ids.size() && idx < data.size(); ++idx)
+                        entries[idx] = buildCoalescedEntry(spec, data[idx]);
+                }
+            } else {
+                vertex_coalesce_cache[i].resize(row_count);
+                std::vector<VertexId> ref_vids;
+                std::vector<size_t> ref_rows;
+                for (size_t row = 0; row < row_count; ++row) {
+                    size_t vid_cache_col = SIZE_MAX;
+                    VertexId vid_cache = INVALID_VERTEX_ID;
+                    VertexId vid = resolveVertexId(*chunk, spec.source_col, row, vid_cache_col, vid_cache);
+                    if (vid == INVALID_VERTEX_ID)
+                        continue;
+                    ref_vids.push_back(vid);
+                    ref_rows.push_back(row);
+                }
+                coalesce_rows_ += ref_vids.size();
+                if (ref_vids.empty())
+                    continue;
+                coalesce_storage_lookups_ += ref_vids.size();
                 auto data = co_await store_.batchGetVertexCoalesceData(ref_vids, spec.coalesce_candidates);
                 label_filter_cache[i].resize(row_count);
                 for (size_t j = 0; j < ref_vids.size() && j < data.size(); ++j) {
@@ -397,6 +489,8 @@ folly::coro::AsyncGenerator<DataChunk> ProjectionExtractPhysicalOp::executeChunk
 
             std::vector<VertexId> ref_vids;
             std::vector<size_t> ref_rows;
+            std::vector<size_t> ref_unique_idx;
+            folly::F14FastMap<VertexId, size_t> ctor_unique_of;
             std::vector<size_t> anon_rows; // value-source rows that still need anon props
             for (size_t row = 0; row < row_count; ++row) {
                 const auto& v = chunk->columns[spec.source_col].getValue(row);
@@ -437,8 +531,16 @@ folly::coro::AsyncGenerator<DataChunk> ProjectionExtractPhysicalOp::executeChunk
                             continue;
                         }
                     }
-                    ref_vids.push_back(vid);
-                    ref_rows.push_back(row);
+                    if (dedup_enabled) {
+                        auto [it, inserted] = ctor_unique_of.try_emplace(vid, ref_vids.size());
+                        if (inserted)
+                            ref_vids.push_back(vid);
+                        ref_rows.push_back(row);
+                        ref_unique_idx.push_back(it->second);
+                    } else {
+                        ref_vids.push_back(vid);
+                        ref_rows.push_back(row);
+                    }
                 }
             }
 
@@ -447,18 +549,37 @@ folly::coro::AsyncGenerator<DataChunk> ProjectionExtractPhysicalOp::executeChunk
                 auto& by_vid = ctor_by_vid;
                 by_vid.clear();
                 by_vid.reserve(ref_vids.size());
-                for (size_t j = 0; j < ref_vids.size() && j < labels_batch.size(); ++j) {
-                    const VertexId vid = ref_vids[j];
-                    auto [it, inserted] = by_vid.try_emplace(vid);
-                    if (inserted) {
+                if (dedup_enabled) {
+                    std::vector<VertexValuePtr> unique_objs(ref_vids.size());
+                    for (size_t u = 0; u < ref_vids.size() && u < labels_batch.size(); ++u) {
+                        const VertexId vid = ref_vids[u];
                         auto vv = std::make_shared<VertexValue>();
                         vv->id = vid;
-                        LabelIdSet labels = labels_batch[j];
+                        LabelIdSet labels = std::move(labels_batch[u]);
                         labels.erase(INVALID_LABEL_ID);
                         vv->labels = std::move(labels);
-                        it->second = std::move(vv);
+                        by_vid.emplace(vid, vv);
+                        unique_objs[u] = std::move(vv);
                     }
-                    vertex_ctor_cache[i][ref_rows[j]] = it->second;
+                    for (size_t r = 0; r < ref_rows.size(); ++r) {
+                        const size_t u = ref_unique_idx[r];
+                        if (u < unique_objs.size())
+                            vertex_ctor_cache[i][ref_rows[r]] = unique_objs[u];
+                    }
+                } else {
+                    for (size_t j = 0; j < ref_vids.size() && j < labels_batch.size(); ++j) {
+                        const VertexId vid = ref_vids[j];
+                        auto [it, inserted] = by_vid.try_emplace(vid);
+                        if (inserted) {
+                            auto vv = std::make_shared<VertexValue>();
+                            vv->id = vid;
+                            LabelIdSet labels = labels_batch[j];
+                            labels.erase(INVALID_LABEL_ID);
+                            vv->labels = std::move(labels);
+                            it->second = std::move(vv);
+                        }
+                        vertex_ctor_cache[i][ref_rows[j]] = it->second;
+                    }
                 }
 
                 std::unordered_map<LabelId, std::vector<VertexId>> ids_by_label;
@@ -531,32 +652,106 @@ folly::coro::AsyncGenerator<DataChunk> ProjectionExtractPhysicalOp::executeChunk
         // docs/query/engine/operators/projection.md): the Expand that
         // would have dropped these rows already emitted them; dropping here,
         // before any downstream operator sees the row, is equivalent.
-        std::vector<uint8_t> keep;
-        bool has_label_filter = false;
-        for (size_t i = 0; i < n_specs; ++i)
-            if (!specs_[i].required_labels.empty())
-                has_label_filter = true;
+        std::vector<uint32_t> kept_rows;
         if (has_label_filter) {
-            keep.assign(row_count, 1);
+            std::vector<uint8_t> keep(row_count, 1);
             for (size_t i = 0; i < n_specs; ++i) {
                 const auto& spec = specs_[i];
                 if (spec.required_labels.empty())
                     continue;
-                for (size_t row = 0; row < row_count; ++row) {
-                    if (!keep[row])
-                        continue;
-                    if (row >= label_filter_cache[i].size() || !label_filter_cache[i][row]) {
-                        keep[row] = 0;
-                        continue;
-                    }
-                    for (LabelId need : spec.required_labels) {
-                        if (!label_filter_cache[i][row]->count(need)) {
+                if (dedup_enabled) {
+                    const auto& row_idx = coalesce_row_idx[i];
+                    const auto& entries = coalesce_entries[i];
+                    for (size_t row = 0; row < row_count; ++row) {
+                        if (!keep[row])
+                            continue;
+                        if (row >= row_idx.size() || row_idx[row] == SIZE_MAX || row_idx[row] >= entries.size() ||
+                            !entries[row_idx[row]].passes_required) {
                             keep[row] = 0;
-                            break;
+                        }
+                    }
+                } else {
+                    for (size_t row = 0; row < row_count; ++row) {
+                        if (!keep[row])
+                            continue;
+                        if (row >= label_filter_cache[i].size() || !label_filter_cache[i][row]) {
+                            keep[row] = 0;
+                            continue;
+                        }
+                        for (LabelId need : spec.required_labels) {
+                            if (!label_filter_cache[i][row]->count(need)) {
+                                keep[row] = 0;
+                                break;
+                            }
                         }
                     }
                 }
             }
+            kept_rows.reserve(row_count);
+            for (size_t row = 0; row < row_count; ++row) {
+                if (keep[row])
+                    kept_rows.push_back(static_cast<uint32_t>(row));
+            }
+        }
+
+        const size_t out_rows = has_label_filter ? kept_rows.size() : row_count;
+        const bool partial_filter = has_label_filter && out_rows < row_count;
+
+        SelectionVector flat_filter_sel;
+        if (dedup_enabled && partial_filter) {
+            flat_filter_sel.is_identity = false;
+            flat_filter_sel.indices = kept_rows;
+            flat_filter_sel.count = out_rows;
+        }
+
+        DataChunk output;
+        output.columns.reserve(n_specs);
+        std::vector<bool> passthrough_done(n_specs, false);
+        bool needs_row_loop = false;
+        for (size_t i = 0; i < n_specs; ++i) {
+            const auto& spec = specs_[i];
+            binder::BoundTypeKind kind = spec.output_type.kind;
+            if (spec.kind == ColumnSpec::Kind::Passthrough && spec.source_col < chunk->columns.size()) {
+                const Column& src = chunk->columns[spec.source_col];
+                kind = src.type;
+                if (src.isConstant()) {
+                    output.columns.push_back(Column::constant(src.getValue(0)));
+                    passthrough_done[i] = true;
+                    continue;
+                }
+                if (dedup_enabled) {
+                    if (!partial_filter) {
+                        output.columns.push_back(src);
+                        passthrough_done[i] = true;
+                        continue;
+                    }
+                    if ((src.form == VectorForm::FLAT || src.form == VectorForm::DICTIONARY) && src.buffer) {
+                        if (src.form == VectorForm::FLAT) {
+                            output.columns.push_back(Column::dict(src.buffer, flat_filter_sel));
+                        } else {
+                            SelectionVector mapped;
+                            mapped.is_identity = false;
+                            mapped.indices.reserve(out_rows);
+                            for (uint32_t physical : kept_rows)
+                                mapped.indices.push_back(src.dict_sel[physical]);
+                            mapped.count = out_rows;
+                            output.columns.push_back(Column::dict(src.buffer, std::move(mapped)));
+                        }
+                        passthrough_done[i] = true;
+                        continue;
+                    }
+                }
+            }
+            if (spec.kind == ColumnSpec::Kind::LoadEdgeProp && edge_prop_all_int64[i])
+                kind = binder::BoundTypeKind::INT64;
+            output.columns.push_back(Column::flat(kind, out_rows));
+            needs_row_loop = true;
+        }
+        output.count = out_rows;
+
+        if (!needs_row_loop || out_rows == 0) {
+            co_yield std::move(output);
+            continue;
         }
 
         // Per-row caches so multiple specs reading the same source column share
@@ -597,23 +792,17 @@ folly::coro::AsyncGenerator<DataChunk> ProjectionExtractPhysicalOp::executeChunk
         // Reused across rows so the maps' bucket arrays are allocated once per
         // chunk rather than once per row.
         RowCache rc;
-        size_t dst_row = 0;
-        for (size_t row = 0; row < row_count; ++row) {
-            if (has_label_filter && !keep[row])
-                continue;
+        for (size_t dst_row = 0; dst_row < out_rows; ++dst_row) {
+            const size_t row = has_label_filter ? static_cast<size_t>(kept_rows[dst_row]) : dst_row;
             rc.clear();
             for (size_t i = 0; i < n_specs; ++i) {
+                if (passthrough_done[i])
+                    continue;
                 const auto& spec = specs_[i];
                 switch (spec.kind) {
                 case ColumnSpec::Kind::Passthrough: {
-                    // A broadcast source was installed as a CONSTANT column above; its
-                    // single value already serves every row, and writing to it would
-                    // overwrite the broadcast for all of them.
                     if (output.columns[i].isConstant())
                         break;
-                    // Pure pass-through: copy the typed payload directly instead of
-                    // getValue (which builds a Value, deep-copying the payload) followed
-                    // by setValue (which copies it again out of that Value).
                     if (!output.columns[i].copyValueFrom(chunk->columns[spec.source_col], row, dst_row))
                         output.columns[i].setValue(dst_row, chunk->columns[spec.source_col].getValue(row));
                     break;
@@ -628,7 +817,26 @@ folly::coro::AsyncGenerator<DataChunk> ProjectionExtractPhysicalOp::executeChunk
                     break;
                 }
                 case ColumnSpec::Kind::LoadVertexPropCoalesce: {
-                    if (row < vertex_coalesce_cache[i].size()) {
+                    if (dedup_enabled) {
+                        const auto& row_idx = coalesce_row_idx[i];
+                        const auto& entries = coalesce_entries[i];
+                        if (row < row_idx.size() && row_idx[row] != SIZE_MAX && row_idx[row] < entries.size()) {
+                            const auto& entry = entries[row_idx[row]];
+                            if (entry.ambiguous) {
+                                throw std::runtime_error("AmbiguousProperty: property '" + spec.property_name +
+                                                         "' exists in multiple places on this vertex; use n::<Label>." +
+                                                         spec.property_name + " to select one");
+                            }
+                            if (entry.value.has_value()) {
+                                if (!setColumnFromPropertyValue(output.columns[i], dst_row, *entry.value))
+                                    output.columns[i].setValue(dst_row, propertyValueToValue(*entry.value));
+                            } else {
+                                output.columns[i].setNull(dst_row);
+                            }
+                        } else {
+                            output.columns[i].setNull(dst_row);
+                        }
+                    } else if (row < vertex_coalesce_cache[i].size()) {
                         const auto& values = vertex_coalesce_cache[i][row];
                         // HOME-BASED ambiguity: a declared column counts even
                         // when its value is NULL. Two held labels declaring the
@@ -748,15 +956,13 @@ folly::coro::AsyncGenerator<DataChunk> ProjectionExtractPhysicalOp::executeChunk
                     // payload directly instead of wrapping it in a Value, which would
                     // deep-copy it once more.
                     auto ev = mk<EdgeValue>(eit->second);
-                    if (!output.columns[i].setEdgeValue(row, ev))
+                    if (!output.columns[i].setEdgeValue(dst_row, ev))
                         output.columns[i].setValue(dst_row, Value(std::move(ev)));
                     break;
                 }
                 }
             }
-            ++dst_row;
         }
-        output.count = dst_row;
 
         co_yield std::move(output);
     }

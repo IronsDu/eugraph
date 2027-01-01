@@ -64,6 +64,7 @@
 | `EUGRAPH_LABEL_MEMO_MAX_VIDS` | 65536 | Expand 目的端标签过滤 | 扫描路径按算子 memo 的 vid 总预算；仅只读语句启用，写语句逐 chunk 重扫；超过预算后该标签不缓存、逐 chunk 重扫 | 0 或非法值回退默认；只影响缓存，结果不变 |
 | `EUGRAPH_EXPAND_DST_LABEL_MEMO_OFF` | 关闭 | Expand 目的端标签过滤（fetch 路径） | 值为非空时禁用只读语句中按算子实例维护的 destination label 成员 memo，恢复逐 chunk fetch | 同二进制 A/B/回退；结果不变；PROFILE 的 `dstLabelMemo=1` 消失；仅只读语句启用 |
 | `EUGRAPH_EXPAND_DST_LABEL_MEMO_MAX_ENTRIES` | 1048576 | Expand 目的端标签过滤（fetch 路径） | 单个 Expand 的 destination label 成员 memo 条目上限；每条按 64 B 计入 query/global MemoryTracker；超过条目或内存预算后停止插入、保留已有条目并继续逐 chunk fetch | 0 或非法值回退默认；只影响执行缓存与内存，结果不变；仅只读语句启用 |
+| `EUGRAPH_PE_COALESCE_DEDUP_OFF` | 关闭 | physical_plan：ProjectionExtract 执行 | 值为非空时禁用 `ProjectionExtractPhysicalOp` 的 `LoadVertexPropCoalesce` / `ConstructVertex` 批内去重、只读查询期有界缓存（上限 `1,000,000` 条，仅只读语句、每算子独立、查询结束释放）及 `Passthrough` 零拷贝列共享 | 同二进制交错 A/B/回退；结果不变；PROFILE 显示 `coalesceDedup=0/1, coalesceRows=..., coalesceLookups=..., coalesceCacheHits=...` |
 | `EUGRAPH_LABEL_MEMBERSHIP_PATH` | `label_fwd` | storage：批量标签成员判定 | `label_fwd`（默认）对每个 required label 精确探测 `label_fwd_{id}`；`summary` 走旧的 `vertex_summary` 全标签读取 | 同二进制 A/B/回退；结果不变，只影响 storage 访问路径；不读取/解码完整的 label 集合 |
 | `EUGRAPH_CBO_STATS_FIX_OFF` | 未设置（修正启用） | optimizer/analysis | 值为 `1`/`true` 时禁用标签感知属性选择性、唯一索引等值、Expand/VLE/Project 标签传播、IndexProbe 反查度数、Expand 的 dst-label 基数上限 | A/B 诊断；只影响基数估算/计划选择；结果不变 |
 | `EUGRAPH_CBO_V2_OFF` | 未设置（修正启用） | optimizer/analysis | 值为 `1`/`true` 时禁用第二轮估计修正：NDV、probe-join join-key 与多键等值 Join 选择率 | A/B 诊断；只影响基数估算/计划选择；结果不变 |
