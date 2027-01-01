@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "test_chunk_helpers.hpp"
+#include "test_platform.hpp"
 
 #include "common/types/graph_types.hpp"
 #include "query/parser/database_ddl_parser.hpp"
@@ -22,7 +23,7 @@ using namespace folly::coro;
 namespace {
 
 std::string getDdlTestDbPath() {
-    return "/tmp/eugraph_ddl_test_" + std::to_string(getpid());
+    return eugraph::test::tempPath("eugraph_ddl_test_");
 }
 
 // ==================== DatabaseDdlParser 单元测试 ====================

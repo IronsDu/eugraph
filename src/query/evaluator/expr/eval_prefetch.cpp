@@ -90,32 +90,30 @@ bool directVariableRef(const binder::BoundExpression& expr, const std::string& v
 /// the vertex is topology-only, so the evaluator must prefetch the referenced
 /// path column's vertex data before evaluating the quantifier.
 bool expressionHasPropertyOnVariable(const binder::BoundExpression& expr, const std::string& variable) {
-    auto visit = [&](auto&& self, const binder::BoundExpression& node) -> bool {
-        return std::visit(
-            [&](const auto& value) -> bool {
-                using T = std::decay_t<decltype(value)>;
-                if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPropertyRef>>) {
-                    if (!value)
-                        return false;
-                    if (directVariableRef(value->object, variable))
-                        return true;
-                    return self(self, value->object);
-                } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundDynamicPropertyRef>>) {
-                    return value && self(self, value->object);
-                } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundLabelCast>>) {
-                    return value && self(self, value->object);
-                } else {
-                    bool found = false;
-                    binder::forEachSubExpr(node, [&](const binder::BoundExpression& child) {
-                        if (!found && self(self, child))
-                            found = true;
-                    });
-                    return found;
-                }
-            },
-            node);
+    // std::function avoids the MSVC C1001 ICE triggered by recursive generic
+    // lambdas combined with std::visit + forEachSubExpr.
+    std::function<bool(const binder::BoundExpression&)> visit = [&](const binder::BoundExpression& node) -> bool {
+        if (const auto* prop = std::get_if<std::unique_ptr<binder::BoundPropertyRef>>(&node)) {
+            if (!prop || !*prop)
+                return false;
+            if (directVariableRef((*prop)->object, variable))
+                return true;
+            return visit((*prop)->object);
+        }
+        if (const auto* dyn = std::get_if<std::unique_ptr<binder::BoundDynamicPropertyRef>>(&node)) {
+            return dyn && *dyn && visit((*dyn)->object);
+        }
+        if (const auto* cast = std::get_if<std::unique_ptr<binder::BoundLabelCast>>(&node)) {
+            return cast && *cast && visit((*cast)->object);
+        }
+        bool found = false;
+        binder::forEachSubExpr(node, [&](const binder::BoundExpression& child) {
+            if (!found && visit(child))
+                found = true;
+        });
+        return found;
     };
-    return visit(visit, expr);
+    return visit(expr);
 }
 
 bool nodesPathColumn(const binder::BoundExpression& expr, uint32_t& column_index) {
@@ -360,47 +358,50 @@ folly::coro::Task<void> ExpressionEvaluator::prefetch(const std::vector<const bi
     // Walk every value in the chunk. Values are acyclic; lists, maps and paths
     // are traversed so `nodes(p)`, `[...]` and map literals are covered as well
     // as direct vertex columns.
-    auto scan = [&](auto&& self, const Value& value) -> void {
-        std::visit(
-            [&](const auto& alt) {
-                using T = std::decay_t<decltype(alt)>;
-                if constexpr (std::is_same_v<T, VertexValuePtr>) {
-                    if (!alt)
-                        return;
-                    note_labels(*alt);
-                    if (alt->properties.empty() && seen.insert(alt->id).second)
-                        ids.push_back(alt->id);
-                } else if constexpr (std::is_same_v<T, EdgeValuePtr>) {
-                    if (!alt)
-                        return;
-                    if (alt->properties.has_value())
-                        edge_label_ids.insert(alt->label_id);
-                } else if constexpr (std::is_same_v<T, ListValuePtr>) {
-                    if (alt) {
-                        for (const auto& elem : alt->elements)
-                            self(self, elem.value);
-                    }
-                } else if constexpr (std::is_same_v<T, MapValuePtr>) {
-                    if (alt) {
-                        for (const auto& [key, storage] : alt->entries) {
-                            (void)key;
-                            self(self, storage.value);
-                        }
-                    }
-                } else if constexpr (std::is_same_v<T, PathValuePtr>) {
-                    if (alt) {
-                        for (const auto& elem : alt->elements)
-                            self(self, elem.value);
-                    }
-                } else if constexpr (std::is_same_v<T, PathTopologyPtr>) {
-                    if (alt) {
-                        for (VertexId vid : alt->vertex_ids)
-                            if (seen.insert(vid).second)
-                                ids.push_back(vid);
-                    }
+    std::function<void(const Value&)> scan = [&](const Value& value) {
+        if (const auto* vertex = std::get_if<VertexValuePtr>(&value)) {
+            if (!*vertex)
+                return;
+            note_labels(**vertex);
+            if ((*vertex)->properties.empty() && seen.insert((*vertex)->id).second)
+                ids.push_back((*vertex)->id);
+            return;
+        }
+        if (const auto* edge = std::get_if<EdgeValuePtr>(&value)) {
+            if (*edge && (*edge)->properties.has_value())
+                edge_label_ids.insert((*edge)->label_id);
+            return;
+        }
+        if (const auto* list = std::get_if<ListValuePtr>(&value)) {
+            if (*list) {
+                for (const auto& elem : (*list)->elements)
+                    scan(elem.value);
+            }
+            return;
+        }
+        if (const auto* map = std::get_if<MapValuePtr>(&value)) {
+            if (*map) {
+                for (const auto& [key, storage] : (*map)->entries) {
+                    (void)key;
+                    scan(storage.value);
                 }
-            },
-            value);
+            }
+            return;
+        }
+        if (const auto* path = std::get_if<PathValuePtr>(&value)) {
+            if (*path) {
+                for (const auto& elem : (*path)->elements)
+                    scan(elem.value);
+            }
+            return;
+        }
+        if (const auto* topology = std::get_if<PathTopologyPtr>(&value)) {
+            if (*topology) {
+                for (VertexId vid : (*topology)->vertex_ids)
+                    if (seen.insert(vid).second)
+                        ids.push_back(vid);
+            }
+        }
     };
 
     // Only the columns the expressions actually reference: the chunk also
@@ -489,7 +490,7 @@ folly::coro::Task<void> ExpressionEvaluator::prefetch(const std::vector<const bi
             } else {
                 for (size_t r = 0; r < rows; ++r) {
                     Value value = col.getValue(r);
-                    scan(scan, value);
+                    scan(value);
                 }
             }
             continue;
@@ -528,7 +529,7 @@ folly::coro::Task<void> ExpressionEvaluator::prefetch(const std::vector<const bi
                     if (!list || (is_nullable && col.isNull(r)))
                         continue;
                     for (const auto& elem : list->elements)
-                        scan(scan, elem.value);
+                        scan(elem.value);
                 }
                 continue;
             case binder::BoundTypeKind::MAP:
@@ -538,7 +539,7 @@ folly::coro::Task<void> ExpressionEvaluator::prefetch(const std::vector<const bi
                         continue;
                     for (const auto& [key, storage] : map->entries) {
                         (void)key;
-                        scan(scan, storage.value);
+                        scan(storage.value);
                     }
                 }
                 continue;
@@ -548,7 +549,7 @@ folly::coro::Task<void> ExpressionEvaluator::prefetch(const std::vector<const bi
                     if (!path || (is_nullable && col.isNull(r)))
                         continue;
                     for (const auto& elem : path->elements)
-                        scan(scan, elem.value);
+                        scan(elem.value);
                 }
                 continue;
             default:
@@ -559,7 +560,7 @@ folly::coro::Task<void> ExpressionEvaluator::prefetch(const std::vector<const bi
         // CONSTANT / DICTIONARY / ANY / nested cases: use the generic path.
         for (size_t r = 0; r < rows; ++r) {
             Value value = col.getValue(r);
-            scan(scan, value);
+            scan(value);
         }
     }
 

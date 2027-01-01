@@ -39,6 +39,16 @@ public:
     void setBoltPort(uint16_t port) {
         bolt_port_ = port;
     }
+#if defined(_WIN32)
+    /// Test hook: called on the compute thread when a PULL starts executing.
+    void setPullStartedHookForTest(std::function<void()> hook) {
+        pull_started_hook_for_test_ = std::move(hook);
+    }
+    /// Test hook: called on the compute thread when a COMMIT starts executing.
+    void setCommitStartedHookForTest(std::function<void()> hook) {
+        commit_started_hook_for_test_ = std::move(hook);
+    }
+#endif
 
     /// Lets the owning connection tell a running PULL that the client is gone, so
     /// it stops pulling instead of draining a result nobody will read. Checked
@@ -172,6 +182,10 @@ private:
     size_t pending_row_ = 0;
     /// Shared with the owning connection; true once the socket is gone.
     std::shared_ptr<const std::atomic<bool>> connection_closed_;
+#if defined(_WIN32)
+    std::function<void()> pull_started_hook_for_test_;
+    std::function<void()> commit_started_hook_for_test_;
+#endif
     /// Re-armed after RESET; shared with the running statement so an out-of-band
     /// RESET can cancel it before the queued RESET message is handled.
     std::shared_ptr<std::atomic<bool>> query_cancel_{std::make_shared<std::atomic<bool>>(false)};

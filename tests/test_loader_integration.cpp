@@ -28,7 +28,7 @@
 #include "storage/session/session_test_hooks.hpp"
 #include "storage/wt_table_ops_test_hooks.hpp"
 
-#include <unistd.h>
+#include "test_platform.hpp"
 
 #include <wiredtiger.h>
 
@@ -69,7 +69,7 @@ protected:
         auto tmpl = (std::filesystem::temp_directory_path() / "eugraph_loader_e2e_XXXXXX").string();
         std::vector<char> buf(tmpl.begin(), tmpl.end());
         buf.push_back('\0');
-        ASSERT_NE(::mkdtemp(buf.data()), nullptr) << "mkdtemp failed: " << tmpl;
+        ASSERT_NE(eugraph::test::makeTempDirTemplate(buf.data()), nullptr) << "mkdtemp failed: " << tmpl;
         work_dir_ = buf.data();
         std::filesystem::create_directories(work_dir_ + "/data");
 
@@ -85,7 +85,9 @@ protected:
         ts->setInterface(handler_);
         ts->setThreadManagerType(apache::thrift::ThriftServer::ThreadManagerType::SIMPLE);
         ts->setMaxFinishedDebugPayloadsPerWorker(0);
+#if !defined(_WIN32)
         ts->setThreadManagerFromExecutor(ts->getIOThreadPool().get());
+#endif
         server_ = std::make_unique<apache::thrift::ScopedServerInterfaceThread>(ts);
 
         client_ = std::make_unique<shell::EuGraphRpcClient>("127.0.0.1", server_->getPort());
@@ -101,7 +103,16 @@ protected:
         // 换成了它自己的 IO 线程池，「析构」与「先 stop() 再析构」两种写法实测都会卡在
         // join 上。代价是每个用例泄漏一个事件循环线程（进程结束即回收，用例数封顶）。
         // 要根治得单独排查该 thread manager 的关闭顺序，不要在别处顺手改。
+#if defined(_WIN32)
+        // Windows: don't share the server's own IO pool as its thread manager;
+        // the self-owning executor adapter deadlocks during ThriftServer cleanup,
+        // and a leaked server thread races process exit. A normal SIMPLE thread
+        // manager tears down cleanly and still executes the handler via the
+        // shared compute pool / connection EventBase path under test.
+        server_.reset();
+#else
         (void)server_.release();
+#endif
         handler_.reset();
         graph_service_.reset();
         graph_manager_->shutdown();

@@ -398,7 +398,7 @@ std::optional<Value> temporalFromStruct(const packstream::PackStreamStruct& s) {
         const int32_t offset = static_cast<int32_t>(as_int(2));
         // 本地字段 = 绝对时刻 + 偏移；时区按偏移表示。用 128 位相加再判界：
         // 参数来自客户端，seconds 取 INT64_MAX 时直接相加是有符号溢出（UB）。
-        const __int128 local_seconds = static_cast<__int128>(as_int(0)) + offset;
+        const int128_t local_seconds = static_cast<int128_t>(as_int(0)) + offset;
         if (local_seconds > std::numeric_limits<int64_t>::max() || local_seconds < std::numeric_limits<int64_t>::min())
             throw QueryException(QueryErrorKind::Argument, "datetime parameter out of range");
         auto tv = datetimeFromEpoch(static_cast<int64_t>(local_seconds), as_int(1));
@@ -414,7 +414,7 @@ std::optional<Value> temporalFromStruct(const packstream::PackStreamStruct& s) {
         auto utc = datetimeFromEpoch(as_int(0), as_int(1));
         // 命名时区的偏移取决于日期；先用 UTC 日期定位，再折算成该时区的本地字段。
         const int32_t offset = lookupNamedTimezoneOffset(utc.year, utc.month, utc.day, zone);
-        const __int128 local_seconds = static_cast<__int128>(as_int(0)) + offset;
+        const int128_t local_seconds = static_cast<int128_t>(as_int(0)) + offset;
         if (local_seconds > std::numeric_limits<int64_t>::max() || local_seconds < std::numeric_limits<int64_t>::min())
             throw QueryException(QueryErrorKind::Argument, "datetime parameter out of range");
         auto tv = datetimeFromEpoch(static_cast<int64_t>(local_seconds), as_int(1));

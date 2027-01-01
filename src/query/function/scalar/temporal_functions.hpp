@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <initializer_list>
@@ -1901,7 +1902,7 @@ inline Value durationInSecondsScalarFn(const std::vector<Value>& args, const Eva
         // 128 位：极值年份下 days * 8.64e13 直接溢出 int64，两个坐标相减的结果也超出 int64
         // （本地字段那条路径同样处理，见 temporal_value.cpp 的 localFieldsNanos）。
         auto utcNanos = [](const DateTimeValue& dtv, const std::string& ref_tz_name,
-                           int32_t ref_tz_offset) -> __int128 {
+                           int32_t ref_tz_offset) -> int128_t {
             int64_t days = daysFromCivil(dtv.year, dtv.month, dtv.day);
             int64_t day_ns = ((dtv.hour * 3600 + dtv.minute * 60 + dtv.second) * 1'000'000'000LL) + dtv.nanos;
             if (dtv.kind == DateTimeKind::DATETIME) {
@@ -1913,17 +1914,17 @@ inline Value durationInSecondsScalarFn(const std::vector<Value>& args, const Eva
             } else {
                 day_ns -= static_cast<int64_t>(ref_tz_offset) * 1'000'000'000LL;
             }
-            return static_cast<__int128>(days) * 86'400'000'000'000LL + day_ns;
+            return static_cast<int128_t>(days) * 86'400'000'000'000LL + day_ns;
         };
 
         if (a_zoned || b_zoned) {
             const auto& zoned = a_zoned ? a : b;
-            const __int128 a_utc = utcNanos(a, tzNameOrEmpty(zoned.tz_name), zoned.tz_offset_sec);
-            const __int128 b_utc = utcNanos(b, tzNameOrEmpty(zoned.tz_name), zoned.tz_offset_sec);
-            const __int128 total_ns = b_utc - a_utc;
+            const int128_t a_utc = utcNanos(a, tzNameOrEmpty(zoned.tz_name), zoned.tz_offset_sec);
+            const int128_t b_utc = utcNanos(b, tzNameOrEmpty(zoned.tz_name), zoned.tz_offset_sec);
+            const int128_t total_ns = b_utc - a_utc;
 
             // 秒数落回 int64（极值差约 6.3e16 秒，安全），余数再按 java.time 的符号规则归位。
-            const __int128 total_sec = total_ns / 1'000'000'000LL;
+            const int128_t total_sec = total_ns / 1'000'000'000LL;
             DurationValue result;
             result.seconds = static_cast<int64_t>(total_sec);
             result.nanos = static_cast<int64_t>(total_ns - total_sec * 1'000'000'000LL);

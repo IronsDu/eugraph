@@ -27,7 +27,7 @@ void Encoder::writeNull() {
 }
 
 void Encoder::writeBoolean(bool v) {
-    writeByte(v ? marker::TRUE : marker::FALSE);
+    writeByte(v ? marker::BOOL_TRUE : marker::BOOL_FALSE);
 }
 
 void Encoder::writeInt(int64_t v) {

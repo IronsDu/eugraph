@@ -4,6 +4,7 @@
 #include "common/types/graph_types.hpp"
 #include "common/types/query_error.hpp"
 #include "common/types/temporal_value.hpp"
+#include "query/dataset/memory_size.hpp"
 #include "query/dataset/row_identity.hpp"
 
 #include "program/server/server_config.hpp"
@@ -31,6 +32,7 @@
 #include "storage/meta/async_graph_meta_store.hpp"
 #include "storage/meta/sync_graph_meta_store.hpp"
 #include "test_chunk_helpers.hpp"
+#include "test_platform.hpp"
 #include "test_sync_store.hpp"
 
 #include <algorithm>
@@ -54,7 +56,7 @@ std::shared_ptr<SessionPool> makeTestPool(test::TestSyncGraphDataStore& store) {
 }
 
 std::string getTestDbPath() {
-    return "/tmp/eugraph_executor_test_" + std::to_string(getpid());
+    return eugraph::test::tempPath("eugraph_executor_test_");
 }
 
 class QueryExecutorTest : public ::testing::Test {
@@ -494,10 +496,10 @@ ExpandProfile getExpandProfile(QueryExecutor& executor, const std::string& query
 /// when a gtest assertion returns early from the test body.
 struct ScopedEnvVar {
     ScopedEnvVar(const char* name, const char* value) : name_(name) {
-        ::setenv(name, value, 1);
+        eugraph::test::setEnv(name, value, 1);
     }
     ~ScopedEnvVar() {
-        ::unsetenv(name_);
+        eugraph::test::unsetEnv(name_);
     }
     ScopedEnvVar(const ScopedEnvVar&) = delete;
     ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
@@ -2125,7 +2127,7 @@ TEST_F(QueryExecutorTest, ReturnStarWithLimit) {
 // ==================== Restart Persistence Tests ====================
 
 TEST(QueryExecutorRestartTest, DataPersistsAcrossRestart) {
-    const std::string db_path = "/tmp/eugraph_restart_test_" + std::to_string(getpid());
+    const std::string db_path = eugraph::test::tempPath("eugraph_restart_test_");
     std::filesystem::remove_all(db_path);
     std::filesystem::create_directories(db_path + "/data");
     std::filesystem::create_directories(db_path + "/meta");
@@ -2229,7 +2231,7 @@ TEST(QueryExecutorRestartTest, DataPersistsAcrossRestart) {
 }
 
 TEST(QueryExecutorRestartTest, DataWithPropertiesPersistsAcrossRestart) {
-    const std::string db_path = "/tmp/eugraph_restart_props_test_" + std::to_string(getpid());
+    const std::string db_path = eugraph::test::tempPath("eugraph_restart_props_test_");
     std::filesystem::remove_all(db_path);
     std::filesystem::create_directories(db_path + "/data");
     std::filesystem::create_directories(db_path + "/meta");
@@ -2313,7 +2315,7 @@ TEST(QueryExecutorRestartTest, DataWithPropertiesPersistsAcrossRestart) {
 }
 
 TEST(QueryExecutorRestartTest, EdgeDataPersistsAcrossRestart) {
-    const std::string db_path = "/tmp/eugraph_restart_edge_test_" + std::to_string(getpid());
+    const std::string db_path = eugraph::test::tempPath("eugraph_restart_edge_test_");
     std::filesystem::remove_all(db_path);
     std::filesystem::create_directories(db_path + "/data");
     std::filesystem::create_directories(db_path + "/meta");
@@ -2731,10 +2733,10 @@ TEST_F(QueryExecutorTest, SupernodeBypassesNeighborCacheAndStaysCorrect) {
     // edges into the test database.
     struct EnvGuard {
         ~EnvGuard() {
-            unsetenv("EUGRAPH_CACHE_MAX_EDGES_PER_SOURCE");
+            eugraph::test::unsetEnv("EUGRAPH_CACHE_MAX_EDGES_PER_SOURCE");
         }
     } env_guard;
-    ASSERT_EQ(setenv("EUGRAPH_CACHE_MAX_EDGES_PER_SOURCE", "64", 1), 0);
+    ASSERT_EQ(eugraph::test::setEnv("EUGRAPH_CACHE_MAX_EDGES_PER_SOURCE", "64", 1), 0);
 
     ExpandPhysicalOp::resetCacheHitCount();
     auto result =
@@ -2796,10 +2798,10 @@ TEST_F(QueryExecutorTest, PathCountMatchesUnfusedAggregate) {
 TEST_F(QueryExecutorTest, PathCountCacheLimitPreservesResult) {
     struct EnvGuard {
         ~EnvGuard() {
-            unsetenv("EUGRAPH_PATH_COUNT_CACHE_MAX_ENTRIES");
+            eugraph::test::unsetEnv("EUGRAPH_PATH_COUNT_CACHE_MAX_ENTRIES");
         }
     } guard;
-    setenv("EUGRAPH_PATH_COUNT_CACHE_MAX_ENTRIES", "1", 1);
+    eugraph::test::setEnv("EUGRAPH_PATH_COUNT_CACHE_MAX_ENTRIES", "1", 1);
 
     ASSERT_TRUE(execSync(*executor_, "CREATE (a:Person {name: 'a'}), (b:Person {name: 'b'}), "
                                      "(a)-[:KNOWS]->(b), (b)-[:KNOWS]->(a)")
@@ -3955,7 +3957,7 @@ protected:
     EdgeLabelId KNOWS_LABEL = INVALID_EDGE_LABEL_ID;
 
     void SetUp() override {
-        db_path_ = "/tmp/eugraph_agg_test_" + std::to_string(getpid());
+        db_path_ = eugraph::test::tempPath("eugraph_agg_test_");
         std::filesystem::remove_all(db_path_);
         std::filesystem::create_directories(db_path_ + "/data");
         std::filesystem::create_directories(db_path_ + "/meta");
@@ -4345,7 +4347,7 @@ protected:
     LabelId VIP_LABEL = INVALID_LABEL_ID;
 
     void SetUp() override {
-        db_path_ = "/tmp/eugraph_multilabel_test_" + std::to_string(getpid());
+        db_path_ = eugraph::test::tempPath("eugraph_multilabel_test_");
         std::filesystem::remove_all(db_path_);
         std::filesystem::create_directories(db_path_ + "/data");
         std::filesystem::create_directories(db_path_ + "/meta");
@@ -5209,7 +5211,7 @@ protected:
     EdgeLabelId KNOWS_LABEL = INVALID_EDGE_LABEL_ID;
 
     void SetUp() override {
-        db_path_ = "/tmp/eugraph_with_test_" + std::to_string(getpid());
+        db_path_ = eugraph::test::tempPath("eugraph_with_test_");
         std::filesystem::remove_all(db_path_);
         std::filesystem::create_directories(db_path_ + "/data");
         std::filesystem::create_directories(db_path_ + "/meta");
@@ -10504,6 +10506,93 @@ TEST_F(QueryExecutorTest, TemporalLargeDurationArithmeticMatchesNeo4j) {
               "PT4166666H40M0.185185183S");
 }
 
+TEST_F(QueryExecutorTest, TemporalDurationIntegerMultiplicationWideAndBoundary) {
+    // Direct calls exercise both native __int128 and the MSVC Int128 fallback.
+    DurationValue huge;
+    huge.seconds = int64_t{1} << 60;
+    EXPECT_THROW(mulDuration(huge, int64_t{1} << 60), QueryException);
+
+    DurationValue max_seconds;
+    max_seconds.seconds = std::numeric_limits<int64_t>::max();
+    EXPECT_THROW(mulDuration(max_seconds, int64_t{2}), QueryException);
+
+    DurationValue min_seconds;
+    min_seconds.seconds = std::numeric_limits<int64_t>::min();
+    EXPECT_THROW(mulDuration(min_seconds, int64_t{-1}), QueryException);
+
+    DurationValue carry_in;
+    carry_in.seconds = 1;
+    carry_in.nanos = 900'000'000;
+    const DurationValue carried = mulDuration(carry_in, int64_t{2});
+    EXPECT_EQ(carried.seconds, 3);
+    EXPECT_EQ(carried.nanos, 800'000'000);
+
+    DurationValue negative_in;
+    negative_in.seconds = 2;
+    negative_in.nanos = 500'000'000;
+    const DurationValue negative = mulDuration(negative_in, int64_t{-1});
+    EXPECT_EQ(negative.seconds, -3);
+    EXPECT_EQ(negative.nanos, 500'000'000);
+
+    DurationValue neg_seconds_in;
+    neg_seconds_in.seconds = -3;
+    neg_seconds_in.nanos = 500'000'000;
+    const DurationValue neg_seconds = mulDuration(neg_seconds_in, int64_t{-2});
+    EXPECT_EQ(neg_seconds.seconds, 5);
+    EXPECT_EQ(neg_seconds.nanos, 0);
+
+    auto overflow = execSync(*executor_, "RETURN duration({seconds: 1152921504606846976}) * 1152921504606846976 AS v");
+    EXPECT_FALSE(overflow.error.empty());
+    EXPECT_NE(overflow.error.find("out of range"), std::string::npos) << overflow.error;
+
+    EXPECT_EQ(temporalRepr(*executor_, "duration({seconds: 1, nanoseconds: 900000000}) * 2"), "PT3.8S");
+    EXPECT_EQ(temporalRepr(*executor_, "duration({seconds: 2, nanoseconds: 500000000}) * -1"), "PT-2.5S");
+    EXPECT_EQ(temporalRepr(*executor_, "duration({seconds: -3, nanoseconds: 500000000}) * -2"), "PT5S");
+}
+
+TEST_F(QueryExecutorTest, TemporalDurationAnyMultiplicationKeepsInt64Factor) {
+    const std::string dur1 = "(CASE WHEN true THEN duration({seconds: 1}) END)";
+    const std::string dur19 = "(CASE WHEN true THEN duration({seconds: 1, nanoseconds: 900000000}) END)";
+    const std::string dur29 = "(CASE WHEN true THEN duration({seconds: 2, nanoseconds: 900000000}) END)";
+    auto expect_duration = [&](const std::string& left, const std::string& right, int64_t seconds, int64_t nanos) {
+        for (bool swapped : {false, true}) {
+            const std::string expr = swapped ? right + " * " + left : left + " * " + right;
+            auto result = execSync(*executor_, "RETURN " + expr + " AS d");
+            ASSERT_TRUE(result.error.empty()) << result.error;
+            ASSERT_EQ(result.rows.size(), 1u);
+            ASSERT_TRUE(std::holds_alternative<DurationValue>(result.rows[0][0]));
+            const auto& d = std::get<DurationValue>(result.rows[0][0]);
+            EXPECT_EQ(d.seconds, seconds) << expr;
+            EXPECT_EQ(d.nanos, nanos) << expr;
+        }
+    };
+
+    // 2^53 + 1 is not exactly representable as double; ANY x ANY must keep the
+    // int64 factor and route through mulDuration(DurationValue, int64_t).
+    expect_duration(dur1, "(CASE WHEN true THEN 9007199254740993 END)", 9007199254740993LL, 0);
+    expect_duration(dur19, "(CASE WHEN true THEN -2 END)", -4, 200'000'000);
+    expect_duration(dur29, "(CASE WHEN true THEN 1.5 END)", 4, 350'000'000);
+    expect_duration(dur1, "(CASE WHEN true THEN 0 END)", 0, 0);
+
+    for (bool swapped : {false, true}) {
+        const std::string huge = "(CASE WHEN true THEN 1152921504606846976 END)";
+        const std::string huge_dur = "(CASE WHEN true THEN duration({seconds: 1152921504606846976}) END)";
+        const std::string expr = swapped ? huge + " * " + huge_dur : huge_dur + " * " + huge;
+        auto result = execSync(*executor_, "RETURN " + expr + " AS d");
+        EXPECT_FALSE(result.error.empty());
+        EXPECT_NE(result.error.find("out of range"), std::string::npos) << result.error;
+    }
+
+    for (bool swapped : {false, true}) {
+        const std::string null_factor = "(CASE WHEN true THEN null END)";
+        const std::string expr = swapped ? null_factor + " * " + dur1 : dur1 + " * " + null_factor;
+        auto result = execSync(*executor_, "RETURN " + expr + " AS d");
+        ASSERT_TRUE(result.error.empty()) << result.error;
+        ASSERT_EQ(result.rows.size(), 1u);
+        EXPECT_TRUE(std::holds_alternative<std::monostate>(result.rows[0][0]));
+    }
+}
+
 TEST_F(QueryExecutorTest, TemporalDurationOrderingMatchesNeo4j) {
     // ORDER BY 按"近似长度"比较：1 个月 = 365.2425/12 天 = 30 天 + 37'746 秒（neo4j 的取值，
     // 此前按整 30 天算，P1Y 会被排到 P365D 前面）；长度还必须按 128 位算，否则极值 duration
@@ -15560,7 +15649,7 @@ TEST(PatternComprehensionForkPhysicalTest, BatchBoundaryAndSpoolReplay) {
 /// The spool budget fails the query fast instead of materialising an unbounded
 /// batch.
 TEST(PatternComprehensionForkPhysicalTest, SpoolBudgetFailsFast) {
-    setenv("EUGRAPH_FORK_SPOOL_MAX_ROWS", "1", 1);
+    eugraph::test::setEnv("EUGRAPH_FORK_SPOOL_MAX_ROWS", "1", 1);
     CorrelatedSourcePhysicalOp* anchor_source = nullptr;
     auto fork = makeTestFork(3, &anchor_source);
     auto gen = fork->executeChunk();
@@ -15572,14 +15661,14 @@ TEST(PatternComprehensionForkPhysicalTest, SpoolBudgetFailsFast) {
         threw = true;
         EXPECT_NE(std::string(e.what()).find("spool exceeded"), std::string::npos) << e.what();
     }
-    unsetenv("EUGRAPH_FORK_SPOOL_MAX_ROWS");
+    eugraph::test::unsetEnv("EUGRAPH_FORK_SPOOL_MAX_ROWS");
     EXPECT_TRUE(threw) << "exceeding EUGRAPH_FORK_SPOOL_MAX_ROWS must fail fast";
 }
 
 TEST(OperatorTraceTest, SiblingChildrenAttachToTheirOwnParent) {
-    setenv("EUGRAPH_OP_TRACE", "1", 1);
+    eugraph::test::setEnv("EUGRAPH_OP_TRACE", "1", 1);
     auto ctx = std::make_shared<QueryContext>();
-    unsetenv("EUGRAPH_OP_TRACE");
+    eugraph::test::unsetEnv("EUGRAPH_OP_TRACE");
     ASSERT_TRUE(ctx->opTraceEnabled());
 
     TraceTwoChildOp op(std::make_unique<TraceConstOp>("left", 1), std::make_unique<TraceConstOp>("right", 1));
@@ -16295,14 +16384,14 @@ TEST_F(QueryExecutorTest, GenericHashJoinHonorsBuildBudget) {
 
     const char* old = std::getenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS");
     std::string old_value = old ? old : "";
-    setenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", "1", 1);
+    eugraph::test::setEnv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", "1", 1);
     const std::string query = "MATCH (a:Person), (b:Person) WHERE a.name = b.name RETURN count(*) AS c";
     auto plan = getExplainPlanText(*executor_, query);
     auto result = execSync(*executor_, query);
     if (old)
-        setenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", old_value.c_str(), 1);
+        eugraph::test::setEnv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS", old_value.c_str(), 1);
     else
-        unsetenv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS");
+        eugraph::test::unsetEnv("EUGRAPH_HASH_JOIN_MAX_BUILD_ROWS");
 
     ASSERT_TRUE(result.error.empty()) << result.error;
     ASSERT_EQ(result.rows.size(), 1u);
@@ -18692,4 +18781,53 @@ TEST_F(QueryExecutorTest, BoundDestinationExpandUsesHashJoinCandidate) {
     ASSERT_EQ(result.rows.size(), 1u);
     ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][0]));
     EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), 3);
+}
+
+TEST_F(QueryExecutorTest, GlobalAggregatePublishesMinimumBeforeChildSpill) {
+    constexpr size_t kPeople = 120;
+    constexpr size_t kCities = 200;
+    insertWidePeople(kPeople, 64);
+    insertWideCities(kCities, kPeople, 64, /*first_id=*/1000);
+    async_meta_->setLabelVertexCount(PERSON_LABEL, kPeople);
+    async_meta_->setLabelVertexCount(CITY_LABEL, kCities);
+    const std::string query = "MATCH (a:Person), (b:City) WHERE a.name = b.name RETURN count(*) AS c";
+    const std::string plan = getExplainPlanText(*executor_, query);
+    ASSERT_NE(plan.find("HashJoin"), std::string::npos) << plan;
+    ASSERT_NE(plan.find("build=left"), std::string::npos) << plan;
+
+    // Exact HashJoin build footprint for this deterministic dataset: the build
+    // chunk has [a VertexRef, a.name string] and the inline Key stores one
+    // [a.name string] (two inline Value slots + overflow vector + size). The
+    // key Bytes formula mirrors HashJoinPhysicalOp::estimateJoinKeyBytes().
+    // Setting the budget to total + 1 forces the child to consume the entire
+    // statement budget if Aggregate has not reserved its global group first.
+    const uint64_t join_key_struct_bytes = 2 * sizeof(Value) + sizeof(std::vector<Value>) + sizeof(size_t);
+    uint64_t build_memory = 0;
+    const std::string suffix(64, 'x');
+    for (size_t i = 1; i <= kPeople; ++i) {
+        std::string stored_name = "person" + std::to_string(i) + suffix;
+        const uint64_t name_payload_bytes = stored_name.capacity();
+        Row build_row;
+        build_row.reserve(2);
+        build_row.push_back(Value(VertexRef{static_cast<VertexId>(i)}));
+        build_row.push_back(Value(std::move(stored_name)));
+        const uint64_t key_bytes = join_key_struct_bytes + name_payload_bytes;
+        build_memory += estimateRowBytes(build_row) + 32 + key_bytes + 64;
+    }
+
+    QueryMemoryConfig memory;
+    memory.query_limit_bytes = build_memory + 1;
+    memory.spill_enabled = true;
+    memory.spill_dir = db_path_ + "/spill-aggregate-hashjoin";
+    memory.spill_max_bytes = 64u * 1024u * 1024u;
+    recreateExecutorWithMemoryConfig(memory);
+
+    auto result = execSync(*executor_, query);
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    ASSERT_EQ(result.rows.size(), 1u);
+    ASSERT_TRUE(std::holds_alternative<int64_t>(result.rows[0][0]));
+    EXPECT_EQ(std::get<int64_t>(result.rows[0][0]), static_cast<int64_t>(kPeople));
+    const std::filesystem::path spill_root(memory.spill_dir);
+    if (std::filesystem::exists(spill_root))
+        EXPECT_TRUE(std::filesystem::is_empty(spill_root)) << "Aggregate/HashJoin spill files were not cleaned";
 }

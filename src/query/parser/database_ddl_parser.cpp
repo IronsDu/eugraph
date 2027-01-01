@@ -20,7 +20,7 @@ std::string trim(const std::string& s) {
 
 std::string toUpper(const std::string& s) {
     std::string r = s;
-    std::transform(r.begin(), r.end(), r.begin(), ::toupper);
+    std::transform(r.begin(), r.end(), r.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
     return r;
 }
 

@@ -6,15 +6,38 @@
 #include <functional>
 #include <thread>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace eugraph {
 namespace compute {
 
 namespace {
 
 uint64_t threadCpuNs() {
+#if defined(_WIN32)
+    FILETIME creation{};
+    FILETIME exit_time{};
+    FILETIME kernel{};
+    FILETIME user{};
+    if (!GetThreadTimes(GetCurrentThread(), &creation, &exit_time, &kernel, &user))
+        return 0;
+    const auto fileTimeTo100ns = [](const FILETIME& ft) -> uint64_t {
+        return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | static_cast<uint64_t>(ft.dwLowDateTime);
+    };
+    return (fileTimeTo100ns(kernel) + fileTimeTo100ns(user)) * 100ULL;
+#else
     timespec ts{};
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
     return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+#endif
 }
 
 /// Column kind implied by a runtime Value. `nullptr` means "no opinion" (NULL or a

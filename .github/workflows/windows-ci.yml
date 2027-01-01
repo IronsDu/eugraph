@@ -1,0 +1,76 @@
+name: Windows CI
+# Windows x64 is an additive path: MSVC + x64-windows-static-release with the
+# ports/windows overlay; Linux (ci.yml) and macOS (macos-ci.yml) keep their
+# existing build paths unchanged.
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+  workflow_dispatch:
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build-windows:
+    name: Windows (x64 MSVC)
+    runs-on: windows-2022
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    env:
+# 4-vCPU runner: keep dependency compilation modest (same policy as macOS).
+      VCPKG_MAX_CONCURRENCY: 2
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        submodules: recursive
+    - name: Setup Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Cache vcpkg tool
+      uses: actions/cache@v4
+      with:
+        path: vcpkg/vcpkg.exe
+        key: ${{ runner.os }}-vcpkg-tool-${{ hashFiles('vcpkg/scripts/vcpkg-tool-metadata.txt') }}
+    - name: Bootstrap vcpkg
+      run: cmd /c "vcpkg\bootstrap-vcpkg.bat -disableMetrics"
+    - name: Restore vcpkg packages
+      id: vcpkg-cache
+      uses: actions/cache/restore@v4
+      with:
+# vcpkg binary package cache: a hit unpacks packages instead of
+# rebuilding the FB stack from source. Split restore/save so partial
+# progress survives a failed cold build.
+        path: ~/AppData/Local/vcpkg/archives
+        key: ${{ runner.os }}-vcpkg-archives-windows-x64-static-release-${{ hashFiles('vcpkg.json', 'ports/**', 'triplets/**', 'CMakePresets.json') }}
+        restore-keys: |
+          ${{ runner.os }}-vcpkg-archives-windows-x64-static-release-
+    - name: Configure
+      shell: pwsh
+      run: |
+        $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+        cmd.exe /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" && cmake --preset=windows-release -G Ninja"
+        exit $LASTEXITCODE
+    - name: Build
+      shell: pwsh
+      run: |
+        $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+        cmd.exe /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" && cmake --build --preset=windows-release --parallel 2"
+        exit $LASTEXITCODE
+    - name: Run tests
+      shell: pwsh
+      run: |
+        $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+        cmd.exe /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" && ctest --preset=windows-release --output-on-failure --parallel 2"
+        exit $LASTEXITCODE
+    - name: Save vcpkg packages
+# Persist compiled packages even when build/test fails so the next run
+# starts warm.
+      if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true' && steps.vcpkg-cache.outputs.cache-primary-key != ''
+      uses: actions/cache/save@v4
+      with:
+        path: ~/AppData/Local/vcpkg/archives
+        key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}

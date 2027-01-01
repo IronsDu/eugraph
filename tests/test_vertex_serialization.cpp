@@ -11,6 +11,7 @@
 #include "storage/meta/async_graph_meta_store.hpp"
 #include "storage/meta/sync_graph_meta_store.hpp"
 
+#include "test_platform.hpp"
 #include <filesystem>
 #include <string>
 
@@ -21,7 +22,7 @@ using namespace eugraph::service::thrift;
 namespace {
 
 std::string getTestDbPath() {
-    return "/tmp/eugraph_vertex_ser_test_" + std::to_string(getpid());
+    return eugraph::test::tempPath("eugraph_vertex_ser_test_");
 }
 
 PropertyDef makePropDef(uint16_t id, const std::string& name, PropertyType type) {

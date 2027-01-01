@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common/types/int128.hpp"
+
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -166,7 +168,7 @@ std::string temporalToIsoString(const DateTimeValue& tv);
 std::string temporalToIsoString(const TimeValue& tv);
 std::string temporalToIsoString(const DurationValue& tv);
 
-__int128 temporalToComparable(const DateTimeValue& tv);
+int128_t temporalToComparable(const DateTimeValue& tv);
 int64_t temporalToComparable(const TimeValue& tv);
 
 /// 绝对时刻坐标（纪元纳秒，128 位：公元 2262 年以后 int64 会溢出）。
@@ -249,7 +251,7 @@ void normalizeDurationNanos(DurationValue& dur);
 ///
 /// 返回 128 位：duration.between 两个 ±999'999'999 年能给出 2.4e10 个月，
 /// 任何 64 位中间量都会溢出（UB）。
-__int128 durationOrderNanos(const DurationValue& dur);
+int128_t durationOrderNanos(const DurationValue& dur);
 
 int32_t lookupNamedTimezoneOffset(int64_t year, int64_t month, int64_t day, const std::string& tz_name);
 int32_t lookupNamedTimezoneOffset(int64_t year, int64_t month, int64_t day, int64_t hour, int64_t minute,

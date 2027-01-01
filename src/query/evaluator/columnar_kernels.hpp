@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/types/graph_types.hpp"
+#include "common/types/int128.hpp"
 #include "common/types/query_error.hpp"
 #include "query/dataset/data_chunk.hpp"
 #include "query/dataset/row.hpp"
@@ -103,8 +104,8 @@ template <typename T> inline int compareTemporal(const T& a, const T& b) {
 inline int compareDuration(const DurationValue& a, const DurationValue& b) {
     // 用 durationOrderNanos 的近似长度（1 个月 = 365.2425/12 天，与 neo4j 的 ORDER BY 一致，
     // 见 temporal_value.hpp）：此前这里按 30 天/月算，会把 P1Y 排到 P365D 前面。
-    const __int128 totalA = durationOrderNanos(a);
-    const __int128 totalB = durationOrderNanos(b);
+    const int128_t totalA = durationOrderNanos(a);
+    const int128_t totalB = durationOrderNanos(b);
     if (totalA == totalB)
         return 0;
     return totalA < totalB ? -1 : 1;

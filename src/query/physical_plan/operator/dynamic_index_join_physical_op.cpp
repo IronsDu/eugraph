@@ -184,7 +184,11 @@ folly::coro::AsyncGenerator<DataChunk> DynamicIndexJoinPhysicalOp::executeChunk(
         for (auto& property_value : index_values) {
             Row key_row;
             key_row.push_back(indexPropertyToValue(property_value));
-            co_await key_store->appendRow(partitionForDigest(digestOf(key_row[0]), 0), std::move(key_row));
+            // Compute the partition before passing std::move(key_row): argument
+            // evaluation order is unspecified, and evaluating digestOf(key_row[0])
+            // after the move would index an already-emptied row.
+            const size_t key_partition = partitionForDigest(digestOf(key_row[0]), 0);
+            co_await key_store->appendRow(key_partition, std::move(key_row));
         }
 
         decltype(source_rows)().swap(source_rows);

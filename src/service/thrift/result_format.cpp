@@ -3,6 +3,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <iomanip>
 #include <limits>
@@ -111,7 +112,7 @@ std::string convertMapJson(const std::string& json);
 // and unquoted scalars (numbers, bools, null).
 // Advances pos past the extracted value.
 std::string extractBalancedValue(const std::string& s, size_t& pos) {
-    while (pos < s.size() && std::isspace(s[pos]))
+    while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos])))
         pos++;
     if (pos >= s.size())
         return "";
@@ -134,7 +135,7 @@ std::string extractBalancedValue(const std::string& s, size_t& pos) {
         while (pos < s.size() && s[pos] != ',' && s[pos] != '}' && s[pos] != ']')
             pos++;
         std::string val = s.substr(start, pos - start);
-        while (!val.empty() && std::isspace(val.back()))
+        while (!val.empty() && std::isspace(static_cast<unsigned char>(val.back())))
             val.pop_back();
         return val;
     }
@@ -217,7 +218,7 @@ std::string convertMapJson(const std::string& json) {
     bool first = true;
 
     while (pos < json.size()) {
-        while (pos < json.size() && std::isspace(json[pos]))
+        while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos])))
             pos++;
         if (pos >= json.size() || json[pos] == '}')
             break;
@@ -225,7 +226,7 @@ std::string convertMapJson(const std::string& json) {
         if (!first) {
             if (json[pos] == ',')
                 pos++;
-            while (pos < json.size() && std::isspace(json[pos]))
+            while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos])))
                 pos++;
             oss << ", ";
         }
@@ -235,7 +236,7 @@ std::string convertMapJson(const std::string& json) {
         while (pos < json.size() && json[pos] != ':')
             pos++;
         std::string key = json.substr(key_start, pos - key_start);
-        while (!key.empty() && std::isspace(key.back()))
+        while (!key.empty() && std::isspace(static_cast<unsigned char>(key.back())))
             key.pop_back();
 
         if (pos < json.size())
@@ -378,7 +379,8 @@ std::string propertyTypeToString(thrift_service::PropertyType t) {
 
 thrift_service::PropertyType parsePropertyType(const std::string& type_str) {
     std::string upper = type_str;
-    std::transform(upper.begin(), upper.end(), upper.begin(), ::toupper);
+    std::transform(upper.begin(), upper.end(), upper.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
 
     // `NAME[]` is accepted as a synonym of `NAME_ARRAY`, so the array kinds can be
     // written either way. Normalise before matching.

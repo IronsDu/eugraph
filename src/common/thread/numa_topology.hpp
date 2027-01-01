@@ -8,13 +8,14 @@
 /// Discovery uses sysfs (`/sys/devices/system/node/nodeN/cpulist`); binding uses
 /// pthread_setaffinity_np with a CPU set built from that list. The parsing and node lookup are
 /// pure functions, so they are unit-testable without any NUMA hardware.
-#include <pthread.h>
 #if defined(__linux__)
+#include <pthread.h>
 #include <sched.h> // cpu_set_t / CPU_SET / pthread_setaffinity_np (GNU affinity API)
 #endif
 
 #include <algorithm>
 #include <cstddef>
+#include <exception>
 #include <fstream>
 #include <optional>
 #include <sstream>

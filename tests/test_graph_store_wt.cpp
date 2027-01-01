@@ -3,6 +3,7 @@
 #include "common/config/env_vars.hpp"
 #include "storage/data/sync_graph_data_store.hpp"
 #include "storage/wt_table_ops_test_hooks.hpp"
+#include "test_platform.hpp"
 #include "test_sync_store.hpp"
 
 #include <algorithm>
@@ -22,13 +23,13 @@ public:
             had_old_ = true;
             old_ = old;
         }
-        setenv(name, value, 1);
+        eugraph::test::setEnv(name, value, 1);
     }
     ~ScopedEnv() {
         if (had_old_)
-            setenv(name_.c_str(), old_.c_str(), 1);
+            eugraph::test::setEnv(name_.c_str(), old_.c_str(), 1);
         else
-            unsetenv(name_.c_str());
+            eugraph::test::unsetEnv(name_.c_str());
     }
     ScopedEnv(const ScopedEnv&) = delete;
     ScopedEnv& operator=(const ScopedEnv&) = delete;
@@ -46,7 +47,7 @@ protected:
     std::unique_ptr<test::TestSyncGraphDataStore> store_;
 
     void SetUp() override {
-        db_path_ = "/tmp/eugraph_wt_graph_test_" + std::to_string(::getpid()) + "_" +
+        db_path_ = eugraph::test::tempPath("eugraph_wt_graph_test_") + "_" +
                    ::testing::UnitTest::GetInstance()->current_test_info()->name();
         store_ = makeStore();
         ASSERT_TRUE(store_->open(db_path_));

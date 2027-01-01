@@ -1,13 +1,49 @@
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+#include <cstdint>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#endif
+
 #include "service/web/web_console.hpp"
+
+#if defined(_WIN32)
+// Drogon 1.9.11 uses htonll in a template but only defines it in its
+// Unix/BSD branch; MSVC resolves the non-dependent name at template definition
+// time, so provide the helper before including Drogon headers.
+inline uint64_t eugraphWinHtonll(uint64_t value) noexcept {
+    return ((value & 0x00000000000000FFULL) << 56) | ((value & 0x000000000000FF00ULL) << 40) |
+           ((value & 0x0000000000FF0000ULL) << 24) | ((value & 0x00000000FF000000ULL) << 8) |
+           ((value & 0x000000FF00000000ULL) >> 8) | ((value & 0x0000FF0000000000ULL) >> 24) |
+           ((value & 0x00FF000000000000ULL) >> 40) | ((value & 0xFF00000000000000ULL) >> 56);
+}
+#define htonll eugraphWinHtonll
+#endif
 
 #include <drogon/drogon.h>
 #include <zlib.h>
 
+#if defined(_WIN32)
+#undef htonll
+#endif
+
+#if !defined(_WIN32)
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#if defined(__linux__)
 #include <pthread.h>
+#endif
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 #include <cerrno>
 #include <chrono>
@@ -16,6 +52,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -39,8 +76,52 @@ std::string resolveBindAddress(const std::string& bind_address) {
     return bind_address == "localhost" ? "127.0.0.1" : bind_address;
 }
 
-std::string socketError(const std::string& bind_address, uint16_t port) {
-    return "cannot bind " + bind_address + ":" + std::to_string(port) + ": " + std::strerror(errno);
+#if defined(_WIN32)
+using SocketHandle = SOCKET;
+constexpr SocketHandle kInvalidSocket = INVALID_SOCKET;
+
+bool ensureWinsock() {
+    static const bool initialized = [] {
+        WSADATA data{};
+        return ::WSAStartup(MAKEWORD(2, 2), &data) == 0;
+    }();
+    return initialized;
+}
+
+int lastSocketError() {
+    return ::WSAGetLastError();
+}
+
+std::string socketErrorText(int code) {
+    return std::system_category().message(code);
+}
+
+void closeSocket(SocketHandle socket) {
+    ::closesocket(socket);
+}
+#else
+using SocketHandle = int;
+constexpr SocketHandle kInvalidSocket = -1;
+
+bool ensureWinsock() {
+    return true;
+}
+
+int lastSocketError() {
+    return errno;
+}
+
+std::string socketErrorText(int code) {
+    return std::strerror(code);
+}
+
+void closeSocket(SocketHandle socket) {
+    ::close(socket);
+}
+#endif
+
+std::string socketError(const std::string& bind_address, uint16_t port, int error_code) {
+    return "cannot bind " + bind_address + ":" + std::to_string(port) + ": " + socketErrorText(error_code);
 }
 
 std::string gzipCompress(std::string_view input) {
@@ -212,18 +293,20 @@ bool WebConsoleServer::probeListener() const {
     const std::string probe_address = bind_address == "0.0.0.0" ? "127.0.0.1" : bind_address;
 
     for (int attempt = 0; attempt < kProbeAttempts; ++attempt) {
-        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (fd >= 0) {
-            sockaddr_in address{};
-            address.sin_family = AF_INET;
-            address.sin_port = htons(config_.port);
-            if (inet_pton(AF_INET, probe_address.c_str(), &address.sin_addr) == 1) {
-                if (::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0) {
-                    ::close(fd);
-                    return true;
+        if (ensureWinsock()) {
+            const SocketHandle fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (fd != kInvalidSocket) {
+                sockaddr_in address{};
+                address.sin_family = AF_INET;
+                address.sin_port = htons(config_.port);
+                if (inet_pton(AF_INET, probe_address.c_str(), &address.sin_addr) == 1) {
+                    if (::connect(fd, reinterpret_cast<sockaddr*>(&address), static_cast<int>(sizeof(address))) == 0) {
+                        closeSocket(fd);
+                        return true;
+                    }
                 }
+                closeSocket(fd);
             }
-            ::close(fd);
         }
         std::this_thread::sleep_for(kProbeInterval);
     }
@@ -231,6 +314,12 @@ bool WebConsoleServer::probeListener() const {
 }
 
 bool WebConsoleServer::portAvailable(const std::string& bind_address, uint16_t port, std::string* error) {
+    if (!ensureWinsock()) {
+        if (error != nullptr)
+            *error = "cannot initialize socket subsystem";
+        return false;
+    }
+
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(port);
@@ -240,23 +329,27 @@ bool WebConsoleServer::portAvailable(const std::string& bind_address, uint16_t p
         return false;
     }
 
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
+    const SocketHandle fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == kInvalidSocket) {
         if (error != nullptr)
-            *error = "cannot create socket: " + std::string(std::strerror(errno));
+            *error = "cannot create socket: " + socketErrorText(lastSocketError());
         return false;
     }
 
     const int reuse = 1;
+#if defined(_WIN32)
+    // SO_REUSEADDR on Windows allows hijacking an in-use port; the availability
+    // probe must instead ask for exclusive ownership.
+    ::setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+#else
     ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-    const int rc = ::bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address));
-    const int saved_errno = errno;
-    ::close(fd);
+#endif
+    const int rc = ::bind(fd, reinterpret_cast<sockaddr*>(&address), static_cast<int>(sizeof(address)));
+    const int saved_error = rc == 0 ? 0 : lastSocketError();
+    closeSocket(fd);
     if (rc != 0) {
-        if (error != nullptr) {
-            errno = saved_errno;
-            *error = socketError(bind_address, port);
-        }
+        if (error != nullptr)
+            *error = socketError(bind_address, port, saved_error);
         return false;
     }
     return true;

@@ -15,7 +15,7 @@
 #include "query/planner/logical_plan/operator/bound_varlen_expand_op.hpp"
 
 #include <algorithm>
-#include <type_traits>
+#include <functional>
 
 namespace eugraph {
 namespace optimizer {
@@ -42,52 +42,52 @@ std::optional<int64_t> integerConstant(const binder::BoundExpression& expr) {
 }
 
 bool loopVarUsesOnlyTopologySafeData(const binder::BoundExpression& expr, const std::string& variable) {
-    auto visit = [&](auto&& self, const binder::BoundExpression& node) -> bool {
-        return std::visit(
-            [&](const auto& value) -> bool {
-                using T = std::decay_t<decltype(value)>;
-                if constexpr (std::is_same_v<T, binder::BoundColumnRef> ||
-                              std::is_same_v<T, binder::BoundVariableRef>) {
-                    return value.name != variable;
-                } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPropertyRef>>) {
-                    if (!value)
-                        return true;
-                    if (isDirectVariableRef(value->object, variable))
-                        return true;
-                    return self(self, value->object);
-                } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundDynamicPropertyRef>>) {
-                    if (!value)
-                        return true;
-                    return self(self, value->object);
-                } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundLabelCast>>) {
-                    if (!value)
-                        return true;
-                    return self(self, value->object);
-                } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundFunctionCall>>) {
-                    if (!value)
-                        return true;
-                    const std::string name = value->func_def ? value->func_def->name : std::string{};
-                    if ((name == "id" || name == "elementId" || name == "element_id") && value->args.size() == 1 &&
-                        isDirectVariableRef(value->args.front(), variable))
-                        return true;
-                    for (const auto& arg : value->args)
-                        if (!self(self, arg))
-                            return false;
-                    return true;
-                } else if constexpr (std::is_same_v<T, binder::BoundPatternComprehension>) {
+    // std::function avoids the MSVC C1001 ICE triggered by recursive generic
+    // lambdas combined with std::visit + forEachSubExpr.
+    std::function<bool(const binder::BoundExpression&)> visit = [&](const binder::BoundExpression& node) -> bool {
+        if (const auto* col = std::get_if<binder::BoundColumnRef>(&node))
+            return col->name != variable;
+        if (const auto* var = std::get_if<binder::BoundVariableRef>(&node))
+            return var->name != variable;
+        if (const auto* prop = std::get_if<std::unique_ptr<binder::BoundPropertyRef>>(&node)) {
+            if (!prop || !*prop)
+                return true;
+            if (isDirectVariableRef((*prop)->object, variable))
+                return true;
+            return visit((*prop)->object);
+        }
+        if (const auto* dyn = std::get_if<std::unique_ptr<binder::BoundDynamicPropertyRef>>(&node)) {
+            if (!dyn || !*dyn)
+                return true;
+            return visit((*dyn)->object);
+        }
+        if (const auto* cast = std::get_if<std::unique_ptr<binder::BoundLabelCast>>(&node)) {
+            if (!cast || !*cast)
+                return true;
+            return visit((*cast)->object);
+        }
+        if (const auto* fn = std::get_if<std::unique_ptr<binder::BoundFunctionCall>>(&node)) {
+            if (!fn || !*fn)
+                return true;
+            const std::string name = (*fn)->func_def ? (*fn)->func_def->name : std::string{};
+            if ((name == "id" || name == "elementId" || name == "element_id") && (*fn)->args.size() == 1 &&
+                isDirectVariableRef((*fn)->args.front(), variable))
+                return true;
+            for (const auto& arg : (*fn)->args)
+                if (!visit(arg))
                     return false;
-                } else {
-                    bool safe = true;
-                    binder::forEachSubExpr(node, [&](const binder::BoundExpression& child) {
-                        if (safe && !self(self, child))
-                            safe = false;
-                    });
-                    return safe;
-                }
-            },
-            node);
+            return true;
+        }
+        if (std::get_if<binder::BoundPatternComprehension>(&node))
+            return false;
+        bool safe = true;
+        binder::forEachSubExpr(node, [&](const binder::BoundExpression& child) {
+            if (safe && !visit(child))
+                safe = false;
+        });
+        return safe;
     };
-    return visit(visit, expr);
+    return visit(expr);
 }
 
 /// The pushdown evaluator only builds a one-column chunk for the loop variable.
@@ -95,41 +95,36 @@ bool loopVarUsesOnlyTopologySafeData(const binder::BoundExpression& expr, const 
 /// self-contained per-node predicates.
 bool usesOnlyLoopVariableColumns(const binder::BoundExpression& expr, const std::string& variable,
                                  uint32_t loop_column_index) {
-    auto visit = [&](auto&& self, const binder::BoundExpression& node) -> bool {
-        return std::visit(
-            [&](const auto& value) -> bool {
-                using T = std::decay_t<decltype(value)>;
-                if constexpr (std::is_same_v<T, binder::BoundColumnRef>) {
-                    return value.name == variable && value.column_index == loop_column_index;
-                } else if constexpr (std::is_same_v<T, binder::BoundVariableRef>) {
-                    return false;
-                } else if constexpr (std::is_same_v<T, binder::BoundLiteral> ||
-                                     std::is_same_v<T, binder::BoundParameter>) {
-                    return true;
-                } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundPropertyRef>>) {
-                    if (!value)
-                        return true;
-                    return self(self, value->object);
-                } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundDynamicPropertyRef>>) {
-                    if (!value)
-                        return true;
-                    return self(self, value->object);
-                } else if constexpr (std::is_same_v<T, std::unique_ptr<binder::BoundLabelCast>>) {
-                    if (!value)
-                        return true;
-                    return self(self, value->object);
-                } else {
-                    bool ok = true;
-                    binder::forEachSubExpr(node, [&](const binder::BoundExpression& child) {
-                        if (ok && !self(self, child))
-                            ok = false;
-                    });
-                    return ok;
-                }
-            },
-            node);
+    std::function<bool(const binder::BoundExpression&)> visit = [&](const binder::BoundExpression& node) -> bool {
+        if (const auto* col = std::get_if<binder::BoundColumnRef>(&node))
+            return col->name == variable && col->column_index == loop_column_index;
+        if (std::get_if<binder::BoundVariableRef>(&node))
+            return false;
+        if (std::get_if<binder::BoundLiteral>(&node) || std::get_if<binder::BoundParameter>(&node))
+            return true;
+        if (const auto* prop = std::get_if<std::unique_ptr<binder::BoundPropertyRef>>(&node)) {
+            if (!prop || !*prop)
+                return true;
+            return visit((*prop)->object);
+        }
+        if (const auto* dyn = std::get_if<std::unique_ptr<binder::BoundDynamicPropertyRef>>(&node)) {
+            if (!dyn || !*dyn)
+                return true;
+            return visit((*dyn)->object);
+        }
+        if (const auto* cast = std::get_if<std::unique_ptr<binder::BoundLabelCast>>(&node)) {
+            if (!cast || !*cast)
+                return true;
+            return visit((*cast)->object);
+        }
+        bool ok = true;
+        binder::forEachSubExpr(node, [&](const binder::BoundExpression& child) {
+            if (ok && !visit(child))
+                ok = false;
+        });
+        return ok;
     };
-    return visit(visit, expr);
+    return visit(expr);
 }
 
 /// The VLE caches the predicate result per vertex. Non-constant scalar functions

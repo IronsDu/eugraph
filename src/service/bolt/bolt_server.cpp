@@ -3,13 +3,20 @@
 #include "service/bolt/packstream/decoder.hpp"
 #include "service/bolt/websocket.hpp"
 
+#include <folly/IPAddress.h>
 #include <folly/coro/Invoke.h>
 #include <folly/coro/Task.h>
 #include <folly/io/async/EventBaseManager.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <exception>
+#include <limits>
+#include <mutex>
+#include <stdexcept>
+#include <vector>
 
 namespace eugraph {
 namespace service {
@@ -29,15 +36,37 @@ struct ListenerState {
     std::thread thread;
 };
 
+#if defined(_WIN32)
+namespace {
+std::mutex g_abandoned_listeners_mutex;
+
+std::vector<std::unique_ptr<ListenerState>>* abandonedListeners() {
+    // Deliberately leaked until process exit: after a timed-out acceptStopped()
+    // a callback may still be queued, and destroying its EventBase/
+    // AsyncServerSocket after the loop stopped is unsafe (RemoteAcceptor::stop
+    // would run on a dead loop). Preserving the objects is safer than a UAF.
+    static auto* abandoned = new std::vector<std::unique_ptr<ListenerState>>();
+    return abandoned;
+}
+} // namespace
+#endif
+
 // ==================== BoltConnection ====================
 
 BoltConnection::BoltConnection(folly::AsyncSocket::UniquePtr socket, service::GraphService& service)
     : socket_(std::move(socket)), service_(service), session_(service_) {
+#if defined(_WIN32)
+    connection_event_base_ = socket_ ? socket_->getEventBase() : nullptr;
+#endif
     closed_ = std::make_shared<std::atomic<bool>>(false);
     session_.setConnectionClosedFlag(closed_);
 }
 
 BoltConnection::~BoltConnection() {
+#if defined(_WIN32)
+    if (live_connections_counter_)
+        live_connections_counter_->fetch_sub(1, std::memory_order_relaxed);
+#endif
     spdlog::debug("[bolt] connection destroyed");
 }
 
@@ -83,7 +112,7 @@ void BoltConnection::getReadBuffer(void** buf, size_t* len) {
         }
         read_buf_ = std::move(moved);
     }
-    *buf = read_buf_->writableData();
+    *buf = read_buf_->writableTail();
     *len = read_buf_->tailroom();
 }
 
@@ -98,6 +127,8 @@ void BoltConnection::readDataAvailable(size_t len) noexcept {
         if (!read_buf_)
             return;
         read_buf_->append(len);
+        if (phase_ == Phase::CLOSED || close_after_write_)
+            return;
 
         if (transport_ == Transport::DETECTING) {
             detectProtocol();
@@ -119,19 +150,16 @@ void BoltConnection::readDataAvailable(size_t len) noexcept {
             return;
         }
 
-        // BOLT_RAW — existing handshake + chunked-transfer logic
+        // BOLT_RAW — existing handshake + chunked-transfer logic. The Bolt
+        // handshake preamble is always 20 bytes (magic + four proposal slots);
+        // wait for the full preamble before negotiating so TCP fragmentation
+        // cannot truncate the proposal list or leave proposals in the stream.
         if (phase_ == Phase::HANDSHAKE) {
-            if (read_buf_->length() >= 20) {
-                processHandshake();
-                if (phase_ == Phase::CLOSED || !read_buf_ || read_buf_->length() == 0)
-                    return;
-            } else if (read_buf_->length() >= 8) {
-                processHandshake();
-                if (phase_ == Phase::CLOSED || !read_buf_ || read_buf_->length() == 0)
-                    return;
-            } else {
+            if (read_buf_->length() < 20)
                 return;
-            }
+            processHandshake();
+            if (phase_ == Phase::CLOSED || close_after_write_ || !read_buf_ || read_buf_->length() == 0)
+                return;
         }
 
         if (phase_ == Phase::MESSAGES) {
@@ -173,6 +201,8 @@ void BoltConnection::writeErr(size_t /*bytesWritten*/, const folly::AsyncSocketE
 }
 
 void BoltConnection::processHandshake() {
+    if (!read_buf_ || read_buf_->length() < 20)
+        return;
     auto data = read_buf_->data();
     auto len = read_buf_->length();
 
@@ -184,20 +214,27 @@ void BoltConnection::processHandshake() {
         closeConnection();
         return;
     }
+    const bool rejected = session_.isClosed();
 
-    phase_ = Phase::MESSAGES;
-
-    // Trim only the handshake bytes (20 bytes standard).
+    // Trim only the handshake preamble (20 bytes standard).
     // Keep any extra bytes that arrived with the handshake packet
     // — they are part of the next message (HELLO).
-    size_t consumed = std::min(len, size_t(20));
+    const size_t consumed = std::min(len, size_t(20));
     read_buf_->trimStart(consumed);
-    if (read_buf_->length() == 0) {
+    if (read_buf_->length() == 0)
         read_buf_.reset();
-    }
 
-    // Handshake response is NOT chunked — write raw bytes directly
+    // Handshake response is NOT chunked — write raw bytes directly.
     auto buf = folly::IOBuf::copyBuffer(response.data(), response.size());
+    if (rejected) {
+        // Send the 0.0 rejection response, then close without ever entering
+        // message dispatch (the session must not be revivable by RESET).
+        spdlog::info("[bolt] closing connection after rejecting Bolt handshake");
+        close_after_write_ = true;
+        socket_->writeChain(this, std::move(buf));
+        return;
+    }
+    phase_ = Phase::MESSAGES;
     socket_->writeChain(this, std::move(buf));
 }
 
@@ -241,6 +278,10 @@ void BoltConnection::processMessage() {
                     session_.requestCancel();
                 }
                 pending_messages_.push_back(std::move(message));
+#if defined(_WIN32)
+                if (queued_message_hook_for_test_)
+                    queued_message_hook_for_test_();
+#endif
             } else {
                 dispatchMessage(std::move(message));
             }
@@ -279,60 +320,100 @@ void BoltConnection::processMessage() {
 
 void BoltConnection::dispatchMessage(std::vector<uint8_t> message) {
     message_processing_ = true;
-    auto self = shared_from_this();
+#if defined(_WIN32)
+    PendingMessageGuard pending_guard(message_drain_tracker_);
+#else
+    struct NoopPendingGuard {};
+    NoopPendingGuard pending_guard;
+#endif
+    try {
+        auto self = shared_from_this();
 
-    // Run BoltSession/query evaluation on the graph compute pool so the
-    // socket EventBase stays free for other connections. Responses and
-    // per-connection bookkeeping are marshalled back to this socket's
-    // EventBase via SemiFuture::via.
-    folly::Executor* compute = service_.computeExecutor();
-    folly::Executor* fallback = socket_->getEventBase();
-    if (!compute)
-        compute = fallback;
-    folly::Executor::KeepAlive<> compute_ka = compute;
+        // Run BoltSession/query evaluation on the graph compute pool so the
+        // socket EventBase stays free for other connections. Responses and
+        // per-connection bookkeeping are marshalled back to this socket's
+        // EventBase via SemiFuture::via.
+        folly::Executor* compute = service_.computeExecutor();
+        folly::Executor* fallback = socket_->getEventBase();
+        if (!compute)
+            compute = fallback;
+        folly::Executor::KeepAlive<> compute_ka = compute;
 
-    auto task = folly::coro::co_invoke(
-        [self, message = std::move(message)]() mutable -> folly::coro::Task<std::vector<uint8_t>> {
-            try {
-                co_return co_await self->session_.processMessage(message.data(), message.size());
-            } catch (const packstream::DecodeError& e) {
-                spdlog::error("[bolt] decode error: {}", e.what());
-                co_return self->session_.makeFailure("ProtocolError", e.what());
-            } catch (const std::exception& e) {
-                spdlog::error("[bolt] session error: {}", e.what());
-                co_return self->session_.makeFailureFor(e);
-            }
-        });
-    std::move(task)
-        .scheduleOn(std::move(compute_ka))
-        .start()
-        .via(socket_->getEventBase())
-        .thenTry([self](folly::Try<std::vector<uint8_t>>&& result) {
-            std::vector<uint8_t> response;
-            if (result.hasValue()) {
-                response = std::move(result.value());
-            } else if (result.hasException()) {
-                spdlog::error("[bolt] async message failed: {}", result.exception().what());
-            }
-            self->finishMessage(std::move(response));
-        });
+        auto task = folly::coro::co_invoke(
+            [self, message = std::move(message)]() mutable -> folly::coro::Task<std::vector<uint8_t>> {
+                try {
+                    co_return co_await self->session_.processMessage(message.data(), message.size());
+                } catch (const packstream::DecodeError& e) {
+                    spdlog::error("[bolt] decode error: {}", e.what());
+                    co_return self->session_.makeFailure("ProtocolError", e.what());
+                } catch (const std::exception& e) {
+                    spdlog::error("[bolt] session error: {}", e.what());
+                    co_return self->session_.makeFailureFor(e);
+                }
+            });
+        std::move(task)
+            .scheduleOn(std::move(compute_ka))
+            .start()
+            .via(socket_->getEventBase())
+            .thenTry(
+                [self, pending_guard = std::move(pending_guard)](folly::Try<std::vector<uint8_t>>&& result) mutable {
+                    std::vector<uint8_t> response;
+                    if (result.hasValue()) {
+                        response = std::move(result.value());
+                    } else if (result.hasException()) {
+                        spdlog::error("[bolt] async message failed: {}", result.exception().what());
+                    }
+                    try {
+                        self->finishMessage(std::move(response));
+                    } catch (const std::exception& e) {
+                        spdlog::error("[bolt] message completion failed: {}", e.what());
+                        self->message_processing_ = false;
+                        self->pending_messages_.clear();
+                        self->session_.abandonStream(true);
+                        self->closeConnection();
+                    }
+                });
+    } catch (...) {
+        message_processing_ = false;
+        pending_messages_.clear();
+        session_.abandonStream(true);
+        closeConnection();
+        throw;
+    }
 }
 
 void BoltConnection::finishMessage(std::vector<uint8_t> response) {
+#if defined(_WIN32)
+    auto notify_finished = [this]() {
+        if (message_finished_hook_for_test_)
+            message_finished_hook_for_test_();
+    };
+#endif
     if (phase_ == Phase::CLOSED) {
         // The socket is gone and the in-flight message has just finished, so no
         // coroutine is running: this is the safe moment to drop the stream. Both
         // this and closeConnection() run on the EventBase thread, so
-        // message_processing_ needs no synchronisation.
+        // message_processing_ needs no synchronisation. The pending guard is
+        // released by the completion callback after this returns, so the drain
+        // count decrements only after the stream has been abandoned.
+        pending_messages_.clear();
         message_processing_ = false;
         session_.abandonStream(true);
+#if defined(_WIN32)
+        notify_finished();
+#endif
         return;
     }
 
     if (session_.isClosed()) {
         if (!response.empty())
             sendResponse(std::move(response));
+        pending_messages_.clear();
+        message_processing_ = false;
         closeConnection();
+#if defined(_WIN32)
+        notify_finished();
+#endif
         return;
     }
 
@@ -344,6 +425,9 @@ void BoltConnection::finishMessage(std::vector<uint8_t> response) {
         pending_messages_.pop_front();
         dispatchMessage(std::move(next));
     }
+#if defined(_WIN32)
+    notify_finished();
+#endif
 }
 
 void BoltConnection::sendResponse(std::vector<uint8_t> data) {
@@ -414,6 +498,7 @@ void BoltConnection::closeConnection() {
         return;
     phase_ = Phase::CLOSED;
     message_accumulator_.clear();
+    pending_messages_.clear();
     // Let a PULL that is still draining a result notice that nobody is listening.
     if (closed_) {
         closed_->store(true, std::memory_order_relaxed);
@@ -553,6 +638,11 @@ void BoltConnection::processWsFrame() {
             }
 
             if (phase_ == Phase::HANDSHAKE) {
+                if (hdr.payload_len < 20) {
+                    spdlog::error("[bolt] WebSocket Bolt handshake too short: {} bytes", hdr.payload_len);
+                    closeConnection();
+                    return;
+                }
                 // First WS message is the Bolt handshake (magic + versions)
                 auto response = session_.negotiateHandshake(payload_start, hdr.payload_len);
                 if (response.empty()) {
@@ -560,10 +650,17 @@ void BoltConnection::processWsFrame() {
                     closeConnection();
                     return;
                 }
-                phase_ = Phase::MESSAGES;
+                const bool rejected = session_.isClosed();
                 // Handshake response (4 bytes version) is NOT chunked — wrap directly
                 auto frame = websocket::buildFrame(response.data(), response.size(), websocket::Opcode::BINARY);
                 auto buf = folly::IOBuf::copyBuffer(frame.data(), frame.size());
+                if (rejected) {
+                    spdlog::info("[bolt] closing WebSocket connection after rejecting Bolt handshake");
+                    close_after_write_ = true;
+                    socket_->writeChain(this, std::move(buf));
+                    return;
+                }
+                phase_ = Phase::MESSAGES;
                 socket_->writeChain(this, std::move(buf));
             } else {
                 // Feed WS frame payload through chunked transfer decoder.
@@ -610,17 +707,190 @@ void BoltConnection::processWsFrame() {
 
 // ==================== BoltServer ====================
 
-BoltServer::BoltServer(service::GraphService& service, uint16_t port, size_t io_threads)
-    : service_(service), port_(port), io_threads_(io_threads > 0 ? io_threads : 1) {}
+BoltServer::BoltServer(service::GraphService& service, uint16_t port, size_t io_threads,
+                       std::chrono::milliseconds accept_stopped_timeout)
+    : service_(service), port_(port), io_threads_(io_threads > 0 ? io_threads : 1),
+      accept_stopped_timeout_(accept_stopped_timeout < std::chrono::milliseconds::zero()
+                                  ? std::chrono::milliseconds::zero()
+                                  : accept_stopped_timeout) {
+#if defined(_WIN32)
+    message_drain_tracker_ = std::make_shared<MessageDrainTracker>();
+    live_connections_counter_ = std::make_shared<std::atomic<size_t>>(0);
+#endif
+}
 
 BoltServer::~BoltServer() {
     stop();
 }
 
+#if defined(_WIN32)
+bool BoltServer::waitForAcceptCallbacksStopped(size_t callback_count) {
+    bool all_stopped = true;
+    const size_t count = std::min(callback_count, listeners_.size());
+    const auto deadline = std::chrono::steady_clock::now() + accept_stopped_timeout_;
+    for (size_t i = 0; i < count; ++i) {
+        auto& state = listeners_[i];
+        if (!state || !state->accept_callback)
+            continue;
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::max(deadline - std::chrono::steady_clock::now(), std::chrono::steady_clock::duration::zero()));
+        if (!state->accept_callback->stopped().try_wait_for(remaining)) {
+            spdlog::error("[bolt] acceptStopped() did not fire within {}ms for listener",
+                          accept_stopped_timeout_.count());
+            all_stopped = false;
+        }
+    }
+    return all_stopped;
+}
+
+void BoltServer::releaseListenerResourcesOnPrimary() {
+    if (listeners_.empty() || !listeners_.front() || !listeners_.front()->evb)
+        return;
+    auto* primary = listeners_.front()->evb.get();
+    // Flush every worker before freeing callbacks on the primary EventBase:
+    // folly may still have queued work that references them.
+    for (size_t i = 1; i < listeners_.size(); ++i) {
+        if (listeners_[i] && listeners_[i]->evb && listeners_[i]->thread.joinable())
+            listeners_[i]->evb->runInEventBaseThreadAndWait([]() {});
+    }
+    primary->runInEventBaseThreadAndWait([this]() {
+        if (listeners_.empty())
+            return;
+        if (listeners_.front()->socket)
+            listeners_.front()->socket.reset();
+        for (auto& state : listeners_) {
+            if (state)
+                state->accept_callback.reset();
+        }
+    });
+}
+
+void BoltServer::terminateAndJoinListenerThreads() {
+    for (auto& state : listeners_) {
+        if (state && state->evb)
+            state->evb->terminateLoopSoon();
+    }
+    for (auto& state : listeners_) {
+        if (state && state->thread.joinable())
+            state->thread.join();
+    }
+}
+
+void BoltServer::preserveOrClearListeners(bool preserve_on_timeout) {
+    if (preserve_on_timeout && !listeners_.empty()) {
+        const size_t preserved = listeners_.size();
+        {
+            std::lock_guard<std::mutex> lock(g_abandoned_listeners_mutex);
+            auto* abandoned = abandonedListeners();
+            abandoned->reserve(abandoned->size() + preserved);
+            for (auto& state : listeners_)
+                abandoned->push_back(std::move(state));
+        }
+        listeners_.clear();
+        spdlog::error("[bolt] preserved {} listener(s) after acceptStopped timeout", preserved);
+    } else {
+        listeners_.clear();
+    }
+}
+#endif
+
 void BoltServer::start() {
     if (running_.exchange(true))
         return;
+    stop_timed_out_.store(false, std::memory_order_relaxed);
 
+#if defined(_WIN32)
+    bool any_thread_started = false;
+    size_t registered_callbacks = 0;
+    const size_t fail_after_callbacks = start_fail_after_callbacks_for_test_;
+    start_fail_after_callbacks_for_test_ = std::numeric_limits<size_t>::max();
+    try {
+        {
+            std::lock_guard<std::mutex> lock(connections_mu_);
+            accepting_connections_ = true;
+        }
+        listeners_.reserve(io_threads_);
+        for (size_t i = 0; i < io_threads_; ++i) {
+            auto state = std::make_unique<ListenerState>();
+            state->evb = std::make_shared<folly::EventBase>();
+            state->accept_callback = std::make_unique<ListenerAcceptCallback>(this, state->evb.get());
+            listeners_.push_back(std::move(state));
+        }
+        for (auto& state : listeners_) {
+            state->thread = std::thread([evb = state->evb]() { evb->loopForever(); });
+            any_thread_started = true;
+        }
+
+        // One listener binding explicit IPv4/IPv6 wildcard sockets (Folly's
+        // port-only bind resolves concrete interfaces on Windows) and
+        // distributing accepted connections round-robin across all workers.
+        std::exception_ptr startup_error;
+        auto* primary = listeners_.front()->evb.get();
+        primary->runInEventBaseThreadAndWait([&]() {
+            try {
+                auto socket = folly::AsyncServerSocket::newSocket(primary);
+                socket->setEnableReuseAddr(false);
+                socket->bind(std::vector<folly::IPAddress>{folly::IPAddress("0.0.0.0"), folly::IPAddress("::")},
+                             static_cast<uint16_t>(port_));
+                socket->listen(128);
+                if (fail_after_callbacks == 0)
+                    throw std::runtime_error("injected BoltServer start failure before accept callbacks");
+                for (auto& state : listeners_) {
+                    socket->addAcceptCallback(state->accept_callback.get(), state->evb.get());
+                    ++registered_callbacks;
+                    if (registered_callbacks == fail_after_callbacks)
+                        throw std::runtime_error("injected BoltServer accept callback failure");
+                }
+                socket->startAccepting();
+                listeners_.front()->socket = std::move(socket);
+            } catch (...) {
+                startup_error = std::current_exception();
+            }
+        });
+        if (startup_error)
+            std::rethrow_exception(startup_error);
+        spdlog::info("[bolt] listener started on port {} with {} worker eventbase(s)", port_, io_threads_);
+    } catch (...) {
+        spdlog::error("[bolt] failed to start listener on port {}", port_);
+        {
+            std::lock_guard<std::mutex> lock(connections_mu_);
+            accepting_connections_ = false;
+        }
+        if (any_thread_started) {
+            // If the socket was already installed, stop it before waiting for
+            // acceptStopped; normally it was a local and already destroyed by
+            // the failed setup block.
+            if (!listeners_.empty() && listeners_.front() && listeners_.front()->evb && listeners_.front()->socket) {
+                auto* primary = listeners_.front()->evb.get();
+                primary->runInEventBaseThreadAndWait([this]() {
+                    if (!listeners_.empty() && listeners_.front()->socket)
+                        listeners_.front()->socket->stopAccepting();
+                });
+            }
+            // Destroying the partially configured socket queues acceptStopped()
+            // on every registered callback's EventBase. Keep the loops running
+            // until those callbacks confirm stopped before releasing them;
+            // otherwise a queued notification can fire into a freed callback.
+            const bool all_accept_stopped = waitForAcceptCallbacksStopped(registered_callbacks);
+            stop_timed_out_.store(!all_accept_stopped, std::memory_order_relaxed);
+            if (all_accept_stopped)
+                releaseListenerResourcesOnPrimary();
+            terminateAndJoinListenerThreads();
+            preserveOrClearListeners(!all_accept_stopped);
+        } else {
+            for (auto& state : listeners_) {
+                if (!state)
+                    continue;
+                if (state->socket)
+                    state->socket.reset();
+                state->accept_callback.reset();
+            }
+            listeners_.clear();
+        }
+        running_.store(false);
+        throw;
+    }
+#else
     for (size_t i = 0; i < io_threads_; ++i) {
         auto state = std::make_unique<ListenerState>();
         state->evb = std::make_shared<folly::EventBase>();
@@ -639,12 +909,96 @@ void BoltServer::start() {
         listeners_.push_back(std::move(state));
         spdlog::info("[bolt] listener {} started on port {}", i, port_);
     }
+#endif
 }
 
 void BoltServer::stop() {
     if (!running_.exchange(false))
         return;
 
+#if defined(_WIN32)
+    message_drain_timed_out_.store(false, std::memory_order_relaxed);
+    // Atomically stop accepting and snapshot connections: a connection already
+    // dispatched to a worker (including one delayed by a timeout) either lands
+    // in this snapshot and is closed on its EventBase, or observes
+    // accepting_connections_ == false and closes itself on the worker thread.
+    std::vector<std::shared_ptr<BoltConnection>> conns;
+    {
+        std::lock_guard<std::mutex> lock(connections_mu_);
+        accepting_connections_ = false;
+        conns.assign(active_connections_.begin(), active_connections_.end());
+        active_connections_.clear();
+    }
+
+    bool all_accept_stopped = true;
+    const bool has_primary_listener =
+        !listeners_.empty() && listeners_.front() && listeners_.front()->evb && listeners_.front()->socket;
+    if (has_primary_listener) {
+        auto* primary = listeners_.front()->evb.get();
+        primary->runInEventBaseThreadAndWait([this]() {
+            if (!listeners_.empty() && listeners_.front()->socket)
+                listeners_.front()->socket->stopAccepting();
+        });
+    }
+
+    // Ask every connection EventBase to close socket / drop queued messages /
+    // request cancellation. Posting (not AndWait) keeps the acceptStopped wait
+    // after it from being delayed by a slow accept callback on the same loop;
+    // we still wait for every posted close below before draining messages.
+    std::vector<std::shared_ptr<folly::Baton<>>> close_batons;
+    close_batons.reserve(conns.size());
+    for (auto& conn : conns) {
+        if (!conn)
+            continue;
+        if (!conn->connection_event_base_) {
+            conn->server_ = nullptr;
+            continue;
+        }
+        auto done = std::make_shared<folly::Baton<>>();
+        conn->connection_event_base_->runInEventBaseThread([conn, done]() {
+            try {
+                conn->server_ = nullptr;
+                conn->closeConnection();
+            } catch (const std::exception& e) {
+                spdlog::error("[bolt] closeConnection failed during shutdown: {}", e.what());
+            } catch (...) {
+                spdlog::error("[bolt] closeConnection failed during shutdown");
+            }
+            done->post();
+        });
+        close_batons.push_back(std::move(done));
+    }
+
+    if (has_primary_listener) {
+        all_accept_stopped = waitForAcceptCallbacksStopped(listeners_.size());
+        // Only release callbacks/socket before stopping the loops once every
+        // callback reported stopped; a timed-out callback may still be invoked.
+        if (all_accept_stopped)
+            releaseListenerResourcesOnPrimary();
+    }
+    stop_timed_out_.store(!all_accept_stopped, std::memory_order_relaxed);
+
+    for (auto& done : close_batons)
+        done->wait();
+
+    // Wait for every in-flight message's completion callback to run and finish
+    // its cleanup before stopping any EventBase loop. If the initial window
+    // expires (for example acceptStopped + a slow compute task both timed out),
+    // log and keep the loops alive until the count actually reaches zero rather
+    // than leaking completion callbacks on a dead EventBase.
+    if (message_drain_tracker_) {
+        if (!message_drain_tracker_->waitForZero(message_drain_timeout_)) {
+            message_drain_timed_out_.store(true, std::memory_order_relaxed);
+            spdlog::error("[bolt] {} in-flight message(s) did not finish within {}ms during shutdown; waiting for "
+                          "cleanup",
+                          message_drain_tracker_->count(), message_drain_timeout_.count());
+            message_drain_tracker_->waitForZero();
+        }
+    }
+
+    terminateAndJoinListenerThreads();
+    preserveOrClearListeners(!all_accept_stopped);
+#else
     // Tear down the acceptor while its EventBase is still running. Destroying
     // the AsyncServerSocket after the loop has stopped makes folly's
     // RemoteAcceptor::stop run on a dead loop (observed as a segfault on the
@@ -685,6 +1039,7 @@ void BoltServer::stop() {
         conn->server_ = nullptr;
         conn->closeConnection();
     }
+#endif
 }
 
 void BoltServer::handleAccepted(folly::NetworkSocket fd, const folly::SocketAddress& clientAddr,
@@ -694,12 +1049,44 @@ void BoltServer::handleAccepted(folly::NetworkSocket fd, const folly::SocketAddr
     auto async_socket = folly::AsyncSocket::newSocket(evb, fd);
     auto conn = std::make_shared<BoltConnection>(std::move(async_socket), service_);
     conn->server_ = this;
-    conn->setBookmarkGenerator([this]() { return nextBookmark(); });
+#if defined(_WIN32)
+    conn->message_drain_tracker_ = message_drain_tracker_;
+    conn->message_finished_hook_for_test_ = message_finished_hook_for_test_;
+    conn->queued_message_hook_for_test_ = queued_message_hook_for_test_;
+    conn->live_connections_counter_ = live_connections_counter_;
+    if (conn->live_connections_counter_)
+        conn->live_connections_counter_->fetch_add(1, std::memory_order_relaxed);
+    conn->session_.setPullStartedHookForTest(pull_started_hook_for_test_);
+    conn->session_.setCommitStartedHookForTest(commit_started_hook_for_test_);
+#endif
+    // Capture the shared counter, not `this`: a late compute completion may
+    // still generate a bookmark after the server is stopping or destroyed.
+    conn->setBookmarkGenerator(makeBookmarkGenerator());
     conn->setBoltPort(port_);
+#if defined(_WIN32)
+    if (accepted_connection_hook_for_test_)
+        accepted_connection_hook_for_test_();
+    bool accepted = false;
+    {
+        std::lock_guard<std::mutex> lock(connections_mu_);
+        if (accepting_connections_) {
+            active_connections_.insert(conn);
+            accepted = true;
+        }
+    }
+    if (!accepted) {
+        // stop() already took its snapshot; close this late connection on the
+        // worker EventBase instead of letting it escape or outlive the server.
+        conn->server_ = nullptr;
+        conn->closeConnection();
+        return;
+    }
+#else
     {
         std::lock_guard<std::mutex> lock(connections_mu_);
         active_connections_.insert(conn);
     }
+#endif
     conn->start();
 }
 
