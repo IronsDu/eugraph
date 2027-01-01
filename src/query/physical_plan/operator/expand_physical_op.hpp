@@ -339,7 +339,7 @@ private:
     bool neighbor_cache_enabled_ = false;
     bool neighbor_cache_disabled_ = false;
     size_t cached_edge_count_ = 0;
-    std::unordered_map<VertexId, std::vector<CachedNeighbor>> neighbor_cache_;
+    folly::F14FastMap<VertexId, std::vector<CachedNeighbor>> neighbor_cache_;
 
     /// Destination-label membership memo for the forward-scan path of
     /// filterDstLabels. An Expand filters its input chunk by chunk; the scan

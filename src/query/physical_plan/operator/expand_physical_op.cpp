@@ -1366,14 +1366,16 @@ folly::coro::Task<void> ExpandPhysicalOp::expandInputRange(const DataChunk& chun
         batched = true;
     } else if (!dst_bound_ && !edge_bound_) {
         std::vector<VertexId> src_ids;
-        std::unordered_map<VertexId, std::vector<size_t>> rows_of_src;
-        std::unordered_set<VertexId> seen_src;
+        src_ids.reserve(input_rows);
+        folly::F14FastMap<VertexId, std::vector<size_t>> rows_of_src;
+        rows_of_src.reserve(input_rows);
         for (size_t src_row = row_begin; src_row < row_end; ++src_row) {
             const VertexId src_id = row_src_ids[src_row];
             if (src_id != INVALID_VERTEX_ID) {
-                rows_of_src[src_id].push_back(src_row);
-                if (seen_src.insert(src_id).second)
+                auto [it, inserted] = rows_of_src.try_emplace(src_id);
+                if (inserted)
                     src_ids.push_back(src_id);
+                it->second.push_back(src_row);
             }
         }
         if (!src_ids.empty()) {
@@ -1433,19 +1435,20 @@ folly::coro::Task<void> ExpandPhysicalOp::expandInputRange(const DataChunk& chun
                 // cannot change under it.
                 std::vector<VertexId> miss_ids;
                 miss_ids.reserve(src_ids.size());
-                for (VertexId src_id : src_ids)
-                    if (neighbor_cache_.find(src_id) == neighbor_cache_.end())
-                        miss_ids.push_back(src_id);
+                std::vector<size_t> miss_pos_for_src(src_ids.size(), SIZE_MAX);
+                for (size_t si = 0; si < src_ids.size(); ++si) {
+                    if (neighbor_cache_.find(src_ids[si]) == neighbor_cache_.end()) {
+                        miss_pos_for_src[si] = miss_ids.size();
+                        miss_ids.push_back(src_ids[si]);
+                    }
+                }
 
-                std::unordered_map<VertexId, std::vector<CachedNeighbor>> fresh;
-                fresh.reserve(miss_ids.size());
-                for (VertexId src_id : miss_ids)
-                    fresh.emplace(src_id, std::vector<CachedNeighbor>{});
+                std::vector<std::vector<CachedNeighbor>> fresh(miss_ids.size());
 
                 bool cache_build_overflow = false;
                 if (!miss_ids.empty()) {
-                    std::unordered_map<VertexId, size_t> miss_index;
-                    miss_index.reserve(miss_ids.size() * 2);
+                    folly::F14FastMap<VertexId, size_t> miss_index;
+                    miss_index.reserve(miss_ids.size());
                     for (size_t i = 0; i < miss_ids.size(); ++i)
                         miss_index.emplace(miss_ids[i], i);
 
@@ -1490,13 +1493,16 @@ folly::coro::Task<void> ExpandPhysicalOp::expandInputRange(const DataChunk& chun
                         if (!dst_label_ids_.empty() && !miss_edges.empty())
                             co_await filterDstLabels(miss_edges);
 
-                        for (const auto& e : miss_edges) {
-                            VertexId src_id = miss_ids[e.src_row];
-                            fresh[src_id].push_back({e.dst_id, e.edge_id, e.edge_label_id, e.physical_out});
-                        }
+                        for (const auto& e : miss_edges)
+                            fresh[e.src_row].push_back({e.dst_id, e.edge_id, e.edge_label_id, e.physical_out});
+                    }
+                }
 
+                if (!cache_build_overflow) {
+                    bool stored_in_cache = false;
+                    if (!miss_ids.empty()) {
                         size_t fresh_edges = 0;
-                        for (const auto& [_, list] : fresh)
+                        for (const auto& list : fresh)
                             fresh_edges += list.size();
                         if (neighbor_cache_.size() + fresh.size() > kMaxCachedSources ||
                             cached_edge_count_ + fresh_edges > kMaxCachedEdges) {
@@ -1504,37 +1510,44 @@ folly::coro::Task<void> ExpandPhysicalOp::expandInputRange(const DataChunk& chun
                             // but keep what is already cached for later hits.
                             neighbor_cache_disabled_ = true;
                         } else {
+                            stored_in_cache = true;
                             cached_edge_count_ += fresh_edges;
-                            for (auto& [src_id, list] : fresh)
-                                neighbor_cache_.emplace(src_id, std::move(list));
                         }
                     }
-                }
 
-                if (!cache_build_overflow) {
                     // Reassemble in the same order as the uncached batched
                     // path: input source order, then per-source scan order,
-                    // then rows. This also handles a chunk whose sources are
-                    // all cache hits (miss_ids empty).
-                    for (VertexId src_id : src_ids) {
+                    // then rows. Reading misses straight from `fresh` avoids
+                    // probing neighbor_cache_ for every uncached source.
+                    for (size_t si = 0; si < src_ids.size(); ++si) {
+                        const VertexId src_id = src_ids[si];
                         auto row_it = rows_of_src.find(src_id);
                         if (row_it == rows_of_src.end())
                             continue;
                         const std::vector<CachedNeighbor>* cached = nullptr;
-                        auto hit = neighbor_cache_.find(src_id);
-                        if (hit != neighbor_cache_.end()) {
-                            cached = &hit->second;
-                            cache_hit_count_.fetch_add(1, std::memory_order_relaxed);
+                        const size_t mp = miss_pos_for_src[si];
+                        if (mp != SIZE_MAX) {
+                            cached = &fresh[mp];
+                            if (stored_in_cache)
+                                cache_hit_count_.fetch_add(1, std::memory_order_relaxed);
                         } else {
-                            auto f = fresh.find(src_id);
-                            if (f != fresh.end())
-                                cached = &f->second;
+                            auto hit = neighbor_cache_.find(src_id);
+                            if (hit != neighbor_cache_.end()) {
+                                cached = &hit->second;
+                                cache_hit_count_.fetch_add(1, std::memory_order_relaxed);
+                            }
                         }
                         if (!cached)
                             continue;
                         for (const auto& e : *cached)
                             for (size_t src_row : row_it->second)
                                 edges.push_back({src_row, e.dst_id, e.edge_id, e.edge_label_id, e.physical_out});
+                    }
+
+                    if (stored_in_cache) {
+                        neighbor_cache_.reserve(neighbor_cache_.size() + miss_ids.size());
+                        for (size_t u = 0; u < miss_ids.size(); ++u)
+                            neighbor_cache_.emplace(miss_ids[u], std::move(fresh[u]));
                     }
                     labels_pre_filtered = true;
                 }
@@ -1700,8 +1713,8 @@ folly::coro::Task<void> ExpandPhysicalOp::filterDstLabels(std::vector<EdgeEntryS
     // One map serves both the fetch path's lookup and the scan path's
     // membership test. The fetch path no longer needs a LabelIdSet per vertex,
     // so the old separate seen-set + label-map pair disappears.
-    std::unordered_map<VertexId, size_t> label_neighbors_index;
-    label_neighbors_index.reserve(list.size() * 2);
+    folly::F14FastMap<VertexId, size_t> label_neighbors_index;
+    label_neighbors_index.reserve(list.size());
     for (const auto& e : list) {
         auto [it, inserted] = label_neighbors_index.emplace(e.dst_id, static_cast<size_t>(label_neighbors.size()));
         if (inserted)
@@ -1764,7 +1777,7 @@ folly::coro::Task<void> ExpandPhysicalOp::filterDstLabels(std::vector<EdgeEntryS
         co_return;
     }
 
-    const std::unordered_map<VertexId, size_t>& neighbor_set = label_neighbors_index;
+    const auto& neighbor_set = label_neighbors_index;
 
     std::vector<VertexId> label_batch;
     // Resolve every required label to a membership set. In a read-only

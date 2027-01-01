@@ -176,6 +176,18 @@ void setValueItem(WT_CURSOR* cursor, std::string_view data) {
     cursor->set_value(cursor, &item);
 }
 
+inline void encodeU64BEBuf(uint8_t* dst, uint64_t val) noexcept {
+    for (int i = 7; i >= 0; --i) {
+        dst[i] = static_cast<uint8_t>(val & 0xFF);
+        val >>= 8;
+    }
+}
+
+inline void encodeU16BEBuf(uint8_t* dst, uint16_t val) noexcept {
+    dst[0] = static_cast<uint8_t>((val >> 8) & 0xFF);
+    dst[1] = static_cast<uint8_t>(val & 0xFF);
+}
+
 std::string_view getKeyViewFromCursor(WT_CURSOR* cursor) {
     WT_ITEM item;
     std::memset(&item, 0, sizeof(item));
@@ -1145,8 +1157,10 @@ std::vector<uint8_t> SyncGraphDataStore::matchVertexLabelsBatch(GraphSession& gs
     // full label set. The per-label forward table is the authoritative
     // (label, vid) index and is far smaller than vertex_summary, which also
     // carries inline properties. Probe it directly and avoid constructing a
-    // LabelIdSet for every candidate.
+    // LabelIdSet or heap std::string key for every candidate.
     std::vector<uint8_t> out(vids.size(), 1);
+    uint8_t key_buf[8];
+    const std::string_view key_view(reinterpret_cast<const char*>(key_buf), sizeof(key_buf));
     for (LabelId label_id : required_labels) {
         if (label_id == INVALID_LABEL_ID) {
             std::fill(out.begin(), out.end(), 0);
@@ -1160,19 +1174,35 @@ std::vector<uint8_t> SyncGraphDataStore::matchVertexLabelsBatch(GraphSession& gs
             return std::vector<uint8_t>(vids.size(), 0);
         }
         auto* c = cursor.get();
-        for (size_t i = 0; i < vids.size(); ++i) {
+        bool has_prev = false;
+        VertexId prev_vid = INVALID_VERTEX_ID;
+        uint8_t prev_match = 0;
+        const size_t n = vids.size();
+        for (size_t i = 0; i < n; ++i) {
             if (out[i] == 0)
                 continue;
-            setItem(c, KeyCodec::encodeLabelForwardKey(vids[i]));
+            const VertexId vid = vids[i];
+            if (has_prev && vid == prev_vid) {
+                out[i] = prev_match;
+                continue;
+            }
+            encodeU64BEBuf(key_buf, vid);
+            setItem(c, key_view);
             const int ret = (recordWtSearch(), c->search(c));
             if (ret == WT_NOTFOUND) {
                 out[i] = 0;
+                has_prev = true;
+                prev_vid = vid;
+                prev_match = 0;
                 continue;
             }
             if (ret != 0) {
                 gs.fail_from_wt(ret, "matchVertexLabelsBatch: label forward search failed");
                 return std::vector<uint8_t>(vids.size(), 0);
             }
+            has_prev = true;
+            prev_vid = vid;
+            prev_match = 1;
         }
     }
     return out;
@@ -2003,9 +2033,16 @@ void SyncGraphDataStore::scanEdgesBatch(GraphSession& gs, const std::vector<Vert
         return;
     }
     auto* c = cursor.get();
+    uint8_t prefix_buf[11];
+    prefix_buf[8] = static_cast<uint8_t>(direction);
+    size_t prefix_len = 9;
+    if (label_filter) {
+        encodeU16BEBuf(prefix_buf + 9, *label_filter);
+        prefix_len = 11;
+    }
+    const std::string_view prefix(reinterpret_cast<const char*>(prefix_buf), prefix_len);
     for (VertexId vid : src_ids) {
-        const std::string prefix = label_filter ? KeyCodec::encodeEdgeIndexPrefix(vid, direction, *label_filter)
-                                                : KeyCodec::encodeEdgeIndexPrefix(vid, direction);
+        encodeU64BEBuf(prefix_buf, vid);
         setItem(c, prefix);
         int exact = 0;
         int ret = (recordWtSearchNear(), c->search_near(c, &exact));
