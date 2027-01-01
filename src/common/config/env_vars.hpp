@@ -137,6 +137,11 @@ inline constexpr const char* kEnvExpandDstLabelMemoOff = "EUGRAPH_EXPAND_DST_LAB
 /// falls back to the default.
 inline constexpr const char* kEnvExpandDstLabelMemoMaxEntries = "EUGRAPH_EXPAND_DST_LABEL_MEMO_MAX_ENTRIES";
 inline constexpr std::size_t kDefaultExpandDstLabelMemoMaxEntries = 1'048'576;
+/// A/B diagnostic: disable per-chunk / read-only query-lifetime deduplication
+/// and zero-copy passthrough in ProjectionExtractPhysicalOp
+/// (LoadVertexPropCoalesce / ConstructVertex). Any non-empty value restores
+/// the legacy un-deduplicated path; results must be identical.
+inline constexpr const char* kEnvPeCoalesceDedupOff = "EUGRAPH_PE_COALESCE_DEDUP_OFF";
 /// A/B diagnostic: destination-label membership access path. `summary` keeps
 /// the old vertex_summary lookup; the default probes the per-label forward
 /// tables. Results must be identical.
