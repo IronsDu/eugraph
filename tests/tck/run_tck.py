@@ -579,6 +579,208 @@ def main():
 
     print(f"[run_tck] Server ready", flush=True)
 
+    # ---- Diagnostic telemetry (Issue #464 Plan B: draft-only CI probe) ----
+    def _diag_env() -> None:
+        try:
+            uname = " ".join(os.uname())
+            asan_opt = os.environ.get("ASAN_OPTIONS", "(unset)")
+            nproc = os.cpu_count()
+            try:
+                mmap_bits = open("/proc/sys/vm/mmap_rnd_bits").read().strip()
+            except OSError:
+                mmap_bits = "unreadable"
+            ldd_asan = ""
+            try:
+                out = subprocess.check_output(["ldd", args.server_bin], text=True, timeout=5)
+                ldd_asan = "; ".join(l.strip() for l in out.splitlines() if "asan" in l)
+            except Exception:
+                pass
+            dpkg_asan = ""
+            try:
+                dpkg_asan = subprocess.check_output(
+                    ["dpkg-query", "-W", "-f=${Package}=${Version}", "libasan8"],
+                    text=True, stderr=subprocess.DEVNULL, timeout=5,
+                ).strip()
+            except Exception:
+                pass
+            df_out = ""
+            try:
+                df_out = subprocess.check_output(
+                    ["df", "-Th", args.data_dir], text=True, stderr=subprocess.DEVNULL, timeout=5
+                ).splitlines()[-1]
+            except Exception:
+                pass
+            print(f"[DIAG-ENV] uname={uname} | nproc={nproc} | mmap_rnd_bits={mmap_bits}", flush=True)
+            print(f"[DIAG-ENV] ASAN_OPTIONS={asan_opt} | {dpkg_asan} | {ldd_asan}", flush=True)
+            print(f"[DIAG-ENV] data_dir_fs={df_out} | gdb={shutil.which('gdb')}", flush=True)
+        except Exception as e:
+            print(f"[DIAG-ENV] error: {e}", flush=True)
+
+    _diag_env()
+
+    clk_tck = float(os.sysconf(os.sysconf_names["SC_CLK_TCK"]))
+
+    def _read_proc(pid: int) -> dict:
+        info = {"rss": -1.0, "vsz": -1.0, "thr": -1, "vma": -1, "u": 0.0, "s": 0.0, "minflt": 0, "majflt": 0}
+        try:
+            with open(f"/proc/{pid}/status") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        info["rss"] = int(line.split()[1]) / 1024.0
+                    elif line.startswith("VmSize:"):
+                        info["vsz"] = int(line.split()[1]) / 1024.0
+                    elif line.startswith("Threads:"):
+                        info["thr"] = int(line.split()[1])
+            with open(f"/proc/{pid}/maps") as f:
+                info["vma"] = sum(1 for _ in f)
+            with open(f"/proc/{pid}/stat") as f:
+                raw = f.read()
+            rest = raw[raw.rfind(")") + 2:].split()
+            info["minflt"] = int(rest[7])
+            info["majflt"] = int(rest[9])
+            info["u"] = int(rest[11]) / clk_tck
+            info["s"] = int(rest[12]) / clk_tck
+        except OSError:
+            pass
+        return info
+
+    def _read_host() -> dict:
+        h = {"mem_avail": -1.0, "swap_free": -1.0, "cpu": [0] * 8}
+        try:
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        h["mem_avail"] = int(line.split()[1]) / 1024.0
+                    elif line.startswith("SwapFree:"):
+                        h["swap_free"] = int(line.split()[1]) / 1024.0
+            with open("/proc/stat") as f:
+                parts = f.readline().split()
+                if parts and parts[0] == "cpu":
+                    h["cpu"] = [int(x) for x in parts[1:9]]
+        except OSError:
+            pass
+        return h
+
+    def _read_threads(pid: int) -> list[tuple[float, float, str, str]]:
+        out = []
+        try:
+            for tid in os.listdir(f"/proc/{pid}/task"):
+                try:
+                    raw = open(f"/proc/{pid}/task/{tid}/stat").read()
+                    lpar = raw.find("(")
+                    rpar = raw.rfind(")")
+                    comm = raw[lpar + 1:rpar]
+                    rest = raw[rpar + 2:].split()
+                    u = int(rest[11]) / clk_tck
+                    s = int(rest[12]) / clk_tck
+                    out.append((u + s, s, tid, comm))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        out.sort(reverse=True)
+        return out[:10]
+
+    diag_state = {
+        "srv_prev": _read_proc(server_proc.pid),
+        "tck_prev": None,
+        "host_prev": _read_host(),
+        "srv_log_pos": 0,
+        "lbl_client": [],
+        "t_snap": None,
+        "cur_s": 0,
+        "snaps": 0,
+        "last_wall": time.monotonic(),
+    }
+
+    def _drain_srv_took() -> list[int]:
+        tooks = []
+        try:
+            with open("/tmp/eugraph_tck_server.log", "rb") as f:
+                f.seek(diag_state["srv_log_pos"])
+                chunk = f.read()
+                diag_state["srv_log_pos"] = f.tell()
+            is_lbl = False
+            for line in chunk.decode("utf-8", errors="replace").splitlines():
+                if "executeCypher start" in line:
+                    is_lbl = "query='MATCH (n) RETURN labels(n)'" in line
+                elif is_lbl and "executeCypher stream done" in line:
+                    m = re.search(r"took=(\d+)ms", line)
+                    if m:
+                        tooks.append(int(m.group(1)))
+                    is_lbl = False
+        except OSError:
+            pass
+        return tooks
+
+    def _emit_diag(cur_s: int, tck_pid: int) -> None:
+        try:
+            now = time.monotonic()
+            dt = max(0.001, now - diag_state["last_wall"])
+            diag_state["last_wall"] = now
+            sp = _read_proc(server_proc.pid)
+            tp = _read_proc(tck_pid)
+            hp = _read_host()
+            sp0 = diag_state["srv_prev"]
+            tp0 = diag_state["tck_prev"] or tp
+            hp0 = diag_state["host_prev"]
+            du_s, ds_s = sp["u"] - sp0["u"], sp["s"] - sp0["s"]
+            du_t, ds_t = tp["u"] - tp0["u"], tp["s"] - tp0["s"]
+            dflt_s = sp["minflt"] - sp0["minflt"]
+            dmaj_s = sp["majflt"] - sp0["majflt"]
+            dflt_t = tp["minflt"] - tp0["minflt"]
+            dcpu = [hp["cpu"][i] - hp0["cpu"][i] for i in range(len(hp["cpu"]))]
+            steal = dcpu[7] / clk_tck if len(dcpu) > 7 else 0.0
+            iow = dcpu[4] / clk_tck if len(dcpu) > 4 else 0.0
+            diag_state["srv_prev"] = sp
+            diag_state["tck_prev"] = tp
+            diag_state["host_prev"] = hp
+
+            cl = sorted(diag_state["lbl_client"])
+            diag_state["lbl_client"] = []
+            c_p50 = cl[len(cl) // 2] if cl else -1.0
+            st = sorted(_drain_srv_took())
+            s_p50 = st[len(st) // 2] if st else -1
+            s_avg = (sum(st) / len(st)) if st else -1.0
+            print(
+                f"[DIAG] s={cur_s:4d} snaps={diag_state['snaps']:4d} dt={dt:5.1f}s | "
+                f"lbl cli_p50={c_p50:5.2f}ms(n={len(cl)}) srv_took p50={s_p50}ms avg={s_avg:5.2f}ms(n={len(st)}) | "
+                f"srv: rss={sp['rss']:.0f}MB vsz={sp['vsz']:.0f}MB thr={sp['thr']} vma={sp['vma']} du={du_s:.1f}s ds={ds_s:.1f}s flt={dflt_s}/{dmaj_s} | "
+                f"tck: rss={tp['rss']:.0f}MB vma={tp['vma']} du={du_t:.1f}s ds={ds_t:.1f}s flt={dflt_t} | "
+                f"host: memAvail={hp['mem_avail']:.0f}MB swapFree={hp['swap_free']:.0f}MB steal={steal:.1f}s iow={iow:.1f}s",
+                flush=True,
+            )
+            if cur_s in (500, 2000, 3500):
+                s_top = ", ".join(f"{c}({tid}):tot={tot:.1f}s/sys={sy:.1f}s" for tot, sy, tid, c in _read_threads(server_proc.pid)[:6])
+                t_top = ", ".join(f"{c}({tid}):tot={tot:.1f}s/sys={sy:.1f}s" for tot, sy, tid, c in _read_threads(tck_pid)[:6])
+                print(f"[DIAG-THR] s={cur_s} srv_top=[{s_top}]", flush=True)
+                print(f"[DIAG-THR] s={cur_s} tck_top=[{t_top}]", flush=True)
+            if cur_s == 2500 and shutil.which("gdb"):
+                for label, pid in (("srv", server_proc.pid), ("tck", tck_pid)):
+                    try:
+                        cmd = ["gdb", "-batch", "-p", str(pid), "-ex", "thread apply all bt 12"]
+                        if shutil.which("sudo"):
+                            cmd = ["sudo", "-n"] + cmd
+                        out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=20)
+                        blocks = out.split("\nThread ")
+                        print(f"[DIAG-GDB] {label} active threads:", flush=True)
+                        shown = 0
+                        for blk in blocks[1:]:
+                            if any(idle in blk for idle in ("epoll_wait", "pthread_cond_wait", "pthread_cond_timedwait", "__wt_cond_wait", "poll (", "nanosleep")):
+                                continue
+                            print("  Thread " + blk.splitlines()[0], flush=True)
+                            for fl in blk.splitlines()[1:13]:
+                                print(f"    {fl}", flush=True)
+                            shown += 1
+                            if shown >= 8:
+                                break
+                        if shown == 0:
+                            print("  (all threads idle at snapshot instant)", flush=True)
+                    except Exception as ge:
+                        print(f"[DIAG-GDB] {label} failed: {ge}", flush=True)
+        except Exception as e:
+            print(f"[DIAG] error: {e}", flush=True)
+
     # ---- Run tck_tests ----
     tck_cmd = [args.tck_bin] + features + args.extra
     env = os.environ.copy()
@@ -608,16 +810,34 @@ def main():
     err_chunks: list[str] = []
     last_scenario = [""]
 
+    diag_points = {1, 250, 500, 750, 1000, 1250, 1500, 1750, 2000, 2250, 2500, 2750, 3000, 3250, 3500, 3750, 4000, 4050, 4065}
+    diag_lock = threading.Lock()
+
     def _pump(stream, sink, chunks) -> None:
         try:
             for line in stream:
                 chunks.append(line)
                 clean = strip_ansi(line)
-                # tck_tests logs scenario starts to stderr as
+                # tck_tests logs scenario starts via spdlog (stdout/stderr) as
                 # "=== Scenario N (graph: ...) ==="; the cucumber formatter may
                 # also print "Scenario: ..." to stdout. Track either.
                 if "=== Scenario " in clean or "Scenario:" in clean:
                     last_scenario[0] = clean.strip()
+                if "=== Scenario " in clean or "snapshot: nodes=" in clean or "distinct labels:" in clean:
+                    with diag_lock:
+                        m = re.search(r"=== Scenario (\d+) ", clean)
+                        if m:
+                            cur_s = int(m.group(1))
+                            diag_state["cur_s"] = cur_s
+                            diag_state["t_snap"] = None
+                            if cur_s in diag_points:
+                                _emit_diag(cur_s, tck_proc.pid)
+                        elif "snapshot: nodes=" in clean:
+                            diag_state["t_snap"] = time.perf_counter()
+                            diag_state["snaps"] += 1
+                        elif "distinct labels:" in clean and diag_state["t_snap"] is not None:
+                            diag_state["lbl_client"].append((time.perf_counter() - diag_state["t_snap"]) * 1000.0)
+                            diag_state["t_snap"] = None
                 sink.write(line)
                 sink.flush()
         finally:
