@@ -634,162 +634,10 @@ void TckContext::executeQuery(const std::string& query) {
 
 GraphSnapshot TckContext::takeSnapshot() {
     GraphSnapshot snap;
-
-    // Count nodes
-    try {
-        auto [meta, stream] = rpc->executeCypher("MATCH (n) RETURN count(n)", graphName);
-        std::move(stream).subscribeInline([&snap](folly::Try<thrift_service::ResultRowBatch>&& batch) {
-            if (batch.hasValue()) {
-                for (const auto& row : *batch->rows()) {
-                    if (row.values()->size() > 0) {
-                        const auto& v = (*row.values())[0];
-                        if (v.getType() == thrift_service::ResultValue::Type::int_val) {
-                            snap.nodeCount = v.get_int_val();
-                        }
-                    }
-                }
-            }
-        });
-    } catch (...) {
-        snap.nodeCount = 0;
-    }
-
-    // Count edges
-    try {
-        auto [meta, stream] = rpc->executeCypher("MATCH ()-[r]->() RETURN count(r)", graphName);
-        std::move(stream).subscribeInline([&snap](folly::Try<thrift_service::ResultRowBatch>&& batch) {
-            if (batch.hasValue()) {
-                for (const auto& row : *batch->rows()) {
-                    if (row.values()->size() > 0) {
-                        const auto& v = (*row.values())[0];
-                        if (v.getType() == thrift_service::ResultValue::Type::int_val) {
-                            snap.edgeCount = v.get_int_val();
-                        }
-                    }
-                }
-            }
-        });
-    } catch (...) {
-        snap.edgeCount = 0;
-    }
-    spdlog::info("[TCK] [{}] snapshot: nodes={} edges={} props={} nodeIds={} edgeIds={}", graphName, snap.nodeCount,
-                 snap.edgeCount, snap.propertyCount, snap.nodeIds.size(), snap.edgeIds.size());
-
-    // Collect distinct label names across all nodes
-    // MATCH (n) RETURN labels(n) — each row has list_json like ['A', 'B']
-    try {
-        auto [meta, stream] = rpc->executeCypher("MATCH (n) RETURN labels(n)", graphName);
-        std::move(stream).subscribeInline([&snap](folly::Try<thrift_service::ResultRowBatch>&& batch) {
-            if (batch.hasValue()) {
-                for (const auto& row : *batch->rows()) {
-                    if (row.values()->size() > 0) {
-                        const auto& v = (*row.values())[0];
-                        if (v.getType() == thrift_service::ResultValue::Type::list_json) {
-                            std::string json = v.get_list_json();
-                            // Format uses single quotes: ['A', 'B']
-                            for (size_t i = 0; i < json.size(); ++i) {
-                                if (json[i] == '\'') {
-                                    size_t start = ++i;
-                                    while (i < json.size() && json[i] != '\'')
-                                        ++i;
-                                    if (i < json.size())
-                                        snap.labelNames.insert(json.substr(start, i - start));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        });
-    } catch (...) {}
-    spdlog::info("[TCK] [{}] distinct labels: {}", graphName, snap.labelNames.size());
-
-    // Count property instances: vertex properties
-    int64_t vprop_count = 0;
-    try {
-        auto [meta, stream] = rpc->executeCypher("MATCH (n) RETURN sum(size(keys(n)))", graphName);
-        std::move(stream).subscribeInline([&vprop_count](folly::Try<thrift_service::ResultRowBatch>&& batch) {
-            if (batch.hasValue()) {
-                for (const auto& row : *batch->rows()) {
-                    if (row.values()->size() > 0) {
-                        const auto& v = (*row.values())[0];
-                        if (v.getType() == thrift_service::ResultValue::Type::int_val) {
-                            vprop_count = v.get_int_val();
-                        }
-                    }
-                }
-            }
-        });
-    } catch (...) {
-        vprop_count = 0;
-    }
-
-    // Count property instances: edge properties
-    int64_t eprop_count = 0;
-    try {
-        auto [meta, stream] = rpc->executeCypher("MATCH ()-[r]->() RETURN sum(size(keys(r)))", graphName);
-        std::move(stream).subscribeInline([&eprop_count](folly::Try<thrift_service::ResultRowBatch>&& batch) {
-            if (batch.hasValue()) {
-                for (const auto& row : *batch->rows()) {
-                    if (row.values()->size() > 0) {
-                        const auto& v = (*row.values())[0];
-                        if (v.getType() == thrift_service::ResultValue::Type::int_val) {
-                            eprop_count = v.get_int_val();
-                        }
-                    }
-                }
-            }
-        });
-    } catch (...) {
-        eprop_count = 0;
-    }
-
-    snap.propertyCount = vprop_count + eprop_count;
-
-    // Collect node IDs for add/remove detection.
-    // Skip on large graphs (>1000 nodes): streaming all IDs through Thrift
-    // serialisation can crash the server (Return6 [4] with 7251 nodes).
-    if (snap.nodeCount <= 1000) {
-        try {
-            auto [meta, stream] = rpc->executeCypher("MATCH (n) RETURN id(n)", graphName);
-            std::move(stream).subscribeInline([&snap](folly::Try<thrift_service::ResultRowBatch>&& batch) {
-                if (batch.hasValue()) {
-                    for (const auto& row : *batch->rows()) {
-                        if (row.values()->size() > 0) {
-                            const auto& v = (*row.values())[0];
-                            if (v.getType() == thrift_service::ResultValue::Type::int_val) {
-                                snap.nodeIds.insert(v.get_int_val());
-                            }
-                        }
-                    }
-                }
-            });
-        } catch (...) {}
-    }
-
-    // Collect edge IDs for add/remove detection.
-    // Same large-graph skip as for node IDs above.
-    if (snap.edgeCount <= 1000) {
-        try {
-            auto [meta, stream] = rpc->executeCypher("MATCH ()-[r]->() RETURN id(r)", graphName);
-            std::move(stream).subscribeInline([&snap](folly::Try<thrift_service::ResultRowBatch>&& batch) {
-                if (batch.hasValue()) {
-                    for (const auto& row : *batch->rows()) {
-                        if (row.values()->size() > 0) {
-                            const auto& v = (*row.values())[0];
-                            if (v.getType() == thrift_service::ResultValue::Type::int_val) {
-                                snap.edgeIds.insert(v.get_int_val());
-                            }
-                        }
-                    }
-                }
-            });
-        } catch (...) {}
-    }
+    constexpr int64_t kMaxTrackedIds = 1000;
 
     // Collect per-property state for accurate add/remove/modify counting.
-    // For each element, fetch (id, properties-map) and parse the map into
-    // (id, key, value) entries.
+    // For each element, parse its properties map into (id, key, value) entries.
     auto collectProps = [](const std::string& mapJson, int64_t id, PropertyMap& out) {
         // Map format from valueToThrift: {key1: 'val1', key2: 1999, ...}
         // String values have `'` escaped as `\'` by the server.
@@ -884,41 +732,82 @@ GraphSnapshot TckContext::takeSnapshot() {
         }
     };
 
+    // Single vertex pass: collects count, IDs (up to kMaxTrackedIds), distinct
+    // label names, and per-vertex properties in one RPC instead of 5 separate
+    // full-graph scans.
     try {
-        auto [meta, stream] = rpc->executeCypher("MATCH (n) RETURN id(n), properties(n)", graphName);
+        auto [meta, stream] = rpc->executeCypher("MATCH (n) RETURN id(n), labels(n), properties(n)", graphName);
         std::move(stream).subscribeInline([&](folly::Try<thrift_service::ResultRowBatch>&& batch) {
             if (!batch.hasValue())
                 return;
             for (const auto& row : *batch->rows()) {
                 const auto& vals = *row.values();
-                if (vals.size() < 2)
+                if (vals.size() < 3)
                     continue;
-                if (vals[0].getType() != thrift_service::ResultValue::Type::int_val)
-                    continue;
-                int64_t id = vals[0].get_int_val();
-                if (vals[1].getType() == thrift_service::ResultValue::Type::map_json)
-                    collectProps(vals[1].get_map_json(), id, snap.vertexProps);
+                ++snap.nodeCount;
+                int64_t id = 0;
+                bool has_id = (vals[0].getType() == thrift_service::ResultValue::Type::int_val);
+                if (has_id) {
+                    id = vals[0].get_int_val();
+                    if (snap.nodeCount <= kMaxTrackedIds) {
+                        snap.nodeIds.insert(id);
+                    } else if (!snap.nodeIds.empty()) {
+                        snap.nodeIds.clear();
+                    }
+                }
+                if (vals[1].getType() == thrift_service::ResultValue::Type::list_json) {
+                    const std::string& json = vals[1].get_list_json();
+                    // Format uses single quotes: ['A', 'B']
+                    for (size_t i = 0; i < json.size(); ++i) {
+                        if (json[i] == '\'') {
+                            size_t start = ++i;
+                            while (i < json.size() && json[i] != '\'')
+                                ++i;
+                            if (i < json.size())
+                                snap.labelNames.insert(json.substr(start, i - start));
+                        }
+                    }
+                }
+                if (has_id && vals[2].getType() == thrift_service::ResultValue::Type::map_json) {
+                    collectProps(vals[2].get_map_json(), id, snap.vertexProps);
+                }
             }
         });
     } catch (...) {}
 
-    try {
-        auto [meta, stream] = rpc->executeCypher("MATCH ()-[r]->() RETURN id(r), properties(r)", graphName);
-        std::move(stream).subscribeInline([&](folly::Try<thrift_service::ResultRowBatch>&& batch) {
-            if (!batch.hasValue())
-                return;
-            for (const auto& row : *batch->rows()) {
-                const auto& vals = *row.values();
-                if (vals.size() < 2)
-                    continue;
-                if (vals[0].getType() != thrift_service::ResultValue::Type::int_val)
-                    continue;
-                int64_t id = vals[0].get_int_val();
-                if (vals[1].getType() == thrift_service::ResultValue::Type::map_json)
-                    collectProps(vals[1].get_map_json(), id, snap.edgeProps);
-            }
-        });
-    } catch (...) {}
+    // Single edge pass: an empty graph (0 nodes) cannot contain edges, so skip
+    // the edge scan completely on empty graphs.
+    if (snap.nodeCount > 0) {
+        try {
+            auto [meta, stream] = rpc->executeCypher("MATCH ()-[r]->() RETURN id(r), properties(r)", graphName);
+            std::move(stream).subscribeInline([&](folly::Try<thrift_service::ResultRowBatch>&& batch) {
+                if (!batch.hasValue())
+                    return;
+                for (const auto& row : *batch->rows()) {
+                    const auto& vals = *row.values();
+                    if (vals.size() < 2)
+                        continue;
+                    ++snap.edgeCount;
+                    if (vals[0].getType() != thrift_service::ResultValue::Type::int_val)
+                        continue;
+                    int64_t id = vals[0].get_int_val();
+                    if (snap.edgeCount <= kMaxTrackedIds) {
+                        snap.edgeIds.insert(id);
+                    } else if (!snap.edgeIds.empty()) {
+                        snap.edgeIds.clear();
+                    }
+                    if (vals[1].getType() == thrift_service::ResultValue::Type::map_json) {
+                        collectProps(vals[1].get_map_json(), id, snap.edgeProps);
+                    }
+                }
+            });
+        } catch (...) {}
+    }
+
+    snap.propertyCount = static_cast<int64_t>(snap.vertexProps.size() + snap.edgeProps.size());
+    spdlog::info("[TCK] [{}] snapshot: nodes={} edges={} props={} labels={} nodeIds={} edgeIds={}", graphName,
+                 snap.nodeCount, snap.edgeCount, snap.propertyCount, snap.labelNames.size(), snap.nodeIds.size(),
+                 snap.edgeIds.size());
 
     return snap;
 }
