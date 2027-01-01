@@ -1,5 +1,6 @@
 #include "query/physical_plan/operator/aggregate_physical_op.hpp"
 
+#include "common/config/env_vars.hpp"
 #include "common/types/query_error.hpp"
 #include "query/dataset/memory_size.hpp"
 #include "query/dataset/row.hpp"
@@ -15,6 +16,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <span>
@@ -144,9 +146,11 @@ struct GroupState {
 
 /// Whether an aggregate may read this argument from a typed column.
 ///
-/// Entities/lists/maps/paths can change representation between plan stages
-/// (VERTEX_REF -> VERTEX) and ANY may mix int/double at runtime; those stay on
-/// the generic Value column, exactly as before.
+/// Entity arguments are typed only when the physical planner resolved the
+/// child's actual representation (VERTEX_REF / VERTEX / EDGE_KEY / EDGE) and
+/// the aggregate can consume that representation (count/collect). Lists, maps,
+/// paths, temporals, ANY and unresolved entity arguments stay on the generic
+/// Value column.
 ///
 /// Numeric aggregates (sum/avg) are arithmetic: promoting an int branch to
 /// double cannot change the result. count only observes nullness, and its
@@ -156,6 +160,9 @@ struct GroupState {
 /// branches binds as DOUBLE but can still yield an int per row, and coercing it
 /// would change the collected/returned variant (e.g. 5 -> 5.0).
 bool allowsTypedStorage(const function::FunctionDef& fn, BTK kind) {
+    const bool entity = kind == BTK::VERTEX || kind == BTK::VERTEX_REF || kind == BTK::EDGE || kind == BTK::EDGE_KEY;
+    if (entity)
+        return fn.name == "count" || fn.name == "collect";
     const bool scalar = kind == BTK::INT64 || kind == BTK::DOUBLE || kind == BTK::BOOL || kind == BTK::STRING;
     if (!scalar)
         return false;
@@ -228,19 +235,29 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
     const uint64_t group_fixed_bytes =
         kGroupFixedOverhead + static_cast<uint64_t>(aggregates_.size()) * kAggregateFixedOverhead;
 
-    // Argument storage is fixed by the bound expression types: typed for
-    // concrete scalars, ANY otherwise. DISTINCT key sets follow the first
-    // argument's storage so they can hash without materialising a Value.
+    // Argument storage is typed for concrete scalars, and for entity
+    // arguments only when the planner supplied the child's actual
+    // representation; everything else stays ANY. DISTINCT key sets follow the
+    // first argument's storage so they can hash without materialising a Value.
     std::vector<std::vector<BTK>> arg_storage(aggregates_.size());
     std::vector<AggregateDistinctSet::Kind> distinct_kinds(aggregates_.size(), AggregateDistinctSet::Kind::Generic);
     std::vector<bool> needs_extra_args(aggregates_.size(), false);
+    const bool entity_typed_enabled = std::getenv(config::kEnvAggregateEntityTypedOff) == nullptr;
     for (size_t a = 0; a < aggregates_.size(); ++a) {
         const auto& agg = aggregates_[a];
         if (!agg.func_def)
             continue; // Complex aggregate: arguments are evaluated during output substitution.
         arg_storage[a].reserve(agg.arguments.size());
-        for (const auto& arg : agg.arguments) {
-            const auto kind = binder::getBoundExprType(arg).kind;
+        for (size_t j = 0; j < agg.arguments.size(); ++j) {
+            const auto& arg = agg.arguments[j];
+            BTK kind = binder::getBoundExprType(arg).kind;
+            if (binder::isSemanticGraphKind(kind) || binder::isTopologyKind(kind)) {
+                // Entity representations must match the actual child slot.
+                // Without a planner-resolved hint, keep the generic Value path.
+                kind = BTK::ANY;
+                if (entity_typed_enabled && j < agg.argument_storage_hints.size())
+                    kind = agg.argument_storage_hints[j];
+            }
             arg_storage[a].push_back(allowsTypedStorage(*agg.func_def, kind) ? kind : BTK::ANY);
         }
         if (agg.distinct && !arg_storage[a].empty())
@@ -248,6 +265,7 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
         if (agg.func_def && agg.distinct && agg.arguments.size() > 1)
             needs_extra_args[a] = true;
     }
+    distinct_kinds_ = distinct_kinds;
 
     // Batch updates bypass per-row dispatch for global, non-DISTINCT
     // aggregation (grouped updates need the per-row group lookup, DISTINCT
@@ -1476,6 +1494,25 @@ folly::coro::AsyncGenerator<DataChunk> AggregatePhysicalOp::executeChunk() {
     if (output.count > 0) {
         co_yield std::move(output);
     }
+}
+
+std::string AggregatePhysicalOp::profileDetails() const {
+    std::string details = toString();
+    bool any = false;
+    for (size_t i = 0; i < aggregates_.size() && i < distinct_kinds_.size(); ++i) {
+        if (!aggregates_[i].distinct)
+            continue;
+        if (!any) {
+            details += ", distinctKinds=[";
+            any = true;
+        } else {
+            details += ",";
+        }
+        details += AggregateDistinctSet::kindName(distinct_kinds_[i]);
+    }
+    if (any)
+        details += "]";
+    return details;
 }
 
 } // namespace compute

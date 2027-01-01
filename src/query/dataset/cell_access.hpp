@@ -140,4 +140,82 @@ inline VertexId columnVertexId(const Column& col, size_t row) {
     return INVALID_VERTEX_ID;
 }
 
+/// Borrow a VERTEX cell's materialized payload without wrapping it in a Value.
+/// Returns an empty handle for NULL/non-VERTEX cells.
+inline VertexValuePtr columnVertexValue(const Column& col, size_t row) {
+    if (col.isNull(row))
+        return {};
+    if (col.form == VectorForm::CONSTANT) {
+        if (const auto* value = std::get_if<VertexValuePtr>(&col.constant_value))
+            return *value;
+        return {};
+    }
+    if (!col.buffer)
+        return {};
+    if (col.buffer->type == binder::BoundTypeKind::VERTEX) {
+        const size_t physical = (col.form == VectorForm::DICTIONARY) ? col.dict_sel[row] : row;
+        return physical < col.buffer->vertex_data.size() ? col.buffer->vertex_data[physical] : VertexValuePtr{};
+    }
+    const Value value = col.getValue(row);
+    if (const auto* v = std::get_if<VertexValuePtr>(&value))
+        return *v;
+    return {};
+}
+
+/// Borrow an EDGE_KEY cell without constructing a Value.
+inline EdgeKey columnEdgeKey(const Column& col, size_t row) {
+    if (col.isNull(row))
+        return {};
+    if (col.form == VectorForm::CONSTANT) {
+        if (const auto* value = std::get_if<EdgeKey>(&col.constant_value))
+            return *value;
+        if (const auto* value = std::get_if<EdgeValuePtr>(&col.constant_value)) {
+            if (*value)
+                return EdgeKey{(*value)->id, (*value)->src_id, (*value)->dst_id, (*value)->label_id};
+        }
+        return {};
+    }
+    if (!col.buffer)
+        return {};
+    const size_t physical = (col.form == VectorForm::DICTIONARY) ? col.dict_sel[row] : row;
+    if (col.buffer->type == binder::BoundTypeKind::EDGE_KEY)
+        return physical < col.buffer->edge_key_data.size() ? col.buffer->edge_key_data[physical] : EdgeKey{};
+    if (col.buffer->type == binder::BoundTypeKind::EDGE) {
+        if (physical < col.buffer->edge_data.size() && col.buffer->edge_data[physical]) {
+            const auto& e = *col.buffer->edge_data[physical];
+            return EdgeKey{e.id, e.src_id, e.dst_id, e.label_id};
+        }
+        return {};
+    }
+    const Value value = col.getValue(row);
+    if (const auto* k = std::get_if<EdgeKey>(&value))
+        return *k;
+    if (const auto* e = std::get_if<EdgeValuePtr>(&value)) {
+        if (*e)
+            return EdgeKey{(*e)->id, (*e)->src_id, (*e)->dst_id, (*e)->label_id};
+    }
+    return {};
+}
+
+/// Borrow an EDGE cell's materialized payload without wrapping it in a Value.
+inline EdgeValuePtr columnEdgeValue(const Column& col, size_t row) {
+    if (col.isNull(row))
+        return {};
+    if (col.form == VectorForm::CONSTANT) {
+        if (const auto* value = std::get_if<EdgeValuePtr>(&col.constant_value))
+            return *value;
+        return {};
+    }
+    if (!col.buffer)
+        return {};
+    if (col.buffer->type == binder::BoundTypeKind::EDGE) {
+        const size_t physical = (col.form == VectorForm::DICTIONARY) ? col.dict_sel[row] : row;
+        return physical < col.buffer->edge_data.size() ? col.buffer->edge_data[physical] : EdgeValuePtr{};
+    }
+    const Value value = col.getValue(row);
+    if (const auto* e = std::get_if<EdgeValuePtr>(&value))
+        return *e;
+    return {};
+}
+
 } // namespace eugraph

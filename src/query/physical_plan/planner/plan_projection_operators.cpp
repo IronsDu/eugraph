@@ -139,6 +139,7 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                     return std::get<std::string>(child_result);
                 auto cr = extractChildResult(std::move(child_result));
                 cr = maybeWrapEndpointRef(std::move(cr), op, store, ctx);
+                ensureSlotLayout(cr, ctx);
                 auto child_op = std::move(cr.op);
 
                 std::vector<AggregatePhysicalOp::GroupKey> group_keys;
@@ -164,6 +165,33 @@ FamilyResult PhysicalPlanner::planProjectionOperator(binder::BoundLogicalOperato
                     ae.keeps_nulls = ai.keeps_nulls;
                     if (v.group_keys.size() + i < v.output_names.size())
                         ae.name = v.output_names[v.group_keys.size() + i];
+                    ae.argument_storage_hints.reserve(ae.arguments.size());
+                    for (const auto& arg : ae.arguments) {
+                        binder::BoundTypeKind kind = getBoundExprType(arg).kind;
+                        if (binder::isSemanticGraphKind(kind) || binder::isTopologyKind(kind)) {
+                            // Entity arguments must match the child's actual
+                            // output column representation; leave unresolved or
+                            // mismatched ones on ANY.
+                            kind = binder::BoundTypeKind::ANY;
+                            const binder::SlotId ref_slot = directRefSlot(arg, ctx);
+                            if (ref_slot != binder::INVALID_SLOT_ID) {
+                                if (auto rep = ctx.slot_representations.find(ref_slot);
+                                    rep != ctx.slot_representations.end()) {
+                                    int col_idx = cr.slot_layout.getColumnIndex(ref_slot);
+                                    if (col_idx < 0) {
+                                        if (const auto* ref = std::get_if<binder::BoundColumnRef>(&arg);
+                                            ref != nullptr && !ref->name.empty())
+                                            col_idx = findColumn(cr.output_schema, ref->name);
+                                    }
+                                    if (col_idx >= 0 && static_cast<size_t>(col_idx) < cr.output_types.size() &&
+                                        cr.output_types[col_idx].kind == rep->second.kind) {
+                                        kind = rep->second.kind;
+                                    }
+                                }
+                            }
+                        }
+                        ae.argument_storage_hints.push_back(kind);
+                    }
                     aggregates.push_back(std::move(ae));
                 }
 

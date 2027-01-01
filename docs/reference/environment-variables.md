@@ -84,6 +84,7 @@
 | `EUGRAPH_SPILL_OFF` | 未设置 | 启动时（server 配置） | 值为 `1` 时禁用 spill；`0`/未设置保持 JSON 配置 | 所有已接入算子生效；关闭后超预算报 `MemoryLimitExceeded` |
 | `EUGRAPH_PATH_COUNT_CACHE_MAX_ENTRIES` | 1,048,576 | PathCount 执行/优化器资格 | 每个 PathCount 算子的 `VertexId -> outdegree` 缓存与 destination-label 成员缓存的各自上限；0 禁用缓存；optimizer 的 labeled cache-fit gate 也读取该配置 | 超限后不再插入，改为重新计算；结果不变；0 时带 destination label 的 PathCount 融合关闭 |
 | `EUGRAPH_PATH_COUNT_LABELED_OFF` | 关闭 | optimizer/rules | 设置时禁用“最终 hop 带 destination label 过滤”的 PathCount 融合，回退普通 Expand/Filter/Aggregate；不影响原有未带 dst label 的 PathCount 融合 | 同二进制 A/B/回退；结果不变；EXPLAIN/PROFILE 中带 `dstLabels` / `edgeReuse=impossible` 的 PathCount 消失 |
+| `EUGRAPH_AGGREGATE_ENTITY_TYPED_OFF` | 关闭 | physical/aggregate | 设置时禁用 count/collect 实体参数的 typed 列与实体专用 DISTINCT 集合，回退 Generic Value 路径 | 同二进制 A/B/回退；结果不变；PROFILE 的 `distinctKinds` 回退为 `Generic` |
 | `EUGRAPH_NUMA_BIND` | 关闭 | 线程创建（启动时） | 值为 `1` 时启用 NUMA 绑定 | 单 NUMA 节点上是 no-op；绑定失败有日志 |
 
 PathCount 的缓存是**每个算子实例**独立的；并发查询或多个 PathCount 会按算子数量叠加。

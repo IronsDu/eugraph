@@ -196,5 +196,8 @@ inline constexpr std::size_t kDefaultPathCountCacheEntries = 1U << 20U;
 /// A/B diagnostic: disable fusing a destination-label-filtered final hop into
 /// PathCount. The pre-existing unlabeled PathCount fusion is unaffected.
 inline constexpr const char* kEnvPathCountLabeledOff = "EUGRAPH_PATH_COUNT_LABELED_OFF";
+/// A/B diagnostic: disable typed entity storage for count/collect aggregate
+/// arguments, forcing the generic Value columns and distinct sets.
+inline constexpr const char* kEnvAggregateEntityTypedOff = "EUGRAPH_AGGREGATE_ENTITY_TYPED_OFF";
 
 } // namespace eugraph::config
