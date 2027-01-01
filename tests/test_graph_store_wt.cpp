@@ -1391,6 +1391,81 @@ TEST_F(WTGraphStoreTest, ScanEdgesBatchCoversSourcesAndDirections) {
     EXPECT_EQ(calls, 1u) << "callback false must stop the scan";
 }
 
+TEST_F(WTGraphStoreTest, MatchVertexLabelsBatchHandlesUnsortedAndDuplicateVids) {
+    auto txn = writeTxn();
+    for (VertexId v = 2000; v < 2120; ++v) {
+        std::vector<std::pair<LabelId, Properties>> lps;
+        if (v % 2 == 0)
+            lps.emplace_back(LabelId{1}, Properties{});
+        if (v % 3 == 0)
+            lps.emplace_back(LabelId{2}, Properties{});
+        if (!lps.empty())
+            ASSERT_TRUE(store_->insertVertex(txn, v, lps));
+    }
+    commit(txn);
+
+    // Unsorted order with both consecutive and non-consecutive duplicates and missing vids.
+    std::vector<VertexId> vids;
+    vids.reserve(180);
+    for (VertexId v = 2119; v >= 2000; --v) {
+        vids.push_back(v);
+        if (v % 5 == 0)
+            vids.push_back(v); // consecutive duplicate
+    }
+    for (VertexId v = 2000; v < 2040; ++v)
+        vids.push_back(v); // non-consecutive duplicates
+    vids.push_back(999999);
+    vids.push_back(999999);
+
+    GraphSession& session = store_->autoSession().get();
+    auto res_l1 = store_->matchVertexLabelsBatch(session, vids, {1});
+    auto res_l12 = store_->matchVertexLabelsBatch(session, vids, {1, 2});
+    ASSERT_EQ(res_l1.size(), vids.size());
+    ASSERT_EQ(res_l12.size(), vids.size());
+    for (size_t i = 0; i < vids.size(); ++i) {
+        const VertexId v = vids[i];
+        const bool in_range = v >= 2000 && v < 2120;
+        EXPECT_EQ(res_l1[i], (in_range && v % 2 == 0) ? 1u : 0u) << "idx=" << i << " vid=" << v;
+        EXPECT_EQ(res_l12[i], (in_range && v % 2 == 0 && v % 3 == 0) ? 1u : 0u) << "idx=" << i << " vid=" << v;
+    }
+
+    ScopedEnv summary_path("EUGRAPH_LABEL_MEMBERSHIP_PATH", "summary");
+    EXPECT_EQ(store_->matchVertexLabelsBatch(session, vids, {1}), res_l1);
+    EXPECT_EQ(store_->matchVertexLabelsBatch(session, vids, {1, 2}), res_l12);
+}
+
+TEST_F(WTGraphStoreTest, ScanEdgesBatchHandlesUnsortedSourcesAndFilters) {
+    auto txn = writeTxn();
+    EdgeId next_eid = 25000;
+    for (VertexId v = 3000; v < 3100; ++v) {
+        ASSERT_TRUE(store_->insertEdge(txn, next_eid++, v, v + 1000, 1, Properties{}));
+        if (v % 2 == 0)
+            ASSERT_TRUE(store_->insertEdge(txn, next_eid++, v, v + 2000, 2, Properties{}));
+    }
+    commit(txn);
+
+    std::vector<VertexId> srcs;
+    srcs.reserve(100);
+    for (VertexId v = 3099; v >= 3000; --v)
+        srcs.push_back(v);
+
+    GraphSession& session = store_->autoSession().get();
+    auto collect = [&](Direction dir, std::optional<EdgeLabelId> filter) {
+        std::vector<std::tuple<VertexId, VertexId, EdgeLabelId, EdgeId>> got;
+        store_->scanEdgesBatch(session, srcs, dir, filter,
+                               [&](VertexId vid, const ISyncGraphDataStore::EdgeIndexEntry& e) {
+                                   got.emplace_back(vid, e.neighbor_id, e.edge_label_id, e.edge_id);
+                                   return true;
+                               });
+        std::sort(got.begin(), got.end());
+        return got;
+    };
+
+    EXPECT_EQ(collect(Direction::OUT, std::nullopt).size(), 150u);
+    EXPECT_EQ(collect(Direction::OUT, EdgeLabelId{1}).size(), 100u);
+    EXPECT_EQ(collect(Direction::OUT, EdgeLabelId{2}).size(), 50u);
+}
+
 TEST_F(WTGraphStoreTest, ScanEdgesExactBatchReportsQueryIndex) {
     auto txn = writeTxn();
     ASSERT_TRUE(store_->insertEdge(txn, 13100, 970, 971, 1, Properties{}));
