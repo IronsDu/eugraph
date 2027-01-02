@@ -233,44 +233,6 @@ std::vector<OrderKey> sortKeysOf(const binder::BoundSortOp& sort, const std::vec
     return keys;
 }
 
-bool isOrderPreservingTag(PhysicalOpTag tag) {
-    switch (tag) {
-    case PhysicalOpTag::Filter:
-    case PhysicalOpTag::Project:
-    case PhysicalOpTag::Limit:
-    case PhysicalOpTag::Skip:
-    case PhysicalOpTag::VertexEnrich:
-    case PhysicalOpTag::EdgeEnrich:
-    case PhysicalOpTag::PathEnrich:
-    case PhysicalOpTag::VertexPropertyExtract:
-    case PhysicalOpTag::EdgePropertyExtract:
-    case PhysicalOpTag::PathPropertyExtract:
-    case PhysicalOpTag::PathBuild:
-    case PhysicalOpTag::Expand:
-    case PhysicalOpTag::VarLenExpand:
-    case PhysicalOpTag::MultiExpand:
-    case PhysicalOpTag::PatternComprehensionApply:
-        return true;
-    default:
-        return false;
-    }
-}
-
-bool isLeftOrderPreservingJoinTag(PhysicalOpTag tag) {
-    switch (tag) {
-    case PhysicalOpTag::NestedLoopJoin:
-    case PhysicalOpTag::CrossProduct:
-    case PhysicalOpTag::LeftJoin:
-    case PhysicalOpTag::SemiJoin:
-    case PhysicalOpTag::IndexJoin:
-    case PhysicalOpTag::IndexProbeJoin:
-    case PhysicalOpTag::CorrelatedVertexProbe:
-        return true;
-    default:
-        return false;
-    }
-}
-
 namespace {
 
 OrderKey normalizeKey(const OrderKey& key, const binder::SlotSemanticMap* semantics) {

@@ -12,6 +12,9 @@ public:
     PatternNode pattern() const override;
     bool condition(GroupExpr& expr, Memo& memo) const override;
     std::vector<std::unique_ptr<GroupExpr>> substitute(GroupExpr& expr, Memo& memo) const override;
+    std::vector<std::string> subsumedRuleNames() const override {
+        return {"JoinCommute"};
+    }
 };
 } // namespace optimizer
 } // namespace eugraph

@@ -27,38 +27,13 @@ namespace optimizer {
 
 // ============================================================
 // Helper: create a physical GroupExpr from a logical source.
-//
-// Phase C: each non-leaf physical operator declares its per-input
-// required materializations (required_input_mat[i]) from the source
-// group's own requirements — i.e. the property accesses in THIS
-// operator's expressions (Filter predicate, Project items, etc.).
-// This is what feeds the Enricher enforcer mechanism: when a parent
-// demands materialization that a child's topology-form winner cannot
-// provide, O_INPUTS inserts an Enricher to bridge the gap.
 // ============================================================
-static std::vector<std::unique_ptr<GroupExpr>>
-makePhysicalExpr(GroupExpr& expr, Memo& memo, PhysicalOpTag tag, bool build_left = false,
-                 bool batch_shortest_path = false, std::optional<ExistsProbeDesc> exists_probe = std::nullopt,
-                 bool sort_streaming = false, bool sort_prefix_streaming = false, bool sort_prefix_unchecked = false) {
+static std::vector<std::unique_ptr<GroupExpr>> makePhysicalExpr(GroupExpr& expr, Memo& /*memo*/, PhysicalOpTag tag,
+                                                                PhysicalOpPayload payload = NoPhysicalPayload{}) {
     auto phys = std::make_unique<PhysicalExpr>();
     phys->tag = tag;
-    phys->build_left = build_left;
-    phys->batch_shortest_path = batch_shortest_path;
-    phys->sort_streaming = sort_streaming;
-    phys->sort_prefix_streaming = sort_prefix_streaming;
-    phys->sort_prefix_unchecked = sort_prefix_unchecked;
-    phys->exists_probe = std::move(exists_probe);
+    phys->payload = std::move(payload);
     phys->source = cloneBoundLogicalOperator(expr.op);
-
-    // Each input must provide what this operator's own expressions need.
-    // Leaf operators (arity 0) get no entries.
-    Group& group = memo.getGroup(expr.group_id);
-    if (group.requirementsValid()) {
-        const VarRequirements& reqs = group.requirements();
-        for (size_t i = 0; i < expr.child_groups.size(); ++i) {
-            phys->required_input_mat.push_back(reqs);
-        }
-    }
 
     auto ge = std::make_unique<GroupExpr>(INVALID_EXPR_ID, expr.group_id, std::move(phys), expr.child_groups);
     std::vector<std::unique_ptr<GroupExpr>> result;
@@ -153,28 +128,18 @@ std::vector<std::unique_ptr<GroupExpr>> ImplIndexProbeJoinRule::substitute(Group
     // the anchor was always small, which made a 3M-row anchor blow the runtime
     // build budget). Two candidates; `findLocalCost` prices the chosen build
     // side and rejects over-budget builds.
-    Group& group = memo.getGroup(expr.group_id);
-    auto make_candidate = [&](bool build_left) {
-        auto phys = std::make_unique<PhysicalExpr>();
-        phys->tag = PhysicalOpTag::IndexProbeJoin;
-        phys->build_left = build_left;
-        phys->source = cloneBoundLogicalOperator(expr.op);
-        // The anchor input must provide whatever this group's expressions need.
-        // The probe input reads its own index range: asking it to materialise the
-        // consumed property would force an Enricher over a descriptor leaf.
-        phys->required_input_mat.resize(expr.child_groups.size());
-        if (group.requirementsValid() && !expr.child_groups.empty())
-            phys->required_input_mat[0] = group.requirements();
-        return std::make_unique<GroupExpr>(INVALID_EXPR_ID, expr.group_id, std::move(phys), expr.child_groups);
-    };
-    std::vector<std::unique_ptr<GroupExpr>> result;
-    result.push_back(make_candidate(/*build_left=*/true));
+    std::vector<std::unique_ptr<GroupExpr>> result =
+        makePhysicalExpr(expr, memo, PhysicalOpTag::IndexProbeJoin, HashBuildPayload{/*build_left=*/true});
     bool require_stream = false;
     if (const auto* probe_join = std::get_if<std::unique_ptr<binder::BoundIndexProbeJoinOp>>(&expr.op);
         probe_join != nullptr && *probe_join)
         require_stream = (*probe_join)->probe.require_probe_stream;
-    if (!require_stream)
-        result.push_back(make_candidate(/*build_left=*/false));
+    if (!require_stream) {
+        auto probe_build =
+            makePhysicalExpr(expr, memo, PhysicalOpTag::IndexProbeJoin, HashBuildPayload{/*build_left=*/false});
+        result.insert(result.end(), std::make_move_iterator(probe_build.begin()),
+                      std::make_move_iterator(probe_build.end()));
+    }
     return result;
 }
 
@@ -230,7 +195,7 @@ std::vector<std::unique_ptr<GroupExpr>> ImplVarLenExpandRule::substitute(GroupEx
     if (const auto* vle = std::get_if<std::unique_ptr<binder::BoundVarLenExpandOp>>(&expr.op); vle && *vle) {
         batch = (*vle)->shortest_path && !(*vle)->all_shortest_paths && (*vle)->max_hops >= 0 && (*vle)->max_hops <= 8;
     }
-    return makePhysicalExpr(expr, memo, PhysicalOpTag::VarLenExpand, /*build_left=*/false, batch);
+    return makePhysicalExpr(expr, memo, PhysicalOpTag::VarLenExpand, VarLenExpandPayload{batch});
 }
 
 PatternNode ImplSortRule::pattern() const {
@@ -238,13 +203,14 @@ PatternNode ImplSortRule::pattern() const {
 }
 
 std::vector<std::unique_ptr<GroupExpr>> ImplSortRule::substitute(GroupExpr& expr, Memo& memo) const {
-    std::vector<std::unique_ptr<GroupExpr>> result = makePhysicalExpr(expr, memo, PhysicalOpTag::Sort);
+    std::vector<std::unique_ptr<GroupExpr>> result =
+        makePhysicalExpr(expr, memo, PhysicalOpTag::Sort, SortPayload{SortStreamMode::Full, false});
     const auto* sort = std::get_if<std::unique_ptr<binder::BoundSortOp>>(&expr.op);
     const auto keys =
         (sort != nullptr && *sort) ? sortKeysOf(**sort, nullptr, memo.getSlotSemantics()) : std::vector<OrderKey>{};
     if (!keys.empty() && std::getenv("EUGRAPH_INDEX_ORDER_OFF") == nullptr) {
-        auto streaming = makePhysicalExpr(expr, memo, PhysicalOpTag::Sort, /*build_left=*/false,
-                                          /*batch_shortest_path=*/false, std::nullopt, /*sort_streaming=*/true);
+        auto streaming =
+            makePhysicalExpr(expr, memo, PhysicalOpTag::Sort, SortPayload{SortStreamMode::FullStreaming, false});
         for (auto& candidate : streaming)
             result.push_back(std::move(candidate));
         // A TopN over a child that provides only the leading key can stop the
@@ -252,9 +218,9 @@ std::vector<std::unique_ptr<GroupExpr>> ImplSortRule::substitute(GroupExpr& expr
         // the boundary. This is the reverse-scan c9 shape: the index supplies
         // creationDate DESC, the heap resolves the id tie-break.
         if (sort != nullptr && *sort && (*sort)->top_n.has_value() && keys.size() > 1) {
-            auto prefix = makePhysicalExpr(expr, memo, PhysicalOpTag::Sort, /*build_left=*/false,
-                                           /*batch_shortest_path=*/false, std::nullopt, /*sort_streaming=*/false,
-                                           /*sort_prefix_streaming=*/true, (*sort)->ordered_probe_verified);
+            auto prefix =
+                makePhysicalExpr(expr, memo, PhysicalOpTag::Sort,
+                                 SortPayload{SortStreamMode::PrefixStreaming, (*sort)->ordered_probe_verified});
             for (auto& candidate : prefix)
                 result.push_back(std::move(candidate));
         }
@@ -382,8 +348,8 @@ std::vector<std::unique_ptr<GroupExpr>> ImplHashJoinRule::substitute(GroupExpr& 
         return {};
     // Two candidates: build the left or the right side. Cost/memory decides;
     // the chosen side is part of the descriptor and lowering must not re-pick.
-    auto out = makePhysicalExpr(expr, memo, PhysicalOpTag::HashJoin, /*build_left=*/false);
-    auto left_build = makePhysicalExpr(expr, memo, PhysicalOpTag::HashJoin, /*build_left=*/true);
+    auto out = makePhysicalExpr(expr, memo, PhysicalOpTag::HashJoin, HashBuildPayload{/*build_left=*/false});
+    auto left_build = makePhysicalExpr(expr, memo, PhysicalOpTag::HashJoin, HashBuildPayload{/*build_left=*/true});
     out.insert(out.end(), std::make_move_iterator(left_build.begin()), std::make_move_iterator(left_build.end()));
     return out;
 }
@@ -456,8 +422,7 @@ std::vector<std::unique_ptr<GroupExpr>> ImplExistsProbeRule::substitute(GroupExp
     auto desc = existsProbeFor(expr, memo);
     if (!desc)
         return {};
-    return makePhysicalExpr(expr, memo, PhysicalOpTag::ExistsProbe, /*build_left=*/false,
-                            /*batch_shortest_path=*/false, std::move(desc));
+    return makePhysicalExpr(expr, memo, PhysicalOpTag::ExistsProbe, std::move(*desc));
 }
 
 PatternNode ImplUnionRule::pattern() const {

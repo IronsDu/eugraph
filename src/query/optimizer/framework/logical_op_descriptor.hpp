@@ -1,6 +1,5 @@
 #pragma once
 
-#include "query/optimizer/analysis/materialization_req.hpp"
 #include "query/optimizer/framework/log_prop.hpp"
 #include "query/optimizer/framework/opt_node_type.hpp"
 #include "query/planner/bound_logical_plan_fwd.hpp"
@@ -61,8 +60,6 @@ struct LogicalOpDescriptor {
     double (*derive_candidate_cardinality)(const binder::BoundLogicalOperator& op, const LogProp& group_lp,
                                            const std::vector<double>& input_cards,
                                            const catalog::Catalog* catalog) = nullptr;
-    VarRequirements (*collect_requirements)(const binder::BoundLogicalOperator& op,
-                                            const catalog::Catalog* catalog) = nullptr;
 };
 
 /// Descriptor lookup by BoundLogicalOperator variant index (O(1)).

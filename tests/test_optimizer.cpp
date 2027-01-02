@@ -7,13 +7,10 @@
 #include "query/optimizer/analysis/fixed_path_count.hpp"
 #include "query/optimizer/analysis/index_condition.hpp"
 #include "query/optimizer/analysis/logical_plan_walk.hpp"
-#include "query/optimizer/analysis/materialization_req.hpp"
 #include "query/optimizer/analysis/order_analysis.hpp"
-#include "query/optimizer/analysis/physical_properties.hpp"
 #include "query/optimizer/analysis/plan_analysis.hpp"
 #include "query/optimizer/analysis/plan_refs.hpp"
 #include "query/optimizer/analysis/property_demand.hpp"
-#include "query/optimizer/analysis/requirement_collector.hpp"
 #include "query/optimizer/analysis/slot_validation.hpp"
 #include "query/optimizer/analysis/topn_boundary.hpp"
 #include "query/optimizer/analysis/varlen_direction.hpp"
@@ -23,17 +20,20 @@
 #include "query/optimizer/extraction/requirement_collection.hpp"
 #include "query/optimizer/extraction/requirement_normalization.hpp"
 #include "query/optimizer/extraction/slot_resolution.hpp"
+#include "query/optimizer/framework/bindery.hpp"
 #include "query/optimizer/framework/cost_model.hpp"
 #include "query/optimizer/framework/log_prop.hpp"
 #include "query/optimizer/framework/logical_op_descriptor.hpp"
 #include "query/optimizer/framework/memo.hpp"
 #include "query/optimizer/framework/opt_rule.hpp"
 #include "query/optimizer/framework/physical_expr.hpp"
+#include "query/optimizer/framework/physical_op_descriptor.hpp"
 #include "query/optimizer/logical_model/log_prop_deriver.hpp"
 #include "query/optimizer/logical_model/operator_clone.hpp"
 #include "query/optimizer/logical_model/operator_eq.hpp"
 #include "query/optimizer/logical_model/operator_hash.hpp"
 #include "query/optimizer/normalization/plan_normalizations.hpp"
+#include "query/optimizer/physical_model/physical_properties.hpp"
 #include "query/optimizer/query_optimizer.hpp"
 #include "query/optimizer/rules/logical/decorrelate_left_join_count.hpp"
 #include "query/optimizer/rules/logical/edge_uniqueness_pushdown.hpp"
@@ -1466,26 +1466,6 @@ TEST(LogPropTest, LimitDoesNotExceedInput) {
     EXPECT_DOUBLE_EQ(lp.cardinality, input_lp.cardinality);
 }
 
-TEST(LogPropTest, PhysicalOnlyEnricherGroupDerivesFromChild) {
-    Memo memo;
-    auto scan = makeLabelScanWithLabel("n", 0, LabelId{1});
-    auto base_gid = memo.copyIn(scan);
-    const LogProp& base_lp = memo.getGroup(base_gid).getLogProp(memo, nullptr);
-
-    GroupId enforcer_gid = memo.newGroupId();
-    auto phys = std::make_unique<PhysicalExpr>();
-    phys->tag = PhysicalOpTag::VertexPropertyExtract;
-    phys->source = binder::BoundSingletonOp{};
-    phys->enrich_variable = "n";
-    auto ge =
-        std::make_unique<GroupExpr>(INVALID_EXPR_ID, enforcer_gid, std::move(phys), std::vector<GroupId>{base_gid});
-    memo.insertPhysExpr(std::move(ge), enforcer_gid);
-
-    const LogProp& enforcer_lp = memo.getGroup(enforcer_gid).getLogProp(memo, nullptr);
-    EXPECT_EQ(enforcer_lp.cardinality, base_lp.cardinality);
-    EXPECT_EQ(enforcer_lp.columns.size(), base_lp.columns.size());
-}
-
 TEST(LogPropTest, LazyDerivationCaches) {
     Memo memo;
     auto scan = makeLabelScanWithLabel("n", 0, LabelId{1});
@@ -2366,17 +2346,46 @@ TEST(SearchCircleTest, WinnerExceedingUBIsImpossible) {
 }
 
 TEST(SearchCircleTest, NullWinnerWithLooserUBSignalsReoptimize) {
-    // Case (4): winner with null plan (previous search failed) and the
-    // new context UB is looser than the winner's recorded cost bound.
-    // Columbia retries optimization under the new bound.
+    // Case (4): completed failed search (plan == INVALID_EXPR_ID, done == true)
+    // and the new context UB is looser than the recorded failure bound.
+    // Columbia retries optimization under the looser bound.
     Group g(GroupId{0});
-    // Null winner with cost bound 10 (sentinel for "tried up to 10")
-    g.newWinner(PhysProp{}, INVALID_EXPR_ID, Cost(10.0), /*done=*/false);
+    g.newWinner(PhysProp{}, INVALID_EXPR_ID, Cost(10.0), /*done=*/true);
     Context ctx(PhysProp{}, Cost(100.0)); // looser UB
 
     bool more = false;
     bool found = g.searchCircle(ctx, more);
     EXPECT_TRUE(found);
+    EXPECT_TRUE(more);
+}
+
+TEST(SearchCircleTest, FailedDoneWinnerWithTighterOrEqualUBPrunes) {
+    // Case (1): completed failed search at bound 10 -> any request with UB <= 10
+    // is guaranteed impossible without re-searching.
+    Group g(GroupId{0});
+    g.newWinner(PhysProp{}, INVALID_EXPR_ID, Cost(10.0), /*done=*/true);
+
+    bool more = true;
+    EXPECT_FALSE(g.searchCircle(Context(PhysProp{}, Cost(10.0)), more));
+    EXPECT_FALSE(more);
+
+    more = true;
+    EXPECT_FALSE(g.searchCircle(Context(PhysProp{}, Cost(5.0)), more));
+    EXPECT_FALSE(more);
+
+    // Failed search at INF -> even an INF request prunes immediately.
+    Group g_inf(GroupId{1});
+    g_inf.newWinner(PhysProp{}, INVALID_EXPR_ID, Cost::infinity(), /*done=*/true);
+    more = true;
+    EXPECT_FALSE(g_inf.searchCircle(Context(PhysProp{}, Cost::infinity()), more));
+    EXPECT_FALSE(more);
+}
+
+TEST(SearchCircleTest, UndoneNullWinnerSignalsMoreSearch) {
+    Group g(GroupId{0});
+    g.newWinner(PhysProp{}, INVALID_EXPR_ID, Cost(10.0), /*done=*/false);
+    bool more = false;
+    EXPECT_FALSE(g.searchCircle(Context(PhysProp{}, Cost(5.0)), more));
     EXPECT_TRUE(more);
 }
 
@@ -2603,9 +2612,11 @@ TEST(GroupMergeTest, LogicalExprsUnionAfterMerge) {
 
     ASSERT_EQ(merged, std::min(g1, g2));
     EXPECT_EQ(memo.getGroup(merged).logical_exprs.size(), 2u);
-    // The other group is now empty
+    // Union-find forwards `other` to `merged`, while the raw merged-away slot is empty.
     GroupId other = (merged == g1) ? g2 : g1;
-    EXPECT_TRUE(memo.getGroup(other).logical_exprs.empty());
+    EXPECT_EQ(memo.resolveGroup(other), merged);
+    EXPECT_EQ(&memo.getGroup(other), &memo.getGroup(merged));
+    EXPECT_TRUE(memo.getRawGroup(other).logical_exprs.empty());
 }
 
 TEST(GroupMergeTest, FindDuplicateSurvivesAfterChildReroute) {
@@ -2706,11 +2717,7 @@ TEST(MemoCopyOutTest, CopyOutRequiresExactPropertyWinner) {
     memo.insertPhysExpr(std::move(ge), gid);
 
     PhysProp provided;
-    {
-        VarRequirements mat;
-        mat["n"].need_props[LabelId{1}] = {10};
-        provided.setMaterializations(std::move(mat));
-    }
+    provided.setOrder({OrderKey::column(1, true)});
     memo.getGroup(gid).newWinner(provided, pid, Cost(3.0), /*done=*/true);
 
     binder::BoundLogicalOperator fallback = memo.copyOut(gid, PhysProp{});
@@ -2723,442 +2730,86 @@ TEST(MemoCopyOutTest, CopyOutRequiresExactPropertyWinner) {
 }
 
 // ============================================================
-// Phase B — Cascades PhysProp + Enforcer framework tests
-//
-// These tests exercise the new materialization-aware Cascades
-// infrastructure: MaterializationReq lattice operations, PhysProp
-// carrying materializations, RequirementCollector walking bound
-// expressions, Memo's group-level requirement storage, Enricher
-// enforcer insertion, and ChosenPlan extraction.
+// PhysProp & PhysicalExpr typed payload tests (Issue #457)
 // ============================================================
 
-TEST(MaterializationReqTest, EmptyByDefault) {
-    MaterializationReq r;
-    EXPECT_TRUE(r.empty());
-    EXPECT_EQ(r.totalPropertyCount(), 0u);
-}
-
-TEST(MaterializationReqTest, MergeIsSetUnion) {
-    MaterializationReq a;
-    a.need_labels = true;
-    a.need_props[LabelId{1}] = {10, 20};
-
-    MaterializationReq b;
-    b.need_props[LabelId{1}] = {20, 30};
-    b.need_props[LabelId{2}] = {40};
-
-    a.merge(b);
-    EXPECT_TRUE(a.need_labels);
-    EXPECT_EQ(a.need_props[LabelId{1}], (std::set<uint16_t>{10, 20, 30}));
-    EXPECT_EQ(a.need_props[LabelId{2}], (std::set<uint16_t>{40}));
-    EXPECT_EQ(a.totalPropertyCount(), 4u);
-}
-
-TEST(MaterializationReqTest, SatisfiesIsSuperset) {
-    MaterializationReq provided;
-    provided.need_labels = true;
-    provided.need_props[LabelId{1}] = {10, 20, 30};
-
-    MaterializationReq required;
-    required.need_labels = true;
-    required.need_props[LabelId{1}] = {10, 20};
-
-    EXPECT_TRUE(provided.satisfies(required));
-
-    // Missing a property → not satisfied.
-    MaterializationReq required2;
-    required2.need_props[LabelId{1}] = {10, 40};
-    EXPECT_FALSE(provided.satisfies(required2));
-
-    // Missing labels → not satisfied.
-    MaterializationReq provided_no_labels;
-    provided_no_labels.need_props[LabelId{1}] = {10};
-    MaterializationReq required_labels;
-    required_labels.need_labels = true;
-    EXPECT_FALSE(provided_no_labels.satisfies(required_labels));
-}
-
-TEST(MaterializationReqTest, IntersectFindsCommonSubset) {
-    MaterializationReq a;
-    a.need_labels = true;
-    a.need_props[LabelId{1}] = {10, 20, 30};
-    a.need_props[LabelId{2}] = {40};
-
-    MaterializationReq b;
-    b.need_labels = true;
-    b.need_props[LabelId{1}] = {20, 30, 50};
-
-    MaterializationReq r = a.intersect(b);
-    EXPECT_TRUE(r.need_labels);
-    EXPECT_EQ(r.need_props[LabelId{1}], (std::set<uint16_t>{20, 30}));
-    EXPECT_EQ(r.need_props.count(LabelId{2}), 0u);
-}
-
-TEST(MaterializationReqTest, SatisfiesVarRequirementsHandlesMissingVar) {
-    VarRequirements provided;
-    VarRequirements required;
-    required["n"].need_props[LabelId{1}] = {10};
-
-    // provided is empty → cannot satisfy a non-empty requirement.
-    EXPECT_FALSE(satisfiesVarRequirements(provided, required));
-
-    // Empty requirements are trivially satisfied.
-    VarRequirements empty_req;
-    EXPECT_TRUE(satisfiesVarRequirements(provided, empty_req));
-}
-
-TEST(MaterializationReqTest, MergeVarRequirementsUnionsAcrossVars) {
-    VarRequirements a;
-    a["n"].need_props[LabelId{1}] = {10};
-    VarRequirements b;
-    b["n"].need_props[LabelId{1}] = {20};
-    b["m"].need_labels = true;
-
-    mergeVarRequirements(a, b);
-    EXPECT_EQ(a["n"].need_props[LabelId{1}], (std::set<uint16_t>{10, 20}));
-    EXPECT_TRUE(a["m"].need_labels);
-}
-
-TEST(PhysPropTest, AnyPropHasNoMaterializations) {
+TEST(PhysPropTest, AnyPropHasNoOrder) {
     PhysProp p;
     EXPECT_TRUE(p.isAny());
-    EXPECT_FALSE(p.hasMaterializations());
-    EXPECT_TRUE(p.materializations().empty());
+    EXPECT_FALSE(p.hasOrder());
+    EXPECT_EQ(p.dump(), "any");
 }
 
-TEST(PhysPropTest, MaterializationsMakePropNonAny) {
+TEST(PhysPropTest, OrderMakesPropNonAnyAndFormatsDump) {
     PhysProp p;
-    VarRequirements mat;
-    mat["n"].need_props[LabelId{1}] = {10};
-    p.setMaterializations(mat);
+    p.setOrder({OrderKey::weakProperty(3, "creationDate", false), OrderKey::column(7, true)});
     EXPECT_FALSE(p.isAny());
-    EXPECT_TRUE(p.hasMaterializations());
-}
-
-TEST(PhysPropTest, SatisfiesRequiresSupersetMaterialization) {
-    PhysProp provided;
-    {
-        VarRequirements mat;
-        mat["n"].need_props[LabelId{1}] = {10, 20};
-        provided.setMaterializations(mat);
-    }
-    PhysProp required;
-    {
-        VarRequirements mat;
-        mat["n"].need_props[LabelId{1}] = {10};
-        required.setMaterializations(mat);
-    }
-    EXPECT_TRUE(provided.satisfies(required));
-    EXPECT_FALSE(required.satisfies(provided));
-}
-
-TEST(PhysPropTest, SatisfiesHandlesSortAndMaterializationTogether) {
-    PhysProp provided(7, SortOrder::ascending);
-    {
-        VarRequirements mat;
-        mat["n"].need_props[LabelId{1}] = {10};
-        provided.setMaterializations(mat);
-    }
-    PhysProp required_asc(7, SortOrder::ascending);
-    {
-        VarRequirements mat;
-        mat["n"].need_props[LabelId{1}] = {10};
-        required_asc.setMaterializations(mat);
-    }
-    EXPECT_TRUE(provided.satisfies(required_asc));
-
-    // Different sort property on the same name → not satisfied.
-    PhysProp required_desc(7, SortOrder::descending);
-    EXPECT_FALSE(provided.satisfies(required_desc));
-}
-
-TEST(PhysPropTest, DumpProducesNonEmptyStringForMaterialized) {
-    PhysProp p;
-    VarRequirements mat;
-    mat["n"].need_labels = true;
-    mat["n"].need_props[LabelId{1}] = {10, 20};
-    p.setMaterializations(mat);
+    EXPECT_TRUE(p.hasOrder());
     std::string s = p.dump();
     EXPECT_NE(s, "any");
-    EXPECT_NE(s.find("n"), std::string::npos);
-    EXPECT_NE(s.find("L"), std::string::npos);
-}
-
-// === RequirementCollector ===
-
-TEST(RequirementCollectorTest, StrongPropertyRefProducesNeedProps) {
-    // Build: BoundPropertyRef{property_name="age", object=VariableRef("n"),
-    //                        candidates=[{label=1, prop=10}]}
-    auto pref = std::make_unique<BoundPropertyRef>();
-    pref->property_name = "age";
-    pref->object = BoundVariableRef("n", BoundType::Vertex());
-    BoundPropertyRef::ResolvedProperty cand;
-    cand.label_id = LabelId{1};
-    cand.prop_id = 10;
-    cand.type = BoundType::Int64();
-    pref->candidates.push_back(cand);
-
-    BoundExpression expr = std::move(pref);
-    VarRequirements reqs;
-    collectExprRequirements(expr, reqs);
-
-    ASSERT_EQ(reqs.count("n"), 1u);
-    EXPECT_FALSE(reqs["n"].need_labels);
-    ASSERT_EQ(reqs["n"].need_props.count(LabelId{1}), 1u);
-    EXPECT_EQ(reqs["n"].need_props[LabelId{1}], (std::set<uint16_t>{10}));
-}
-
-TEST(RequirementCollectorTest, DynamicPropertyRefSetsNeedLabels) {
-    auto dpref = std::make_unique<BoundDynamicPropertyRef>();
-    dpref->object = BoundVariableRef("n", BoundType::Vertex());
-    dpref->property = "name";
-    dpref->result_type = BoundType::Any();
-
-    BoundExpression expr = std::move(dpref);
-    VarRequirements reqs;
-    collectExprRequirements(expr, reqs);
-
-    ASSERT_EQ(reqs.count("n"), 1u);
-    EXPECT_TRUE(reqs["n"].need_labels);
-    EXPECT_TRUE(reqs["n"].need_props.empty());
-}
-
-TEST(RequirementCollectorTest, BinaryOpRecursesIntoBothOperands) {
-    // n.age = 1 OR m.id = 2
-    auto lhs = std::make_unique<BoundPropertyRef>();
-    lhs->property_name = "age";
-    lhs->object = BoundVariableRef("n", BoundType::Vertex());
-    BoundPropertyRef::ResolvedProperty c1;
-    c1.label_id = LabelId{1};
-    c1.prop_id = 10;
-    lhs->candidates.push_back(c1);
-
-    auto rhs = std::make_unique<BoundPropertyRef>();
-    rhs->property_name = "id";
-    rhs->object = BoundVariableRef("m", BoundType::Vertex());
-    BoundPropertyRef::ResolvedProperty c2;
-    c2.label_id = LabelId{2};
-    c2.prop_id = 20;
-    rhs->candidates.push_back(c2);
-
-    auto bin = std::make_unique<BoundBinaryOp>();
-    bin->op = cypher::BinaryOperator::OR;
-    bin->left = std::move(lhs);
-    bin->right = std::move(rhs);
-    BoundExpression expr = std::move(bin);
-
-    VarRequirements reqs;
-    collectExprRequirements(expr, reqs);
-    EXPECT_EQ(reqs.count("n"), 1u);
-    EXPECT_EQ(reqs.count("m"), 1u);
-    EXPECT_EQ(reqs["n"].need_props[LabelId{1}], (std::set<uint16_t>{10}));
-    EXPECT_EQ(reqs["m"].need_props[LabelId{2}], (std::set<uint16_t>{20}));
-}
-
-TEST(RequirementCollectorTest, FilterOpOwnRequirementsExcludeChild) {
-    // Build Filter(predicate=n.age=10) over LabelScan.
-    // The Filter's own requirements should be {n:{age}} — NOT unioned
-    // with the subtree (which would still be {n:{age}} here, but the
-    // point is the collector does not recurse).
-    auto scan = makeLabelScanWithLabel("n", 0, LabelId{1});
-
-    auto pref = std::make_unique<BoundPropertyRef>();
-    pref->property_name = "age";
-    pref->object = BoundVariableRef("n", BoundType::Vertex());
-    BoundPropertyRef::ResolvedProperty cand;
-    cand.label_id = LabelId{1};
-    cand.prop_id = 10;
-    pref->candidates.push_back(cand);
-
-    auto filter = std::make_unique<BoundFilterOp>();
-    filter->predicate = BoundLiteral(true);
-    // Replace predicate with property ref so the collector finds it.
-    {
-        auto bin = std::make_unique<BoundBinaryOp>();
-        bin->op = cypher::BinaryOperator::EQ;
-        bin->left = std::move(pref);
-        bin->right = BoundLiteral(int64_t{10});
-        filter->predicate = std::move(bin);
-    }
-    filter->child = std::move(scan);
-    BoundLogicalOperator op = std::move(filter);
-
-    VarRequirements reqs = collectOpRequirements(op);
-    EXPECT_EQ(reqs.count("n"), 1u);
-    EXPECT_EQ(reqs["n"].need_props[LabelId{1}], (std::set<uint16_t>{10}));
-}
-
-// === Memo group-level requirements ===
-
-TEST(MemoRequirementsTest, CopyInPopulatesRequirementsField) {
-    auto pref = std::make_unique<BoundPropertyRef>();
-    pref->property_name = "age";
-    pref->object = BoundVariableRef("n", BoundType::Vertex());
-    BoundPropertyRef::ResolvedProperty cand;
-    cand.label_id = LabelId{1};
-    cand.prop_id = 10;
-    pref->candidates.push_back(cand);
-
-    auto filter = std::make_unique<BoundFilterOp>();
-    {
-        auto bin = std::make_unique<BoundBinaryOp>();
-        bin->op = cypher::BinaryOperator::EQ;
-        bin->left = std::move(pref);
-        bin->right = BoundLiteral(int64_t{10});
-        filter->predicate = std::move(bin);
-    }
-    filter->child = makeLabelScanWithLabel("n", 0, LabelId{1});
-
-    BoundLogicalOperator op = std::move(filter);
-    Memo memo;
-    GroupId gid = memo.copyIn(op);
-
-    const Group& g = memo.getGroup(gid);
-    EXPECT_TRUE(g.requirementsValid());
-    const auto& reqs = g.requirements();
-    EXPECT_EQ(reqs.count("n"), 1u);
-    EXPECT_EQ(reqs.at("n").need_props.at(LabelId{1}), (std::set<uint16_t>{10}));
-}
-
-// === Enricher enforcer insertion ===
-
-TEST(EnricherEnforcerTest, InsertReturnsInvalidWithoutAnyWinner) {
-    Memo memo;
-    auto scan = makeLabelScanWithLabel("n", 0, LabelId{1});
-    GroupId gid = memo.copyIn(scan);
-
-    VarRequirements reqs;
-    reqs["n"].need_props[LabelId{1}] = {10};
-    // No "any" winner exists yet → enforcer insertion should fail.
-    ExprId eid = memo.insertEnricherEnforcer(gid, reqs);
-    EXPECT_EQ(eid, INVALID_EXPR_ID);
-}
-
-TEST(EnricherEnforcerTest, WinnerIsKeyedByExactRequiredProperty) {
-    Memo memo;
-    auto scan = makeLabelScanWithLabel("n", 0, LabelId{1});
-    GroupId gid = memo.copyIn(scan);
-    Group& g = memo.getGroup(gid);
-
-    // Register two winners: one providing {10} (cost 5) and one providing
-    // {10, 20} (cost 10). A query for {10} should pick the cheaper.
-    PhysProp p1;
-    {
-        VarRequirements m;
-        m["n"].need_props[LabelId{1}] = {10};
-        p1.setMaterializations(m);
-    }
-    g.newWinner(p1, /*plan=*/ExprId{100}, Cost(5.0), /*done=*/true);
-
-    PhysProp p2;
-    {
-        VarRequirements m;
-        m["n"].need_props[LabelId{1}] = {10, 20};
-        p2.setMaterializations(m);
-    }
-    g.newWinner(p2, /*plan=*/ExprId{101}, Cost(10.0), /*done=*/true);
-
-    PhysProp query;
-    {
-        VarRequirements m;
-        m["n"].need_props[LabelId{1}] = {10};
-        query.setMaterializations(m);
-    }
-    Winner* w = g.getWinner(query);
-    ASSERT_NE(w, nullptr);
-    EXPECT_EQ(w->plan(), ExprId{100});
-    EXPECT_EQ(w->cost().value(), 5.0);
-    EXPECT_NE(g.getWinner(p2), nullptr);
-}
-
-// === PhysicalExpr round-trip ===
-
-TEST(PhysicalExprTest, HashAndEqualityIncludeEnricherFields) {
-    PhysicalExpr a;
-    a.tag = PhysicalOpTag::VertexEnrich;
-    a.enrich_variable = "n";
-    a.output_mat["n"].need_props[LabelId{1}] = {10};
-
-    PhysicalExpr b = clonePhysicalExpr(a);
-    EXPECT_EQ(hashPhysicalExpr(a), hashPhysicalExpr(b));
-    EXPECT_TRUE(equalPhysicalExpr(a, b));
-
-    // Different variable → unequal.
-    PhysicalExpr c = clonePhysicalExpr(a);
-    c.enrich_variable = "m";
-    EXPECT_FALSE(equalPhysicalExpr(a, c));
-
-    // Different output materialization → unequal.
-    PhysicalExpr d = clonePhysicalExpr(a);
-    d.output_mat["n"].need_props[LabelId{1}] = {20};
-    EXPECT_FALSE(equalPhysicalExpr(a, d));
+    EXPECT_NE(s.find("creationDate DESC"), std::string::npos);
+    EXPECT_NE(s.find("slot=7 ASC"), std::string::npos);
 }
 
 TEST(PhysicalExprTest, BatchShortestPathIsPartOfCandidateIdentity) {
     PhysicalExpr plain;
     plain.tag = PhysicalOpTag::VarLenExpand;
+    plain.payload = VarLenExpandPayload{/*batch_shortest_path=*/false};
     plain.source = makeLabelScan("a", 0);
 
     PhysicalExpr batched = clonePhysicalExpr(plain);
-    batched.batch_shortest_path = true;
+    batched.payload = VarLenExpandPayload{/*batch_shortest_path=*/true};
 
-    // Two candidates that differ only in the strategy must stay distinct in the
-    // memo (same lesson as the VLE allow-set fields: a bool missing from
-    // hash/eq silently dedups two different execution strategies).
     EXPECT_NE(hashPhysicalExpr(plain), hashPhysicalExpr(batched));
     EXPECT_FALSE(equalPhysicalExpr(plain, batched));
 
     PhysicalExpr copy = clonePhysicalExpr(batched);
     EXPECT_EQ(hashPhysicalExpr(batched), hashPhysicalExpr(copy));
     EXPECT_TRUE(equalPhysicalExpr(batched, copy));
-    EXPECT_TRUE(copy.batch_shortest_path);
+    ASSERT_NE(copy.payloadAs<VarLenExpandPayload>(), nullptr);
+    EXPECT_TRUE(copy.payloadAs<VarLenExpandPayload>()->batch_shortest_path);
 }
 
-TEST(PhysicalExprTest, ClonePreservesEnricherFields) {
-    PhysicalExpr src;
-    src.tag = PhysicalOpTag::EdgeEnrich;
-    src.enrich_variable = "r";
-    src.output_mat["r"].need_labels = true;
-    src.required_input_mat.push_back(VarRequirements{});
+TEST(PhysicalExprTest, TypedPayloadsParticipateInHashEqualityAndClone) {
+    // SortPayload
+    PhysicalExpr sort_full;
+    sort_full.tag = PhysicalOpTag::Sort;
+    sort_full.payload = SortPayload{SortStreamMode::Full, false};
+    sort_full.source = BoundSingletonOp{};
 
-    PhysicalExpr dst = clonePhysicalExpr(src);
-    EXPECT_EQ(dst.tag, PhysicalOpTag::EdgeEnrich);
-    EXPECT_EQ(dst.enrich_variable, "r");
-    EXPECT_TRUE(dst.output_mat.at("r").need_labels);
-    EXPECT_EQ(dst.required_input_mat.size(), 1u);
+    PhysicalExpr sort_stream = clonePhysicalExpr(sort_full);
+    sort_stream.payload = SortPayload{SortStreamMode::FullStreaming, false};
+    EXPECT_NE(hashPhysicalExpr(sort_full), hashPhysicalExpr(sort_stream));
+    EXPECT_FALSE(equalPhysicalExpr(sort_full, sort_stream));
+
+    PhysicalExpr sort_prefix = clonePhysicalExpr(sort_full);
+    sort_prefix.payload = SortPayload{SortStreamMode::PrefixStreaming, true};
+    EXPECT_NE(hashPhysicalExpr(sort_stream), hashPhysicalExpr(sort_prefix));
+    PhysicalExpr sort_prefix_copy = clonePhysicalExpr(sort_prefix);
+    EXPECT_TRUE(equalPhysicalExpr(sort_prefix, sort_prefix_copy));
+    ASSERT_NE(sort_prefix_copy.payloadAs<SortPayload>(), nullptr);
+    EXPECT_EQ(sort_prefix_copy.payloadAs<SortPayload>()->mode, SortStreamMode::PrefixStreaming);
+    EXPECT_TRUE(sort_prefix_copy.payloadAs<SortPayload>()->prefix_unchecked);
+
+    // ExistsProbeDesc
+    PhysicalExpr probe_a;
+    probe_a.tag = PhysicalOpTag::ExistsProbe;
+    probe_a.payload =
+        ExistsProbeDesc{EdgeLabelId{4}, {LabelId{1}, LabelId{2}}, cypher::RelationshipDirection::LEFT_TO_RIGHT};
+    probe_a.source = BoundSingletonOp{};
+
+    PhysicalExpr probe_b = clonePhysicalExpr(probe_a);
+    EXPECT_EQ(hashPhysicalExpr(probe_a), hashPhysicalExpr(probe_b));
+    EXPECT_TRUE(equalPhysicalExpr(probe_a, probe_b));
+
+    probe_b.payload = ExistsProbeDesc{EdgeLabelId{4}, {LabelId{1}}, cypher::RelationshipDirection::LEFT_TO_RIGHT};
+    EXPECT_FALSE(equalPhysicalExpr(probe_a, probe_b));
 }
 
-// === Cost model enricher cases ===
-
-TEST(CostModelTest, EnricherCostProportionalToInputCardinality) {
-    LogProp group_lp;
-    group_lp.cardinality = 100.0;
-    LogProp input_lp;
-    input_lp.cardinality = 100.0;
-
-    Cost vc = findLocalCost(PhysicalOpTag::VertexEnrich, group_lp, {input_lp});
-    Cost ec = findLocalCost(PhysicalOpTag::EdgeEnrich, group_lp, {input_lp});
-    Cost pc = findLocalCost(PhysicalOpTag::PathEnrich, group_lp, {input_lp});
-
-    EXPECT_GT(vc.value(), 0.0);
-    EXPECT_GT(ec.value(), 0.0);
-    EXPECT_GT(pc.value(), 0.0);
-    EXPECT_EQ(vc.value(), ec.value());
-    EXPECT_EQ(ec.value(), pc.value());
-}
-
-// === Phase C — Enricher enforcer end-to-end ===
-
-TEST(EnricherE2ETest, OptimizerEmitsVertexEnrichForPropertyAccess) {
-    // Build: Filter(n.age = 10) → LabelScan(n:Person)
-    //
-    // The Filter's predicate accesses n.age, so Filter's group has
-    // requirements = {n: Person.{age=10}}. The Filter's impl rule
-    // declares required_input_mat[0] = those requirements.
-    //
-    // LabelScan is a topology-stage leaf; its output_mat is empty.
-    // O_INPUTS for Filter should detect the mismatch and insert a
-    // VertexEnrich enforcer in LabelScan's group.
+TEST(CboChosenPlanTest, PropertyAccessDoesNotEmitGhostEnricherNodes) {
+    // Filter(n.age = 10) → LabelScan(n:Person).
+    // Property materialisation is owned exclusively by optimizer/extraction;
+    // CBO emits Filter → LabelScan directly without ghost Enricher markers.
     auto scan = makeLabelScanWithLabel("n", 0, LabelId{1});
 
     auto pref = std::make_unique<BoundPropertyRef>();
@@ -3184,32 +2835,13 @@ TEST(EnricherE2ETest, OptimizerEmitsVertexEnrichForPropertyAccess) {
     QueryOptimizer optimizer;
     auto chosen_plan = optimizer.optimize(plan);
 
-    // The optimizer should have produced a ChosenPlan with a VertexEnrich
-    // node in the LabelScan group's winner chain.
     ASSERT_NE(chosen_plan, nullptr);
     EXPECT_EQ(chosen_plan->tag, PhysicalOpTag::Filter);
     ASSERT_EQ(chosen_plan->children.size(), 1u);
-
-    // The Filter's child should be a VertexPropertyExtract wrapping the LabelScan.
-    // Since the query only needs n.age (not the entire vertex), the optimizer
-    // inserts a flat extractor instead of a heavy VertexEnricher.
-    const ChosenPlan& filter_child = *chosen_plan->children[0];
-    EXPECT_EQ(filter_child.tag, PhysicalOpTag::VertexPropertyExtract);
-    EXPECT_EQ(filter_child.enrich_variable, "n");
-    ASSERT_EQ(filter_child.children.size(), 1u);
-
-    // VertexPropertyExtract's child should be the LabelScan.
-    const ChosenPlan& enrich_child = *filter_child.children[0];
-    EXPECT_EQ(enrich_child.tag, PhysicalOpTag::LabelScan);
+    EXPECT_EQ(chosen_plan->children[0]->tag, PhysicalOpTag::LabelScan);
 }
 
-TEST(EnricherE2ETest, MultiVariableJoinProducesChosenPlan) {
-    // Filter referencing a.p and b.p over CrossJoin(LabelScan(a), LabelScan(b)).
-    // The optimizer must compute per-input materialization requirements (a for
-    // the left child, b for the right child), materialize each side, and still
-    // produce a ChosenPlan. Before the fix the full parent requirement was
-    // pushed into both join inputs and no join winner was registered, so
-    // chosen_plan was null.
+TEST(CboChosenPlanTest, MultiVariableJoinProducesDirectChosenPlan) {
     auto join = std::make_unique<BoundBinaryJoinOp>();
     join->join_type = JoinType::Cross;
     join->left = makeLabelScanWithLabel("a", 0, LabelId{1});
@@ -3246,38 +2878,8 @@ TEST(EnricherE2ETest, MultiVariableJoinProducesChosenPlan) {
 
     ASSERT_NE(chosen_plan, nullptr);
     EXPECT_EQ(chosen_plan->tag, PhysicalOpTag::Filter);
-
-    // Filter's input is the materialized form of the join: a combined
-    // VertexPropertyExtract enforcer carrying BOTH a and b requirements.
     ASSERT_EQ(chosen_plan->children.size(), 1u);
-    const ChosenPlan& materialized = *chosen_plan->children[0];
-    EXPECT_EQ(materialized.tag, PhysicalOpTag::VertexPropertyExtract);
-    EXPECT_TRUE(materialized.enrich_output.count("a"));
-    EXPECT_TRUE(materialized.enrich_output.count("b"));
-
-    // The enforcer wraps the topology-stage CrossProduct.
-    ASSERT_EQ(materialized.children.size(), 1u);
-    EXPECT_EQ(materialized.children[0]->tag, PhysicalOpTag::CrossProduct);
-}
-
-TEST(EnricherE2ETest, NoEnricherWhenNoPropertyAccess) {
-    // Filter(true) → LabelScan: no property access → no Enricher.
-    auto scan = makeLabelScanWithLabel("n", 0, LabelId{1});
-
-    auto filter = std::make_unique<BoundFilterOp>();
-    filter->predicate = BoundLiteral(true);
-    filter->child = std::move(scan);
-
-    BoundLogicalPlan plan;
-    plan.root = BoundLogicalOperator(std::move(filter));
-
-    QueryOptimizer optimizer;
-    auto chosen_plan = optimizer.optimize(plan);
-
-    ASSERT_NE(chosen_plan, nullptr);
-    EXPECT_EQ(chosen_plan->tag, PhysicalOpTag::Filter);
-    ASSERT_EQ(chosen_plan->children.size(), 1u);
-    EXPECT_EQ(chosen_plan->children[0]->tag, PhysicalOpTag::LabelScan);
+    EXPECT_EQ(chosen_plan->children[0]->tag, PhysicalOpTag::CrossProduct);
 }
 
 TEST(PropertyDemandTest, ClassifiesOutputOnlySlotsAboveLimit) {
@@ -3964,7 +3566,9 @@ TEST(ImplRuleTest, VarLenExpandMarksOnlyBoundedShortestPathBatch) {
         auto subs = rule.substitute(expr, memo);
         ASSERT_EQ(subs.size(), 1u);
         EXPECT_EQ(subs[0]->physOp().tag, PhysicalOpTag::VarLenExpand);
-        EXPECT_EQ(subs[0]->physOp().batch_shortest_path, expected);
+        const auto* vp = subs[0]->physOp().payloadAs<VarLenExpandPayload>();
+        ASSERT_NE(vp, nullptr);
+        EXPECT_EQ(vp->batch_shortest_path, expected);
     };
 
     expect_batch(/*shortest=*/true, /*all_shortest=*/false, 3, true);
@@ -4366,8 +3970,7 @@ TEST(ImplIndexProbeRulesTest, EmitPhysicalTagsWithoutChoosingWinners) {
         }
     }
 
-    // R3 for the probe join: two inputs, and the probe input must not demand
-    // materialisation of the property the index range consumes.
+    // R3 for the probe join: two inputs, one candidate per build side.
     ImplIndexProbeJoinRule impl_join;
     auto join_phys = impl_join.substitute(*probe_join, memo);
     ASSERT_EQ(join_phys.size(), 2u) << "which input feeds the hash table is part of the candidate";
@@ -4375,12 +3978,10 @@ TEST(ImplIndexProbeRulesTest, EmitPhysicalTagsWithoutChoosingWinners) {
         ASSERT_TRUE(candidate->isPhysical());
         EXPECT_EQ(candidate->physOp().tag, PhysicalOpTag::IndexProbeJoin);
         ASSERT_EQ(candidate->child_groups.size(), 2u);
-        const auto& reqs = candidate->physOp().required_input_mat;
-        ASSERT_EQ(reqs.size(), 2u);
-        EXPECT_TRUE(reqs[1].empty()) << "probe input reads the index; it must not be enriched";
+        ASSERT_NE(candidate->physOp().payloadAs<HashBuildPayload>(), nullptr);
     }
-    EXPECT_TRUE(join_phys[0]->physOp().build_left);
-    EXPECT_FALSE(join_phys[1]->physOp().build_left);
+    EXPECT_TRUE(join_phys[0]->physOp().payloadAs<HashBuildPayload>()->build_left);
+    EXPECT_FALSE(join_phys[1]->physOp().payloadAs<HashBuildPayload>()->build_left);
 }
 
 TEST(CostModelTest, IndexProbeJoinPricesTheChosenBuildSide) {
@@ -4392,10 +3993,10 @@ TEST(CostModelTest, IndexProbeJoinPricesTheChosenBuildSide) {
     probe.cardinality = 1000.0;
     PhysicalExpr build_anchor;
     build_anchor.tag = PhysicalOpTag::IndexProbeJoin;
-    build_anchor.build_left = true;
+    build_anchor.payload = HashBuildPayload{/*build_left=*/true};
     PhysicalExpr build_probe;
     build_probe.tag = PhysicalOpTag::IndexProbeJoin;
-    build_probe.build_left = false;
+    build_probe.payload = HashBuildPayload{/*build_left=*/false};
     const Cost anchor_build = findLocalCost(PhysicalOpTag::IndexProbeJoin, out, {anchor, probe}, &build_anchor);
     const Cost probe_build = findLocalCost(PhysicalOpTag::IndexProbeJoin, out, {anchor, probe}, &build_probe);
     EXPECT_LT(anchor_build.value(), probe_build.value()) << "the smaller side must be the build side";
@@ -4410,7 +4011,7 @@ TEST(CostModelTest, IndexProbeJoinRejectsOverBudgetBuildSide) {
     small.cardinality = 10.0;
     PhysicalExpr build_huge;
     build_huge.tag = PhysicalOpTag::IndexProbeJoin;
-    build_huge.build_left = true;
+    build_huge.payload = HashBuildPayload{/*build_left=*/true};
     // Budget feasibility makes the over-budget build side unreachable, so a
     // large anchor can never crash the runtime operator (regression: a 3M-row
     // Message scan was chosen as the build side and the query errored).
@@ -5450,8 +5051,10 @@ TEST(ImplRuleTest, HashJoinProducesBothBuildSides) {
     auto subs = rule.substitute(expr, memo);
     ASSERT_EQ(subs.size(), 2u) << "build side is part of the candidate";
     EXPECT_EQ(subs[0]->physOp().tag, PhysicalOpTag::HashJoin);
-    EXPECT_FALSE(subs[0]->physOp().build_left);
-    EXPECT_TRUE(subs[1]->physOp().build_left);
+    ASSERT_NE(subs[0]->physOp().payloadAs<HashBuildPayload>(), nullptr);
+    ASSERT_NE(subs[1]->physOp().payloadAs<HashBuildPayload>(), nullptr);
+    EXPECT_FALSE(subs[0]->physOp().payloadAs<HashBuildPayload>()->build_left);
+    EXPECT_TRUE(subs[1]->physOp().payloadAs<HashBuildPayload>()->build_left);
     EXPECT_NE(hashPhysicalExpr(subs[0]->physOp()), hashPhysicalExpr(subs[1]->physOp()));
 }
 
@@ -5468,10 +5071,10 @@ TEST(CostModelTest, HashJoinPricesBuildSideAndBudget) {
 
     PhysicalExpr build_left;
     build_left.tag = PhysicalOpTag::HashJoin;
-    build_left.build_left = true;
+    build_left.payload = HashBuildPayload{/*build_left=*/true};
     PhysicalExpr build_right;
     build_right.tag = PhysicalOpTag::HashJoin;
-    build_right.build_left = false;
+    build_right.payload = HashBuildPayload{/*build_left=*/false};
 
     const Cost left = findLocalCost(PhysicalOpTag::HashJoin, group_lp, {small, large}, &build_left);
     const Cost right = findLocalCost(PhysicalOpTag::HashJoin, group_lp, {small, large}, &build_right);
@@ -6608,7 +6211,8 @@ TEST(ImplRuleTest, SortEmitsStreamingCandidateForUnambiguousKeys) {
     size_t streaming = 0;
     for (const auto& candidate : candidates) {
         ASSERT_TRUE(candidate->isPhysical());
-        streaming += candidate->physOp().sort_streaming ? 1 : 0;
+        const auto* sp = candidate->physOp().payloadAs<SortPayload>();
+        streaming += (sp != nullptr && sp->mode == SortStreamMode::FullStreaming) ? 1 : 0;
     }
     EXPECT_EQ(streaming, 1u);
 }
@@ -6631,7 +6235,7 @@ TEST(PhysicalPropertiesTest, HashJoinPropagatesOrderToProbeSide) {
 
     PhysicalExpr hash_join;
     hash_join.tag = PhysicalOpTag::HashJoin;
-    hash_join.build_left = false;
+    hash_join.payload = HashBuildPayload{/*build_left=*/false};
     auto left = PhysicalProperties::inputReqdProp(hash_join, required, 0, input_lp, memo);
     EXPECT_TRUE(left.possible);
     EXPECT_EQ(left.order.size(), 1u);
@@ -6639,7 +6243,7 @@ TEST(PhysicalPropertiesTest, HashJoinPropagatesOrderToProbeSide) {
     EXPECT_TRUE(right.possible);
     EXPECT_TRUE(right.order.empty());
 
-    hash_join.build_left = true;
+    hash_join.payload = HashBuildPayload{/*build_left=*/true};
     auto build_left = PhysicalProperties::inputReqdProp(hash_join, required, 0, input_lp, memo);
     EXPECT_TRUE(build_left.possible);
     EXPECT_TRUE(build_left.order.empty());
@@ -10397,48 +10001,6 @@ TEST(OptimizerCorrectnessRegressionTest, OInputsTaskPrunesWhenTotalCostExceedsUp
     EXPECT_EQ(memo.contexts().size(), contexts_before);
 }
 
-TEST(OptimizerCorrectnessRegressionTest, CreateGroupWithExprPopulatesRequirements) {
-    auto schema = std::make_shared<GraphSchema>();
-    LabelDef person;
-    person.id = LabelId{1};
-    person.name = "Person";
-    PropertyDef age_prop;
-    age_prop.id = 1;
-    age_prop.name = "age";
-    age_prop.type = PropertyType::INT64;
-    person.properties.push_back(age_prop);
-    schema->labels[person.id] = person;
-    catalog::Catalog cat;
-    cat.load(schema);
-
-    Memo memo;
-    memo.setCatalog(&cat);
-    BoundLogicalOperator scan = makeLabelScan("n", 0);
-    GroupId scan_gid = memo.copyIn(scan);
-
-    auto prop_ref = std::make_unique<BoundPropertyRef>();
-    prop_ref->property_name = "age";
-    prop_ref->object = BoundColumnRef(0, BoundType::Vertex(), "n");
-    prop_ref->candidates.push_back(BoundPropertyRef::ResolvedProperty{LabelId{1}, 1, BoundType::Int64()});
-    prop_ref->result_type = BoundType::Int64();
-
-    auto cmp = std::make_unique<BoundBinaryOp>();
-    cmp->op = cypher::BinaryOperator::GT;
-    cmp->left = std::move(prop_ref);
-    cmp->right = BoundLiteral(int64_t{18});
-    cmp->result_type = BoundType::Bool();
-
-    auto filter = std::make_unique<BoundFilterOp>();
-    filter->predicate = std::move(cmp);
-
-    GroupExpr* filter_ge = memo.createGroupWithExpr(BoundLogicalOperator(std::move(filter)), {scan_gid});
-    ASSERT_NE(filter_ge, nullptr);
-    const Group& filter_group = memo.getGroup(filter_ge->group_id);
-    EXPECT_TRUE(filter_group.requirementsValid());
-    ASSERT_TRUE(filter_group.requirements().contains("n"));
-    EXPECT_TRUE(filter_group.requirements().at("n").need_props.contains(LabelId{1}));
-}
-
 // ============================================================================
 // LogicalOpRegistryTest — Issue #293 descriptor table & decoupling tests
 // ============================================================================
@@ -10459,7 +10021,6 @@ TEST(LogicalOpRegistryTest, EveryVariantAlternativeHasCompleteBijectiveDescripto
         EXPECT_NE(desc.hash_payload, nullptr);
         EXPECT_NE(desc.derive_log_prop, nullptr);
         EXPECT_NE(desc.derive_candidate_cardinality, nullptr);
-        EXPECT_NE(desc.collect_requirements, nullptr);
 
         EXPECT_EQ(nodeTypeFromVariantIndex(i), desc.node_type);
         EXPECT_EQ(logicalOpDescriptorForType(desc.node_type), &desc);
@@ -10521,4 +10082,495 @@ TEST(LogicalOpRegistryTest, ExtractAndAttachChildrenRoundTripAcrossShapes) {
     ASSERT_TRUE(pj_rebuilt && *pj_rebuilt);
     EXPECT_EQ(std::get<BoundLabelScanOp>((*pj_rebuilt)->anchor).variable, "src");
     EXPECT_EQ((*pj_rebuilt)->probe.index_id, 42u);
+}
+
+// ============================================================================
+// PhysicalOpRegistryTest — Issue #457 physical model descriptor & hook tests
+// ============================================================================
+
+TEST(PhysicalOpRegistryTest, EveryTagHasCompleteUniqueDescriptor) {
+    auto descriptors = allPhysicalOpDescriptors();
+    ASSERT_EQ(descriptors.size(), kPhysicalOpTagCount);
+    std::set<std::string> seen_names;
+    for (size_t i = 0; i < descriptors.size(); ++i) {
+        const PhysicalOpDescriptor& desc = descriptors[i];
+        const auto expected_tag = static_cast<PhysicalOpTag>(i);
+        EXPECT_EQ(desc.tag, expected_tag);
+        ASSERT_NE(desc.name, nullptr);
+        EXPECT_FALSE(std::string(desc.name).empty());
+        EXPECT_TRUE(seen_names.insert(desc.name).second) << "duplicate PhysicalOpDescriptor name: " << desc.name;
+        EXPECT_NE(desc.find_local_cost, nullptr) << desc.name;
+        EXPECT_NE(desc.input_reqd_prop, nullptr) << desc.name;
+        EXPECT_NE(desc.find_phys_prop, nullptr) << desc.name;
+        EXPECT_EQ(&physicalOpDescriptor(expected_tag), &desc);
+        EXPECT_STREQ(physicalOpTagName(expected_tag), desc.name);
+    }
+
+    // Specialized hooks registered on LeftJoin and Sort.
+    EXPECT_NE(physicalOpDescriptor(PhysicalOpTag::LeftJoin).adjust_child_cost, nullptr);
+    const auto& sort_desc = physicalOpDescriptor(PhysicalOpTag::Sort);
+    EXPECT_NE(sort_desc.has_child_cost_discount, nullptr);
+    EXPECT_NE(sort_desc.adjust_child_cost, nullptr);
+    EXPECT_NE(sort_desc.post_extract, nullptr);
+}
+
+TEST(PhysicalOpRegistryTest, LeftJoinAndSortDescriptorHooksAdjustChildCosts) {
+    // 1. Correlated LeftJoin multiplies right child cost by left rows.
+    Memo memo;
+    BoundLogicalOperator left_op = makeLabelScan("l", 0);
+    GroupId left_gid = memo.copyIn(left_op);
+    BoundLogicalOperator corr_op = BoundCorrelatedSourceOp{};
+    GroupId right_gid = memo.copyIn(corr_op);
+
+    auto lj_op = std::make_unique<BoundLeftJoinOp>();
+    GroupExpr* lj_ge = memo.createGroupWithExpr(BoundLogicalOperator(std::move(lj_op)), {left_gid, right_gid});
+    ASSERT_NE(lj_ge, nullptr);
+
+    PhysicalExpr lj_phys;
+    lj_phys.tag = PhysicalOpTag::LeftJoin;
+    lj_phys.source = BoundSingletonOp{};
+    LogProp left_lp;
+    left_lp.cardinality = 50.0;
+    LogProp right_lp;
+    right_lp.cardinality = 10.0;
+    std::vector<LogProp> lps = {left_lp, right_lp};
+    std::vector<double> cards = {50.0, 10.0};
+    ChildCostAdjustContext lj_ctx{lj_phys, *lj_ge, lps, cards, memo};
+
+    const auto& lj_desc = physicalOpDescriptor(PhysicalOpTag::LeftJoin);
+    ASSERT_NE(lj_desc.adjust_child_cost, nullptr);
+    EXPECT_DOUBLE_EQ(lj_desc.adjust_child_cost(lj_ctx, 0, Cost(20.0), 50.0).value(), 20.0);
+    EXPECT_DOUBLE_EQ(lj_desc.adjust_child_cost(lj_ctx, 1, Cost(10.0), 10.0).value(), 500.0);
+
+    // 2. PrefixStreaming TopN Sort discounts ordered child cost by capacity / out_card.
+    auto sort_op = std::make_unique<BoundSortOp>();
+    sort_op->top_n = BoundSortOp::TopNWindow{20, 0};
+    PhysicalExpr sort_phys;
+    sort_phys.tag = PhysicalOpTag::Sort;
+    sort_phys.payload = SortPayload{SortStreamMode::PrefixStreaming, false};
+    sort_phys.source = BoundLogicalOperator(std::move(sort_op));
+
+    const auto& sort_desc = physicalOpDescriptor(PhysicalOpTag::Sort);
+    ASSERT_NE(sort_desc.has_child_cost_discount, nullptr);
+    EXPECT_TRUE(sort_desc.has_child_cost_discount(sort_phys));
+    ChildCostAdjustContext sort_ctx{sort_phys, *lj_ge, lps, cards, memo};
+    EXPECT_DOUBLE_EQ(sort_desc.adjust_child_cost(sort_ctx, 0, Cost(1000.0), 200.0).value(), 100.0);
+}
+
+TEST(PhysicalOpRegistryTest, SortPostExtractHookUpgradesPayloadMode) {
+    Memo memo;
+    auto sort = std::make_unique<BoundSortOp>();
+    BoundSortOp::SortItem item1;
+    item1.expr = BoundExpression(BoundColumnRef(0, BoundType::Int64(), "k1", 1));
+    item1.direction = cypher::OrderBy::Direction::ASC;
+    BoundSortOp::SortItem item2;
+    item2.expr = BoundExpression(BoundColumnRef(1, BoundType::Int64(), "k2", 2));
+    item2.direction = cypher::OrderBy::Direction::DESC;
+    sort->items.push_back(std::move(item1));
+    sort->items.push_back(std::move(item2));
+    sort->top_n = BoundSortOp::TopNWindow{10, 0};
+
+    // Prefix match -> upgrades SortPayload::mode to PrefixStreaming.
+    ChosenPlan plan;
+    plan.tag = PhysicalOpTag::Sort;
+    plan.payload = SortPayload{SortStreamMode::Full, false};
+    plan.op = BoundLogicalOperator(std::move(sort));
+    auto child = std::make_unique<ChosenPlan>();
+    child->provided_order = {OrderKey::column(1, true)};
+    plan.children.push_back(std::move(child));
+
+    const auto& sort_desc = physicalOpDescriptor(PhysicalOpTag::Sort);
+    ASSERT_NE(sort_desc.post_extract, nullptr);
+    sort_desc.post_extract(plan, memo);
+    ASSERT_NE(plan.payloadAs<SortPayload>(), nullptr);
+    EXPECT_EQ(plan.payloadAs<SortPayload>()->mode, SortStreamMode::PrefixStreaming);
+
+    // Full key match -> upgrades SortPayload::mode to FullStreaming.
+    plan.payload = SortPayload{SortStreamMode::Full, false};
+    plan.children[0]->provided_order = {OrderKey::column(1, true), OrderKey::column(2, false)};
+    sort_desc.post_extract(plan, memo);
+    EXPECT_EQ(plan.payloadAs<SortPayload>()->mode, SortStreamMode::FullStreaming);
+}
+
+// ============================================================================
+// CascadesCoreTest — Issue #458 state machine, searchCircle, Bindery,
+// rule subsumption, and hardened mergeGroups tests
+// ============================================================================
+
+TEST(CascadesCoreTest, SearchCircleMemoizesFailureAndRetriesOnLooserBound) {
+    // LabelScan has default cardinality 1000. Optimizing under UB=100 fails
+    // and records a done null-plan winner with bound 100.
+    // 1) A second request with UB=50 (tighter) must terminate immediately via
+    //    Case (1) without enqueuing CostContextTask.
+    // 2) A third request with UB=2000 (looser) triggers Case (4), re-costs,
+    //    and finds the LabelScan winner.
+    Memo memo;
+    RuleSet rules;
+    rules.addRule(std::make_unique<ImplLabelScanRule>());
+
+    BoundLogicalOperator scan = makeLabelScanWithLabel("n", 0, LabelId{1});
+    GroupId gid = memo.copyIn(scan);
+
+    auto run_to_completion = [&](int ctx_id) {
+        TaskQueue queue;
+        queue.push(std::make_unique<OGroupTask>(gid, ctx_id, /*last=*/true));
+        int steps = 0;
+        while (!queue.empty() && ++steps < 128)
+            queue.pop()->perform(memo, rules, queue);
+        return steps;
+    };
+
+    // 1. Tight UB=100 -> fails cleanly and records done failure winner.
+    int tight_ctx = memo.addContext(Context(PhysProp{}, Cost(100.0)));
+    run_to_completion(tight_ctx);
+    Winner* after_tight = memo.getGroup(gid).getWinner(PhysProp{});
+    ASSERT_NE(after_tight, nullptr);
+    EXPECT_TRUE(after_tight->done());
+    EXPECT_EQ(after_tight->plan(), INVALID_EXPR_ID);
+    EXPECT_DOUBLE_EQ(after_tight->cost().value(), 100.0);
+
+    // 2. Even tighter UB=50 -> Case (1) O(1) prune: exactly 1 task popped (no CostContextTask).
+    int tighter_ctx = memo.addContext(Context(PhysProp{}, Cost(50.0)));
+    EXPECT_EQ(run_to_completion(tighter_ctx), 1);
+
+    // 3. Looser UB=5000 -> Case (4) retries and finds LabelScan (cost 1000).
+    int loose_ctx = memo.addContext(Context(PhysProp{}, Cost(5000.0)));
+    EXPECT_GT(run_to_completion(loose_ctx), 1);
+    Winner* after_loose = memo.getGroup(gid).getWinner(PhysProp{});
+    ASSERT_NE(after_loose, nullptr);
+    EXPECT_TRUE(after_loose->done());
+    EXPECT_NE(after_loose->plan(), INVALID_EXPR_ID);
+    EXPECT_DOUBLE_EQ(after_loose->cost().value(), 1000.0);
+
+    // 4. Subsequent request with UB=2000 >= 1000 -> Case (2) O(1) reuse (1 step).
+    int reuse_ctx = memo.addContext(Context(PhysProp{}, Cost(2000.0)));
+    EXPECT_EQ(run_to_completion(reuse_ctx), 1);
+}
+
+TEST(CascadesCoreTest, PatternNodeWildcardIsDistinctFromLiteralSingleton) {
+    Memo memo;
+    BoundLogicalOperator scan_op = makeLabelScan("n", 0);
+    GroupId scan_gid = memo.copyIn(scan_op);
+    BoundLogicalOperator singleton_op = BoundSingletonOp{};
+    GroupId singleton_gid = memo.copyIn(singleton_op);
+
+    auto make_filter = [&](GroupId child_gid) {
+        auto f = std::make_unique<BoundFilterOp>();
+        f->predicate = BoundLiteral(true);
+        return memo.createGroupWithExpr(BoundLogicalOperator(std::move(f)), {child_gid});
+    };
+
+    GroupExpr* filter_over_scan = make_filter(scan_gid);
+    GroupExpr* filter_over_singleton = make_filter(singleton_gid);
+
+    // Pattern requiring a literal Singleton child must NOT match Filter(LabelScan).
+    PatternNode literal_singleton_pattern{OptNodeType::Filter, {PatternNode{OptNodeType::Singleton, {}}}};
+    EXPECT_FALSE(literal_singleton_pattern.children[0].isWildcard());
+    {
+        Bindery b1(*filter_over_scan, literal_singleton_pattern, memo);
+        EXPECT_FALSE(b1.advance());
+        Bindery b2(*filter_over_singleton, literal_singleton_pattern, memo);
+        ASSERT_TRUE(b2.advance());
+        EXPECT_EQ(b2.current().children[0].expr_id, memo.getGroup(singleton_gid).logical_exprs.front());
+        EXPECT_FALSE(b2.advance());
+    }
+
+    // Wildcard pattern (both PatternNode::wildcard() and `{}`) matches BOTH.
+    PatternNode wildcard_pattern{OptNodeType::Filter, {PatternNode::wildcard()}};
+    EXPECT_TRUE(wildcard_pattern.children[0].isWildcard());
+    {
+        Bindery b1(*filter_over_scan, wildcard_pattern, memo);
+        ASSERT_TRUE(b1.advance());
+        EXPECT_TRUE(b1.current().children[0].isWildcard());
+        EXPECT_EQ(b1.current().children[0].group_id, scan_gid);
+        EXPECT_FALSE(b1.advance());
+
+        Bindery b2(*filter_over_singleton, wildcard_pattern, memo);
+        ASSERT_TRUE(b2.advance());
+        EXPECT_TRUE(b2.current().children[0].isWildcard());
+        EXPECT_EQ(b2.current().children[0].group_id, singleton_gid);
+        EXPECT_FALSE(b2.advance());
+    }
+}
+
+TEST(CascadesCoreTest, BinderyEnumeratesCartesianProductAndThreeTableJoinTrees) {
+    // (A ⋈ B) ⋈ C with JoinCommute + JoinAssociate must explore child group
+    // (A ⋈ B) first (producing B ⋈ A), then Bindery binds BOTH (A ⋈ B) and
+    // (B ⋈ A) in JoinAssociate, generating all 12 distinct 3-table join trees.
+    auto inner = std::make_unique<BoundBinaryJoinOp>();
+    inner->join_type = JoinType::Cross;
+    inner->left = makeLabelScanWithLabel("a", 0, LabelId{1});
+    inner->right = makeLabelScanWithLabel("b", 1, LabelId{2});
+
+    auto outer = std::make_unique<BoundBinaryJoinOp>();
+    outer->join_type = JoinType::Cross;
+    outer->left = BoundLogicalOperator(std::move(inner));
+    outer->right = makeLabelScanWithLabel("c", 2, LabelId{3});
+    BoundLogicalOperator root(std::move(outer));
+
+    Memo memo;
+    memo.setCommuteSafe(true);
+    GroupId root_gid = memo.copyIn(root);
+
+    RuleSet rules;
+    rules.addRule(std::make_unique<JoinCommuteRule>());
+    rules.addRule(std::make_unique<JoinAssociateRule>());
+
+    int root_ctx = memo.addContext(Context(PhysProp{}, Cost::infinity()));
+    TaskQueue queue;
+    queue.push(std::make_unique<OGroupTask>(root_gid, root_ctx, /*last=*/true));
+    int steps = 0;
+    while (!queue.empty() && ++steps < 2000)
+        queue.pop()->perform(memo, rules, queue);
+    ASSERT_LT(steps, 2000) << "3-table join exploration must terminate cleanly";
+
+    // Enumerate every distinct binary tree shape rooted at root_gid.
+    std::function<std::set<std::string>(GroupId)> collectTrees = [&](GroupId gid) -> std::set<std::string> {
+        std::set<std::string> trees;
+        const Group& g = memo.getGroup(gid);
+        for (ExprId eid : g.logical_exprs) {
+            const GroupExpr& e = memo.getExpr(eid);
+            if (e.dead)
+                continue;
+            if (const auto* scan = std::get_if<BoundLabelScanOp>(&e.op)) {
+                trees.insert(scan->variable);
+            } else if (std::holds_alternative<std::unique_ptr<BoundBinaryJoinOp>>(e.op) && e.child_groups.size() == 2) {
+                auto left_trees = collectTrees(e.child_groups[0]);
+                auto right_trees = collectTrees(e.child_groups[1]);
+                for (const auto& lt : left_trees) {
+                    for (const auto& rt : right_trees) {
+                        trees.insert("(" + lt + "," + rt + ")");
+                    }
+                }
+            }
+        }
+        return trees;
+    };
+
+    const auto trees = collectTrees(root_gid);
+    // 3 tables have 2 * C_2 * 3! / 2 = 12 distinct ordered binary join trees.
+    EXPECT_EQ(trees.size(), 12u);
+    EXPECT_TRUE(trees.contains("((a,b),c)"));
+    EXPECT_TRUE(trees.contains("((b,a),c)"));
+    EXPECT_TRUE(trees.contains("(a,(b,c))"));
+    EXPECT_TRUE(trees.contains("(b,(a,c))"));
+    EXPECT_TRUE(trees.contains("(c,(a,b))"));
+    EXPECT_TRUE(trees.contains("((b,c),a)"));
+    EXPECT_TRUE(trees.contains("((a,c),b)"));
+}
+
+TEST(CascadesCoreTest, RuleSubsumptionMaskSuppressesReverseCommuteAndResolvesAnyOrder) {
+    // Test both registration orders: JoinCommute before/after JoinAssociate.
+    RuleSet rules;
+    rules.addRule(std::make_unique<JoinAssociateRule>());
+    rules.addRule(std::make_unique<JoinCommuteRule>());
+
+    const int assoc_idx = rules.rules()[0]->index();
+    const int commute_idx = rules.rules()[1]->index();
+    EXPECT_TRUE(rules.rules()[commute_idx]->subsumedMask().test(static_cast<size_t>(commute_idx)));
+    EXPECT_FALSE(rules.rules()[commute_idx]->subsumedMask().test(static_cast<size_t>(assoc_idx)));
+
+    // Apply JoinCommute on Join(A, B) -> newly inserted Join(B, A) must have
+    // JoinCommute pre-suppressed in its rule_mask while JoinAssociate stays enabled.
+    auto join = std::make_unique<BoundBinaryJoinOp>();
+    join->join_type = JoinType::Cross;
+    join->left = makeLabelScanWithLabel("a", 0, LabelId{1});
+    join->right = makeLabelScanWithLabel("b", 1, LabelId{2});
+    BoundLogicalOperator root(std::move(join));
+
+    Memo memo;
+    memo.setCommuteSafe(true);
+    GroupId gid = memo.copyIn(root);
+    ExprId orig_eid = memo.getGroup(gid).logical_exprs.front();
+
+    TaskQueue queue;
+    ApplyRuleTask task(commute_idx, orig_eid, /*explore=*/true, /*context_id=*/0, /*last=*/true);
+    task.perform(memo, rules, queue);
+
+    ASSERT_EQ(memo.getGroup(gid).logical_exprs.size(), 2u);
+    ExprId swapped_eid = memo.getGroup(gid).logical_exprs[1];
+    const GroupExpr& swapped = memo.getExpr(swapped_eid);
+    EXPECT_FALSE(swapped.canFire(commute_idx)) << "subsumption mask must suppress immediate reverse JoinCommute";
+    EXPECT_TRUE(swapped.canFire(assoc_idx)) << "JoinAssociate must stay enabled for N>=4 completeness";
+}
+
+TEST(CascadesCoreTest, MergeGroupsUnionFindRoutesInFlightTasksAndCascadesParentMerges) {
+    Memo memo;
+    BoundLogicalOperator s1 = makeLabelScanWithLabel("a", 0, LabelId{1});
+    BoundLogicalOperator s2 = makeLabelScanWithLabel("b", 1, LabelId{2});
+    GroupId g1 = memo.copyIn(s1);
+    GroupId g2 = memo.copyIn(s2);
+
+    // Build two identical 2-level parent chains above g1 and g2:
+    //   GP1: Limit(10, P1) where P1 = Filter(true, g1)
+    //   GP2: Limit(10, P2) where P2 = Filter(true, g2)
+    auto make_filter_group = [&](GroupId child) {
+        auto f = std::make_unique<BoundFilterOp>();
+        f->predicate = BoundLiteral(true);
+        return memo.createGroupWithExpr(BoundLogicalOperator(std::move(f)), {child})->group_id;
+    };
+    auto make_limit_group = [&](GroupId child) {
+        auto lim = std::make_unique<BoundLimitOp>();
+        lim->constant = 10;
+        return memo.createGroupWithExpr(BoundLogicalOperator(std::move(lim)), {child})->group_id;
+    };
+    GroupId p1 = make_filter_group(g1);
+    GroupId p2 = make_filter_group(g2);
+    GroupId gp1 = make_limit_group(p1);
+    GroupId gp2 = make_limit_group(p2);
+    ASSERT_NE(p1, p2);
+    ASSERT_NE(gp1, gp2);
+
+    // Queue an in-flight OGroupTask referencing the soon-to-be-merged group gp2!
+    RuleSet rules;
+    rules.addRule(std::make_unique<ImplLabelScanRule>());
+    rules.addRule(std::make_unique<ImplFilterRule>());
+    rules.addRule(std::make_unique<ImplLimitRule>());
+    int ctx_id = memo.addContext(Context(PhysProp{}, Cost::infinity()));
+    TaskQueue queue;
+    queue.push(std::make_unique<OGroupTask>(gp2, ctx_id, /*last=*/true));
+
+    // Single mergeGroups(g1, g2) must cascade to P1<-P2 AND GP1<-GP2!
+    GroupId survivor = memo.mergeGroups(g1, g2);
+    EXPECT_EQ(survivor, g1);
+    EXPECT_EQ(memo.resolveGroup(g2), g1);
+    EXPECT_EQ(memo.resolveGroup(p2), p1);
+    EXPECT_EQ(memo.resolveGroup(gp2), gp1);
+    EXPECT_EQ(memo.getGroup(p1).logical_exprs.size(), 1u) << "cascading dedup must not leave duplicate Filters";
+    EXPECT_EQ(memo.getGroup(gp1).logical_exprs.size(), 1u) << "cascading dedup must not leave duplicate Limits";
+
+    // Drain the in-flight OGroupTask(gp2): union-find must route it to gp1 and
+    // produce a complete done ChosenPlan without finalizeWinners().
+    int steps = 0;
+    while (!queue.empty() && ++steps < 256)
+        queue.pop()->perform(memo, rules, queue);
+    ASSERT_LT(steps, 256);
+
+    auto chosen = memo.extractChosen(gp2, PhysProp{});
+    ASSERT_NE(chosen, nullptr);
+    EXPECT_EQ(chosen->tag, PhysicalOpTag::Limit);
+    ASSERT_EQ(chosen->children.size(), 1u);
+    EXPECT_EQ(chosen->children[0]->tag, PhysicalOpTag::Filter);
+    ASSERT_EQ(chosen->children[0]->children.size(), 1u);
+    EXPECT_EQ(chosen->children[0]->children[0]->tag, PhysicalOpTag::LabelScan);
+}
+
+TEST(CascadesCoreTest, IncrementalBuildEnumeratesLateArrivingLogicalExpr) {
+    // Optimize a group containing only a plain LabelScan (cost 1000).
+    // Then insert a selective IndexScan into the same group and re-run OGroupTask:
+    // built_logical_count < logical_exprs.size() must trigger incremental build
+    // and upgrade the winner to IndexScan.
+    Memo memo;
+    RuleSet rules;
+    rules.addRule(std::make_unique<ImplLabelScanRule>());
+    rules.addRule(std::make_unique<ImplIndexScanRule>());
+
+    BoundLogicalOperator scan = makeLabelScanWithLabel("n", 0, LabelId{1});
+    GroupId gid = memo.copyIn(scan);
+
+    auto run_opt = [&](int ctx_id) {
+        TaskQueue queue;
+        queue.push(std::make_unique<OGroupTask>(gid, ctx_id, /*last=*/true));
+        int steps = 0;
+        while (!queue.empty() && ++steps < 128)
+            queue.pop()->perform(memo, rules, queue);
+    };
+
+    int ctx1 = memo.addContext(Context(PhysProp{}, Cost::infinity()));
+    run_opt(ctx1);
+    auto chosen1 = memo.extractChosen(gid, PhysProp{});
+    ASSERT_NE(chosen1, nullptr);
+    EXPECT_EQ(chosen1->tag, PhysicalOpTag::LabelScan);
+
+    // Late-arriving logical expression (as happens after mergeGroups or a
+    // parent rule rewriting into an already-built group).
+    BoundLabelScanOp idx_scan;
+    idx_scan.variable = "n";
+    idx_scan.slot_id = 0;
+    idx_scan.label_ids = {LabelId{1}};
+    idx_scan.index_scan = true;
+    idx_scan.index_id = 7;
+    idx_scan.index_eq_values.push_back(int64_t{42});
+    memo.insertExpr(std::make_unique<GroupExpr>(INVALID_EXPR_ID, gid, BoundLogicalOperator(std::move(idx_scan)),
+                                                std::vector<GroupId>{}),
+                    gid);
+    EXPECT_TRUE(memo.getGroup(gid).needsBuild());
+
+    int ctx2 = memo.addContext(Context(PhysProp{}, Cost::infinity()));
+    run_opt(ctx2);
+    EXPECT_FALSE(memo.getGroup(gid).needsBuild());
+
+    auto chosen2 = memo.extractChosen(gid, PhysProp{});
+    ASSERT_NE(chosen2, nullptr);
+    EXPECT_EQ(chosen2->tag, PhysicalOpTag::IndexScan);
+}
+
+TEST(CascadesCoreTest, OInputsTaskUsesSearchCircleToPruneChildWithoutNewContext) {
+    // Child group already has a done winner costing 500 (or failed at bound 500).
+    // Parent Filter with UB=400 must prune immediately via child's searchCircle
+    // Case (1) without allocating a child Context or pushing OGroupTask.
+    Memo memo;
+    BoundLogicalOperator scan = makeLabelScanWithLabel("n", 0, LabelId{1});
+    GroupId child_gid = memo.copyIn(scan);
+    memo.getGroup(child_gid).newWinner(PhysProp{}, INVALID_EXPR_ID, Cost(500.0), /*done=*/true);
+
+    auto filter = std::make_unique<BoundFilterOp>();
+    filter->predicate = BoundLiteral(true);
+    GroupId parent_gid = memo.createGroupWithExpr(BoundLogicalOperator(std::move(filter)), {child_gid})->group_id;
+
+    auto phys = std::make_unique<PhysicalExpr>();
+    phys->tag = PhysicalOpTag::Filter;
+    auto src = std::make_unique<BoundFilterOp>();
+    src->predicate = BoundLiteral(true);
+    phys->source = BoundLogicalOperator(std::move(src));
+    ExprId pid = memo.insertPhysExpr(std::make_unique<GroupExpr>(INVALID_EXPR_ID, parent_gid, std::move(phys),
+                                                                 std::vector<GroupId>{child_gid}),
+                                     parent_gid)
+                     ->id;
+
+    int parent_ctx = memo.addContext(Context(PhysProp{}, Cost(400.0)));
+    const size_t contexts_before = memo.contexts().size();
+
+    RuleSet rules;
+    TaskQueue queue;
+    OInputsTask task(pid, parent_ctx, /*last=*/true);
+    task.perform(memo, rules, queue);
+
+    EXPECT_TRUE(queue.empty()) << "Case (1) child failure must prune without pushing child OGroupTask";
+    EXPECT_EQ(memo.contexts().size(), contexts_before);
+}
+
+TEST(CascadesCoreTest, BinderyEnumeratesMultiBranchCartesianProduct) {
+    // Root BinaryJoin whose left group has 2 LabelScans and right group has 3
+    // LabelScans. A 2-branch pattern Join(LabelScan, LabelScan) must yield
+    // 2 x 3 = 6 distinct (left_eid, right_eid) pairs.
+    Memo memo;
+    GroupId left_gid = memo.createGroupWithExpr(makeLabelScanWithLabel("a0", 0, LabelId{1}), {})->group_id;
+    memo.insertExpr(std::make_unique<GroupExpr>(INVALID_EXPR_ID, left_gid, makeLabelScanWithLabel("a1", 0, LabelId{2}),
+                                                std::vector<GroupId>{}),
+                    left_gid);
+
+    GroupId right_gid = memo.createGroupWithExpr(makeLabelScanWithLabel("b0", 1, LabelId{3}), {})->group_id;
+    memo.insertExpr(std::make_unique<GroupExpr>(INVALID_EXPR_ID, right_gid, makeLabelScanWithLabel("b1", 1, LabelId{4}),
+                                                std::vector<GroupId>{}),
+                    right_gid);
+    memo.insertExpr(std::make_unique<GroupExpr>(INVALID_EXPR_ID, right_gid, makeLabelScanWithLabel("b2", 1, LabelId{5}),
+                                                std::vector<GroupId>{}),
+                    right_gid);
+
+    auto join = std::make_unique<BoundBinaryJoinOp>();
+    join->join_type = JoinType::Cross;
+    GroupExpr* root =
+        memo.createGroupWithExpr(BoundLogicalOperator(std::move(join)), std::vector<GroupId>{left_gid, right_gid});
+
+    PatternNode pat{OptNodeType::BinaryJoin,
+                    {PatternNode{OptNodeType::LabelScan, {}}, PatternNode{OptNodeType::LabelScan, {}}}};
+    Bindery bindery(*root, pat, memo);
+    std::set<std::pair<ExprId, ExprId>> pairs;
+    while (bindery.advance()) {
+        const BoundMatch& m = bindery.current();
+        ASSERT_EQ(m.children.size(), 2u);
+        pairs.emplace(m.children[0].expr_id, m.children[1].expr_id);
+    }
+    EXPECT_EQ(pairs.size(), 6u);
 }

@@ -1,44 +1,23 @@
 #include "query/optimizer/framework/memo.hpp"
 
-#include "query/catalog/catalog.hpp"
-#include "query/optimizer/analysis/order_analysis.hpp"
-#include "query/optimizer/analysis/physical_properties.hpp"
 #include "query/optimizer/framework/logical_op_descriptor.hpp"
+#include "query/optimizer/framework/physical_op_descriptor.hpp"
 
 #include <algorithm>
+#include <deque>
 #include <spdlog/spdlog.h>
-#include <unordered_set>
 
 namespace eugraph {
 namespace optimizer {
 
-namespace {
-
-bool isEnricherTag(PhysicalOpTag tag) {
-    return tag == PhysicalOpTag::VertexEnrich || tag == PhysicalOpTag::EdgeEnrich || tag == PhysicalOpTag::PathEnrich ||
-           tag == PhysicalOpTag::VertexPropertyExtract || tag == PhysicalOpTag::EdgePropertyExtract ||
-           tag == PhysicalOpTag::PathPropertyExtract;
-}
-
-void mergeOnlyVariablesProducedBy(VarRequirements& dst, const VarRequirements& src, const LogProp& input_lp) {
-    std::unordered_set<std::string> produced;
-    for (const auto& col : input_lp.columns)
-        produced.insert(col.variable);
-    for (const auto& [var, req] : src) {
-        if (produced.count(var))
-            dst[var].merge(req);
-    }
-}
-
-} // namespace
-
 // ============================================================
-// Memo — global hash (Columbia: SSP::HashTbl)
+// Memo — union-find & global hash (Columbia: SSP::HashTbl)
 // ============================================================
 
 GroupId Memo::newGroupId() {
     auto id = next_group_id_++;
     groups_.push_back(std::make_unique<Group>(id));
+    group_parent_.push_back(id);
     return id;
 }
 
@@ -46,13 +25,34 @@ ExprId Memo::newExprId() {
     return next_expr_id_++;
 }
 
+GroupId Memo::resolveGroup(GroupId id) const {
+    if (id >= group_parent_.size())
+        return id;
+    GroupId root = id;
+    while (group_parent_[root] != root)
+        root = group_parent_[root];
+    GroupId cur = id;
+    while (group_parent_[cur] != root) {
+        GroupId next = group_parent_[cur];
+        group_parent_[cur] = root;
+        cur = next;
+    }
+    return root;
+}
+
+std::vector<GroupId> Memo::canonicalizeChildren(const std::vector<GroupId>& child_groups) const {
+    std::vector<GroupId> canonical;
+    canonical.reserve(child_groups.size());
+    for (GroupId gid : child_groups)
+        canonical.push_back(resolveGroup(gid));
+    return canonical;
+}
+
 uint64_t Memo::computeHash(const binder::BoundLogicalOperator& op, const std::vector<GroupId>& child_groups) const {
-    // FNV-1a style hash combining op type, op content (via LogicalOpDescriptor),
-    // and child group IDs.
     const auto& desc = logicalOpDescriptorForOp(op);
     uint64_t h = desc.hash_payload ? desc.hash_payload(op) : 0ULL;
     for (GroupId gid : child_groups) {
-        h ^= gid;
+        h ^= resolveGroup(gid);
         h *= 1099511628211ULL;
     }
     return h;
@@ -61,7 +61,7 @@ uint64_t Memo::computeHash(const binder::BoundLogicalOperator& op, const std::ve
 uint64_t Memo::computePhysHash(const PhysicalExpr& phys, const std::vector<GroupId>& child_groups) const {
     uint64_t h = hashPhysicalExpr(phys);
     for (GroupId gid : child_groups) {
-        h ^= gid;
+        h ^= resolveGroup(gid);
         h *= 1099511628211ULL;
     }
     return h;
@@ -69,6 +69,8 @@ uint64_t Memo::computePhysHash(const PhysicalExpr& phys, const std::vector<Group
 
 void Memo::registerInHash(ExprId eid) {
     const GroupExpr& expr = getExpr(eid);
+    if (expr.dead)
+        return;
     uint64_t h =
         expr.isPhysical() ? computePhysHash(expr.physOp(), expr.child_groups) : computeHash(expr.op, expr.child_groups);
     hash_table_[h].push_back(eid);
@@ -87,9 +89,6 @@ void Memo::unregisterInHash(const GroupExpr& expr) {
 }
 
 GroupId Memo::copyIn(binder::BoundLogicalOperator& op) {
-    // Extract children via LogicalOpDescriptor into heap-allocated boxes (keeps
-    // recursion frames small on deep CREATE chains so ASan never overflows the
-    // stack), then insert children bottom-up.
     const auto& desc = logicalOpDescriptorForOp(op);
     std::vector<LogicalOpPtr> children;
     if (desc.extract_children)
@@ -99,21 +98,16 @@ GroupId Memo::copyIn(binder::BoundLogicalOperator& op) {
     child_groups.reserve(children.size());
     for (auto& child : children) {
         if (child)
-            child_groups.push_back(copyIn(*child));
+            child_groups.push_back(resolveGroup(copyIn(*child)));
     }
 
-    // Content-aware dedup (Columbia SSP::FindDup + OP::operator==).
     if (auto* dup = findDuplicate(op, child_groups)) {
-        return dup->group_id;
+        return resolveGroup(dup->group_id);
     }
 
-    // No duplicate — create a new group
     GroupId gid = newGroupId();
     ExprId eid = newExprId();
     auto expr = makeLogicalGroupExpr(eid, gid, op, std::move(child_groups));
-    if (desc.collect_requirements) {
-        groups_[gid]->setRequirements(desc.collect_requirements(expr->op, catalog_));
-    }
     groups_[gid]->logical_exprs.push_back(eid);
     exprs_.push_back(std::move(expr));
     registerInHash(eid);
@@ -122,8 +116,6 @@ GroupId Memo::copyIn(binder::BoundLogicalOperator& op) {
 
 LogicalOpPtr Memo::copyOutBoxed(GroupId root_gid) {
     Group& group = getGroup(root_gid);
-    // RBO: take the last RBO-eligible logical expression (skipping CBO-only
-    // alternatives such as IndexProbeJoin and PatternComprehensionFork).
     ExprId eid = group.logical_exprs.back();
     for (auto it = group.logical_exprs.rbegin(); it != group.logical_exprs.rend(); ++it) {
         const auto& candidate = getExpr(*it).op;
@@ -140,7 +132,7 @@ LogicalOpPtr Memo::copyOutBoxed(GroupId root_gid) {
         std::vector<LogicalOpPtr> children;
         children.reserve(expr.child_groups.size());
         for (GroupId child_gid : expr.child_groups)
-            children.push_back(copyOutBoxed(child_gid));
+            children.push_back(copyOutBoxed(resolveGroup(child_gid)));
         desc.attach_children(*result, std::move(children));
     }
     return result;
@@ -156,29 +148,17 @@ LogicalOpPtr Memo::copyOutBoxed(GroupId root_gid, const PhysProp& prop) {
         const auto& desc = logicalOpDescriptorForOp(src);
         LogicalOpPtr result = desc.clone_payload(src);
 
-        // copyOut feeds the planBound RBO fallback path, which re-derives all
-        // materialization requirements itself. Keep child recursion at "any".
         if (!expr.child_groups.empty() && desc.attach_children) {
             std::vector<LogicalOpPtr> children;
             children.reserve(expr.child_groups.size());
             for (GroupId child_gid : expr.child_groups)
-                children.push_back(copyOutBoxed(child_gid, PhysProp{}));
+                children.push_back(copyOutBoxed(resolveGroup(child_gid), PhysProp{}));
             desc.attach_children(*result, std::move(children));
         }
         return result;
     }
 
-    // Fallback: RBO extraction (last RBO-eligible logical expression)
     return copyOutBoxed(root_gid);
-}
-
-void Memo::finalizeWinners() {
-    for (auto& group : groups_) {
-        for (Winner& winner : group->winners) {
-            if (!winner.done() && winner.plan() != INVALID_EXPR_ID)
-                winner.setDone(true);
-        }
-    }
 }
 
 std::unique_ptr<ChosenPlan> Memo::extractChosen(GroupId root_gid, const PhysProp& prop, ExprId preferred_winner) {
@@ -203,56 +183,29 @@ std::unique_ptr<ChosenPlan> Memo::extractChosen(GroupId root_gid, const PhysProp
         return nullptr;
     }
 
+    const PhysicalExpr& phys = expr.physOp();
+    const PhysicalOpDescriptor& pdesc = physicalOpDescriptor(phys.tag);
+
     auto plan = std::make_unique<ChosenPlan>();
-    plan->tag = expr.physOp().tag;
-    plan->build_left = expr.physOp().build_left;
-    plan->batch_shortest_path = expr.physOp().batch_shortest_path;
-    plan->exists_probe = expr.physOp().exists_probe;
-    plan->input_ordered = expr.physOp().sort_streaming;
-    plan->input_ordered_prefix = expr.physOp().sort_prefix_streaming;
-    const auto& src_desc = logicalOpDescriptorForOp(expr.physOp().source);
+    plan->tag = phys.tag;
+    plan->payload = phys.payload;
+    const auto& src_desc = logicalOpDescriptorForOp(phys.source);
     if (src_desc.clone_payload_into)
-        src_desc.clone_payload_into(expr.physOp().source, plan->op);
-    plan->enrich_variable = expr.physOp().enrich_variable;
-    plan->enrich_output = expr.physOp().output_mat;
+        src_desc.clone_payload_into(phys.source, plan->op);
 
     for (size_t i = 0; i < expr.child_groups.size(); ++i) {
-        GroupId child_gid = expr.child_groups[i];
-        VarRequirements child_mat;
+        GroupId child_gid = resolveGroup(expr.child_groups[i]);
         const LogProp& child_lp = getGroup(child_gid).getLogProp(*this, catalog_);
-        if (i < expr.physOp().required_input_mat.size())
-            mergeOnlyVariablesProducedBy(child_mat, expr.physOp().required_input_mat[i], child_lp);
-        mergeOnlyVariablesProducedBy(child_mat, prop.materializations(), child_lp);
 
-        bool is_enricher = isEnricherTag(expr.physOp().tag);
-        if (is_enricher) {
-            child_mat.clear();
-        }
-
-        if (is_enricher && child_gid == root_gid) {
-            Winner* topology = group.getWinner(PhysProp{});
-            if (!topology || !topology->done() || topology->plan() == INVALID_EXPR_ID || topology->plan() == expr.id) {
-                return nullptr;
-            }
-            auto child_plan = extractChosen(child_gid, PhysProp{}, topology->plan());
-            if (!child_plan)
-                return nullptr;
-            plan->children.push_back(std::move(child_plan));
-            continue;
-        }
-
-        PhysProp child_prop;
-        child_prop.setMaterializations(std::move(child_mat));
-        auto order = PhysicalProperties::inputReqdProp(expr.physOp(), prop, i, child_lp, *this);
+        InputPropResult order = pdesc.input_reqd_prop
+                                    ? pdesc.input_reqd_prop(phys, prop, static_cast<int>(i), child_lp, *this)
+                                    : InputPropResult{};
         if (!order.possible)
             return nullptr;
+
+        PhysProp child_prop;
         child_prop.setOrder(std::move(order.order));
         auto child_plan = extractChosen(child_gid, child_prop);
-        if (!child_plan && !child_prop.order().empty()) {
-            PhysProp order_only;
-            order_only.setOrder(child_prop.order());
-            child_plan = extractChosen(child_gid, order_only);
-        }
         if (!child_plan && child_prop.order().empty())
             child_plan = extractChosen(child_gid, PhysProp{});
         if (!child_plan)
@@ -271,24 +224,38 @@ std::unique_ptr<ChosenPlan> Memo::extractChosen(GroupId root_gid, const PhysProp
     child_prop_ptrs.reserve(child_props.size());
     for (const auto& p : child_props)
         child_prop_ptrs.push_back(&p);
-    PhysProp provided = PhysicalProperties::findPhysProp(expr.physOp(), child_prop_ptrs, *this);
+    PhysProp provided = pdesc.find_phys_prop ? pdesc.find_phys_prop(phys, child_prop_ptrs, *this) : PhysProp{};
     plan->provided_order = provided.order();
 
-    PhysicalProperties::applyPostExtractSortFallback(*plan, *this);
+    if (pdesc.post_extract)
+        pdesc.post_extract(*plan, *this);
     return plan;
 }
 
-GroupExpr* Memo::findDuplicate(const binder::BoundLogicalOperator& op, const std::vector<GroupId>& child_groups) {
-    uint64_t h = computeHash(op, child_groups);
+GroupExpr* Memo::findDuplicate(const binder::BoundLogicalOperator& op, const std::vector<GroupId>& child_groups,
+                               ExprId exclude_eid) {
+    const std::vector<GroupId> canonical = canonicalizeChildren(child_groups);
+    uint64_t h = computeHash(op, canonical);
     auto it = hash_table_.find(h);
     if (it == hash_table_.end())
         return nullptr;
     const auto& desc = logicalOpDescriptorForOp(op);
     for (ExprId eid : it->second) {
-        const GroupExpr& existing = getExpr(eid);
-        if (existing.isPhysical())
+        if (eid == exclude_eid)
             continue;
-        if (existing.child_groups != child_groups)
+        const GroupExpr& existing = getExpr(eid);
+        if (existing.dead || existing.isPhysical())
+            continue;
+        if (existing.child_groups.size() != canonical.size())
+            continue;
+        bool children_match = true;
+        for (size_t i = 0; i < canonical.size(); ++i) {
+            if (resolveGroup(existing.child_groups[i]) != canonical[i]) {
+                children_match = false;
+                break;
+            }
+        }
+        if (!children_match)
             continue;
         if (existing.op.index() != op.index())
             continue;
@@ -299,16 +266,29 @@ GroupExpr* Memo::findDuplicate(const binder::BoundLogicalOperator& op, const std
     return nullptr;
 }
 
-GroupExpr* Memo::findPhysDuplicate(const PhysicalExpr& phys, const std::vector<GroupId>& child_groups) {
-    uint64_t h = computePhysHash(phys, child_groups);
+GroupExpr* Memo::findPhysDuplicate(const PhysicalExpr& phys, const std::vector<GroupId>& child_groups,
+                                   ExprId exclude_eid) {
+    const std::vector<GroupId> canonical = canonicalizeChildren(child_groups);
+    uint64_t h = computePhysHash(phys, canonical);
     auto it = hash_table_.find(h);
     if (it == hash_table_.end())
         return nullptr;
     for (ExprId eid : it->second) {
-        const GroupExpr& existing = getExpr(eid);
-        if (!existing.isPhysical())
+        if (eid == exclude_eid)
             continue;
-        if (existing.child_groups != child_groups)
+        const GroupExpr& existing = getExpr(eid);
+        if (existing.dead || !existing.isPhysical())
+            continue;
+        if (existing.child_groups.size() != canonical.size())
+            continue;
+        bool children_match = true;
+        for (size_t i = 0; i < canonical.size(); ++i) {
+            if (resolveGroup(existing.child_groups[i]) != canonical[i]) {
+                children_match = false;
+                break;
+            }
+        }
+        if (!children_match)
             continue;
         if (!equalPhysicalExpr(existing.physOp(), phys))
             continue;
@@ -318,112 +298,211 @@ GroupExpr* Memo::findPhysDuplicate(const PhysicalExpr& phys, const std::vector<G
 }
 
 GroupId Memo::mergeGroups(GroupId g1, GroupId g2) {
-    if (g1 == g2)
-        return g1;
+    std::deque<std::pair<GroupId, GroupId>> pending_merges;
+    pending_merges.emplace_back(g1, g2);
 
-    if (g1 > g2)
-        std::swap(g1, g2);
+    while (!pending_merges.empty()) {
+        auto [raw_a, raw_b] = pending_merges.front();
+        pending_merges.pop_front();
 
-    Group& to_group = getGroup(g1);
-    Group& from_group = getGroup(g2);
-
-    auto references = [this](const Group& group, GroupId gid) {
-        for (ExprId eid : group.logical_exprs) {
-            for (GroupId child : getExpr(eid).child_groups) {
-                if (child == gid)
-                    return true;
-            }
-        }
-        return false;
-    };
-    if (references(to_group, g2) || references(from_group, g1)) {
-        spdlog::warn("[memo] refusing group merge {} <- {}: would create a self-referencing group", g2, g1);
-        return g1;
-    }
-
-    for (auto& expr : exprs_) {
-        bool references_merged_group = false;
-        for (GroupId cg : expr->child_groups) {
-            if (cg == g2) {
-                references_merged_group = true;
-                break;
-            }
-        }
-        if (!references_merged_group)
+        GroupId a = resolveGroup(raw_a);
+        GroupId b = resolveGroup(raw_b);
+        if (a == b)
             continue;
+        if (a > b)
+            std::swap(a, b);
 
-        unregisterInHash(*expr);
-        for (GroupId& cg : expr->child_groups) {
-            if (cg == g2)
-                cg = g1;
-        }
-        registerInHash(expr->id);
-    }
+        Group& to_group = *groups_[a];
+        Group& from_group = *groups_[b];
 
-    for (const Winner& w : from_group.winners) {
-        Winner* existing = to_group.getWinner(w.physProp());
-        if (!existing) {
-            to_group.winners.push_back(w);
+        auto references = [this](const Group& group, GroupId gid) {
+            auto scan = [&](const std::vector<ExprId>& list) {
+                for (ExprId eid : list) {
+                    const GroupExpr& e = getExpr(eid);
+                    if (e.dead)
+                        continue;
+                    for (GroupId child : e.child_groups) {
+                        if (resolveGroup(child) == gid)
+                            return true;
+                    }
+                }
+                return false;
+            };
+            return scan(group.logical_exprs) || scan(group.physical_exprs);
+        };
+        if (references(to_group, b) || references(from_group, a)) {
+            spdlog::warn("[memo] refusing group merge {} <- {}: would create a self-referencing group", b, a);
             continue;
         }
-        bool from_has_plan = w.plan() != INVALID_EXPR_ID;
-        bool to_has_plan = existing->plan() != INVALID_EXPR_ID;
-        if ((!to_has_plan && from_has_plan) || (to_has_plan && from_has_plan && w.cost() < existing->cost())) {
-            existing->setPlan(w.plan());
-            existing->setCost(w.cost());
-            existing->setDone(w.done());
+
+        // First move expressions & state from `b` into `a`, and establish
+        // union-find forwarding `b -> a` so any subsequent lookup sees `a`.
+        group_parent_[b] = a;
+
+        // Reroute all active parent expressions referencing `b` -> `a`,
+        // detecting cascading duplicates and queuing cross-group parent merges.
+        for (auto& expr : exprs_) {
+            if (expr->dead)
+                continue;
+            bool references_merged_group = false;
+            for (GroupId cg : expr->child_groups) {
+                if (cg == b) {
+                    references_merged_group = true;
+                    break;
+                }
+            }
+            if (!references_merged_group)
+                continue;
+
+            // Unregister under old hash (temporarily restore `b` identity for
+            // hash computation by computing hash with old children before rewrite).
+            // Note: computeHash calls resolveGroup, so remove by scanning the
+            // bucket containing expr->id if needed, or remove directly from
+            // `hash_table_` before mutating group_parent_. Since we set
+            // group_parent_[b] = a above, let's keep group_parent_[b] = b while
+            // unregistering!
+            group_parent_[b] = b;
+            unregisterInHash(*expr);
+            group_parent_[b] = a;
+
+            for (GroupId& cg : expr->child_groups) {
+                if (cg == b)
+                    cg = a;
+            }
+
+            GroupExpr* dup = expr->isPhysical() ? findPhysDuplicate(expr->physOp(), expr->child_groups, expr->id)
+                                                : findDuplicate(expr->op, expr->child_groups, expr->id);
+            if (dup != nullptr) {
+                const GroupId dup_g = resolveGroup(dup->group_id);
+                const GroupId expr_g = resolveGroup(expr->group_id);
+                expr->dead = true;
+
+                // Remove dead expression from its owning group's list and
+                // redirect any winner pointing at it to `dup->id`.
+                Group& owner = *groups_[expr_g];
+                auto& list = expr->isPhysical() ? owner.physical_exprs : owner.logical_exprs;
+                list.erase(std::remove(list.begin(), list.end(), expr->id), list.end());
+                if (!expr->isPhysical())
+                    owner.built_logical_count = std::min(owner.built_logical_count, owner.logical_exprs.size());
+                for (Winner& w : owner.winners) {
+                    if (w.plan() == expr->id)
+                        w.setPlan(dup->id);
+                }
+
+                if (dup_g != expr_g) {
+                    pending_merges.emplace_back(dup_g, expr_g);
+                }
+                continue;
+            }
+
+            registerInHash(expr->id);
         }
-    }
-    from_group.winners.clear();
 
-    if (from_group.requirementsValid()) {
-        if (!to_group.requirementsValid()) {
-            to_group.setRequirements(from_group.requirements());
-        } else {
-            VarRequirements merged = to_group.requirements();
-            mergeVarRequirements(merged, from_group.requirements());
-            to_group.setRequirements(std::move(merged));
+        // Merge winner's circles (preserve cheaper real plan or stronger failure bound).
+        for (const Winner& w : from_group.winners) {
+            Winner* existing = to_group.getWinner(w.physProp());
+            if (!existing) {
+                to_group.winners.push_back(w);
+                continue;
+            }
+            const bool from_has_plan = w.plan() != INVALID_EXPR_ID;
+            const bool to_has_plan = existing->plan() != INVALID_EXPR_ID;
+            if ((!to_has_plan && from_has_plan) || (to_has_plan && from_has_plan && w.cost() < existing->cost())) {
+                existing->setPlan(w.plan());
+                existing->setCost(w.cost());
+                existing->setDone(w.done());
+                existing->setOutputCardinality(w.outputCardinality());
+            } else if (!to_has_plan && !from_has_plan && existing->cost() < w.cost()) {
+                existing->setCost(w.cost());
+                existing->setDone(existing->done() || w.done());
+            }
         }
+        from_group.winners.clear();
+
+        // Move logical & physical expressions from `b` into `a`, deduplicating
+        // any expressions that became identical inside `a`.
+        for (ExprId eid : from_group.logical_exprs) {
+            GroupExpr& expr = *exprs_[eid];
+            if (expr.dead)
+                continue;
+            if (GroupExpr* dup = findDuplicate(expr.op, expr.child_groups, eid)) {
+                unregisterInHash(expr);
+                expr.dead = true;
+                for (Winner& w : to_group.winners) {
+                    if (w.plan() == eid)
+                        w.setPlan(dup->id);
+                }
+                continue;
+            }
+            expr.group_id = a;
+            to_group.logical_exprs.push_back(eid);
+        }
+        from_group.logical_exprs.clear();
+        from_group.built_logical_count = 0;
+
+        for (ExprId eid : from_group.physical_exprs) {
+            GroupExpr& expr = *exprs_[eid];
+            if (expr.dead)
+                continue;
+            if (GroupExpr* dup = findPhysDuplicate(expr.physOp(), expr.child_groups, eid)) {
+                unregisterInHash(expr);
+                expr.dead = true;
+                for (Winner& w : to_group.winners) {
+                    if (w.plan() == eid)
+                        w.setPlan(dup->id);
+                }
+                continue;
+            }
+            expr.group_id = a;
+            to_group.physical_exprs.push_back(eid);
+        }
+        from_group.physical_exprs.clear();
+
+        // Merge unified two-phase state. Keep to_group.built_logical_count at
+        // its pre-merge value (clamped to size) so any newly moved logical
+        // expressions are enumerated incrementally if the group is re-visited.
+        to_group.explored = to_group.explored && from_group.explored;
+        to_group.exploring = to_group.exploring || from_group.exploring;
+        to_group.building = to_group.building || from_group.building;
+        to_group.built_logical_count = std::min(to_group.built_logical_count, to_group.logical_exprs.size());
+
+        for (int ctx : from_group.pending_contexts) {
+            if (std::find(to_group.pending_contexts.begin(), to_group.pending_contexts.end(), ctx) ==
+                to_group.pending_contexts.end()) {
+                to_group.pending_contexts.push_back(ctx);
+            }
+        }
+        from_group.pending_contexts.clear();
+
+        for (const PhysProp& prop : from_group.costing_props)
+            to_group.markCosting(prop);
+        from_group.costing_props.clear();
+
+        to_group.invalidateLogProp(*this);
+        from_group.invalidateLogProp(*this);
     }
 
-    for (ExprId eid : from_group.logical_exprs) {
-        exprs_[eid]->group_id = g1;
-        to_group.logical_exprs.push_back(eid);
-    }
-    from_group.logical_exprs.clear();
-
-    for (ExprId eid : from_group.physical_exprs) {
-        exprs_[eid]->group_id = g1;
-        to_group.physical_exprs.push_back(eid);
-    }
-    from_group.physical_exprs.clear();
-
-    to_group.explored = to_group.explored && from_group.explored;
-    to_group.optimized = to_group.optimized && from_group.optimized;
-    to_group.exploring = to_group.exploring || from_group.exploring;
-    to_group.optimizing = to_group.optimizing || from_group.optimizing;
-    to_group.changed = to_group.changed || from_group.changed;
-
-    to_group.invalidateLogProp(*this);
-    from_group.invalidateLogProp(*this);
-
-    return g1;
+    return resolveGroup(g1);
 }
 
 GroupExpr* Memo::insertExpr(std::unique_ptr<GroupExpr> expr, GroupId target_group) {
+    target_group = resolveGroup(target_group);
+    expr->child_groups = canonicalizeChildren(expr->child_groups);
     if (expr->id == INVALID_EXPR_ID)
         expr->id = newExprId();
     expr->group_id = target_group;
     GroupExpr* raw = expr.get();
     exprs_.push_back(std::move(expr));
-    getGroup(target_group).logical_exprs.push_back(raw->id);
+    Group& group = getGroup(target_group);
+    group.logical_exprs.push_back(raw->id);
     registerInHash(raw->id);
-    getGroup(target_group).changed = true;
-    getGroup(target_group).invalidateLogProp(*this);
+    group.invalidateLogProp(*this);
     return raw;
 }
 
 GroupExpr* Memo::insertPhysExpr(std::unique_ptr<GroupExpr> expr, GroupId target_group) {
+    target_group = resolveGroup(target_group);
+    expr->child_groups = canonicalizeChildren(expr->child_groups);
     if (auto* dup = findPhysDuplicate(expr->physOp(), expr->child_groups))
         return dup;
 
@@ -437,126 +516,20 @@ GroupExpr* Memo::insertPhysExpr(std::unique_ptr<GroupExpr> expr, GroupId target_
     return raw;
 }
 
-ExprId Memo::insertEnricherEnforcer(GroupId g, const VarRequirements& req_mat) {
-    bool any_needed = false;
-    for (const auto& [_, req] : req_mat) {
-        if (!req.empty()) {
-            any_needed = true;
-            break;
-        }
-    }
-    if (!any_needed)
-        return INVALID_EXPR_ID;
-
-    Group& group = getGroup(g);
-    Winner* any_w = group.getWinner(PhysProp{});
-    if (!any_w || !any_w->done() || any_w->plan() == INVALID_EXPR_ID)
-        return INVALID_EXPR_ID;
-
-    const LogProp& lp = group.getLogProp(*this, catalog_);
-
-    auto baseTagFor = [&](const std::string& var) {
-        for (const auto& col : lp.columns) {
-            if (col.variable != var)
-                continue;
-            if (col.type_kind == binder::BoundTypeKind::EDGE || col.type_kind == binder::BoundTypeKind::EDGE_KEY)
-                return PhysicalOpTag::EdgeEnrich;
-            if (col.type_kind == binder::BoundTypeKind::PATH || col.type_kind == binder::BoundTypeKind::PATH_TOPOLOGY)
-                return PhysicalOpTag::PathEnrich;
-            break;
-        }
-        return PhysicalOpTag::VertexEnrich;
-    };
-
-    auto expandNeedEntire = [&](MaterializationReq req) {
-        if (!req.need_entire || !catalog_)
-            return req;
-        const auto& labels = catalog_->allLabels();
-        for (const auto& [lid, ldef] : labels) {
-            for (const auto& pd : ldef.properties)
-                req.need_props[lid].insert(pd.id);
-        }
-        return req;
-    };
-
-    auto makeTag = [&](PhysicalOpTag base, bool need_entire) {
-        if (need_entire)
-            return base;
-        if (base == PhysicalOpTag::EdgeEnrich)
-            return PhysicalOpTag::EdgePropertyExtract;
-        if (base == PhysicalOpTag::PathEnrich)
-            return PhysicalOpTag::PathPropertyExtract;
-        return PhysicalOpTag::VertexPropertyExtract;
-    };
-
-    std::vector<std::pair<std::string, MaterializationReq>> needed;
-    for (const auto& [var, req] : req_mat) {
-        if (!req.empty())
-            needed.emplace_back(var, expandNeedEntire(req));
-    }
-    if (needed.empty())
-        return INVALID_EXPR_ID;
-
-    PhysicalOpTag tag;
-    VarRequirements output;
-    if (needed.size() == 1) {
-        const auto& [var, req] = needed.front();
-        PhysicalOpTag base = baseTagFor(var);
-        tag = makeTag(base, req.need_entire);
-        output[var] = req;
-
-        auto phys = std::make_unique<PhysicalExpr>();
-        phys->tag = tag;
-        phys->enrich_variable = var;
-        phys->output_mat = output;
-        auto gexpr = std::make_unique<GroupExpr>(INVALID_EXPR_ID, g, std::move(phys), std::vector<GroupId>{g});
-        return insertPhysExpr(std::move(gexpr), g)->id;
-    }
-
-    bool any_entire = false;
-    bool any_edge = false;
-    bool any_path = false;
-    for (const auto& [var, req] : needed) {
-        any_entire = any_entire || req.need_entire;
-        PhysicalOpTag base = baseTagFor(var);
-        any_edge = any_edge || base == PhysicalOpTag::EdgeEnrich;
-        any_path = any_path || base == PhysicalOpTag::PathEnrich;
-        output[var] = req;
-    }
-
-    PhysicalOpTag base = PhysicalOpTag::VertexEnrich;
-    if (any_edge && !any_path)
-        base = PhysicalOpTag::EdgeEnrich;
-    else if (any_path && !any_edge)
-        base = PhysicalOpTag::PathEnrich;
-    tag = makeTag(base, any_entire);
-
-    auto phys = std::make_unique<PhysicalExpr>();
-    phys->tag = tag;
-    phys->enrich_variable.clear();
-    phys->output_mat = std::move(output);
-    auto gexpr = std::make_unique<GroupExpr>(INVALID_EXPR_ID, g, std::move(phys), std::vector<GroupId>{g});
-    return insertPhysExpr(std::move(gexpr), g)->id;
-}
-
 GroupExpr* Memo::createGroupWithExprBoxed(LogicalOpPtr op, std::vector<GroupId> child_groups) {
     if (!op)
         return nullptr;
+    child_groups = canonicalizeChildren(child_groups);
     if (auto* dup = findDuplicate(*op, child_groups))
         return dup;
 
-    const auto& desc = logicalOpDescriptorForOp(*op);
     GroupId gid = newGroupId();
     ExprId eid = newExprId();
     auto expr = makeLogicalGroupExprFromBox(eid, gid, std::move(op), std::move(child_groups));
     GroupExpr* raw = expr.get();
-    if (desc.collect_requirements) {
-        groups_[gid]->setRequirements(desc.collect_requirements(expr->op, catalog_));
-    }
     groups_[gid]->logical_exprs.push_back(eid);
     exprs_.push_back(std::move(expr));
     registerInHash(eid);
-    getGroup(gid).changed = true;
     return raw;
 }
 
@@ -594,12 +567,14 @@ bool Group::searchCircle(const Context& ctx, bool& moreSearch) const {
         }
     }
 
+    // Case (3): no winner for this property yet.
     if (!winner) {
         moreSearch = true;
         return false;
     }
 
-    if (!winner->done() && winner->plan() != INVALID_EXPR_ID) {
+    // In-progress winner (not yet done): cannot terminate search.
+    if (!winner->done()) {
         moreSearch = true;
         return false;
     }
@@ -609,19 +584,24 @@ bool Group::searchCircle(const Context& ctx, bool& moreSearch) const {
 
     if (winner->plan() != INVALID_EXPR_ID) {
         if (wCost <= cCost) {
+            // Case (2): real winner within context upper bound.
             moreSearch = false;
             return true;
         }
+        // Case (1): real winner exceeds context upper bound -> impossible.
         moreSearch = false;
         return false;
-    } else {
-        if (wCost >= cCost) {
-            moreSearch = false;
-            return false;
-        }
-        moreSearch = true;
-        return true;
     }
+
+    // Completed failed search (plan == INVALID_EXPR_ID, done == true):
+    if (wCost >= cCost) {
+        // Case (1): previous failure bound >= current UB -> guaranteed impossible.
+        moreSearch = false;
+        return false;
+    }
+    // Case (4): current UB is looser than previous failure bound -> retry.
+    moreSearch = true;
+    return true;
 }
 
 bool Group::hasDoneWinner() const {
@@ -641,17 +621,6 @@ const LogProp& Group::getLogProp(Memo& memo, const catalog::Catalog* catalog) {
         return log_prop_;
 
     if (logical_exprs.empty()) {
-        if (!physical_exprs.empty()) {
-            GroupExpr& pe = memo.getExpr(physical_exprs.front());
-            if (isEnricherTag(pe.physOp().tag) && pe.child_groups.size() == 1) {
-                Group& child = memo.getGroup(pe.child_groups[0]);
-                log_prop_ = child.getLogProp(memo, catalog);
-                child.parents_.insert(id);
-                log_prop_valid_ = true;
-                return log_prop_;
-            }
-        }
-
         log_prop_.cardinality = 0.0;
         log_prop_.columns.clear();
         log_prop_.valid = true;
@@ -666,7 +635,7 @@ const LogProp& Group::getLogProp(Memo& memo, const catalog::Catalog* catalog) {
     for (GroupId child_gid : expr.child_groups) {
         Group& child = memo.getGroup(child_gid);
         input_lps.push_back(child.getLogProp(memo, catalog));
-        child.parents_.insert(id);
+        child.parents_.insert(memo.resolveGroup(id));
     }
 
     const auto& desc = logicalOpDescriptorForOp(expr.op);
@@ -701,56 +670,29 @@ std::string Cost::dump() const {
 }
 
 std::string PhysProp::dump() const {
-    if (isAny())
+    if (order_keys_.empty())
         return "any";
-    std::string out;
-    if (order_ != SortOrder::any) {
-        std::string dir = (order_ == SortOrder::ascending) ? "asc" : "desc";
-        out = "sort(prop=" + std::to_string(prop_id_) + "," + dir + ")";
-    }
-    if (hasMaterializations()) {
-        if (!out.empty())
-            out += "+";
-        out += "mat{";
-        bool first = true;
-        for (const auto& [var, req] : materializations_) {
-            if (req.empty())
-                continue;
-            if (!first)
-                out += ",";
-            first = false;
-            out += var;
-            out += ":";
-            if (req.need_labels)
-                out += "L";
-            for (const auto& [lid, props] : req.need_props) {
-                out += "[label=" + std::to_string(lid) + ":";
-                bool pfirst = true;
-                for (uint16_t pid : props) {
-                    if (!pfirst)
-                        out += ",";
-                    pfirst = false;
-                    out += std::to_string(pid);
-                }
-                out += "]";
-            }
+    std::string out = "order[";
+    for (size_t i = 0; i < order_keys_.size(); ++i) {
+        if (i > 0)
+            out += ",";
+        const auto& key = order_keys_[i];
+        out += "slot=" + std::to_string(key.slot_id);
+        if (key.has_property) {
+            if (!key.property_name.empty())
+                out += "." + key.property_name;
+            else
+                out += ".p" + std::to_string(key.prop_id);
         }
-        out += "}";
+        out += key.ascending ? " ASC" : " DESC";
     }
-    return out.empty() ? "any" : out;
+    out += "]";
+    return out;
 }
 
 bool PhysProp::satisfies(const PhysProp& required) const {
     if (!required.order_keys_.empty()) {
-        if (!orderCovers(order_keys_, required.order_keys_)) {
-            return false;
-        }
-    } else if (required.order_ != SortOrder::any) {
-        if (order_ != required.order_ || prop_id_ != required.prop_id_)
-            return false;
-    }
-    if (!satisfiesVarRequirements(materializations_, required.materializations_)) {
-        return false;
+        return orderCovers(order_keys_, required.order_keys_);
     }
     return true;
 }

@@ -402,8 +402,7 @@ forum 只有 72k 个，且 `forum` 只被 `WITH forum` / `GROUP BY forum` 转发
 | `src/query/optimizer/extraction/materialization_boundary.{hpp,cpp}` | pre-LIMIT/deferred 拆分与逐节点边界 |
 | `src/query/lowering/slot_lowering.{hpp,cpp}` | alias passthrough、column-index lowering（extraction 拆分 移出 optimizer） |
 | `src/query/optimizer/extraction/slot_representation.{hpp,cpp}` | slot → 运行期 `BoundType`（extraction 拆分 从 analysis/ 迁入） |
-| `src/query/optimizer/analysis/requirement_collector.cpp` | `collectOpRequirements`（CBO 路径用） |
-| `src/query/physical_plan/planner/physical_planner.cpp` | `planBound` 入口、`dispatchProjectionExtract`、`compileOperatorTree` |
+| `src/query/physical_plan/planner/physical_planner.cpp` | `planBound` / `planChosen` 入口、`dispatchProjectionExtract`、`compileOperatorTree` |
 | `src/query/physical_plan/operator/projection_extract_physical_op.hpp` | `ColumnSpec`、`ProjectionExtractPhysicalOp` |
 | `src/query/physical_plan/expression_compiler.hpp` | `ExpressionCompiler`：slot→column 编译 |
 | `src/query/planner/slot_id.hpp` | `SlotId`、`SlotAllocator`（用户/内部双区间） |
