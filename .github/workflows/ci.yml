@@ -377,16 +377,13 @@ jobs:
       uses: actions/cache@v4
       with:
         # 只缓存二进制包缓存（~/.cache/vcpkg/archives）：见 build-gcc 作业同名步骤的说明。
-        # 本作业的依赖用 GCC 预装（--triplet x64-linux --overlay-ports=ports），与 build-gcc/coverage
-        # 同 ABI，因此使用独立 key（不共用条目，避免"先写入者定稿"导致后续作业永远无法持久化）。
-        # 名字用 buildclang 而不是 clang：restore-keys 是按前缀匹配的，
-        # `-vcpkg-archives-clang-` 曾经是 `-vcpkg-archives-clang-tidy-` 的前缀，导致本作业回退拿到
-        # clang-tidy 的 x64-linux-release 条目（ABI 不同、一个包都用不上），并被当成自己的内容存了下来。
-        # 新增作业时注意：key 前缀不得是其它作业 key 的前缀。
+        # 本作业与 asan 作业共用同一份 Clang triplet（x64-linux-clang-release），但各自维护
+        # 独立 key（避免并行作业"先写入者定稿"互相阻塞）。
+        # 名字用 clangrel 而不是 clang：restore-keys 按前缀匹配，避免与其它作业 key 前缀碰撞。
         path: ~/.cache/vcpkg/archives
-        key: ${{ runner.os }}-vcpkg-archives-buildclang-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ports/**', 'CMakePresets.json') }}
+        key: ${{ runner.os }}-vcpkg-archives-clangrel-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ports/**', 'triplets/**', 'CMakePresets.json') }}
         restore-keys: |
-          ${{ runner.os }}-vcpkg-archives-buildclang-
+          ${{ runner.os }}-vcpkg-archives-clangrel-
 
     - name: Cache vcpkg tool
       # The pinned vcpkg tool is immutable for a given metadata hash.  Cache it
@@ -413,19 +410,23 @@ jobs:
         echo "=== VCPKG Version ==="
         ${{ github.workspace }}/vcpkg/vcpkg version
 
-    # 依赖用 GCC 构建（与 gcc/asan/ubsan 作业共用同一份产物），只有我们的代码用 clang 编译。
-    #
-    # 为什么必须这样：folly 的 Portability.h 按编译器/标准决定 FOLLY_HAS_COROUTINES，
-    # clang 编 folly 时该宏为 0（folly 自己的 CMake 用 C++17 探测），于是 libfolly.a 里
-    # 根本没有 folly/coro 模块；而我们的 TU 以 C++20 编译、看到 FOLLY_HAS_COROUTINES=1，
-    # 引用 folly::coro::*（以及 fbthrift 里同样条件编译的 HandlerCallbackBase::*）→ 链接必然
-    # undefined reference。CI 实测：clang 装的 folly 里 coro::Mutex/unlock、Baton、 
-    # resumeCoroutineWithNewAsyncStackRoot 计数全为 0，archive 只有 188MB（GCC 那份 350MB）。
-    - name: Install vcpkg dependencies (GCC)
+    # 依赖与 EuGraph 统一用 Clang 构建（x64-linux-clang-release 对 folly/fizz/wangle/mvfst/fbthrift
+    # 启用 -DCMAKE_CXX_STANDARD=20 以编入 FOLLY_HAS_COROUTINES=1，并统一启用 -fsized-deallocation）：
+    # 混用 Clang 编译的 EuGraph .o 与 GCC 编译的 libfolly.a / libconcurrency.a 会因 COMDAT group
+    # 布局差异丢弃 virtual thunk，导致 ThriftServer 启动即 SIGSEGV (0x0)。
+    - name: Install vcpkg dependencies (Clang)
+      env:
+        VCPKG_MAX_CONCURRENCY: 2
       run: |
-        ./vcpkg/vcpkg install --triplet x64-linux \
+        ./vcpkg/vcpkg install --triplet x64-linux-clang-release \
+          --overlay-triplets="$PWD/triplets" \
           --overlay-ports="$PWD/ports" \
           --x-install-root="$PWD/build/clang-release/vcpkg_installed"
+        # Fast-fail if folly was built without C++20 coroutines (FOLLY_HAS_COROUTINES=0).
+        if ! nm -C "$PWD/build/clang-release/vcpkg_installed/x64-linux-clang-release/lib/libfolly.a" | grep -q 'folly::coro::'; then
+          echo "::error::libfolly.a was built without folly::coro symbols (FOLLY_HAS_COROUTINES=0)"
+          exit 1
+        fi
 
     - name: Verify vcpkg binary cache
       # 判据：vcpkg 必须把编译好的依赖包写进默认的本地二进制缓存（~/.cache/vcpkg/archives），
@@ -446,7 +447,14 @@ jobs:
     - name: Configure CMake with Clang
       # Same reasoning as build-gcc: Ninja + ccache, and skip test targets this
       # compile-only job never runs.
-      run: cmake --preset=clang-release -G Ninja -DEUGRAPH_ENABLE_CCACHE=ON -DEUGRAPH_BUILD_TESTS=OFF -DVCPKG_MANIFEST_INSTALL=OFF
+      run: >-
+        cmake --preset=clang-release -G Ninja
+        -DVCPKG_TARGET_TRIPLET=x64-linux-clang-release
+        -DVCPKG_OVERLAY_TRIPLETS="$PWD/triplets"
+        -DCMAKE_CXX_FLAGS="-fsized-deallocation"
+        -DEUGRAPH_ENABLE_CCACHE=ON
+        -DEUGRAPH_BUILD_TESTS=OFF
+        -DVCPKG_MANIFEST_INSTALL=OFF
 
     - name: Build
       # Same -j2 as build-gcc/coverage: see build-gcc for the rationale.
@@ -495,6 +503,7 @@ jobs:
         sudo apt-get update
         sudo apt-get install -y \
           cmake \
+          clang \
           build-essential \
           git \
           pkg-config \
@@ -593,8 +602,8 @@ jobs:
       uses: actions/cache@v4
       with:
         path: ~/.cache/ccache
-        key: ${{ runner.os }}-ccache-asan-${{ steps.ccache_week.outputs.week }}
-        restore-keys: ${{ runner.os }}-ccache-asan-
+        key: ${{ runner.os }}-ccache-asan-clang-${{ steps.ccache_week.outputs.week }}
+        restore-keys: ${{ runner.os }}-ccache-asan-clang-
 
     - name: Cache vcpkg packages
       id: cache-vcpkg
@@ -605,11 +614,12 @@ jobs:
         # 不缓存它 —— 其 buildtrees/packages/downloads 单次可达数 GB，会挤爆仓库 10GB 缓存额度，
         # 连带淘汰 ccache/基线等条目（这也是主键长期 miss 的原因之一）。
         path: ~/.cache/vcpkg/archives
-        key: ${{ runner.os }}-vcpkg-archives-asan-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ports/**', 'CMakePresets.json') }}
-        # 主键一 miss（PR 缓存随 PR 关闭被删除、vcpkg.json 改动等）时回退到旧条目，
+        key: ${{ runner.os }}-vcpkg-archives-asanclang-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ports/**', 'triplets/**', 'CMakePresets.json') }}
+        # 主键一 miss（PR 缓存随 PR 关闭被删除、vcpkg.json/triplets 改动等）时回退到旧条目，
         # 避免从零源码重建；vcpkg 会按 ABI 校验每个包，回退只会部分复用，不会用错。
+        # 名字用 asanclang 而不是 asan-clang，避免与其它作业前缀碰撞。
         restore-keys: |
-          ${{ runner.os }}-vcpkg-archives-asan-
+          ${{ runner.os }}-vcpkg-archives-asanclang-
 
     - name: Cache vcpkg tool
       # The pinned vcpkg tool is immutable for a given metadata hash.  Cache it
@@ -625,21 +635,45 @@ jobs:
       # tag 源码构建同一个 vcpkg tool。
       run: ./scripts/bootstrap-vcpkg-ci.sh
 
+    # 依赖与 EuGraph 统一用 Clang 构建（x64-linux-clang-release 对 folly/fbthrift 等
+    # Facebook 端口启用 -DCMAKE_CXX_STANDARD=20 以编入 FOLLY_HAS_COROUTINES=1）：
+    # 1) GCC 13/14/16 在 -fsanitize=address 下会破坏 C++20 协程 symmetric transfer 尾调用
+    #    （call *(%rdi) 而非 jmp *(%rdi)），导致 libasan StackDepot 组合爆炸（#464）；
+    # 2) Clang 编 EuGraph + GCC 编 vcpkg 会因 COMDAT group 布局差异丢弃 virtual thunk，
+    #    导致 ThriftServer 启动时 SIGSEGV (0x0)，因此依赖也必须用 Clang 编译。
+    - name: Install vcpkg dependencies (Clang)
+      env:
+        VCPKG_MAX_CONCURRENCY: 2
+      run: |
+        ./vcpkg/vcpkg install --triplet x64-linux-clang-release \
+          --overlay-triplets="$PWD/triplets" \
+          --overlay-ports="$PWD/ports" \
+          --x-install-root="$PWD/build/vcpkg_installed"
+        # Fast-fail if folly was built without C++20 coroutines (FOLLY_HAS_COROUTINES=0).
+        if ! nm -C "$PWD/build/vcpkg_installed/x64-linux-clang-release/lib/libfolly.a" | grep -q 'folly::coro::'; then
+          echo "::error::libfolly.a was built without folly::coro symbols (FOLLY_HAS_COROUTINES=0)"
+          exit 1
+        fi
+
     - name: Configure CMake with ASan
       run: |
-        mkdir build
+        mkdir -p build
         cd build
         # Keep ASan but optimize: -O0 made the TCK exceed the runner's
-        # lifetime limit (>30 min). -O1 preserves sanitizer coverage while
+        # lifetime limit (>30 min). -O2 preserves sanitizer coverage while
         # making the full TCK fit the job budget.
         cmake .. \
           -G Ninja \
+          -DCMAKE_C_COMPILER=clang \
+          -DCMAKE_CXX_COMPILER=clang++ \
           -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
           -DCMAKE_TOOLCHAIN_FILE=../vcpkg/scripts/buildsystems/vcpkg.cmake \
-          -DVCPKG_TARGET_TRIPLET=x64-linux-release \
+          -DVCPKG_TARGET_TRIPLET=x64-linux-clang-release \
+          -DVCPKG_OVERLAY_TRIPLETS="$PWD/../triplets" \
           -DVCPKG_OVERLAY_PORTS="$PWD/../ports" \
+          -DVCPKG_MANIFEST_INSTALL=OFF \
           -DEUGRAPH_ENABLE_CCACHE=ON \
-          -DCMAKE_CXX_FLAGS="-fsanitize=address -fno-omit-frame-pointer" \
+          -DCMAKE_CXX_FLAGS="-fsanitize=address -fno-omit-frame-pointer -fsized-deallocation" \
           -DCMAKE_C_FLAGS="-fsanitize=address -fno-omit-frame-pointer" \
           -DCMAKE_CXX_FLAGS_DEBUG="-O2 -g" \
           -DCMAKE_C_FLAGS_DEBUG="-O2 -g" \
@@ -663,9 +697,11 @@ jobs:
         fi
 
     - name: Build
+      # Explicit -j2 instead of -j$(nproc) (same as build-gcc/coverage/clang):
+      # compiling heavy ASan -O2 test TUs at -j4 OOM-kills the 16 GiB runner.
       run: |
         cd build
-        ninja -j$(nproc)
+        ninja -j2
 
     - name: ccache stats
       # See build-gcc for the judgement.
@@ -674,14 +710,15 @@ jobs:
     - name: Verify ASan is linked
       # Judgement: every binary must link the ASan runtime, otherwise the unit
       # tests below would still run and pass with no instrumentation at all
-      # (a warm ccache hides a misconfigured configure/link step). The binaries
-      # are stripped (-s), so check the dynamic dependencies, not symbols.
+      # (a warm ccache hides a misconfigured configure/link step). GCC links
+      # libasan dynamically (ldd), while Clang links the ASan runtime statically
+      # and exports __asan_init in .dynsym even when stripped (-s).
       working-directory: build
       run: |
         found=0
         for bin in eugraph-server tests/tck/tck_tests ./*_tests; do
-          if ! ldd "$bin" | grep -q libasan; then
-            echo "::error::$bin is not linked against libasan"
+          if ! ldd "$bin" | grep -q libasan && ! nm -D "$bin" | grep -q '__asan_init'; then
+            echo "::error::$bin is not linked against ASan runtime"
             exit 1
           fi
           found=$((found + 1))
@@ -1006,9 +1043,11 @@ jobs:
         fi
 
     - name: Build
+      # Explicit -j2 instead of -j$(nproc) to avoid runner OOM on heavy
+      # sanitizer TUs (same as build-gcc/coverage/clang/asan).
       run: |
         cd build
-        ninja -j$(nproc)
+        ninja -j2
 
     - name: ccache stats
       # See build-gcc for the judgement.
