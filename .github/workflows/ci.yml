@@ -495,6 +495,7 @@ jobs:
         sudo apt-get update
         sudo apt-get install -y \
           cmake \
+          clang \
           build-essential \
           git \
           pkg-config \
@@ -593,8 +594,8 @@ jobs:
       uses: actions/cache@v4
       with:
         path: ~/.cache/ccache
-        key: ${{ runner.os }}-ccache-asan-${{ steps.ccache_week.outputs.week }}
-        restore-keys: ${{ runner.os }}-ccache-asan-
+        key: ${{ runner.os }}-ccache-asan-clang-${{ steps.ccache_week.outputs.week }}
+        restore-keys: ${{ runner.os }}-ccache-asan-clang-
 
     - name: Cache vcpkg packages
       id: cache-vcpkg
@@ -625,19 +626,32 @@ jobs:
       # tag 源码构建同一个 vcpkg tool。
       run: ./scripts/bootstrap-vcpkg-ci.sh
 
+    # 依赖用 GCC 构建（保证 libfolly.a 编入 FOLLY_HAS_COROUTINES=1，与 build-clang 相同），
+    # EuGraph 自身代码用 Clang 编译 ASan：GCC 13/14/16 在 -fsanitize=address 下会破坏 C++20
+    # 协程 symmetric transfer 尾调用（call *(%rdi) 而非 jmp *(%rdi)），导致 libasan StackDepot
+    # 组合爆炸（#464）；Clang 在 ASan 下保留 musttail jmpq *(%rdi)。
+    - name: Install vcpkg dependencies (GCC)
+      run: |
+        ./vcpkg/vcpkg install --triplet x64-linux-release \
+          --overlay-ports="$PWD/ports" \
+          --x-install-root="$PWD/build/vcpkg_installed"
+
     - name: Configure CMake with ASan
       run: |
-        mkdir build
+        mkdir -p build
         cd build
         # Keep ASan but optimize: -O0 made the TCK exceed the runner's
-        # lifetime limit (>30 min). -O1 preserves sanitizer coverage while
+        # lifetime limit (>30 min). -O2 preserves sanitizer coverage while
         # making the full TCK fit the job budget.
         cmake .. \
           -G Ninja \
+          -DCMAKE_C_COMPILER=clang \
+          -DCMAKE_CXX_COMPILER=clang++ \
           -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
           -DCMAKE_TOOLCHAIN_FILE=../vcpkg/scripts/buildsystems/vcpkg.cmake \
           -DVCPKG_TARGET_TRIPLET=x64-linux-release \
           -DVCPKG_OVERLAY_PORTS="$PWD/../ports" \
+          -DVCPKG_MANIFEST_INSTALL=OFF \
           -DEUGRAPH_ENABLE_CCACHE=ON \
           -DCMAKE_CXX_FLAGS="-fsanitize=address -fno-omit-frame-pointer" \
           -DCMAKE_C_FLAGS="-fsanitize=address -fno-omit-frame-pointer" \
@@ -676,14 +690,15 @@ jobs:
     - name: Verify ASan is linked
       # Judgement: every binary must link the ASan runtime, otherwise the unit
       # tests below would still run and pass with no instrumentation at all
-      # (a warm ccache hides a misconfigured configure/link step). The binaries
-      # are stripped (-s), so check the dynamic dependencies, not symbols.
+      # (a warm ccache hides a misconfigured configure/link step). GCC links
+      # libasan dynamically (ldd), while Clang links the ASan runtime statically
+      # and exports __asan_init in .dynsym even when stripped (-s).
       working-directory: build
       run: |
         found=0
         for bin in eugraph-server tests/tck/tck_tests ./*_tests; do
-          if ! ldd "$bin" | grep -q libasan; then
-            echo "::error::$bin is not linked against libasan"
+          if ! ldd "$bin" | grep -q libasan && ! nm -D "$bin" | grep -q '__asan_init'; then
+            echo "::error::$bin is not linked against ASan runtime"
             exit 1
           fi
           found=$((found + 1))
