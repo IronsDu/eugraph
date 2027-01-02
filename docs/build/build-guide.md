@@ -319,7 +319,18 @@ grep "^// Generated from" src/query/parser/generated/grammar/Cypher*.{h,cpp}
   用的是 `…-vcpkg-archives-clang-`，而它是 `…-vcpkg-archives-clang-tidy-` 的前缀，于是该作业主键
   miss 时回退拿到了 `static-analysis` 的 `x64-linux-release` 条目（ABI 不同、一个包都用不上），
   作业结束时这份借来的内容又被原样存成它自己的条目；此后同名 key 精确命中错误内容，且因为 key 不可变
-  再也写不进正确内容，该作业长期全量源码重建。作业名段现已改为 `buildclang`。
-- `build-clang` 的依赖用 **GCC** 预装（`--triplet x64-linux --overlay-ports=ports`）：clang 编出来的
-  folly 没有协程符号（`FOLLY_HAS_COROUTINES=0`），并且必须带上 `ports/` overlay，否则装的是上游
-  mvfst，与 `build-gcc`/`coverage` 的依赖集合不一致。
+  再也写不进正确内容，该作业长期全量源码重建。现各作业分别使用互不为前缀的段名（`gcc-x64-linux` /
+  `coverage` / `clangrel` / `asanclang` / `ubsan` / `clang-tidy-x64-linux-release`）。
+- `build-clang` 与 `asan` 均使用纯 Clang overlay triplet `triplets/x64-linux-clang-release.cmake`
+  （`--triplet x64-linux-clang-release --overlay-triplets=triplets --overlay-ports=ports`）：
+  1. `folly` / `fizz` / `wangle` / `mvfst` / `fbthrift` 端口显式 `-DCMAKE_CXX_STANDARD=20`，确保 Clang
+     编译出 `FOLLY_HAS_COROUTINES=1` 协程符号；
+  2. 不能混用“GCC 编 vcpkg + Clang 编 EuGraph”——两者对 `virtual thunk` 的 COMDAT group 布局不同，
+     链接时会丢弃 `folly::DefaultKeepAliveExecutor::keepAliveAcquire` 的 virtual thunk，导致
+     `ThriftServer` 启动即 `SIGSEGV (0x0)`；
+  3. triplet 与 Clang 构建命令统一传递 `-fsized-deallocation`（Clang < 19 默认关闭，而 `fbthrift`
+     的 `async` 目标导出 `PUBLIC -fsized-deallocation`），避免 `folly::allocateOverAligned` /
+     `deallocateOverAligned`（`F14NodeMap`）出现 32B/24B 的 `new-delete-type-mismatch`；
+  4. `asan` 采用 Clang 而非 GCC：GCC 13/14/16 在 `-O2 -fsanitize=address` 下会破坏 C++20 协程
+     symmetric transfer 尾调用（生成 `call *(%rdi)` 而非 `jmp *(%rdi)`），导致 libasan `StackDepot`
+     在 TCK 期间组合爆炸（#464）。
