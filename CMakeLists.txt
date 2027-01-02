@@ -212,6 +212,7 @@ endif()
 # Index builder needs folly coro + eugraph_lib; keep it in a storage-level target
 # so storage code does not get compiled as part of the query engine.
 add_library(eugraph_index STATIC
+    src/storage/data/async_graph_data_store.cpp
     src/storage/index/index_builder.cpp
     src/storage/index/index_runtime_registry.cpp
 )
@@ -1102,28 +1103,6 @@ if(EUGRAPH_BUILD_TESTS)
     add_dependencies(index_codec_tests wiredtiger_ext)
     gtest_add_tests(TARGET index_codec_tests)
 
-    # Index runtime model / admission protocol (pure unit tests, no WT data)
-    add_executable(bench_hash_join
-        tests/bench_hash_join.cpp
-    )
-
-    target_include_directories(bench_hash_join PRIVATE
-        "${PROJECT_SOURCE_DIR}/src"
-        "${PROJECT_SOURCE_DIR}/tests"
-        "${WT_INSTALL_DIR}/include"
-    )
-
-    target_link_libraries(bench_hash_join PRIVATE
-        eugraph_query_engine
-        eugraph_metadata
-        Folly::folly
-        Folly::folly_deps
-        GTest::gtest
-        GTest::gtest_main
-        dl
-    )
-    add_dependencies(bench_hash_join wiredtiger_ext)
-
     add_executable(graph_stats_tests
         tests/test_graph_stats.cpp
     )
@@ -1612,4 +1591,26 @@ if(EUGRAPH_ENABLE_BENCHMARK)
     add_subdirectory(benchmark/evaluator)
     add_subdirectory(benchmark/storage)
     add_subdirectory(benchmark/scheduler)
+
+    # Manual HashJoin A/B benchmark (not part of ctest)
+    add_executable(bench_hash_join
+        tests/bench_hash_join.cpp
+    )
+
+    target_include_directories(bench_hash_join PRIVATE
+        "${PROJECT_SOURCE_DIR}/src"
+        "${PROJECT_SOURCE_DIR}/tests"
+        "${WT_INSTALL_DIR}/include"
+    )
+
+    target_link_libraries(bench_hash_join PRIVATE
+        eugraph_query_engine
+        eugraph_metadata
+        Folly::folly
+        Folly::folly_deps
+        GTest::gtest
+        GTest::gtest_main
+        dl
+    )
+    add_dependencies(bench_hash_join wiredtiger_ext)
 endif()
