@@ -37,7 +37,11 @@ set(EUGRAPH_WEB_DIST "${PROJECT_SOURCE_DIR}/web/dist" CACHE PATH
     "Directory containing the built web console assets (committed to the repository)")
 
 if(ENABLE_COVERAGE)
-    add_compile_options(--coverage)
+    # Skip coverage instrumentation on generated thrift stubs and TCK harness
+    # targets (already excluded by gcovr --filter src). Keep global link flags
+    # so test executables linking instrumented src/ libraries still link libgcov.
+    set(_eugraph_cov_skip_targets eugraph_thrift tck_steps_lib tck_tests)
+    add_compile_options("$<$<NOT:$<IN_LIST:$<TARGET_PROPERTY:NAME>,${_eugraph_cov_skip_targets}>>:--coverage>")
     add_link_options(--coverage)
 endif()
 

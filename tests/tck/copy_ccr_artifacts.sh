@@ -42,4 +42,5 @@ done
 # Copy static libraries
 mkdir -p "$STAGE/lib"
 find "$BIN" -name "*.a" -exec cp {} "$STAGE/lib/" \; 2>/dev/null || true
+touch "$STAGE/.ccr_stage_ready"
 echo "CCR artifacts copied to $STAGE"

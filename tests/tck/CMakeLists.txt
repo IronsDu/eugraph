@@ -10,16 +10,26 @@ option(TCK_RUN_TESTS "Register TCK tests with CTest (many expected failures)" ON
 
 include(ExternalProject)
 
-set(CUKE_STAGE "${CMAKE_CURRENT_BINARY_DIR}/ccr-stage")
+set(EUGRAPH_CCR_STAGE_DIR "" CACHE PATH
+    "Optional prebuilt amp-cucumber-cpp-runner staging directory (skips ExternalProject build when populated)")
+if(EUGRAPH_CCR_STAGE_DIR)
+    set(CUKE_STAGE "${EUGRAPH_CCR_STAGE_DIR}")
+else()
+    set(CUKE_STAGE "${CMAKE_CURRENT_BINARY_DIR}/ccr-stage")
+endif()
 file(MAKE_DIRECTORY "${CUKE_STAGE}/include/cucumber-cpp")
 file(MAKE_DIRECTORY "${CUKE_STAGE}/include/cucumber_cpp")
 file(MAKE_DIRECTORY "${CUKE_STAGE}/include/gherkin")
 file(MAKE_DIRECTORY "${CUKE_STAGE}/include/messages")
 file(MAKE_DIRECTORY "${CUKE_STAGE}/lib")
 
-# Write patch script to avoid CMake semicolon-escaping issues in PATCH_COMMAND
-set(CCR_PATCH_SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/patch_ccr.sh")
-file(WRITE "${CCR_PATCH_SCRIPT}" "\
+if(EXISTS "${CUKE_STAGE}/.ccr_stage_ready" AND EXISTS "${CUKE_STAGE}/lib/libcucumber_cpp.runner.a")
+    message(STATUS "Using prebuilt amp-cucumber-cpp-runner stage: ${CUKE_STAGE} (skipping ccr_ext build)")
+    add_custom_target(ccr_ext)
+else()
+    # Write patch script to avoid CMake semicolon-escaping issues in PATCH_COMMAND
+    set(CCR_PATCH_SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/patch_ccr.sh")
+    file(WRITE "${CCR_PATCH_SCRIPT}" "\
 #!/bin/bash
 set -e
 SRC=\"$1\"
@@ -39,43 +49,44 @@ grep -q 'gCcrStepWasSkipped' \"$SRC/cucumber_cpp/library/util/Body.cpp\" || \\
 rm -f \"$SRC/CMakeLists.txt.bak\" \"$SRC/cucumber_cpp/library/runtime/TestCaseRunner.cpp.bak\" \"$SRC/cucumber_cpp/library/util/Body.cpp.bak\"
 ")
 
-# PATCH_COMMAND removes sanitizer flags that cause ABI incompatibility with vcpkg
-ExternalProject_Add(ccr_ext
-    GIT_REPOSITORY https://github.com/philips-software/amp-cucumber-cpp-runner.git
-    GIT_TAG v4.0.1
-    GIT_SUBMODULES_RECURSE ON
-    SOURCE_SUBDIR ""  # build from project root
-    PATCH_COMMAND bash "${CCR_PATCH_SCRIPT}" <SOURCE_DIR>
-    CMAKE_ARGS
-        -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
-        -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
-        -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
-        -DCMAKE_C_COMPILER_LAUNCHER=${CMAKE_C_COMPILER_LAUNCHER}
-        -DCMAKE_CXX_COMPILER_LAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER}
-        -DCCR_FETCH_DEPS=ON
-        -DCCR_BUILD_TESTS=OFF
-        -DCMAKE_CXX_STANDARD=20
-        "-DCMAKE_CXX_FLAGS=-Wno-error=deprecated-declarations"
-    INSTALL_COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/copy_ccr_artifacts.sh"
-        <SOURCE_DIR> <BINARY_DIR> "${CUKE_STAGE}"
-    BUILD_BYPRODUCTS
-        "${CUKE_STAGE}/lib/libcucumber_cpp.library.a"
-        "${CUKE_STAGE}/lib/libcucumber_cpp.runner.a"
-        "${CUKE_STAGE}/lib/libcucumber_cpp.library.api.a"
-        "${CUKE_STAGE}/lib/libcucumber_cpp.library.assemble.a"
-        "${CUKE_STAGE}/lib/libcucumber_cpp.library.cucumber_expression.a"
-        "${CUKE_STAGE}/lib/libcucumber_cpp.library.engine.a"
-        "${CUKE_STAGE}/lib/libcucumber_cpp.library.formatter.a"
-        "${CUKE_STAGE}/lib/libcucumber_cpp.library.formatter.helper.a"
-        "${CUKE_STAGE}/lib/libcucumber_cpp.library.query.a"
-        "${CUKE_STAGE}/lib/libcucumber_cpp.library.runtime.a"
-        "${CUKE_STAGE}/lib/libcucumber_cpp.library.support.a"
-        "${CUKE_STAGE}/lib/libcucumber_cpp.library.tag_expression.a"
-        "${CUKE_STAGE}/lib/libcucumber_cpp.library.util.a"
-        "${CUKE_STAGE}/lib/libcucumber_gherkin.a"
-        "${CUKE_STAGE}/lib/libcucumber_messages.a"
-        "${CUKE_STAGE}/lib/libpugixml.a"
-)
+    # PATCH_COMMAND removes sanitizer flags that cause ABI incompatibility with vcpkg
+    ExternalProject_Add(ccr_ext
+        GIT_REPOSITORY https://github.com/philips-software/amp-cucumber-cpp-runner.git
+        GIT_TAG v4.0.1
+        GIT_SUBMODULES_RECURSE ON
+        SOURCE_SUBDIR ""  # build from project root
+        PATCH_COMMAND bash "${CCR_PATCH_SCRIPT}" <SOURCE_DIR>
+        CMAKE_ARGS
+            -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
+            -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
+            -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+            -DCMAKE_C_COMPILER_LAUNCHER=${CMAKE_C_COMPILER_LAUNCHER}
+            -DCMAKE_CXX_COMPILER_LAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER}
+            -DCCR_FETCH_DEPS=ON
+            -DCCR_BUILD_TESTS=OFF
+            -DCMAKE_CXX_STANDARD=20
+            "-DCMAKE_CXX_FLAGS=-Wno-error=deprecated-declarations"
+        INSTALL_COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/copy_ccr_artifacts.sh"
+            <SOURCE_DIR> <BINARY_DIR> "${CUKE_STAGE}"
+        BUILD_BYPRODUCTS
+            "${CUKE_STAGE}/lib/libcucumber_cpp.library.a"
+            "${CUKE_STAGE}/lib/libcucumber_cpp.runner.a"
+            "${CUKE_STAGE}/lib/libcucumber_cpp.library.api.a"
+            "${CUKE_STAGE}/lib/libcucumber_cpp.library.assemble.a"
+            "${CUKE_STAGE}/lib/libcucumber_cpp.library.cucumber_expression.a"
+            "${CUKE_STAGE}/lib/libcucumber_cpp.library.engine.a"
+            "${CUKE_STAGE}/lib/libcucumber_cpp.library.formatter.a"
+            "${CUKE_STAGE}/lib/libcucumber_cpp.library.formatter.helper.a"
+            "${CUKE_STAGE}/lib/libcucumber_cpp.library.query.a"
+            "${CUKE_STAGE}/lib/libcucumber_cpp.library.runtime.a"
+            "${CUKE_STAGE}/lib/libcucumber_cpp.library.support.a"
+            "${CUKE_STAGE}/lib/libcucumber_cpp.library.tag_expression.a"
+            "${CUKE_STAGE}/lib/libcucumber_cpp.library.util.a"
+            "${CUKE_STAGE}/lib/libcucumber_gherkin.a"
+            "${CUKE_STAGE}/lib/libcucumber_messages.a"
+            "${CUKE_STAGE}/lib/libpugixml.a"
+    )
+endif()
 
 # ---- Import cucumber-cpp-runner libraries ----
 
@@ -292,4 +303,7 @@ if(TCK_RUN_TESTS)
             ${TCK_STEP_BASELINE_ARG}
         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
     )
+    # TCK runs a dedicated eugraph-server on fixed temp paths (/tmp/eugraph_tck_data)
+    # and exercises all 4,072 scenarios; keep it isolated from parallel unit tests.
+    set_tests_properties(tck_tests PROPERTIES RUN_SERIAL TRUE)
 endif()

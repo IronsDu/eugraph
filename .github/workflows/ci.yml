@@ -9,11 +9,10 @@ on:
 env:
   # 原 code-quality.yml 的顶层 env
   BUILD_TYPE: Debug
-  # Quota math: the 10 GB repository cache holds 4 ccache entries (GCC, Clang,
-  # ASan, UBSan) plus 5 vcpkg archive entries (~1 GB each). At 2 GB per ccache
-  # entry that is ~13 GB, so the entries evicted each other and the cache went
-  # cold every couple of commits (ASan rebuild: 20m -> 35m). 1 GB + compression
-  # keeps the set at ~9 GB, so a warm cache survives.
+  # Quota math: the 10 GB repository cache holds 5 ccache entries (GCC, Clang,
+  # ASan, UBSan, Coverage; <=1 GB each) plus 2 shared vcpkg release archives
+  # (~131 MB GCC + ~88 MB Clang) and 2 ccr-stage archives (~22 MB each).
+  # Total steady-state footprint stays well under 6 GB, preventing LRU eviction.
   CCACHE_MAXSIZE: 1G
   CCACHE_COMPRESS: true
 
@@ -40,20 +39,12 @@ jobs:
           cmake \
           ninja-build \
           ccache \
+          lld \
           build-essential \
           git \
           pkg-config \
           wget \
-          python3 \
-          python3-pip
-
-    - name: Setup Node.js
-      uses: actions/setup-node@v4
-      with:
-        node-version: 22
-
-    - name: Install Python test dependencies (Bolt integration tests)
-      run: pip install neo4j pytest --break-system-packages
+          python3
 
     - name: Compute ccache cache week
       id: ccache_week
@@ -70,17 +61,14 @@ jobs:
       id: cache-vcpkg
       uses: actions/cache@v4
       with:
-        # 只缓存二进制包缓存（~/.cache/vcpkg/archives，约 1GB）：安装时 vcpkg 按 ABI 直接解包，
-        # 不再源码重建依赖。vcpkg 工具目录由 actions/checkout 的 submodule 提供（固定 2cf2bcc），
-        # 不缓存它 —— 其 buildtrees/packages/downloads 单次可达数 GB，会挤爆仓库 10GB 缓存额度，
-        # 连带淘汰 ccache/基线等条目（这也是主键长期 miss 的原因之一）。
+        # 只缓存二进制包缓存（~/.cache/vcpkg/archives）：GCC / Coverage / UBSan /
+        # Static Analysis 统一使用 x64-linux-release（~131 MB）并共享同一 key，
+        # 避免原来 4 份重复缓存 + x64-linux Debug/Release 双份 804 MB 挤爆 10 GB 配额。
         path: ~/.cache/vcpkg/archives
-        # key 必须带 triplet：GCC job 默认 x64-linux；Static Analysis 用
-        # x64-linux-release。两者 ABI 不同，共用 key 会让后跑者恢复错 triplet
-        # 的包并全量重编依赖（2026-11-20 实测 configure 卡 20+ 分钟）。
-        key: ${{ runner.os }}-vcpkg-archives-gcc-x64-linux-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ports/**', 'CMakePresets.json') }}
+        key: ${{ runner.os }}-vcpkg-archives-gcc-release-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ports/**', 'CMakePresets.json') }}
         restore-keys: |
-          ${{ runner.os }}-vcpkg-archives-gcc-x64-linux-
+          ${{ runner.os }}-vcpkg-archives-gcc-release-
+          ${{ runner.os }}-vcpkg-archives-ubsan-
 
     - name: Cache vcpkg tool
       # The pinned vcpkg tool is immutable for a given metadata hash.  Cache it
@@ -108,15 +96,14 @@ jobs:
         ${{ github.workspace }}/vcpkg/vcpkg version
 
     - name: Configure CMake
-      # CI-only: strip final test/server binaries to keep runner disk usage
-      # within GitHub's limits. Debug symbols are not needed for green/red
-      # test results; local debug builds remain unchanged.
-      #
-      # Build speed: this job only needs to compile-check the product, so skip
-      # the test targets (ASan/UBSan/Coverage already build them) and use
-      # Ninja + ccache. `cmake --build` on the default Makefiles generator is
-      # serial and used one core of the runner (41 min observed).
-      run: cmake --preset=release -G Ninja -DEUGRAPH_ENABLE_CCACHE=ON -DEUGRAPH_BUILD_TESTS=OFF -DCMAKE_EXE_LINKER_FLAGS="-s"
+      # CI-only: strip final server binaries, use x64-linux-release (shared
+      # across all GCC jobs) and lld for fast multi-threaded linking.
+      run: >-
+        cmake --preset=release -G Ninja
+        -DVCPKG_TARGET_TRIPLET=x64-linux-release
+        -DEUGRAPH_ENABLE_CCACHE=ON
+        -DEUGRAPH_BUILD_TESTS=OFF
+        -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld -s"
 
     - name: Verify vcpkg binary cache
       # 判据：vcpkg 必须把编译好的依赖包写进默认的本地二进制缓存（~/.cache/vcpkg/archives），
@@ -135,10 +122,9 @@ jobs:
         fi
 
     - name: Build
-      # Explicit -j2 instead of -j$(nproc): on the 4-vCPU runner the heaviest
-      # phase (parallel compile + link) is where jobs get killed, so keep the
-      # concurrency modest rather than saturating every core.
-      run: cmake --build --preset=release --parallel 2
+      # Product-only release build (EUGRAPH_BUILD_TESTS=OFF) with lld has low
+      # peak RSS and can safely use all 4 vCPUs on the hosted runner.
+      run: cmake --build --preset=release --parallel 4
 
     - name: ccache stats
       # Judgement for "is the cache actually warm": a hit rate near 0% or a tiny
@@ -155,10 +141,6 @@ jobs:
   coverage:
     name: Code Coverage
     runs-on: ubuntu-24.04
-    # Smaller than the workflow-wide 1G: this is the 5th ccache entry and the
-    # quota has to hold it together with the vcpkg archives.
-    env:
-      CCACHE_MAXSIZE: 600M
     permissions:
       contents: read
       pull-requests: write
@@ -176,6 +158,7 @@ jobs:
           cmake \
           ninja-build \
           ccache \
+          lld \
           build-essential \
           git \
           pkg-config \
@@ -197,31 +180,33 @@ jobs:
       run: echo "week=$(date -u +%Y-W%V)" >> "$GITHUB_OUTPUT"
 
     - name: Cache ccache
-      # ccache does cache the .gcno produced by -fprofile-arcs/--coverage and
-      # restores it on a hit, so instrumentation survives a cache hit (verified
-      # locally: gcov counters from a hit-built object are identical to a
-      # from-scratch build). Without this entry the job rebuilt all 250+ targets
-      # with instrumentation on every commit (~24 min).
+      # ccache caches both .o and .gcno produced by --coverage; with -g0 objects
+      # are ~80% smaller and fit cleanly inside CCACHE_MAXSIZE=1G without
+      # self-eviction (previously 0.8/0.6 GB caused ~13% hit rate).
       uses: actions/cache@v4
       with:
         path: ~/.cache/ccache
-        key: ${{ runner.os }}-ccache-coverage-${{ steps.ccache_week.outputs.week }}
-        restore-keys: ${{ runner.os }}-ccache-coverage-
+        key: ${{ runner.os }}-ccache-coverage-g0-${{ steps.ccache_week.outputs.week }}
+        restore-keys: ${{ runner.os }}-ccache-coverage-g0-
 
     - name: Cache vcpkg packages
       id: cache-vcpkg
       uses: actions/cache@v4
       with:
-        # 只缓存二进制包缓存（~/.cache/vcpkg/archives，约 1GB）：安装时 vcpkg 按 ABI 直接解包，
-        # 不再源码重建依赖。vcpkg 工具目录由 actions/checkout 的 submodule 提供（固定 2cf2bcc），
-        # 不缓存它 —— 其 buildtrees/packages/downloads 单次可达数 GB，会挤爆仓库 10GB 缓存额度，
-        # 连带淘汰 ccache/基线等条目（这也是主键长期 miss 的原因之一）。
+        # 与 build-gcc / ubsan / static-analysis 共享同一份 GCC x64-linux-release 归档（~131 MB），
+        # 既释放 ~670 MB 仓库缓存配额，又让第三方依赖（Folly/Thrift）走 -O2 加速覆盖率测试与链接。
         path: ~/.cache/vcpkg/archives
-        key: ${{ runner.os }}-vcpkg-archives-coverage-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ports/**', 'CMakePresets.json') }}
-        # 主键一 miss（PR 缓存随 PR 关闭被删除、vcpkg.json 改动等）时回退到旧条目，
-        # 避免从零源码重建；vcpkg 会按 ABI 校验每个包，回退只会部分复用，不会用错。
+        key: ${{ runner.os }}-vcpkg-archives-gcc-release-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ports/**', 'CMakePresets.json') }}
         restore-keys: |
-          ${{ runner.os }}-vcpkg-archives-coverage-
+          ${{ runner.os }}-vcpkg-archives-gcc-release-
+          ${{ runner.os }}-vcpkg-archives-ubsan-
+
+    - name: Restore ccr-stage cache
+      id: ccr_cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/ccr-stage
+        key: ${{ runner.os }}-ccr-stage-v4.0.1-gcc-Debug-${{ hashFiles('tests/tck/CMakeLists.txt', 'tests/tck/copy_ccr_artifacts.sh') }}
 
     - name: Cache vcpkg tool
       # The pinned vcpkg tool is immutable for a given metadata hash.  Cache it
@@ -238,10 +223,20 @@ jobs:
       run: ./scripts/bootstrap-vcpkg-ci.sh
 
     - name: Configure CMake with Coverage
-      # Ninja + parallel build: the serial Makefiles build took 45 min on the
-      # 4-vCPU runner. ccache is enabled: the earlier assumption that coverage
-      # instrumentation rules ccache out was wrong (see the "Cache ccache" step).
-      run: cmake --preset=coverage -G Ninja -DEUGRAPH_ENABLE_CCACHE=ON
+      # gcovr reads .gcno/.gcda directly and does not need DWARF debug info;
+      # -O0 -g0 shrinks objects ~80% so ccache stops thrashing, x64-linux-release
+      # avoids linking Debug-mode third-party DWARF, and lld speeds up linking
+      # the 48 test executables.
+      run: >-
+        cmake --preset=coverage -G Ninja
+        -DVCPKG_TARGET_TRIPLET=x64-linux-release
+        -DEUGRAPH_ENABLE_CCACHE=ON
+        -DEUGRAPH_CCR_STAGE_DIR="$RUNNER_TEMP/ccr-stage"
+        -DCMAKE_CXX_FLAGS_DEBUG="-O0 -g0"
+        -DCMAKE_C_FLAGS_DEBUG="-O0 -g0"
+        -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld"
+        -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
+        -DCMAKE_MODULE_LINKER_FLAGS="-fuse-ld=lld"
 
     - name: Verify vcpkg binary cache
       # 判据：vcpkg 必须把编译好的依赖包写进默认的本地二进制缓存（~/.cache/vcpkg/archives），
@@ -260,9 +255,17 @@ jobs:
         fi
 
     - name: Build
-      # Same -j2 as build-gcc: this job builds every test binary with coverage
-      # instrumentation, so it has the heaviest link phase of all CI jobs.
-      run: cmake --build --preset=coverage --parallel 2
+      # With -g0, release vcpkg deps, and lld, peak memory is much lower than
+      # before, so -j3 uses the 4-vCPU runner efficiently with safe headroom.
+      run: cmake --build --preset=coverage --parallel 3
+
+    - name: Save ccr-stage cache
+      if: steps.ccr_cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ runner.temp }}/ccr-stage
+        key: ${{ runner.os }}-ccr-stage-v4.0.1-gcc-Debug-${{ hashFiles('tests/tck/CMakeLists.txt', 'tests/tck/copy_ccr_artifacts.sh') }}
 
     - name: ccache stats
       # See build-gcc for the judgement.
@@ -282,7 +285,10 @@ jobs:
         fi
 
     - name: Run tests
-      run: ctest --preset=coverage
+      # Bolt/Web tests declare RESOURCE_LOCK and tck_tests is RUN_SERIAL TRUE;
+      # libgcov locks .gcda files via fcntl(F_SETLKW), so -j4 safely speeds up
+      # the 2,150+ unit tests across the 4-vCPU runner.
+      run: ctest --preset=coverage --parallel 4
 
     - name: Generate coverage report
       working-directory: build/coverage
@@ -346,20 +352,12 @@ jobs:
           ninja-build \
           ccache \
           clang \
+          lld \
           build-essential \
           git \
           pkg-config \
           wget \
-          python3 \
-          python3-pip
-
-    - name: Setup Node.js
-      uses: actions/setup-node@v4
-      with:
-        node-version: 22
-
-    - name: Install Python test dependencies (Bolt integration tests)
-      run: pip install neo4j pytest --break-system-packages
+          python3
 
     - name: Compute ccache cache week
       id: ccache_week
@@ -376,10 +374,8 @@ jobs:
       id: cache-vcpkg
       uses: actions/cache@v4
       with:
-        # 只缓存二进制包缓存（~/.cache/vcpkg/archives）：见 build-gcc 作业同名步骤的说明。
-        # 本作业与 asan 作业共用同一份 Clang triplet（x64-linux-clang-release），但各自维护
-        # 独立 key（避免并行作业"先写入者定稿"互相阻塞）。
-        # 名字用 clangrel 而不是 clang：restore-keys 按前缀匹配，避免与其它作业 key 前缀碰撞。
+        # 与 asan 作业共享同一份 Clang x64-linux-clang-release 归档（~88 MB），
+        # 避免双份存储和重复源码冷编。
         path: ~/.cache/vcpkg/archives
         key: ${{ runner.os }}-vcpkg-archives-clangrel-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ports/**', 'triplets/**', 'CMakePresets.json') }}
         restore-keys: |
@@ -445,20 +441,21 @@ jobs:
         fi
 
     - name: Configure CMake with Clang
-      # Same reasoning as build-gcc: Ninja + ccache, and skip test targets this
-      # compile-only job never runs.
+      # Same reasoning as build-gcc: Ninja + ccache + lld, and skip test targets
+      # this compile-only job never runs.
       run: >-
         cmake --preset=clang-release -G Ninja
         -DVCPKG_TARGET_TRIPLET=x64-linux-clang-release
         -DVCPKG_OVERLAY_TRIPLETS="$PWD/triplets"
         -DCMAKE_CXX_FLAGS="-fsized-deallocation"
+        -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld -s"
         -DEUGRAPH_ENABLE_CCACHE=ON
         -DEUGRAPH_BUILD_TESTS=OFF
         -DVCPKG_MANIFEST_INSTALL=OFF
 
     - name: Build
-      # Same -j2 as build-gcc/coverage: see build-gcc for the rationale.
-      run: cmake --build --preset=clang-release --parallel 2
+      # Product-only release build with lld can safely use all 4 vCPUs.
+      run: cmake --build --preset=clang-release --parallel 4
 
     - name: ccache stats
       # See build-gcc for the judgement.
@@ -504,6 +501,7 @@ jobs:
         sudo apt-get install -y \
           cmake \
           clang \
+          lld \
           build-essential \
           git \
           pkg-config \
@@ -602,24 +600,26 @@ jobs:
       uses: actions/cache@v4
       with:
         path: ~/.cache/ccache
-        key: ${{ runner.os }}-ccache-asan-clang-${{ steps.ccache_week.outputs.week }}
-        restore-keys: ${{ runner.os }}-ccache-asan-clang-
+        key: ${{ runner.os }}-ccache-asan-clang-g1-${{ steps.ccache_week.outputs.week }}
+        restore-keys: ${{ runner.os }}-ccache-asan-clang-g1-
 
     - name: Cache vcpkg packages
       id: cache-vcpkg
       uses: actions/cache@v4
       with:
-        # 只缓存二进制包缓存（~/.cache/vcpkg/archives，约 1GB）：安装时 vcpkg 按 ABI 直接解包，
-        # 不再源码重建依赖。vcpkg 工具目录由 actions/checkout 的 submodule 提供（固定 2cf2bcc），
-        # 不缓存它 —— 其 buildtrees/packages/downloads 单次可达数 GB，会挤爆仓库 10GB 缓存额度，
-        # 连带淘汰 ccache/基线等条目（这也是主键长期 miss 的原因之一）。
+        # 与 build-clang 共享同一份 Clang x64-linux-clang-release 归档（~88 MB），
+        # 直接复用 main 已写好的 clangrel 缓存，避免双份存储和冷编译。
         path: ~/.cache/vcpkg/archives
-        key: ${{ runner.os }}-vcpkg-archives-asanclang-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ports/**', 'triplets/**', 'CMakePresets.json') }}
-        # 主键一 miss（PR 缓存随 PR 关闭被删除、vcpkg.json/triplets 改动等）时回退到旧条目，
-        # 避免从零源码重建；vcpkg 会按 ABI 校验每个包，回退只会部分复用，不会用错。
-        # 名字用 asanclang 而不是 asan-clang，避免与其它作业前缀碰撞。
+        key: ${{ runner.os }}-vcpkg-archives-clangrel-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ports/**', 'triplets/**', 'CMakePresets.json') }}
         restore-keys: |
-          ${{ runner.os }}-vcpkg-archives-asanclang-
+          ${{ runner.os }}-vcpkg-archives-clangrel-
+
+    - name: Restore ccr-stage cache
+      id: ccr_cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/ccr-stage
+        key: ${{ runner.os }}-ccr-stage-v4.0.1-clang-${{ env.BUILD_TYPE }}-${{ hashFiles('tests/tck/CMakeLists.txt', 'tests/tck/copy_ccr_artifacts.sh') }}
 
     - name: Cache vcpkg tool
       # The pinned vcpkg tool is immutable for a given metadata hash.  Cache it
@@ -673,12 +673,13 @@ jobs:
           -DVCPKG_OVERLAY_PORTS="$PWD/../ports" \
           -DVCPKG_MANIFEST_INSTALL=OFF \
           -DEUGRAPH_ENABLE_CCACHE=ON \
+          -DEUGRAPH_CCR_STAGE_DIR="$RUNNER_TEMP/ccr-stage" \
           -DCMAKE_CXX_FLAGS="-fsanitize=address -fno-omit-frame-pointer -fsized-deallocation" \
           -DCMAKE_C_FLAGS="-fsanitize=address -fno-omit-frame-pointer" \
-          -DCMAKE_CXX_FLAGS_DEBUG="-O2 -g" \
-          -DCMAKE_C_FLAGS_DEBUG="-O2 -g" \
-          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address -s" \
-          -DCMAKE_MODULE_LINKER_FLAGS="-fsanitize=address"
+          -DCMAKE_CXX_FLAGS_DEBUG="-O2 -g1" \
+          -DCMAKE_C_FLAGS_DEBUG="-O2 -g1" \
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address -fuse-ld=lld -s" \
+          -DCMAKE_MODULE_LINKER_FLAGS="-fsanitize=address -fuse-ld=lld"
 
     - name: Verify vcpkg binary cache
       # 判据：vcpkg 必须把编译好的依赖包写进默认的本地二进制缓存（~/.cache/vcpkg/archives），
@@ -702,6 +703,14 @@ jobs:
       run: |
         cd build
         ninja -j2
+
+    - name: Save ccr-stage cache
+      if: steps.ccr_cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ runner.temp }}/ccr-stage
+        key: ${{ runner.os }}-ccr-stage-v4.0.1-clang-${{ env.BUILD_TYPE }}-${{ hashFiles('tests/tck/CMakeLists.txt', 'tests/tck/copy_ccr_artifacts.sh') }}
 
     - name: ccache stats
       # See build-gcc for the judgement.
@@ -741,7 +750,7 @@ jobs:
     - name: Run unit tests with ASan
       working-directory: build
       run: |
-        ctest --output-on-failure --verbose --output-junit junit.xml -E '^tck_tests$'
+        ctest --output-on-failure --verbose --parallel 4 --output-junit junit.xml -E '^tck_tests$'
       env:
         ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
 
@@ -878,6 +887,7 @@ jobs:
         sudo apt-get update
         sudo apt-get install -y \
           cmake \
+          lld \
           build-essential \
           git \
           pkg-config \
@@ -976,23 +986,26 @@ jobs:
       uses: actions/cache@v4
       with:
         path: ~/.cache/ccache
-        key: ${{ runner.os }}-ccache-ubsan-${{ steps.ccache_week.outputs.week }}
-        restore-keys: ${{ runner.os }}-ccache-ubsan-
+        key: ${{ runner.os }}-ccache-ubsan-o1-${{ steps.ccache_week.outputs.week }}
+        restore-keys: ${{ runner.os }}-ccache-ubsan-o1-
 
     - name: Cache vcpkg packages
       id: cache-vcpkg
       uses: actions/cache@v4
       with:
-        # 只缓存二进制包缓存（~/.cache/vcpkg/archives，约 1GB）：安装时 vcpkg 按 ABI 直接解包，
-        # 不再源码重建依赖。vcpkg 工具目录由 actions/checkout 的 submodule 提供（固定 2cf2bcc），
-        # 不缓存它 —— 其 buildtrees/packages/downloads 单次可达数 GB，会挤爆仓库 10GB 缓存额度，
-        # 连带淘汰 ccache/基线等条目（这也是主键长期 miss 的原因之一）。
+        # 与 build-gcc / coverage / static-analysis 共享同一份 GCC x64-linux-release 归档（~131 MB）。
         path: ~/.cache/vcpkg/archives
-        key: ${{ runner.os }}-vcpkg-archives-ubsan-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ports/**', 'CMakePresets.json') }}
-        # 主键一 miss（PR 缓存随 PR 关闭被删除、vcpkg.json 改动等）时回退到旧条目，
-        # 避免从零源码重建；vcpkg 会按 ABI 校验每个包，回退只会部分复用，不会用错。
+        key: ${{ runner.os }}-vcpkg-archives-gcc-release-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ports/**', 'CMakePresets.json') }}
         restore-keys: |
+          ${{ runner.os }}-vcpkg-archives-gcc-release-
           ${{ runner.os }}-vcpkg-archives-ubsan-
+
+    - name: Restore ccr-stage cache
+      id: ccr_cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/ccr-stage
+        key: ${{ runner.os }}-ccr-stage-v4.0.1-gcc-Debug-${{ hashFiles('tests/tck/CMakeLists.txt', 'tests/tck/copy_ccr_artifacts.sh') }}
 
     - name: Cache vcpkg tool
       # The pinned vcpkg tool is immutable for a given metadata hash.  Cache it
@@ -1019,12 +1032,13 @@ jobs:
           -DVCPKG_TARGET_TRIPLET=x64-linux-release \
           -DVCPKG_OVERLAY_PORTS="$PWD/../ports" \
           -DEUGRAPH_ENABLE_CCACHE=ON \
+          -DEUGRAPH_CCR_STAGE_DIR="$RUNNER_TEMP/ccr-stage" \
           -DCMAKE_CXX_FLAGS="-fsanitize=undefined" \
           -DCMAKE_C_FLAGS="-fsanitize=undefined" \
-          -DCMAKE_CXX_FLAGS_DEBUG="-O0" \
-          -DCMAKE_C_FLAGS_DEBUG="-O0" \
-          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=undefined -s" \
-          -DCMAKE_MODULE_LINKER_FLAGS="-fsanitize=undefined"
+          -DCMAKE_CXX_FLAGS_DEBUG="-O1 -g1" \
+          -DCMAKE_C_FLAGS_DEBUG="-O1 -g1" \
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=undefined -fuse-ld=lld -s" \
+          -DCMAKE_MODULE_LINKER_FLAGS="-fsanitize=undefined -fuse-ld=lld"
 
     - name: Verify vcpkg binary cache
       # 判据：vcpkg 必须把编译好的依赖包写进默认的本地二进制缓存（~/.cache/vcpkg/archives），
@@ -1044,10 +1058,18 @@ jobs:
 
     - name: Build
       # Explicit -j2 instead of -j$(nproc) to avoid runner OOM on heavy
-      # sanitizer TUs (same as build-gcc/coverage/clang/asan).
+      # sanitizer TUs (same as asan).
       run: |
         cd build
         ninja -j2
+
+    - name: Save ccr-stage cache
+      if: steps.ccr_cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ runner.temp }}/ccr-stage
+        key: ${{ runner.os }}-ccr-stage-v4.0.1-gcc-Debug-${{ hashFiles('tests/tck/CMakeLists.txt', 'tests/tck/copy_ccr_artifacts.sh') }}
 
     - name: ccache stats
       # See build-gcc for the judgement.
@@ -1058,7 +1080,7 @@ jobs:
       env:
         UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
       run: |
-        ctest --output-on-failure --verbose --output-junit junit.xml
+        ctest --output-on-failure --verbose --parallel 4 --output-junit junit.xml
 
     - name: Publish unit test results
       uses: EnricoMi/publish-unit-test-result-action@v2
@@ -1089,27 +1111,19 @@ jobs:
           git \
           pkg-config \
           ninja-build \
-          python3 \
-          python3-pip \
-          python3-venv
-
-    - name: Install Python test dependencies (Bolt integration tests)
-      run: pip install neo4j pytest --break-system-packages
+          python3
 
     - name: Cache vcpkg packages
       id: cache-vcpkg
       uses: actions/cache@v4
       with:
-        # 只缓存二进制包缓存（~/.cache/vcpkg/archives，约 1GB）：安装时 vcpkg 按 ABI 直接解包，
-        # 不再源码重建依赖。vcpkg 工具目录由 actions/checkout 的 submodule 提供（固定 2cf2bcc），
-        # 不缓存它 —— 其 buildtrees/packages/downloads 单次可达数 GB，会挤爆仓库 10GB 缓存额度，
-        # 连带淘汰 ccache/基线等条目（这也是主键长期 miss 的原因之一）。
+        # 与 build-gcc / coverage / ubsan 共享同一份 GCC x64-linux-release 归档（~131 MB）。
         path: ~/.cache/vcpkg/archives
-        # 不与 GCC job 共用 key：Static 使用 x64-linux-release，GCC 默认
-        # x64-linux；共用会互相覆盖/恢复错 ABI。单独 key 首次冷、之后稳定命中。
-        key: ${{ runner.os }}-vcpkg-archives-clang-tidy-x64-linux-release-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ports/**', 'CMakePresets.json') }}
+        key: ${{ runner.os }}-vcpkg-archives-gcc-release-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ports/**', 'CMakePresets.json') }}
         restore-keys: |
+          ${{ runner.os }}-vcpkg-archives-gcc-release-
           ${{ runner.os }}-vcpkg-archives-clang-tidy-x64-linux-release-
+          ${{ runner.os }}-vcpkg-archives-ubsan-
 
     - name: Cache vcpkg tool
       # The pinned vcpkg tool is immutable for a given metadata hash.  Cache it
