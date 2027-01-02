@@ -663,9 +663,11 @@ jobs:
         fi
 
     - name: Build
+      # Explicit -j2 instead of -j$(nproc) (same as build-gcc/coverage/clang):
+      # compiling heavy ASan -O2 test TUs at -j4 OOM-kills the 16 GiB runner.
       run: |
         cd build
-        ninja -j$(nproc)
+        ninja -j2
 
     - name: ccache stats
       # See build-gcc for the judgement.
@@ -1006,9 +1008,11 @@ jobs:
         fi
 
     - name: Build
+      # Explicit -j2 instead of -j$(nproc) (same as build-gcc/coverage/clang/asan)
+      # to avoid OOM-killing the 16 GiB runner during parallel compile/link.
       run: |
         cd build
-        ninja -j$(nproc)
+        ninja -j2
 
     - name: ccache stats
       # See build-gcc for the judgement.
